@@ -679,6 +679,14 @@ target_link_libraries(font_tests common SDL3::SDL3-static FFmpeg::ffmpeg kyty_te
 target_include_directories(font_tests PRIVATE ${inc_headers})
 target_compile_definitions(font_tests PRIVATE KYTY_NOTO_SANS_DIR="${KYTY_NOTO_SANS_DIR}")
 
+add_executable(vr_tracker2_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/VrTracker2Tests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libVrTracker2.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(vr_tracker2_tests common kyty_test_gtest)
+target_include_directories(vr_tracker2_tests PRIVATE ${inc_headers})
+
 add_executable(event_queue_lifetime_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/EventQueueLifetimeTests.cpp"
 	"${KYTY_SOURCE_DIR}/kernel/eventQueue.cpp"
@@ -915,6 +923,7 @@ if(BUILD_TESTING)
 		add_test(NAME console_answers COMMAND $<TARGET_FILE:console_answer_tests>)
 	endif()
 	add_test(NAME library_answers COMMAND $<TARGET_FILE:library_answers_tests>)
+	add_test(NAME vr_tracker2 COMMAND $<TARGET_FILE:vr_tracker2_tests>)
 	add_test(NAME virtual_memory_allocation
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
 	add_test(NAME host_gpu COMMAND $<TARGET_FILE:host_gpu_tests>)
@@ -990,6 +999,7 @@ if(BUILD_TESTING)
 		psml_tests
 		user_service_tests
 		library_answers_tests
+		vr_tracker2_tests
 	)
 	if(TARGET save_data_transaction_tests)
 		add_dependencies(kyty_tests save_data_transaction_tests)
