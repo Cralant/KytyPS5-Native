@@ -2094,6 +2094,12 @@ int KYTY_SYSV_ABI rmdir(const char* path) {
 	return POSIX_CALL(LibKernel::FileSystem::KernelRmdir(path));
 }
 
+int KYTY_SYSV_ABI rename(const char* from, const char* to) {
+	PRINT_NAME();
+
+	return POSIX_CALL(LibKernel::FileSystem::KernelRename(from, to));
+}
+
 int64_t KYTY_SYSV_ABI lseek(int d, int64_t offset, int whence) {
 	PRINT_NAME();
 
@@ -3565,6 +3571,7 @@ LIB_DEFINE(InitLibKernel_1_Pthread) {
 	LIB_FUNC("bY-PO6JhzhQ", LibKernel::close);
 	LIB_FUNC("FN4gaPmuFV8", LibKernel::write);
 	LIB_FUNC("c7ZnT7V1B98", Posix::rmdir);
+	LIB_FUNC("NN01qLRhiqU", Posix::rename);
 	LIB_FUNC("hHlZQUnlxSM", Posix::getrusage);
 	LIB_FUNC("fgIsQ10xYVA", LibKernel::KernelChmod);
 	LIB_FUNC("UtszJWHrDcA", LibKernel::KernelFchmod);
