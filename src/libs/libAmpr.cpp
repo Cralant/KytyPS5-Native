@@ -1810,6 +1810,168 @@ static int AprHostFd(uint32_t file_id, const std::filesystem::path& host_path) {
 	return fd;
 }
 
+// Read-ahead for APR streams (KYTY_APR_READAHEAD_MB, 32 by default; 0: off).
+//
+// A title streams a file in reads that follow each other; the engine cuts them into pieces that eight workers read
+// at once through one shared descriptor, so the kernel's own read-ahead, which follows one reader of a descriptor,
+// sees jumps and stays small (128 KiB on an NVMe by default). Here a file read through is noticed by its file id and
+// the window after what was read is asked of the kernel's page cache (posix_fadvise WILLNEED) by a thread of its own,
+// so the next reads find their pages in memory while the disk reads on. On the BC-250 the M.2 slot is PCIe 2.0 x2
+// (about 1 GB/s): the disk then reads while the title works, not only when it asks.
+//
+// The pages are the kernel's cache, not Kyty's: under memory pressure they go first, and nothing is kept twice.
+namespace AprReadahead {
+
+static uint64_t Window() {
+	static const uint64_t window = [] {
+		const char* v  = std::getenv("KYTY_APR_READAHEAD_MB");
+		const long  mb = v != nullptr ? std::strtol(v, nullptr, 10) : 32;
+		return static_cast<uint64_t>(std::clamp<long>(mb, 0, 1024)) << 20u;
+	}();
+	return window;
+}
+
+// How far the reads of a file have come, and how far ahead the cache was asked for.
+struct Stream {
+	int      fd    = -1;
+	uint64_t next  = 0; // the end of the furthest read so far
+	uint64_t run   = 0; // bytes read in order so far
+	uint64_t ahead = 0; // asked of the cache up to here
+};
+
+// Counters for the line of KYTY_LOG_APR_IO=1: bytes read and the microseconds the reads took; pieces read and those
+// that came back faster than a disk answers (from the page cache); bytes asked ahead and the requests dropped because
+// too much was still queued.
+static std::atomic<uint64_t> g_read_bytes {0}, g_read_us {0}, g_pieces {0}, g_fast {0}, g_ahead_bytes {0}, g_dropped {0};
+
+class Prefetcher {
+public:
+	// Queues [offset, offset + size) of `fd` for the cache; dropped when 4 windows are still queued.
+	void Ask(int fd, uint64_t offset, uint64_t size) {
+		{
+			std::scoped_lock lock(m_mutex);
+			if (m_queued + size > 4 * Window()) {
+				g_dropped.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+			m_queued += size;
+			m_asks.push_back({fd, offset, size});
+		}
+		m_cv.notify_one();
+	}
+
+	static Prefetcher& Get() {
+		static Prefetcher prefetcher;
+		return prefetcher;
+	}
+
+private:
+	struct AskEntry {
+		int      fd;
+		uint64_t offset;
+		uint64_t size;
+	};
+
+	Prefetcher()
+	    : m_thread([this](const std::stop_token& stop) {
+		      pthread_setname_np(pthread_self(), "kyty-apr-ahead");
+		      Run(stop);
+	      }) {}
+
+	void Run(const std::stop_token& stop) {
+		std::unique_lock lock(m_mutex);
+		while (!stop.stop_requested()) {
+			if (m_asks.empty()) {
+				m_cv.wait_for(lock, std::chrono::milliseconds(100));
+				continue;
+			}
+			const AskEntry a = m_asks.front();
+			m_asks.pop_front();
+			lock.unlock();
+			// Starts the reads into the page cache; the disk works on while this thread asks for the next.
+			::posix_fadvise(a.fd, static_cast<off_t>(a.offset), static_cast<off_t>(a.size), POSIX_FADV_WILLNEED);
+			g_ahead_bytes.fetch_add(a.size, std::memory_order_relaxed);
+			lock.lock();
+			m_queued -= a.size;
+		}
+	}
+
+	std::mutex              m_mutex;
+	std::condition_variable m_cv;
+	std::deque<AskEntry>    m_asks;
+	uint64_t                m_queued = 0;
+	std::jthread            m_thread;
+};
+
+// A piece of `size` bytes at `offset` of file `file_id` (open as `fd`) was read: when the file is being read through,
+// the window after it is asked for. Pieces of one stream finish out of order (eight workers), so a read counts as in
+// order when it lies near the furthest end so far.
+static void Note(uint32_t file_id, int fd, uint64_t offset, uint64_t size) {
+	const uint64_t window = Window();
+	if (window == 0 || size == 0) {
+		return;
+	}
+	static std::mutex                           mutex;
+	static std::unordered_map<uint32_t, Stream> streams;
+	constexpr uint64_t                          kNear   = 8ull << 20u;
+	constexpr uint64_t                          kStream = 2ull << 20u; // read in order this far: a stream
+	constexpr uint64_t                          kStep   = 4ull << 20u; // asked for in steps of this
+	uint64_t                                    from = 0, to = 0;
+	{
+		std::scoped_lock lock(mutex);
+		Stream&          st  = streams[file_id];
+		const uint64_t   end = offset + size;
+		if (st.fd == fd && offset + kNear >= st.next && offset <= st.next + kNear) {
+			st.run += size;
+			st.next = std::max(st.next, end);
+		} else {
+			st = Stream {fd, end, size, end};
+		}
+		if (st.run < kStream || st.ahead >= st.next + window - kStep) {
+			return;
+		}
+		from     = std::max(st.ahead, st.next);
+		to       = st.next + window;
+		st.ahead = to;
+	}
+	for (uint64_t at = from; at < to; at += kStep) {
+		Prefetcher::Get().Ask(fd, at, std::min(kStep, to - at));
+	}
+}
+
+// With KYTY_LOG_APR_IO=1: one line every 5 s while APR reads.
+static void Say() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_LOG_APR_IO");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (!on) {
+		return;
+	}
+	static std::atomic<uint64_t> last_ms {0};
+	const uint64_t               now  = static_cast<uint64_t>(NowSeconds() * 1000.0);
+	uint64_t                     last = last_ms.load(std::memory_order_relaxed);
+	if (now < last + 5000 || !last_ms.compare_exchange_strong(last, now)) {
+		return;
+	}
+	if (last == 0) {
+		return;
+	}
+	const uint64_t bytes = g_read_bytes.exchange(0), us = g_read_us.exchange(0), pieces = g_pieces.exchange(0),
+	               fast = g_fast.exchange(0), ahead = g_ahead_bytes.exchange(0), dropped = g_dropped.exchange(0);
+	const double seconds = static_cast<double>(now - last) / 1000.0;
+	std::fprintf(stderr,
+	             "apr io: %.1f MB/s read by the title (%llu pieces, %.0f%% from memory, %.2f ms a piece on average), "
+	             "%.1f MB/s asked ahead (window %llu MB, %llu asks dropped)\n",
+	             static_cast<double>(bytes) / 1e6 / seconds, static_cast<unsigned long long>(pieces),
+	             pieces != 0 ? 100.0 * static_cast<double>(fast) / static_cast<double>(pieces) : 0.0,
+	             pieces != 0 ? static_cast<double>(us) / 1000.0 / static_cast<double>(pieces) : 0.0,
+	             static_cast<double>(ahead) / 1e6 / seconds, static_cast<unsigned long long>(Window() >> 20u),
+	             static_cast<unsigned long long>(dropped));
+}
+
+} // namespace AprReadahead
+
 // Reads straight into guest memory; a destination the kernel cannot write (EFAULT: a page Kyty keeps protected) goes
 // through a buffer, so the copy takes the fault the way a CPU store does.
 static void PreadToGuest(int fd, uint64_t file_offset, uint64_t destination, uint64_t size, uint64_t* bytes_read) {
@@ -1855,7 +2017,19 @@ static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& ho
 	}
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 	if (const int fd = AprHostFd(file_id, host_path); fd >= 0) {
+		const auto began = std::chrono::steady_clock::now();
 		PreadToGuest(fd, file_offset, destination, size, bytes_read);
+		const auto us =
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+		AprReadahead::g_read_bytes.fetch_add(*bytes_read, std::memory_order_relaxed);
+		AprReadahead::g_read_us.fetch_add(us, std::memory_order_relaxed);
+		AprReadahead::g_pieces.fetch_add(1, std::memory_order_relaxed);
+		// A 256 KiB piece the page cache holds is copied in well under this; the disk takes longer.
+		if (us < 80) {
+			AprReadahead::g_fast.fetch_add(1, std::memory_order_relaxed);
+		}
+		AprReadahead::Note(file_id, fd, file_offset, *bytes_read);
+		AprReadahead::Say();
 		return OK;
 	}
 #else

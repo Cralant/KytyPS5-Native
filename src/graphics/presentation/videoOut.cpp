@@ -3198,8 +3198,19 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	Loader::SystemContentParamSfoGetInt("ATTRIBUTE3", &attribute3);
 	ctx->mutex.Lock();
 	// Primary output reports 4K unless param.json Video-out Info enables resolution detection.
+	// KYTY_VIDEO_OUT_RESOLUTION=1080 (or 4k) says it whatever the param file: a title told of a 4K output renders for
+	// one, and on a slow GPU (the BC-250) that fills it even in a small window, since the picture is only scaled down.
+	static const int forced = [] {
+		const char* v = std::getenv("KYTY_VIDEO_OUT_RESOLUTION");
+		if (v == nullptr) {
+			return 0;
+		}
+		const std::string_view s(v);
+		return s == "1080" || s == "1080p" ? 1 : s == "4k" || s == "4K" || s == "2160" ? 2 : 0;
+	}();
 	status->resolution =
-	    ((attribute3 & 4) != 0 && driver.width < 3840 && driver.height < 2160 ? 1u : 2u);
+	    forced != 0 ? static_cast<uint32_t>(forced)
+	                : ((attribute3 & 4) != 0 && driver.width < 3840 && driver.height < 2160 ? 1u : 2u);
 	status->dynamicRange = (attribute & 0x20000000) != 0 && driver.IsHdrSupported() ? 2u : 1u;
 	status->refreshRate =
 	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || Config::GetVblankFrequency() >= 119
