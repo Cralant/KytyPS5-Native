@@ -1921,7 +1921,11 @@ static int AprHostFd(uint32_t file_id, const std::filesystem::path& host_path) {
 	return fd;
 }
 
-// Read-ahead for APR streams (KYTY_APR_READAHEAD_MB, 32 by default; 0: off).
+// Read-ahead for APR streams (KYTY_APR_READAHEAD_MB, 0 by default: off; 32 is a good size where it helps).
+//
+// Off by default on the BC-250: its M.2 slot is PCIe 2.0 x2, and in a scene change in a streaming open-world title the read-ahead asked
+// 480-800 MB/s of the disk while the title read 225 MB/s, so the title's own reads queued behind it (1.1-1.2 ms a
+// piece instead of 0.55-0.76 with it off). A disk with bandwidth to spare may gain from it.
 //
 // A title streams a file in reads that follow each other; the engine cuts them into pieces that eight workers read
 // at once through one shared descriptor, so the kernel's own read-ahead, which follows one reader of a descriptor,
@@ -1936,7 +1940,7 @@ namespace AprReadahead {
 static uint64_t Window() {
 	static const uint64_t window = [] {
 		const char* v  = std::getenv("KYTY_APR_READAHEAD_MB");
-		const long  mb = v != nullptr ? std::strtol(v, nullptr, 10) : 32;
+		const long  mb = v != nullptr ? std::strtol(v, nullptr, 10) : 0;
 		return static_cast<uint64_t>(std::clamp<long>(mb, 0, 1024)) << 20u;
 	}();
 	return window;
