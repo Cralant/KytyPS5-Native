@@ -131,12 +131,27 @@ struct GemLockStat {
 };
 class TimedMutex {
 public:
+	// KYTY_GEM_LOCK_STATS=0: a plain mutex (no clock reads per lock, no "[gem-lock]" lines).
+	static bool On() {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_GEM_LOCK_STATS");
+			return v == nullptr || v[0] != '0';
+		}();
+		return on;
+	}
 	void lock() {
+		if (!On()) {
+			m_.lock();
+			return;
+		}
 		const uint64_t t0 = Now();
 		m_.lock();
 		Acquired(t0);
 	}
 	bool try_lock() {
+		if (!On()) {
+			return m_.try_lock();
+		}
 		const uint64_t t0 = Now();
 		if (!m_.try_lock()) {
 			return false;
@@ -145,6 +160,10 @@ public:
 		return true;
 	}
 	void unlock() {
+		if (!On()) {
+			m_.unlock();
+			return;
+		}
 		const uint64_t now  = Now();
 		const char*    site = m_site;
 		const uint64_t held = now - m_at;

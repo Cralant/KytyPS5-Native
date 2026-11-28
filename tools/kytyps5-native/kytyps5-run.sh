@@ -434,9 +434,21 @@ front "$GAME_APPID"
 	elif [ -f "$PRESENT" ]; then
 		echo "present mode in $PRESENT is '$present_mode', not Fifo, Mailbox or Immediate: left out"
 	fi
-	SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" KYTY_GAMESCOPE_APPID=$GAME_APPID "$EMU" --game "$GAME" \
-		--screen-width "${SCREEN%x*}" --screen-height "${SCREEN#*x}" --fullscreen --no-splash --skip-notice-screen $HDR_ARGS $LANGUAGE_ARGS \
-		"${ADDCONT_ARGS[@]}" "${PATCH_ARGS[@]}" "${PRESENT_ARGS[@]}" "${EXTRA_ARGS[@]}"
+	# KYTYPS5_LOG=0 (the env file): Kyty's own output is dropped and its diagnostics that cost time are off (the GEM
+	# lock statistics, the page-table journal); this log keeps the start and exit lines.
+	run_emu() {
+		SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" KYTY_GAMESCOPE_APPID=$GAME_APPID "$EMU" --game "$GAME" \
+			--screen-width "${SCREEN%x*}" --screen-height "${SCREEN#*x}" --fullscreen --no-splash --skip-notice-screen $HDR_ARGS $LANGUAGE_ARGS \
+			"${ADDCONT_ARGS[@]}" "${PATCH_ARGS[@]}" "${PRESENT_ARGS[@]}" "${EXTRA_ARGS[@]}"
+	}
+	if [ "${KYTYPS5_LOG:-1}" = 0 ]; then
+		EXTRA_ARGS+=(--printf-direction Silent)
+		export KYTY_GEM_LOCK_STATS=${KYTY_GEM_LOCK_STATS:-0} KYTY_NATIVE_GPU_VA_JOURNAL=${KYTY_NATIVE_GPU_VA_JOURNAL:-0}
+		echo "logging off (KYTYPS5_LOG=0)"
+		run_emu >/dev/null 2>&1
+	else
+		run_emu
+	fi
 	echo "== exit=$?"
 } >> "$LOG" 2>&1 &
 EMUPID=$!
