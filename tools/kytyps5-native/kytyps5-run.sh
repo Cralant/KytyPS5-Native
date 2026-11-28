@@ -1,6 +1,7 @@
 #!/bin/bash
 # Plays a PS5 game in KytyPS5-Native from a Steam shortcut (the Decky plugin adds them).
 # Usage (Steam launch options): kytyps5-run.sh "<game folder or .zar>" [--keep-steam] [--console-language=<0-29>]
+#                                [--addcont-dir=<folder>]
 #
 # By default Steam is unloaded while the game runs: Steam and its web helpers hold 2-3 GB of RAM that a
 # big PS5 game needs (Gran Turismo 7 uses ~12.6 of 14.8 GB). It comes back on any exit. --keep-steam
@@ -12,7 +13,9 @@
 # <label> or <label>=<folder with its data>; a # starts a comment. A game can wait for one of them
 # forever (Ghost of Yotei stays on a black loading screen without its two).
 # <game folder>/addcont: a folder of add-on packages (each with its sce_sys/param.json), passed as
-# --addcont-dir, the way the launcher's add-ons folder setting does.
+# --addcont-dir, the way the launcher's add-ons folder setting does. A .zar cannot hold one the emulator
+# sees: --addcont-dir=<folder> names it (kytyps5-steam-sync writes the addcont folder of a folder named
+# as the .zar without .zar, beside it).
 # ~/.config/KytyPS5-Native/present-mode/<title id> holds the game's present mode while it is not Kyty's
 # default (Mailbox): the word Fifo or Immediate on its first line. The plugin's game page writes it.
 # Saves: ~/.local/share/KytyPS5-Native/data. Log: ~/.local/share/KytyPS5-Native/logs/<title id>.log
@@ -22,9 +25,11 @@ EMU=$HERE/kyty_emulator
 GAME=${1:?game folder}
 KEEP_STEAM=0
 LANGUAGE_ARGS=
+ADDCONT_DIRS=()
 for arg in "${@:2}"; do
 	case $arg in
 	--keep-steam) KEEP_STEAM=1 ;;
+	--addcont-dir=*) ADDCONT_DIRS+=("${arg#*=}") ;;
 	--console-language=*) LANGUAGE_ARGS="--console-language ${arg#*=}" ;;
 	esac
 done
@@ -54,6 +59,26 @@ if [ -f "$CONFIG/addcont/$TITLE" ]; then
 	done < "$CONFIG/addcont/$TITLE"
 fi
 [ -d "$GAME/addcont" ] && ADDCONT_ARGS+=(--addcont-dir "$GAME/addcont")
+for dir in "${ADDCONT_DIRS[@]}"; do
+	[ -d "$dir" ] && ADDCONT_ARGS+=(--addcont-dir "$dir")
+done
+# Shipped PS Patch System files (patches/ next to this script, or /usr/share/kytyps5-native/patches from the package):
+# a game without a patch file of its own gets the one naming its title id, copied to $CONFIG/patches/<title id>.xml with
+# none of its patches on (the in-game menu, or <title id>.xml.enabled, turns them on). A copy left as it was follows the
+# shipped file's later versions ($CONFIG/patches/.<title id>.xml.shipped holds its checksum); an edited one stays.
+for shipped in "$HERE"/patches/*.xml /usr/share/kytyps5-native/patches/*.xml; do
+	[ -f "$shipped" ] && grep -q "<ID>$TITLE</ID>" "$shipped" || continue
+	mine=$CONFIG/patches/$TITLE.xml
+	stamp=$CONFIG/patches/.$TITLE.xml.shipped
+	[ -e "$CONFIG/patches/$TITLE.json" ] && break
+	if [ ! -e "$mine" ] || { [ -f "$stamp" ] && [ "$(sha256sum < "$mine" | cut -d' ' -f1)" = "$(cat "$stamp")" ]; }; then
+		if ! cmp -s "$shipped" "$mine"; then
+			mkdir -p "$CONFIG/patches" && cp "$shipped" "$mine.new" && mv "$mine.new" "$mine" &&
+				sha256sum < "$mine" | cut -d' ' -f1 > "$stamp"
+		fi
+	fi
+	break
+done
 # Patches switched on in the Decky plugin. Kyty stops a game given patches for another version of
 # it (the game was updated since): then they are left out.
 PATCH_ARGS=()
