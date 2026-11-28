@@ -103,6 +103,49 @@ if [ "$KEEP_STEAM" = 0 ] && [ -z "${KYTYPS5_DETACHED:-}" ] && steam_unit_active;
 	exec systemd-run --user --collect --quiet --unit="$unit" -E KYTYPS5_DETACHED=1 -E DISPLAY="$DISPLAY" \
 		-E HOME="$HOME" "$0" "$@"
 fi
+# ~/.config/KytyPS5-Native/env/<title id>: environment variables for this game's Kyty only, a NAME=VALUE a
+# line (# starts a comment). Read here, after the detach above, which passes on only HOME and DISPLAY.
+if [ -f "$CONFIG/env/$TITLE" ]; then
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=$(printf '%s' "${line%%#*}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+		printf '%s' "$line" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*=' && export "$line"
+	done < "$CONFIG/env/$TITLE"
+fi
+# A game with a tested upscaler profile (title-profiles/*.json naming its title id, or one of its other regions' in
+# the profile's "title_ids", and its version) runs with it: Kyty hooks the game's TAA or FSR3 there and checks the
+# live bindings before it replaces anything. The profile is copied to the user's profile store (upscaler-profiles/tested), where Kyty keeps its
+# calibration and runtime results next to it. title-defaults/<title id>.json says what is on by default (upscaler,
+# preset, output, frame generation); an HLX upscaler needs the HLX files (KYTY_HLX_HOME), else the game keeps its own.
+# Variables from the env file above win.
+json_value() { grep -o "\"$1\" *: *\"[^\"]*\"" "$2" 2>/dev/null | head -1 | sed 's/.*"\([^"]*\)"$/\1/'; }
+if [ -z "${KYTY_UPSCALER_PROFILE:-}" ]; then
+	game_version=$(printf '%s' "$PARAM" | grep -o '"contentVersion" *: *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+	for dir in "$HERE/title-profiles" /usr/share/kytyps5-native/title-profiles; do
+		for prof in "$dir"/*.json; do
+			case $prof in *.calibration.json | *.runtime.json) continue ;; esac
+			[ -f "$prof" ] && grep -q "\"$TITLE\"" "$prof" && [ "$(json_value version "$prof")" = "$game_version" ] || continue
+			store=$CONFIG/upscaler-profiles/tested # apart from the scanner's own profiles, which have the same names
+			mkdir -p "$store" && cp -u "$prof" "$store/" || break 2
+			cal=${prof%.json}.calibration.json
+			[ -f "$cal" ] && [ ! -f "$store/${cal##*/}" ] && cp "$cal" "$store/"
+			export KYTY_UPSCALER_PROFILE="$store/${prof##*/}"
+			break 2
+		done
+	done
+	for defaults in "$HERE/title-defaults/$TITLE.json" /usr/share/kytyps5-native/title-defaults/"$TITLE.json"; do
+		[ -n "${KYTY_UPSCALER_PROFILE:-}" ] && [ -f "$defaults" ] || continue
+		upscaler=$(json_value upscaler "$defaults")
+		case $upscaler in hlx_*) [ -f "${KYTY_HLX_HOME:-/nonexistent}/helper/hlx_server.exe.so" ] || upscaler=game ;; esac
+		output=$(json_value upscale_output "$defaults")
+		[ -n "$upscaler" ] && export KYTY_UPSCALER="${KYTY_UPSCALER:-$upscaler}"
+		preset=$(json_value upscale_preset "$defaults")
+		[ -n "$preset" ] && export KYTY_UPSCALE_PRESET="${KYTY_UPSCALE_PRESET:-$preset}"
+		[ -n "$output" ] && export KYTY_UPSCALE_OUTPUT="${KYTY_UPSCALE_OUTPUT:-${output#*x}}"
+		framegen=$(json_value framegen "$defaults")
+		[ -n "$framegen" ] && export KYTY_FRAMEGEN="${KYTY_FRAMEGEN:-$framegen}"
+		break
+	done
+fi
 
 APPID=${SteamAppId:-${SteamGameId:-0}}
 if [ -n "${KYTYPS5_DETACHED:-}" ]; then
