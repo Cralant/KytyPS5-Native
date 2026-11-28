@@ -10,6 +10,7 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 
+#include <cstdlib>
 #include <vector>
 
 namespace Libs::LibKernel::EventFlag {
@@ -231,6 +232,16 @@ void KernelEventFlagPrivate::Set(uint64_t bits) {
 	}
 
 	m_bits |= bits;
+
+	// KYTY_EVENT_FLAG_WAKE_ALL=1: every waiter wakes and checks its bits itself, as before 2026-11-27 (for A/B tests).
+	static const bool wake_all = [] {
+		const char* v = std::getenv("KYTY_EVENT_FLAG_WAKE_ALL");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (wake_all) {
+		WakeAll();
+		return;
+	}
 
 	// Only the waiters this releases, in the order they came; each one's clear mode before the next is looked at.
 	for (auto it = m_waiters.begin(); it != m_waiters.end();) {
