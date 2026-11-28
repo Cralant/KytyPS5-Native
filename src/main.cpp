@@ -28,7 +28,7 @@ static void PrintUsage() {
 	::printf("kyty_emulator --game <dir|elf|zar> [options]\n\n");
 	::printf("Options:\n");
 	::printf("  --game <dir|elf|zar>                 Game directory, ELF, or ZArchive to load.\n");
-	::printf("  --game-patch <json>                  ETAHen cheat file.\n");
+	::printf("  --game-patch <json|xml>              ETAHen cheat file, or a PS Patch System XML file (patches on: <file>.enabled).\n");
 	::printf("  --list-addon-labels <dir> <title>    List installed DLC entitlement labels and exit.\n");
 	::printf("  --list-activities <dir|elf|zar>       List activity IDs and exit.\n");
 	::printf("  --zar-cat <zar> <file>               Write a file from a ZArchive to stdout and exit.\n");

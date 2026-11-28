@@ -58,6 +58,11 @@ if [ -f "$PATCH" ]; then
 	game_version=$(printf '%s' "$PARAM" | version_of contentVersion)
 	patch_version=$(version_of version < "$PATCH")
 	[ -n "$patch_version" ] && [ "$patch_version" = "$game_version" ] && PATCH_ARGS=(--game-patch "$PATCH")
+elif [ -f "$CONFIG/patches/$TITLE.xml" ]; then
+	# A PS Patch System XML file as downloaded; the patches that are on are the names in $TITLE.xml.enabled. Kyty
+	# leaves out patches for another version of the game itself (patches by pattern work on any version).
+	PATCH=$CONFIG/patches/$TITLE.xml
+	PATCH_ARGS=(--game-patch "$PATCH")
 fi
 # The game's present mode, when its page in the Decky plugin sets one; Kyty's default otherwise.
 PRESENT_ARGS=()
