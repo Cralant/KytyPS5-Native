@@ -111,6 +111,105 @@ if [ -f "$CONFIG/env/$TITLE" ]; then
 		printf '%s' "$line" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*=' && export "$line"
 	done < "$CONFIG/env/$TITLE"
 fi
+
+APPID=${SteamAppId:-${SteamGameId:-0}}
+if [ -n "${KYTYPS5_DETACHED:-}" ]; then
+	restore_steam() {
+		systemd-run --user --collect --quiet /bin/sh -c \
+			'systemctl --user unmask --runtime steam-launcher.service; systemctl --user start steam-launcher.service'
+	}
+	trap restore_steam EXIT
+	# A stop sends SIGTERM, on which bash may skip the EXIT trap: restore there too.
+	trap 'trap - EXIT; restore_steam; exit 143' TERM INT HUP
+	# Steam stopped while it is still starting hangs in its stop: let it have been up for 20 s first.
+	started=$(systemctl --user show steam-launcher.service -p ActiveEnterTimestampMonotonic --value)
+	if [ "${started:-0}" -gt 0 ]; then
+		up=$(( $(awk '{printf "%d", $1 * 1000000}' /proc/uptime) - started ))
+		[ "$up" -lt 20000000 ] && sleep $(( (20000000 - up) / 1000000 + 1 ))
+	fi
+	systemctl --user mask --runtime steam-launcher.service
+	systemctl --user stop steam-launcher.service
+	systemctl --user stop gamescope-mangoapp.service 2>/dev/null
+fi
+
+# The window is fullscreen at the connected display's native mode, so the swapchain matches the screen.
+SCREEN=${KYTYPS5_SCREEN:-$(for st in /sys/class/drm/card*-*/status; do
+	[ "$(cat "$st")" = connected ] && head -1 "$(dirname "$st")/modes" && break; done)}
+SCREEN=${SCREEN:-1920x1080}
+# Without Steam gamescope keeps the Xwayland at 1280x800: set it the way Steam does for a game.
+[ -n "${KYTYPS5_DETACHED:-}" ] && DISPLAY=$ROOT_DISPLAY xprop -root -f GAMESCOPE_XWAYLAND_MODE_CONTROL 32c \
+	-set GAMESCOPE_XWAYLAND_MODE_CONTROL "1,${SCREEN%x*},${SCREEN#*x},1" 2>/dev/null
+
+# What gamescope shows: Kyty sets the app id in KYTY_GAMESCOPE_APPID on its window (gamescope shows only
+# windows of the app in front). With Steam: the shortcut's app id. Without Steam: our own ids, and the
+# base layer on the root window (:0) picks the one in front.
+GAME_APPID=$APPID
+VIDEO_APPID=$APPID
+[ -n "${KYTYPS5_DETACHED:-}" ] && GAME_APPID=424242 VIDEO_APPID=424243
+front() {
+	[ -n "${KYTYPS5_DETACHED:-}" ] && DISPLAY=$ROOT_DISPLAY xprop -root -f GAMESCOPECTRL_BASELAYER_APPID 32co \
+		-set GAMESCOPECTRL_BASELAYER_APPID "$1" 2>/dev/null
+}
+# Present while a video plays: the game is not brought back in front over it.
+VIDEO_FLAG=$SHARE/.video
+play_video() {
+	[ -f "$1" ] || return 0
+	touch "$VIDEO_FLAG"
+	front "$VIDEO_APPID"
+	KYTY_GAMESCOPE_APPID=$VIDEO_APPID "$EMU" --play-video "$1" >> "$LOG" 2>&1
+	rm -f "$VIDEO_FLAG"
+}
+
+cd "$SHARE/data"
+play_video "$CONFIG/boot.webm"
+
+# Notices Kyty shows in its trophy toast once the game is up, a line each.
+NOTICE_TITLES=""
+NOTICE_TEXTS=""
+notice() {
+	NOTICE_TITLES="${NOTICE_TITLES:+$NOTICE_TITLES$'\n'}$1"
+	NOTICE_TEXTS="${NOTICE_TEXTS:+$NOTICE_TEXTS$'\n'}$2"
+}
+# On the PS5's APU: the kernel config the native backend wants (README, Requirements). The patched
+# amdgpu (bc250_gfx_queues) brings its own queue options; GTT and the scheduler still count.
+for dev in /sys/class/drm/card*/device; do
+	case "$(cat "$dev/vendor" 2>/dev/null):$(cat "$dev/device" 2>/dev/null)" in
+	0x1002:0x13fe | 0x1002:0x13da)
+		param() { cat "/sys/module/amdgpu/parameters/$1" 2>/dev/null; }
+		off=""
+		# The limit ttm runs with: a command line can hold ttm.pages_limit twice and the last one wins.
+		[ "$(cat /sys/module/ttm/parameters/pages_limit 2>/dev/null)" = 3670016 ] || off="$off, GTT 14 GiB"
+		[ "$(param sched_policy)" = 2 ] || off="$off, sched_policy=2"
+		if [ ! -e /sys/module/amdgpu/parameters/bc250_gfx_queues ]; then
+			[ "$(param vm_update_mode)" = 0 ] || off="$off, vm_update_mode=0"
+			[ "$(param cwsr_enable)" = 0 ] || off="$off, cwsr_enable=0"
+		fi
+		[ -n "$off" ] && notice "Not the recommended kernel config" "Off: ${off#, }. Kernel config in the Decky plugin"
+		break ;;
+	esac
+done
+# The Decky plugin leaves this when a newer release is out.
+[ -s "$CONFIG/update-available" ] &&
+	notice "KytyPS5-Native update available" "$(head -1 "$CONFIG/update-available"): update it in the Decky plugin"
+[ -n "$NOTICE_TITLES" ] && export KYTY_NOTICE_TITLE="$NOTICE_TITLES" KYTY_NOTICE_TEXT="$NOTICE_TEXTS"
+
+# HDR, unless the Decky plugin's HDR toggle is off ($CONFIG/sdr; on by default again since ASTRO BOT's
+# washed-out HDR, issue #7, was fixed in c7fe8da4): when gamescope outputs HDR (Steam's display setting),
+# Kyty gets an HDR10 swapchain.
+# With Steam stopped, the gamescope WSI layer (which offers the HDR10 formats) is asked for here; Kyty
+# falls back to SDR when the surface offers no HDR10 format.
+HDR_ARGS=
+if [ ! -e "$CONFIG/sdr" ] &&
+	[ "$(DISPLAY=$ROOT_DISPLAY xprop -root GAMESCOPE_DISPLAY_HDR_ENABLED 2>/dev/null | awk '{print $NF}')" = 1 ]; then
+	# The layer talks to gamescope over its own Wayland socket: Steam gives a game its name, this
+	# unit (Steam stopped) reads it where gamescope-session leaves its environment.
+	: "${GAMESCOPE_WAYLAND_DISPLAY:=$(sed -n 's/^GAMESCOPE_WAYLAND_DISPLAY=//p' \
+		"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/gamescope-environment" 2>/dev/null)}"
+	if [ -n "$GAMESCOPE_WAYLAND_DISPLAY" ]; then
+		HDR_ARGS=--hdr
+		export ENABLE_GAMESCOPE_WSI=1 GAMESCOPE_WAYLAND_DISPLAY
+	fi
+fi
 # A game with a tested upscaler profile (title-profiles/*.json naming its title id, or one of its other regions' in
 # the profile's "title_ids", and its version; the one made from this very executable first) runs with it: Kyty hooks
 # the game's TAA or FSR3 there and checks the live bindings before it replaces anything. The profile is copied to the
@@ -124,10 +223,11 @@ fi
 # (proton-cachyos-native-bc250, or Steam's Proton 11.0). Without them an HLX upscaler falls back to the game's own.
 # Variables from the env file above win.
 EXTRA_ARGS=()
-SETUP=$(HERE=$HERE CONFIG=$CONFIG SHARE=$SHARE TITLE=$TITLE GAME=$GAME EMU=$EMU PRESENT_SET=${#PRESENT_ARGS[@]} \
+SETUP=$(HDR=$HDR_ARGS HERE=$HERE CONFIG=$CONFIG SHARE=$SHARE TITLE=$TITLE GAME=$GAME EMU=$EMU PRESENT_SET=${#PRESENT_ARGS[@]} \
 	python3 -I - "$PARAM" 2>>"$LOG" <<'PY'
 import filecmp, glob, hashlib, json, os, shlex, shutil, subprocess, sys, zipfile
 E = os.environ
+user_upscaler = E.get('KYTY_UPSCALER', '')  # from the env file: the player's choice, kept as it is
 here, config, share, title, game = E['HERE'], E['CONFIG'], E['SHARE'], E['TITLE'], E['GAME']
 out = []
 def export(name, value, force=False):
@@ -266,9 +366,17 @@ if isinstance(defaults, dict):
     if str(defaults.get('nativeRt', '0')) == '1' and E.get('KYTY_NATIVE_RT', '1') != '0':
         out.append('EXTRA_ARGS+=(--native-rt)')
 
+# HDR: the composite HLX hands its output to is the profile's SDR one (upscale_composite); a title's HDR output
+# pass is another shader. Without one in the profile ("hdr_shader_hash") the game keeps its own TAA and size.
+taa = (((load(shipped) or {}).get('runtime') or {}).get('taa') or {}) if shipped else {}
+comp = taa.get('upscale_composite') or {}
+if E.get('HDR') == '--hdr' and comp and not comp.get('hdr_shader_hash') and not user_upscaler.startswith('hlx_') \
+        and E.get('KYTY_UPSCALER', 'game').startswith('hlx_'):
+    print('kytyps5-run: HDR output, and the profile knows only the SDR composite: the game keeps its own TAA', file=sys.stderr)
+    export('KYTY_UPSCALER', 'game', force=True)
 # Render presets: the shipped profile's patch for the preset, when an HLX upscaler runs.
 if shipped and not E.get('KYTY_RENDER_PRESET_PATCH') and E.get('KYTY_UPSCALER', 'game').startswith('hlx_'):
-    rp = (((load(shipped) or {}).get('runtime') or {}).get('taa') or {}).get('startup_render_presets') or {}
+    rp = taa.get('startup_render_presets') or {}
     preset = E.get('KYTY_UPSCALE_PRESET', '')
     if preset not in ('quality', 'balanced', 'performance'): preset = 'quality'  # the presets fix the render size
     patch = os.path.join(os.path.dirname(shipped), rp['patch'].replace('<preset>', preset)) if rp.get('patch') else ''
@@ -285,105 +393,6 @@ if shipped and not E.get('KYTY_RENDER_PRESET_PATCH') and E.get('KYTY_UPSCALER', 
 print('\n'.join(out))
 PY
 ) && eval "$SETUP"
-
-APPID=${SteamAppId:-${SteamGameId:-0}}
-if [ -n "${KYTYPS5_DETACHED:-}" ]; then
-	restore_steam() {
-		systemd-run --user --collect --quiet /bin/sh -c \
-			'systemctl --user unmask --runtime steam-launcher.service; systemctl --user start steam-launcher.service'
-	}
-	trap restore_steam EXIT
-	# A stop sends SIGTERM, on which bash may skip the EXIT trap: restore there too.
-	trap 'trap - EXIT; restore_steam; exit 143' TERM INT HUP
-	# Steam stopped while it is still starting hangs in its stop: let it have been up for 20 s first.
-	started=$(systemctl --user show steam-launcher.service -p ActiveEnterTimestampMonotonic --value)
-	if [ "${started:-0}" -gt 0 ]; then
-		up=$(( $(awk '{printf "%d", $1 * 1000000}' /proc/uptime) - started ))
-		[ "$up" -lt 20000000 ] && sleep $(( (20000000 - up) / 1000000 + 1 ))
-	fi
-	systemctl --user mask --runtime steam-launcher.service
-	systemctl --user stop steam-launcher.service
-	systemctl --user stop gamescope-mangoapp.service 2>/dev/null
-fi
-
-# The window is fullscreen at the connected display's native mode, so the swapchain matches the screen.
-SCREEN=${KYTYPS5_SCREEN:-$(for st in /sys/class/drm/card*-*/status; do
-	[ "$(cat "$st")" = connected ] && head -1 "$(dirname "$st")/modes" && break; done)}
-SCREEN=${SCREEN:-1920x1080}
-# Without Steam gamescope keeps the Xwayland at 1280x800: set it the way Steam does for a game.
-[ -n "${KYTYPS5_DETACHED:-}" ] && DISPLAY=$ROOT_DISPLAY xprop -root -f GAMESCOPE_XWAYLAND_MODE_CONTROL 32c \
-	-set GAMESCOPE_XWAYLAND_MODE_CONTROL "1,${SCREEN%x*},${SCREEN#*x},1" 2>/dev/null
-
-# What gamescope shows: Kyty sets the app id in KYTY_GAMESCOPE_APPID on its window (gamescope shows only
-# windows of the app in front). With Steam: the shortcut's app id. Without Steam: our own ids, and the
-# base layer on the root window (:0) picks the one in front.
-GAME_APPID=$APPID
-VIDEO_APPID=$APPID
-[ -n "${KYTYPS5_DETACHED:-}" ] && GAME_APPID=424242 VIDEO_APPID=424243
-front() {
-	[ -n "${KYTYPS5_DETACHED:-}" ] && DISPLAY=$ROOT_DISPLAY xprop -root -f GAMESCOPECTRL_BASELAYER_APPID 32co \
-		-set GAMESCOPECTRL_BASELAYER_APPID "$1" 2>/dev/null
-}
-# Present while a video plays: the game is not brought back in front over it.
-VIDEO_FLAG=$SHARE/.video
-play_video() {
-	[ -f "$1" ] || return 0
-	touch "$VIDEO_FLAG"
-	front "$VIDEO_APPID"
-	KYTY_GAMESCOPE_APPID=$VIDEO_APPID "$EMU" --play-video "$1" >> "$LOG" 2>&1
-	rm -f "$VIDEO_FLAG"
-}
-
-cd "$SHARE/data"
-play_video "$CONFIG/boot.webm"
-
-# Notices Kyty shows in its trophy toast once the game is up, a line each.
-NOTICE_TITLES=""
-NOTICE_TEXTS=""
-notice() {
-	NOTICE_TITLES="${NOTICE_TITLES:+$NOTICE_TITLES$'\n'}$1"
-	NOTICE_TEXTS="${NOTICE_TEXTS:+$NOTICE_TEXTS$'\n'}$2"
-}
-# On the PS5's APU: the kernel config the native backend wants (README, Requirements). The patched
-# amdgpu (bc250_gfx_queues) brings its own queue options; GTT and the scheduler still count.
-for dev in /sys/class/drm/card*/device; do
-	case "$(cat "$dev/vendor" 2>/dev/null):$(cat "$dev/device" 2>/dev/null)" in
-	0x1002:0x13fe | 0x1002:0x13da)
-		param() { cat "/sys/module/amdgpu/parameters/$1" 2>/dev/null; }
-		off=""
-		# The limit ttm runs with: a command line can hold ttm.pages_limit twice and the last one wins.
-		[ "$(cat /sys/module/ttm/parameters/pages_limit 2>/dev/null)" = 3670016 ] || off="$off, GTT 14 GiB"
-		[ "$(param sched_policy)" = 2 ] || off="$off, sched_policy=2"
-		if [ ! -e /sys/module/amdgpu/parameters/bc250_gfx_queues ]; then
-			[ "$(param vm_update_mode)" = 0 ] || off="$off, vm_update_mode=0"
-			[ "$(param cwsr_enable)" = 0 ] || off="$off, cwsr_enable=0"
-		fi
-		[ -n "$off" ] && notice "Not the recommended kernel config" "Off: ${off#, }. Kernel config in the Decky plugin"
-		break ;;
-	esac
-done
-# The Decky plugin leaves this when a newer release is out.
-[ -s "$CONFIG/update-available" ] &&
-	notice "KytyPS5-Native update available" "$(head -1 "$CONFIG/update-available"): update it in the Decky plugin"
-[ -n "$NOTICE_TITLES" ] && export KYTY_NOTICE_TITLE="$NOTICE_TITLES" KYTY_NOTICE_TEXT="$NOTICE_TEXTS"
-
-# HDR, unless the Decky plugin's HDR toggle is off ($CONFIG/sdr; on by default again since ASTRO BOT's
-# washed-out HDR, issue #7, was fixed in c7fe8da4): when gamescope outputs HDR (Steam's display setting),
-# Kyty gets an HDR10 swapchain.
-# With Steam stopped, the gamescope WSI layer (which offers the HDR10 formats) is asked for here; Kyty
-# falls back to SDR when the surface offers no HDR10 format.
-HDR_ARGS=
-if [ ! -e "$CONFIG/sdr" ] &&
-	[ "$(DISPLAY=$ROOT_DISPLAY xprop -root GAMESCOPE_DISPLAY_HDR_ENABLED 2>/dev/null | awk '{print $NF}')" = 1 ]; then
-	# The layer talks to gamescope over its own Wayland socket: Steam gives a game its name, this
-	# unit (Steam stopped) reads it where gamescope-session leaves its environment.
-	: "${GAMESCOPE_WAYLAND_DISPLAY:=$(sed -n 's/^GAMESCOPE_WAYLAND_DISPLAY=//p' \
-		"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/gamescope-environment" 2>/dev/null)}"
-	if [ -n "$GAMESCOPE_WAYLAND_DISPLAY" ]; then
-		HDR_ARGS=--hdr
-		export ENABLE_GAMESCOPE_WSI=1 GAMESCOPE_WAYLAND_DISPLAY
-	fi
-fi
 MARKER=$SHARE/data/.exit-$TITLE
 rm -f "$MARKER" "$VIDEO_FLAG"
 front "$GAME_APPID"
