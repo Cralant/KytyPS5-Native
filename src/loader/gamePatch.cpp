@@ -653,7 +653,10 @@ bool ApplyWrites(Plan* plan, const Program& program, std::string* error) {
 	}
 
 	// The title's own executable is the one whose address on the console is known.
-	if (Common::EqualNoCase(program.file_name.filename().string(), plan->process) && program.base_vaddr != kConsoleBase) {
+	// Not for a PS Patch System XML file: its patches reach the game's code relative to where they are written, and a
+	// number in them that looks like a console address is a value (a hash compared with cmp, for one).
+	if (!plan->xml && Common::EqualNoCase(program.file_name.filename().string(), plan->process) &&
+	    program.base_vaddr != kConsoleBase) {
 		Moved moved;
 		for (auto& write: plan->writes) {
 			MoveConsoleAddresses(&write.on, program, &moved);

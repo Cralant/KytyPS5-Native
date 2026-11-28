@@ -28,6 +28,11 @@ for arg in "${@:2}"; do
 	--console-language=*) LANGUAGE_ARGS="--console-language ${arg#*=}" ;;
 	esac
 done
+# A shortcut to a .zar whose game was unpacked into a folder of the same name (the .zar removed since): the folder.
+# Without this the title would be the .zar's name and nothing of the game's own (log, patches, env) would be found.
+if [ ! -e "$GAME" ] && [ "${GAME%.zar}" != "$GAME" ] && [ -d "${GAME%.zar}" ]; then
+	GAME=${GAME%.zar}
+fi
 # The title id (the log and the unit are named by it): from the game's param.json, inside the archive for
 # a .zar, else the folder name.
 if [ -f "$GAME" ]; then
