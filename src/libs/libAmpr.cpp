@@ -1570,9 +1570,9 @@ private:
 	}
 
 	// Under m_mutex, APR only: with the front submission's commands all issued as reads, the reads of the submissions
-	// after it go out too, in order, as long as each one before is made of reads only (fully issued, no failure): a wait,
-	// a write, an event or a map in one stops the look-ahead at that submission, so everything after such a command
-	// still starts after it. Reads never overtake an overlapping read of an earlier submission (IssueReads). Completion
+	// after it go out too, in order, as long as each one before has all its reads issued with only completion signals
+	// left (OnlySignalsLeft) and no failure: a wait or a map, or a read after a signal, stops the look-ahead at that
+	// submission, so everything after such a command still starts after it. Signals still run in submission order. Reads never overtake an overlapping read of an earlier submission (IssueReads). Completion
 	// stays in order: a submission is completed only when it is the front and its reads are done (Advance).
 	void IssueAhead(std::deque<Submission>& q, std::deque<Piece>& pieces, bool* waiting) {
 		const uint64_t depth = q.size();
@@ -1591,10 +1591,25 @@ private:
 				}
 				IssueReads(s, pieces, waiting, &q, k);
 			}
-			if (s.error_index != kNone || s.cursor != s.commands.size()) {
+			if (s.error_index != kNone || !OnlySignalsLeft(s)) {
 				return;
 			}
 		}
+	}
+
+	// Whether everything from the cursor on is a completion signal (a write to an address or a counter, a kernel event):
+	// all the submission's reads are issued and only its signals remain, which still run in order once its reads are done
+	// (Advance). The streaming title we measured ends every APR submission with one. A wait or a map is a barrier and stops the look-ahead.
+	static bool OnlySignalsLeft(const Submission& s) {
+		for (size_t i = s.cursor; i < s.commands.size(); i++) {
+			const auto& d = s.commands[i].data;
+			if (!std::holds_alternative<CommandBufferState::WriteAddressCommand>(d) &&
+			    !std::holds_alternative<CommandBufferState::WriteCounterCommand>(d) &&
+			    !std::holds_alternative<CommandBufferState::KernelEventCommand>(d)) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	// Under m_mutex: moves the priority's submissions on as far as they go without a worker; returns the submission
@@ -1835,8 +1850,10 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	}
 	if (!amm) {
 		AprStats::g_submits.fetch_add(1, std::memory_order_relaxed);
+		// Reads followed only by completion signals (what IssueAhead can pass).
 		if (std::all_of(state.commands.begin(), state.commands.end(), [](const auto& c) {
-			    return std::holds_alternative<CommandBufferState::ReadFileCommand>(c.data);
+			    return !std::holds_alternative<CommandBufferState::WaitCommand>(c.data) &&
+			           !std::holds_alternative<CommandBufferState::AmmMapCommand>(c.data);
 		    })) {
 			AprStats::g_read_only.fetch_add(1, std::memory_order_relaxed);
 		}
@@ -2055,7 +2072,7 @@ static void Say() {
 	               fast = g_fast.exchange(0), ahead = g_ahead_bytes.exchange(0), dropped = g_dropped.exchange(0);
 	const double seconds = static_cast<double>(now - last) / 1000.0;
 	// In flight on average: the time all pieces took, over the time that went by (Little's law).
-	std::fprintf(stderr, "apr queue: %llu submits (%llu reads only), %llu reads issued ahead, deepest queue %llu, %.1f pieces in flight on average\n",
+	std::fprintf(stderr, "apr queue: %llu submits (%llu without a wait or map), %llu reads issued ahead, deepest queue %llu, %.1f pieces in flight on average\n",
 	             static_cast<unsigned long long>(AprStats::g_submits.exchange(0)),
 	             static_cast<unsigned long long>(AprStats::g_read_only.exchange(0)),
 	             static_cast<unsigned long long>(AprStats::g_ahead_reads.exchange(0)),
