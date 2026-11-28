@@ -214,15 +214,18 @@ const TitleProfile& Prof() {
 	return p;
 }
 
-// The title's final composite pass: its HDR one (upscale_composite.hdr) when videoOut told the title the display is
-// HDR (NoteTitleHdr), else the SDR one. The HDR scene is scene-referred: no HUD-less frame is made from it (FidelityFX
-// interpolates without one).
+// The title's final composite pass: the SDR one (upscale_composite) or its HDR one (upscale_composite.hdr). Which one
+// runs is the title's choice (its own HDR setting), not only what videoOut told it: the pass that matched decides
+// (g_composite_seen); before any did, what videoOut told the title (NoteTitleHdr). The HDR scene is scene-referred: no
+// HUD-less frame is made from it (FidelityFX interpolates without one). HLX's colour flags follow the variant at its
+// start (g_layout_hdr); a pass of the other variant restarts the helper once with the right ones.
 std::atomic<bool> g_title_hdr {false};
+std::atomic<int>  g_composite_seen {-1}; // -1 none matched yet, 0 SDR, 1 HDR
+std::atomic<int>  g_layout_hdr {-1};     // the variant HLX's flags were sent for
 bool CompositeHdr() {
-	return g_title_hdr.load(std::memory_order_relaxed) && Prof().taa_composite_hash_hdr != 0;
-}
-uint64_t CompositeHash() {
-	return CompositeHdr() ? Prof().taa_composite_hash_hdr : Prof().taa_composite_hash;
+	if (Prof().taa_composite_hash_hdr == 0) return false;
+	const int seen = g_composite_seen.load(std::memory_order_relaxed);
+	return seen >= 0 ? seen == 1 : g_title_hdr.load(std::memory_order_relaxed);
 }
 uint32_t CompositeSceneFormat() {
 	return CompositeHdr() ? Prof().taa_composite_scene_format_hdr : Prof().taa_composite_scene_format;
@@ -557,6 +560,7 @@ bool ConnectHlx(uint64_t total) {
 	l.flags = 0x1u | 0x8u | 0x10u | 0x40u;
 	if (Prof().taa && Prof().taa_hlx_flags != 0) l.flags = Prof().taa_hlx_flags; // (the TAA title's depth / HDR conventions)
 	CalibratedHlxFlags(&l.flags); // (a calibrated static TAA: its measured depth convention)
+	g_layout_hdr.store(CompositeHdr() ? 1 : 0);
 	if (CompositeLdr() && CompositeRouteWanted()) l.flags &= ~(0x1u | 0x20u); // (display-referred scene: no HDR, no auto exposure)
 	if (const char* f = std::getenv("KYTY_NATIVE_UPSCALER_HLX_FLAGS")) l.flags = static_cast<uint32_t>(std::strtoul(f, nullptr, 0));
 	for (unsigned k = 0; k < 6; k++) {
@@ -4390,6 +4394,8 @@ bool SkipWanted() {
 // exist, invocations keep the title's own FSR3 untouched.
 bool DeviceReady(const Snapshot& s) {
 	const int st = g_dev.state.load(std::memory_order_acquire);
+	// A profile with an SDR and an HDR final pass: HLX starts once the title has drawn one (its colour flags follow it).
+	if (st == 0 && Prof().taa_composite_hash_hdr != 0 && CompositeRouteWanted() && g_composite_seen.load() < 0) return false;
 	if (st == 0) {
 		g_dev.state.store(1, std::memory_order_release);
 		std::thread([copy = s] { g_dev.state.store(InitDevice(copy) ? 2 : -1, std::memory_order_release); }).detach();
@@ -4744,18 +4750,29 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
                    Boundary* out, uint64_t* replacement_ud) {
 	const TitleProfile& P  = Prof();
 	const uint32_t      cu = P.taa_composite_table ? P.taa_composite_ud : 0u; // the user data pair the composite reads through
-	if (!CompositeRouteWanted() || !RuntimeVerified() || Calibrating() || g_dev.state.load() != 2 || cu + 1u >= 16u ||
-	    ((ud_have >> cu) & 3u) != 3u) return false;
-	static std::map<uint64_t, bool> shaders;
+	if (!CompositeRouteWanted()) return false;
+	static std::map<uint64_t, int> shaders; // -1 not a composite, 0 the SDR pass, 1 the HDR pass
+	int variant = -1;
 	{
 		std::lock_guard lock(g_hl_mutex);
 		auto it = shaders.find(ps);
 		if (it == shaders.end()) {
 			const uint64_t hash = CodeHash64(ps);
 			if (hash == 0) return false;
-			it = shaders.emplace(ps, hash == CompositeHash()).first;
+			it = shaders.emplace(ps, hash == P.taa_composite_hash ? 0 : P.taa_composite_hash_hdr != 0 && hash == P.taa_composite_hash_hdr ? 1 : -1).first;
 		}
-		if (!it->second) return false;
+		variant = it->second;
+	}
+	if (variant < 0) return false;
+	if (g_composite_seen.exchange(variant) != variant) {
+		LogJson("{\"event\":\"composite_variant\",\"pass\":\"%s\",\"scene_format\":%u,\"hlx_flags_for\":%d}", variant == 1 ? "hdr" : "sdr",
+		        CompositeSceneFormat(), g_layout_hdr.load());
+	}
+	// (Matched before HLX runs: its start waits for the first one, DeviceReady, so its colour flags fit the pass.)
+	if (!RuntimeVerified() || Calibrating() || g_dev.state.load() != 2 || cu + 1u >= 16u || ((ud_have >> cu) & 3u) != 3u) return false;
+	if (g_layout_hdr.load() >= 0 && g_layout_hdr.load() != variant) {
+		static std::atomic<unsigned> noted {0};
+		if (noted.fetch_add(1) < 2) LogJson("{\"event\":\"composite_variant_changed\",\"pass\":\"%s\"}", variant == 1 ? "hdr" : "sdr");
 	}
 	auto reject = [](const char* why, float a, float b, uint32_t w, uint32_t h) {
 		static std::atomic<unsigned> noted {0};
@@ -5088,10 +5105,7 @@ struct FgPairing {
 } g_fg_pairing; // (g_fg_display_mutex)
 } // namespace
 void NoteTitleHdr(bool hdr) {
-	if (g_title_hdr.exchange(hdr) != hdr && Prof().taa_composite_hash_hdr != 0) {
-		LogJson("{\"event\":\"composite_variant\",\"hdr\":%d,\"hash\":\"0x%016llx\",\"scene_format\":%u}", hdr ? 1 : 0,
-		        static_cast<unsigned long long>(CompositeHash()), CompositeSceneFormat());
-	}
+	g_title_hdr.store(hdr, std::memory_order_relaxed);
 }
 void FgAddDisplayBuffer(uint64_t addr, uint64_t size) {
 	if (addr == 0 || size == 0) {
