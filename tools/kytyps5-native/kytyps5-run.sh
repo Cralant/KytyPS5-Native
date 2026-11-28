@@ -112,40 +112,179 @@ if [ -f "$CONFIG/env/$TITLE" ]; then
 	done < "$CONFIG/env/$TITLE"
 fi
 # A game with a tested upscaler profile (title-profiles/*.json naming its title id, or one of its other regions' in
-# the profile's "title_ids", and its version) runs with it: Kyty hooks the game's TAA or FSR3 there and checks the
-# live bindings before it replaces anything. The profile is copied to the user's profile store (upscaler-profiles/tested), where Kyty keeps its
-# calibration and runtime results next to it. title-defaults/<title id>.json says what is on by default (upscaler,
-# preset, output, frame generation); an HLX upscaler needs the HLX files (KYTY_HLX_HOME), else the game keeps its own.
+# the profile's "title_ids", and its version; the one made from this very executable first) runs with it: Kyty hooks
+# the game's TAA or FSR3 there and checks the live bindings before it replaces anything. The profile is copied to the
+# user's profile store (upscaler-profiles/tested), where Kyty keeps its calibration and runtime results next to it.
+# title-defaults/<title id>.json says what is on by default: upscaler, preset, output, frame generation, present mode,
+# native ray tracing ("nativeRt"), and variables of its own ("env"; "env_framegen" when frame generation is on). A
+# profile with render presets (runtime.taa.startup_render_presets) renders the preset's size: its patch is applied
+# when an HLX upscaler runs and the executable holds the bytes the patch replaces.
+# HLX: the helper (hlx/ next to this script, built with the package), the official HelixSR release (the helixsr
+# package, /usr/share/helixsr; its FSR 4 DLL is unpacked into ~/.local/share/KytyPS5-Native/hlx) and Proton 11.0
+# (proton-cachyos-native-bc250, or Steam's Proton 11.0). Without them an HLX upscaler falls back to the game's own.
 # Variables from the env file above win.
-json_value() { grep -o "\"$1\" *: *\"[^\"]*\"" "$2" 2>/dev/null | head -1 | sed 's/.*"\([^"]*\)"$/\1/'; }
-if [ -z "${KYTY_UPSCALER_PROFILE:-}" ]; then
-	game_version=$(printf '%s' "$PARAM" | grep -o '"contentVersion" *: *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
-	for dir in "$HERE/title-profiles" /usr/share/kytyps5-native/title-profiles; do
-		for prof in "$dir"/*.json; do
-			case $prof in *.calibration.json | *.runtime.json) continue ;; esac
-			[ -f "$prof" ] && grep -q "\"$TITLE\"" "$prof" && [ "$(json_value version "$prof")" = "$game_version" ] || continue
-			store=$CONFIG/upscaler-profiles/tested # apart from the scanner's own profiles, which have the same names
-			mkdir -p "$store" && cp -u "$prof" "$store/" || break 2
-			cal=${prof%.json}.calibration.json
-			[ -f "$cal" ] && [ ! -f "$store/${cal##*/}" ] && cp "$cal" "$store/"
-			export KYTY_UPSCALER_PROFILE="$store/${prof##*/}"
-			break 2
-		done
-	done
-	for defaults in "$HERE/title-defaults/$TITLE.json" /usr/share/kytyps5-native/title-defaults/"$TITLE.json"; do
-		[ -n "${KYTY_UPSCALER_PROFILE:-}" ] && [ -f "$defaults" ] || continue
-		upscaler=$(json_value upscaler "$defaults")
-		case $upscaler in hlx_*) [ -f "${KYTY_HLX_HOME:-/nonexistent}/helper/hlx_server.exe.so" ] || upscaler=game ;; esac
-		output=$(json_value upscale_output "$defaults")
-		[ -n "$upscaler" ] && export KYTY_UPSCALER="${KYTY_UPSCALER:-$upscaler}"
-		preset=$(json_value upscale_preset "$defaults")
-		[ -n "$preset" ] && export KYTY_UPSCALE_PRESET="${KYTY_UPSCALE_PRESET:-$preset}"
-		[ -n "$output" ] && export KYTY_UPSCALE_OUTPUT="${KYTY_UPSCALE_OUTPUT:-${output#*x}}"
-		framegen=$(json_value framegen "$defaults")
-		[ -n "$framegen" ] && export KYTY_FRAMEGEN="${KYTY_FRAMEGEN:-$framegen}"
-		break
-	done
-fi
+EXTRA_ARGS=()
+SETUP=$(HERE=$HERE CONFIG=$CONFIG SHARE=$SHARE TITLE=$TITLE GAME=$GAME EMU=$EMU PRESENT_SET=${#PRESENT_ARGS[@]} \
+	python3 -I - "$PARAM" 2>>"$LOG" <<'PY'
+import filecmp, glob, hashlib, json, os, shlex, shutil, subprocess, sys, zipfile
+E = os.environ
+here, config, share, title, game = E['HERE'], E['CONFIG'], E['SHARE'], E['TITLE'], E['GAME']
+out = []
+def export(name, value, force=False):
+    if force or not E.get(name):
+        E[name] = str(value)
+        out.append('export %s=%s' % (name, shlex.quote(str(value))))
+def load(path):
+    try:
+        with open(path, encoding='utf-8') as f: return json.load(f)
+    except (OSError, ValueError): return None
+try: version = json.loads(sys.argv[1]).get('contentVersion', '')
+except ValueError: version = ''
+_exe = []
+def executable():  # the game's eboot.bin (read once, only when needed)
+    if not _exe:
+        data = b''
+        try:
+            if game.endswith('.zar'):
+                data = subprocess.run([E['EMU'], '--zar-cat', game, 'eboot.bin'], capture_output=True, timeout=120).stdout
+            else:
+                with open(os.path.join(game, 'eboot.bin'), 'rb') as f: data = f.read()
+        except (OSError, subprocess.SubprocessError): pass
+        _exe.append(data)
+    return _exe[0]
+
+# HLX home: the helper, the FSR 4 DLL out of the HelixSR release, Proton 11.0.
+def hlx_setup():
+    if E.get('KYTY_HLX_HOME'):
+        return os.path.isfile(os.path.join(E['KYTY_HLX_HOME'], 'helper/hlx_server.exe.so'))
+    helper = os.path.join(here, 'hlx')
+    zips = sorted(glob.glob('/usr/share/helixsr/HelixSR-*.zip'))
+    protons = [E.get('KYTY_HLX_PROTON', ''), '/usr/share/steam/compatibilitytools.d/proton-cachyos-native-bc250/files',
+               os.path.expanduser('~/.local/share/Steam/steamapps/common/Proton 11.0/files')]
+    proton = next((p for p in protons if p and os.access(os.path.join(p, 'bin/wine'), os.X_OK)), None)
+    if not (os.path.isfile(os.path.join(helper, 'hlx_server.exe.so')) and zips and proton):
+        return False
+    home = os.path.join(share, 'hlx')
+    release = os.path.basename(zips[-1])[:-4]
+    dlls = os.path.join(home, 'dlls/hlx')
+    stamp = os.path.join(dlls, '.release')
+    try:
+        os.makedirs(dlls, exist_ok=True)
+        for d in ('logs/ngx', 'cache/hlx-game/vkd3d', 'cache/hlx-game/mesa'):
+            os.makedirs(os.path.join(home, d), exist_ok=True)
+        link = os.path.join(home, 'helper')
+        if os.path.realpath(link) != os.path.realpath(helper):
+            if os.path.islink(link) or os.path.isfile(link): os.remove(link)
+            elif os.path.isdir(link): shutil.rmtree(link)
+            os.symlink(helper, link)
+        current = open(stamp).read().strip() if os.path.exists(stamp) else ''
+        if current != release:
+            with zipfile.ZipFile(zips[-1]) as z:
+                for member in ('HLX-FSR4/amd_fidelityfx_upscaler_dx12.dll', 'HLX-FSR4/HLX-FSR4-built.txt'):
+                    with z.open('%s/%s' % (release, member)) as src, open(os.path.join(dlls, os.path.basename(member)) + '.new', 'wb') as dst:
+                        shutil.copyfileobj(src, dst)
+                    os.replace(os.path.join(dlls, os.path.basename(member)) + '.new', os.path.join(dlls, os.path.basename(member)))
+            with open(stamp, 'w') as f: f.write(release + '\n')
+    except (OSError, KeyError, zipfile.BadZipFile) as e:
+        print('kytyps5-run: HLX could not be set up (%s); games keep their own upscaler' % e, file=sys.stderr)
+        return False
+    # The helper's Wine prefix, made once before the game starts: Kyty waits 40 s for the helper, less than a first
+    # prefix takes beside a loading game.
+    prefix = os.path.join(home, 'wine-prefix')
+    if not os.path.isfile(os.path.join(prefix, 'system.reg')):
+        env = {k: v for k, v in E.items() if not k.startswith('WINE')}
+        env.update(WINEPREFIX=prefix, WINEDEBUG='-all', ENABLE_GAMESCOPE_WSI='0', DISPLAY='')
+        try:
+            subprocess.run([os.path.join(proton, 'bin/wine'), 'wineboot', '-u'], env=env, timeout=300,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as e:
+            print('kytyps5-run: the HLX Wine prefix could not be made (%s)' % e, file=sys.stderr)
+    # Proton's D3D12 (vkd3d-proton) and DXGI (DXVK), which Kyty asks for as native DLLs: plain wine leaves Wine's
+    # placeholders in a new prefix (Proton's own script copies these; the helper exits without them).
+    system32 = os.path.join(prefix, 'drive_c/windows/system32')
+    for sub, name in (('vkd3d-proton', 'd3d12.dll'), ('vkd3d-proton', 'd3d12core.dll'), ('dxvk', 'dxgi.dll')):
+        src = os.path.join(proton, 'lib/wine', sub, 'x86_64-windows', name)
+        dst = os.path.join(system32, name)
+        try:
+            if os.path.isdir(system32) and os.path.isfile(src) and not (os.path.isfile(dst) and filecmp.cmp(src, dst, False)):
+                shutil.copyfile(src, dst + '.new'); os.replace(dst + '.new', dst)
+        except OSError as e:
+            print('kytyps5-run: %s not copied into the HLX prefix (%s)' % (name, e), file=sys.stderr)
+    export('KYTY_HLX_HOME', home, force=True)
+    export('KYTY_HLX_PROTON', proton, force=True)
+    return True
+
+dirs = [os.path.join(here, 'title-profiles'), '/usr/share/kytyps5-native/title-profiles']
+shipped = None
+if not E.get('KYTY_UPSCALER_PROFILE'):
+    found = []
+    for d in dirs:
+        for path in sorted(glob.glob(os.path.join(d, '*.json'))):
+            if path.endswith(('.calibration.json', '.runtime.json')): continue
+            prof = load(path)
+            g = prof.get('game') if isinstance(prof, dict) and prof.get('schema') == 'kyty-upscaler-profile' else None
+            if not isinstance(g, dict) or g.get('version') != version: continue
+            if title != g.get('title_id') and title not in (g.get('title_ids') or []): continue
+            found.append((path, g.get('sha256', '')))
+        if found: break
+    if found:
+        if len(found) > 1:
+            sha = hashlib.sha256(executable()).hexdigest()
+            found.sort(key=lambda f: f[1] != sha)
+        path = found[0][0]
+        store = os.path.join(config, 'upscaler-profiles/tested')  # apart from the scanner's own profiles
+        try:
+            os.makedirs(store, exist_ok=True)
+            dest = os.path.join(store, os.path.basename(path))
+            if not os.path.exists(dest) or os.path.getmtime(dest) < os.path.getmtime(path): shutil.copy2(path, dest)
+            cal = path[:-5] + '.calibration.json'
+            if os.path.isfile(cal) and not os.path.exists(os.path.join(store, os.path.basename(cal))):
+                shutil.copy2(cal, store)
+            export('KYTY_UPSCALER_PROFILE', dest, force=True)
+            shipped = path
+        except OSError as e:
+            print('kytyps5-run: profile %s not copied (%s)' % (path, e), file=sys.stderr)
+
+defaults = None
+for d in (os.path.join(here, 'title-defaults'), '/usr/share/kytyps5-native/title-defaults'):
+    defaults = load(os.path.join(d, title + '.json'))
+    if defaults is not None: break
+if isinstance(defaults, dict):
+    for k, v in (defaults.get('env') or {}).items(): export(k, v)
+    if E.get('KYTY_UPSCALER_PROFILE'):
+        up = defaults.get('upscaler', '')
+        if E.get('KYTY_UPSCALER', up).startswith('hlx_') and not hlx_setup():
+            up = 'game'; E['KYTY_UPSCALER'] = 'game'; out.append('export KYTY_UPSCALER=game')
+        if up: export('KYTY_UPSCALER', up)
+        if defaults.get('upscale_preset'): export('KYTY_UPSCALE_PRESET', defaults['upscale_preset'])
+        if defaults.get('upscale_output'): export('KYTY_UPSCALE_OUTPUT', str(defaults['upscale_output']).split('x')[-1])
+        if defaults.get('framegen'): export('KYTY_FRAMEGEN', defaults['framegen'])
+        if E.get('KYTY_FRAMEGEN', 'off') != 'off':
+            for k, v in (defaults.get('env_framegen') or {}).items(): export(k, v)
+    if defaults.get('present') in ('Fifo', 'Mailbox', 'Immediate') and E.get('PRESENT_SET') == '0':
+        out.append('PRESENT_ARGS=(--present-mode %s)' % defaults['present'])
+    if str(defaults.get('nativeRt', '0')) == '1' and E.get('KYTY_NATIVE_RT', '1') != '0':
+        out.append('EXTRA_ARGS+=(--native-rt)')
+
+# Render presets: the shipped profile's patch for the preset, when an HLX upscaler runs.
+if shipped and not E.get('KYTY_RENDER_PRESET_PATCH') and E.get('KYTY_UPSCALER', 'game').startswith('hlx_'):
+    rp = (((load(shipped) or {}).get('runtime') or {}).get('taa') or {}).get('startup_render_presets') or {}
+    preset = E.get('KYTY_UPSCALE_PRESET', '')
+    if preset not in ('quality', 'balanced', 'performance'): preset = 'quality'  # the presets fix the render size
+    patch = os.path.join(os.path.dirname(shipped), rp['patch'].replace('<preset>', preset)) if rp.get('patch') else ''
+    plan = load(patch) if patch else None
+    if isinstance(plan, dict):
+        exe = executable()
+        ok = all(bytes.fromhex(m['off']) in exe for mod in plan.get('mods', []) if mod.get('enabled', True)
+                 for m in mod.get('memory', []))
+        if ok and exe:
+            export('KYTY_RENDER_PRESET_PATCH', patch, force=True)
+            if E.get('KYTY_UPSCALE_PRESET') != preset: export('KYTY_UPSCALE_PRESET', preset, force=True)
+        else:
+            print('kytyps5-run: %s does not match this executable; the game keeps its render size' % os.path.basename(patch), file=sys.stderr)
+print('\n'.join(out))
+PY
+) && eval "$SETUP"
 
 APPID=${SteamAppId:-${SteamGameId:-0}}
 if [ -n "${KYTYPS5_DETACHED:-}" ]; then
@@ -263,7 +402,7 @@ front "$GAME_APPID"
 	fi
 	SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" KYTY_GAMESCOPE_APPID=$GAME_APPID "$EMU" --game "$GAME" \
 		--screen-width "${SCREEN%x*}" --screen-height "${SCREEN#*x}" --fullscreen --no-splash --skip-notice-screen $HDR_ARGS $LANGUAGE_ARGS \
-		"${ADDCONT_ARGS[@]}" "${PATCH_ARGS[@]}" "${PRESENT_ARGS[@]}"
+		"${ADDCONT_ARGS[@]}" "${PATCH_ARGS[@]}" "${PRESENT_ARGS[@]}" "${EXTRA_ARGS[@]}"
 	echo "== exit=$?"
 } >> "$LOG" 2>&1 &
 EMUPID=$!

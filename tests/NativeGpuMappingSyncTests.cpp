@@ -3,6 +3,7 @@
 // kernel settings are used.
 #include "graphics/native_gpu/gemBacking.h"
 
+#include <cstdlib>
 #include <chrono>
 #include <cstdarg>
 #include <future>
@@ -57,6 +58,8 @@ struct GemBackingMappingTest {
 } // namespace Libs::Graphics::NativeGpu
 
 int main() {
+  // The fence waits these cases count are the mapping calls' own (deferred to the KFD submissions by default).
+  ::setenv("KYTY_NATIVE_GPU_VA_DEFER", "0", 1);
   auto gem = Libs::Graphics::NativeGpu::GemBackingMappingTest::Make();
   void *reservation = ::mmap(nullptr, 0x8000, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

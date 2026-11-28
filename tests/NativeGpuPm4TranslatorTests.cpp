@@ -793,6 +793,21 @@ void TestTypedIndirectBases() {
 	Check(ru.ok && ru.stats.set_base_typed == 0 && Count(Decode(ru.ib), 0x11u) == 1, "no compute base yet: the dispatch keeps the title's");
 }
 
+void TestIndirectArgumentResidency() {
+	Pm4Translator t;
+	std::vector<uint32_t> dcb;
+	Append(dcb, 0x11u, {1u, 0x10000000u, 0x2u}, false);
+	Append(dcb, 0x11u, {1u, 0x30000000u, 0x2u}, true);
+	Append(dcb, 0x16u, {0x02000000u, 0x41u}, false);
+	Append(dcb, 0x25u, {0x03000000u, 0u, 0u, 0u}, false);
+	auto r = t.Translate(dcb);
+	bool draw = false, dispatch = false;
+	for (const auto& ref : r.refs) {
+		draw |= ref.addr == 0x213000000ull && ref.size == 20u;
+		dispatch |= ref.addr == 0x232000000ull && ref.size == 12u;
+	}
+	Check(r.ok && draw && dispatch, "indirect consumers track exact argument address, even beyond SET_BASE span");
+}
 void TestIndirectMultiDraws() {
 	Pm4Translator         t;
 	std::vector<uint32_t> dcb;
@@ -7271,6 +7286,20 @@ void TestCondExecThroughFlatten() {
 } // namespace
 
 int main() {
+	if (std::getenv("S8_TEST_CAPTURE")) {
+		Pm4Translator t; TestOracle o;
+		t.SetNativeLabels(&o,kTrackerVa);
+		std::vector<uint32_t> dcb;
+		Append(dcb,0x11u,{1u,0x10000000u,0x2u},false);
+		Append(dcb,0x25u,{0x80u,0u,0u,0u},false);
+		auto r=t.Translate(dcb);
+		auto pkts=Decode(r.ib);
+		Check(r.ok && Count(pkts,0x40u)>=18 && Count(pkts,0x42u)>=1 && Count(pkts,0x25u)==1, "S8 inserts sampled GPU copies before indirect draw");
+		Check(ValidateNativeIb(r.ib,false,nullptr,NativeIbKind::Gfx),"S8 capture packet stream validates");
+		std::puts("S8 capture packet test passed");
+		return 0;
+	}
+
 	// The cases count the packets a DCB turns into; the preamble's start values (PIXEL_PIPE_STAT_CONTROL,
 	// the CP draw state) are board settings with their own switches, left out here.
 	setenv("KYTY_NATIVE_GPU_PIXEL_PIPE_STAT", "0", 0);
@@ -7306,6 +7335,7 @@ int main() {
 	TestCpDmaIdle();
 	TestIndirectDraws();
 	TestTypedIndirectBases();
+	TestIndirectArgumentResidency();
 	TestIndirectMultiDraws();
 	TestContextStatePushPop();
 	TestResetQueuePop();

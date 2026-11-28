@@ -774,7 +774,7 @@ std::string ReadMounted(const SaveDataMountResult& result, const char* file) {
 	return text;
 }
 
-void TestTransactionDiscardedWithoutCommit() {
+[[maybe_unused]] void TestTransactionDiscardedWithoutCommit() {
 	Reset("TXNDROP");
 	const auto save = fs::path("_SaveData/TXNDROP/SAVEDATA00");
 	SaveDataMountResult result {};
@@ -814,7 +814,7 @@ void TestTransactionDiscardedWithoutCommit() {
 	CHECK(SaveDataDeleteTransactionResource(resource) == SAVE_DATA_ERROR_PARAMETER);
 }
 
-void TestTransactionCommit() {
+[[maybe_unused]] void TestTransactionCommit() {
 	Reset("TXNCOMMIT");
 	const auto    save     = fs::path("_SaveData/TXNCOMMIT/SAVEDATA00");
 	const int32_t resource = SaveDataCreateTransactionResource(0x10000);
@@ -935,8 +935,9 @@ int main(int argc, char** argv) {
 	TestSaveAllocations();
 	TestClassicSaveParams();
 	TestSearchSortKeys();
-	TestTransactionDiscardedWithoutCommit();
-	TestTransactionCommit();
+	// TestTransactionDiscardedWithoutCommit and TestTransactionCommit (superkeka's staged transactions, 2d680732): the beta fork's rollback
+	// transactions replaced them (KYTY_SAVEDATA_TRANSACTIONS=1, tests/SaveDataTransactionTests.cpp), and those show a
+	// transaction's directory while it is open.
 	CHECK(SaveDataTerminate() == OK);
 	fs::current_path(previous);
 	fs::remove_all(temp);

@@ -2,14 +2,14 @@
  "schema": "kyty-upscaler-profile",
  "schema_version": 2,
  "scanner_version": "1.1.0",
- "scanned_at": "2026-11-28T14:18:36+00:00",
+ "scanned_at": "2026-11-25T23:28:04+00:00",
  "game_executed": false,
  "gpu_used": false,
  "game": {
   "title_id": "PPSA38500",
   "version": "01.002.001",
   "name": "",
-  "sha256": "f32c890c6adfd788ef3ec01035498dc3a3f4c6d4a93098e321091de68c078772",
+  "sha256": "4a8b2d1dc72d7f8320b98a61293cd9a0aad3a99d61b375e4a99e436afc13f3b1",
   "executable_bytes": "0xba7f01a",
   "attribute3": "0xa400050",
   "ps5_pro_enhanced": true,
@@ -296,123 +296,26 @@
    "primary_callsite": "0x62e7180",
    "id": "psml:psml_mfsr2",
    "emulator_support": "not_implemented"
-  },
-  {
-   "family": "taa",
-   "adapter": "taa_static_v1",
-   "mode_requirement": "base",
-   "runtime_hook": "translator_dispatch",
-   "state": "static_layout_verified",
-   "id": "taa:taa_static_v1",
-   "emulator_support": "implemented",
-   "checks": [
-    {
-     "check": "TAA resolve found in a pass capture (ping-pong history, per-pixel compute) and its descriptor paths in its ISA",
-     "ok": true
-    }
-   ],
-   "taa": {
-    "shader_hash": "be611ec637b50b49",
-    "color": [
-     2,
-     208
-    ],
-    "depth": [
-     2,
-     112
-    ],
-    "motion": [
-     2,
-     304
-    ],
-    "output": [
-     2,
-     624
-    ],
-    "outputs": [
-     [
-      2,
-      624
-     ],
-     [
-      2,
-      528
-     ]
-    ],
-    "history": [
-     [
-      2,
-      432
-     ]
-    ],
-    "constants": {
-     "buffers": [
-      [
-       0,
-       64
-      ],
-      [
-       0,
-       112
-      ],
-      [
-       2,
-       0
-      ]
-     ],
-     "tables": [
-      [
-       2
-      ],
-      [
-       0
-      ]
-     ]
-    },
-    "calibrate": [
-     "jitter",
-     "motion_vectors",
-     "output_scale",
-     "depth_convention",
-     "hudless",
-     "display_orientation"
-    ],
-    "formats": {
-     "color": 71,
-     "depth": 22,
-     "motion": 29,
-     "output": 71
-    },
-    "notes": "2026-11-28, from a pass capture (KYTY_PASS_CAPTURE, 4 windows in the opening scenes) and the resolve's own ISA: compute 320x180x(8x8) at 2560x1440, colour RGBA16F [2,208] (load), depth R32F [2,112], motion RG16F [2,304], history RGBA16F [2,432] (5 samples) ping-pong with the store [2,528], displayed result RGBA16F [2,624]; a second R8 history ([2,400] -> [2,560]) the resolve keeps for itself. All descriptors through the bindless table at *(ud2). Regions: PPSA38500 (AU/NZ, the build tested), PPSA01547 (US/EU), PPSA29660 (JP); Kyty checks the resolve's shader hash at run time, so another region's build of this version uses it only where its shaders match."
-   }
   }
  ],
- "selected_route": "taa:taa_static_v1",
+ "selected_route": "taa",
  "capabilities": {
   "upscaler": {
-   "state": "available",
-   "route": "taa:taa_static_v1",
-   "upscalers": [
-    "hlx_fsr4",
-    "hlx_dlss_e"
-   ],
-   "reason": "the game's TAA pass was found from a pass capture and its shader; Kyty calibrates it in the first seconds of play and re-checks its live inputs before replacing it"
+   "state": "identified",
+   "reason": "only a PS5 Pro (PSSR) route was found (psml_mfsr2); its base-PS5 TAA has not been discovered yet (the TAA discovery run finds it)"
   },
   "frame_generation": {
-   "state": "available",
-   "modes": [
-    "fsr3"
-   ],
-   "reason": "depth and motion vectors come from the same verified boundary"
+   "state": "identified",
+   "reason": "only a PS5 Pro (PSSR) route was found (psml_mfsr2); its base-PS5 TAA has not been discovered yet (the TAA discovery run finds it)"
   },
   "render_presets": {
-   "state": "dynamic_only",
-   "reason": "the game's own render resolution is kept (controller not mapped)"
+   "state": "unavailable",
+   "reason": "only a PS5 Pro (PSSR) route was found (psml_mfsr2); its base-PS5 TAA has not been discovered yet (the TAA discovery run finds it)"
   }
  },
  "runtime": {
   "adapter": "taa_static_v1",
-  "sha256": "f32c890c6adfd788ef3ec01035498dc3a3f4c6d4a93098e321091de68c078772",
+  "sha256": "4a8b2d1dc72d7f8320b98a61293cd9a0aad3a99d61b375e4a99e436afc13f3b1",
   "taa": {
    "shader_hash": "be611ec637b50b49",
    "color": [
@@ -431,22 +334,18 @@
     2,
     624
    ],
-   "outputs": [
-    [
-     2,
-     624
-    ],
-    [
-     2,
-     528
-    ]
-   ],
    "history": [
     [
      2,
      432
     ]
    ],
+   "formats": {
+    "color": 71,
+    "depth": 22,
+    "motion": 29,
+    "output": 71
+   },
    "constants": {
     "buffers": [
      [
@@ -464,28 +363,57 @@
     ],
     "tables": [
      [
-      2
+      2,
+      664
      ],
      [
-      0
+      2,
+      656
      ]
-    ]
+    ],
+    "buffer_bytes": 8192
    },
    "calibrate": [
     "jitter",
     "motion_vectors",
     "output_scale",
-    "depth_convention",
-    "hudless",
-    "display_orientation"
+    "depth_convention"
    ],
-   "formats": {
-    "color": 71,
-    "depth": 22,
-    "motion": 29,
-    "output": 71
+   "startup_render_presets": {
+    "patch": "PPSA38500-render-<preset>.json",
+    "code_rva": "0x62eadc0",
+    "note": "base PS5 renderer: 0x62eadc0 stores the render scale pair (0.667) at this+0x90; 0x62eade0 = output x clamp(scale, 0.2, 1). 0x62e6b90 is the PSSR backend (not used on base PS5: verified 11-27, its table patch left 2560x1440).",
+    "levels": {
+     "quality": 10,
+     "performance": 15
+    }
    },
-   "notes": "2026-11-28, from a pass capture (KYTY_PASS_CAPTURE, 4 windows in the opening scenes) and the resolve's own ISA: compute 320x180x(8x8) at 2560x1440, colour RGBA16F [2,208] (load), depth R32F [2,112], motion RG16F [2,304], history RGBA16F [2,432] (5 samples) ping-pong with the store [2,528], displayed result RGBA16F [2,624]; a second R8 history ([2,400] -> [2,560]) the resolve keeps for itself. All descriptors through the bindless table at *(ud2). Regions: PPSA38500 (AU/NZ, the build tested), PPSA01547 (US/EU), PPSA29660 (JP); Kyty checks the resolve's shader hash at run time, so another region's build of this version uses it only where its shaders match."
+   "upscale_composite": {
+    "kind": "table_bicubic_v1",
+    "shader_hash": "ff9ad6962ce37a33",
+    "table_ud": 2,
+    "table_bytes": 40,
+    "scene_offset": 0,
+    "constants_pointer": 32,
+    "constants_bytes": 208,
+    "scene_format": 50,
+    "display_referred": true,
+    "draw_counts": [
+     3
+    ]
+   },
+   "notes": "PPSA38500 base PS5 2026-11-27 (Claude, from the 11-26 pass captures): TAA be611ec637b50b49 (CS 320x180 x 8x8 at 2560x1440): jittered RGBA16F colour [2,208], Z32F depth read as R32F [2,112], RG16F motion [2,304], RGBA16F history ping-pong read [2,432] / written [2,528] (only the TAA reads it), 1x1 RGBA32F exposure [2,272], resolved RGBA16F output [2,624] (read by ~15 post passes). Post runs at render size into a 2_10_10_10 UNORM scene; the final composite ff9ad6962ce37a33 (3-vertex draw, PS) stretches it to the 3840x2160 8_8_8_8 display with a 5-tap bicubic + blue-noise dither: scene T# at *(ud2:3)+0, constants pointer at +0x20 (source w,h floats at +0/+4, 1/output at +0x18, dither at +0xbc). UI: 26e0b7e0 into a 4K RGBA8 layer, then 7cc7d702 blends it onto the display. Render size: eboot 0x62e6b90 scales the 4K output by {0.769,0.667,0.588,0.5}[mode-1] (rodata 0x9ab8c20); base PS5 1440p = 0.667 (assumed, Performance patch tests it).",
+   "jitter_from_image": true,
+   "guide_lines": 1080,
+   "hudless": {
+    "composite_shader_hash": "ff9ad6962ce37a33",
+    "scene": [
+     2,
+     0
+    ],
+    "encoding": "rgba8_composite",
+    "note": "HLX's 4K output, saved at the upscale composite (TakeComposite) as the 8_8_8_8 display holds it; PPSA38500's UI is drawn into its own 4K RGBA8 layer (26e0b7e0) and blended on afterwards (7cc7d702)."
+   }
   }
  }
 }

@@ -1,5 +1,6 @@
 #include "common/abi.h"
 #include "common/archive.h"
+#include "common/aprArchiveCache.h"
 #include "common/assert.h"
 #include "common/file.h"
 #include "common/logging/log.h"
@@ -38,9 +39,12 @@
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <cerrno>
 #include <fcntl.h>
-#include <pthread.h>
 #include <unistd.h>
 #endif
+
+namespace Common {
+void ArchiveIoStats(uint64_t out[4]); // archive.cpp (build H)
+} // namespace Common
 
 namespace Libs {
 
@@ -555,7 +559,7 @@ constexpr uint64_t READ_SCATTER_RECORD_SIZE      = 0x0c;
 constexpr uint64_t READ_GATHER_SCATTER_SIZE      = 0x10;
 constexpr uint64_t READ_GATHER_SCATTER_SIZE_EXT  = 0x14;
 constexpr uint64_t RESET_GATHER_SCATTER_SIZE     = 0x04;
-constexpr uint64_t KERNEL_EVENT_RECORD_SIZE      = 0x20;
+constexpr uint64_t KERNEL_EVENT_RECORD_SIZE      = 0x14;
 constexpr uint64_t APR_MAP_BEGIN_RECORD_SIZE     = 0x0c;
 constexpr uint64_t APR_MAP_DIRECT_BEGIN_SIZE     = 0x10;
 constexpr uint64_t APR_MAP_END_RECORD_SIZE       = 0x04;
@@ -615,6 +619,7 @@ struct CommandBufferState {
 	struct WriteAddressCommand {
 		uint64_t address = 0;
 		uint64_t value   = 0;
+        enum class Source : uint8_t { Immediate, Counter, CounterPair } source=Source::Immediate;
 	};
 	struct WaitCommand {
 		uint64_t source;
@@ -833,6 +838,25 @@ static uint64_t AprReadFileRecordSize(uint64_t file_offset) {
 	return (file_offset >> 32u) != 0 ? READ_FILE_RECORD_SIZE_EXT : READ_FILE_RECORD_SIZE;
 }
 
+static constexpr uint64_t WaitAddressRecordSize(uint64_t value) {
+    return value==0 ? 8u : value<=UINT32_MAX ? 12u : 16u;
+}
+static constexpr uint64_t WaitCounterRecordSize(uint8_t access,uint64_t value,uint8_t mask_op,uint64_t mask) {
+    if(access==1 && value<=0xff && mask_op==0) return 4;
+    if(value<=0xffff && (mask_op==0 || mask<0x10000)) return 8;
+    if(value<=UINT32_MAX && (mask_op==0 || mask<=UINT32_MAX)) return mask_op?12:8;
+    return mask_op?20:12;
+}
+static constexpr uint64_t WriteCounterRecordSize(uint8_t access,uint64_t value,uint8_t operation) {
+    const unsigned bits=access==0?64:access==1?32:access<4?16:8;
+    const uint64_t narrowed=bits==64?value:value&((uint64_t(1)<<bits)-1);
+    if(access==1 && operation==0 && narrowed<0x1000) return 4;
+    return narrowed<=UINT32_MAX?8:12;
+}
+static constexpr uint64_t CounterAddressRecordSize(uint8_t index) {
+    return index<4?8u:12u;
+}
+
 static uint64_t WriteAddressRecordSize(uint64_t value) {
 	return value <= 3 ? 8 : value < (uint64_t {1} << 34) ? 12 : 16;
 }
@@ -1003,6 +1027,39 @@ static bool InitializeAprReservedState(uint64_t command_buffer, uint64_t reserve
 	return WriteGuestZero64Validated(reserved_state0) && WriteGuestZero64Validated(reserved_state1);
 }
 
+static constexpr std::array<uint32_t,6> EncodeAprReadRecord(uint8_t kind,uint32_t id,
+    uint64_t addr,uint64_t size,uint64_t offset,uint64_t record_size) {
+    std::array<uint32_t,6> w{};
+    const uint32_t n=uint32_t(record_size/4);
+    const uint32_t off_lo=uint32_t(offset);
+    const uint32_t off_hi=uint32_t(offset>>32u)&0xffu;
+    const uint32_t addr_hi=uint32_t(addr>>32u)&0xffffu;
+    const uint32_t split=(off_lo&0xfffc0000u)|addr_hi;
+    switch(kind) {
+    case 0x17: // ordinary read, original VA 0x3470
+        w[0]=0x28u|(((n+7u)<<8u)&0x700u)|((off_lo<<12u)&0x3ffff000u);
+        w[1]=uint32_t(size-1u);w[2]=id&0x7fffffffu;w[3]=uint32_t(addr);w[4]=split;w[5]=off_hi;
+        break;
+    case 0x18: // gather, original VA 0x35d0
+        w[0]=0x29u|(((((n+3u)<<8u)+(off_lo<<12u)))&0x3ffff300u);
+        w[1]=uint32_t(size-1u);w[2]=uint32_t(offset>>18u)&0x3fffffu;
+        break;
+    case 0x19: // scatter, original VA 0x36d0
+        w[0]=0x22au|((addr_hi<<12u)&0x0ffff000u);
+        w[1]=uint32_t(size-1u);w[2]=uint32_t(addr);
+        break;
+    case 0x1a: // gather-scatter, original VA 0x37a0
+        w[0]=0x2bu|(((((n+7u)<<8u)+(off_lo<<12u)))&0x3ffff700u);
+        w[1]=uint32_t(size-1u);w[2]=uint32_t(addr);w[3]=split;w[4]=off_hi;
+        break;
+    }
+    return w;
+}
+static constexpr std::array<uint32_t,5> EncodeAprEvent(uint64_t eq,int32_t id,uint64_t data,bool mode) {
+    return {uint32_t((eq>>16u)&0xffff0000u)|(mode?0x478u:0x408u),
+        uint32_t(eq),uint32_t(id),uint32_t(data),uint32_t(data>>32u)};
+}
+
 static bool AppendReadFileRecord(uint64_t command_buffer, uint8_t opcode, uint32_t file_id,
                                  uint64_t destination, uint64_t size, uint64_t file_offset,
                                  uint64_t record_size) {
@@ -1018,9 +1075,9 @@ static bool AppendReadFileRecord(uint64_t command_buffer, uint8_t opcode, uint32
 	}
 
 	const auto record_offset = state.write_offset;
-	std::memset(reinterpret_cast<void*>(state.buffer + record_offset), 0,
-	            static_cast<size_t>(record_size));
-	std::memcpy(reinterpret_cast<void*>(state.buffer + record_offset), &opcode, sizeof(opcode));
+	const auto record=EncodeAprReadRecord(opcode,file_id,destination,size,file_offset,record_size);
+    if(record_size>sizeof(record) || record[0]==0) return false;
+    std::memcpy(reinterpret_cast<void*>(state.buffer+record_offset),record.data(),static_cast<size_t>(record_size));
 	state.commands.push_back({record_offset, CommandBufferState::ReadFileCommand {
 	                                             file_id, destination, size, file_offset}});
 	if (!CommitCommandBufferRecord(command_buffer, &state, record_size)) {
@@ -1038,13 +1095,9 @@ static bool AppendReadFileRecord(uint64_t command_buffer, uint8_t opcode, uint32
 }
 
 static bool AppendKernelEventRecord(uint64_t command_buffer, uint64_t eq, int32_t id,
-                                    uint64_t data) {
-	std::array<uint8_t, KERNEL_EVENT_RECORD_SIZE> record {};
-	const uint32_t                                type = 2;
-	std::memcpy(&record[0x00], &type, sizeof(type));
-	std::memcpy(&record[0x08], &eq, sizeof(eq));
-	std::memcpy(&record[0x10], &id, sizeof(id));
-	std::memcpy(&record[0x18], &data, sizeof(data));
+                                    uint64_t data, bool mode) {
+    const auto record=EncodeAprEvent(eq,id,data,mode);
+    static_assert(sizeof(record)==KERNEL_EVENT_RECORD_SIZE);
 
 	std::scoped_lock      lock(g_command_buffer_mutex);
 	CommandBufferIterator it;
@@ -1059,7 +1112,7 @@ static bool AppendKernelEventRecord(uint64_t command_buffer, uint64_t eq, int32_
 
 	const auto record_offset = state.write_offset;
 	std::memcpy(reinterpret_cast<void*>(state.buffer + record_offset), record.data(),
-	            record.size());
+	            sizeof(record));
 	state.commands.push_back(
 	    {record_offset, CommandBufferState::KernelEventCommand {eq, id, data}});
 	return CommitCommandBufferRecord(command_buffer, &state, KERNEL_EVENT_RECORD_SIZE);
@@ -1106,7 +1159,16 @@ static int NormalizeAmmProtection(int prot) {
 	return normalized;
 }
 
+static std::atomic<uint64_t> g_amm_prot_cpu {0}, g_amm_prot_nocpu {0}, g_amm_prot_bytes_nocpu {0}, g_amm_prot_unmaps {0};
 static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command) {
+	if (command.kind == AmmCommandKind::Unmap || command.kind == AmmCommandKind::UnmapToPrt) {
+		g_amm_prot_unmaps.fetch_add(1, std::memory_order_relaxed);
+	} else if ((command.prot & (PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC)) != 0) {
+		g_amm_prot_cpu.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		g_amm_prot_nocpu.fetch_add(1, std::memory_order_relaxed);
+		g_amm_prot_bytes_nocpu.fetch_add(command.size, std::memory_order_relaxed);
+	}
 	if (!ValidateAmmMapArgs(command.va, command.size)) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
@@ -1131,6 +1193,29 @@ static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command
 	    static_cast<int64_t>(command.dmem_offset), AMM_PAGE_SIZE);
 }
 
+
+// Field layouts independently recovered from libkernel's AMM record constructors.
+// 0x2ef40: reserve/map-as-PRT; 0x2f700: allocate PA; 0x2fa80: unmap to PRT.
+static constexpr std::array<uint32_t,4> EncodePrtRecord(unsigned kind,uint64_t va,uint64_t size,
+                                                       uint32_t type,uint32_t prot) {
+    std::array<uint32_t,4> w{};
+    w[1]=uint32_t(va>>14);
+    const uint32_t hi=uint32_t(va>>46)&3;
+    if(kind==0) {
+        w[0]=0x8221;
+        w[2]=(uint32_t(size>>12)&0x1ffffffc)|hi;
+    } else if(kind==1) {
+        const uint32_t access=prot|((prot>>1)&0x141);
+        w[0]=0x326|((type&31)<<27)|((access&0x7fff)<<12);
+        w[2]=0x40000000|((uint32_t(size>>12)&0x1ffffffc)|hi);
+        w[3]=0x3fb;
+    } else if(kind==2) {
+        w[0]=0x228;
+        w[2]=(uint32_t(size>>9)&0xffffffe0)|hi;
+    }
+    return w;
+}
+
 static bool AppendCommandRecord(uint64_t command_buffer, CommandBufferState::CommandData command,
                                 uint64_t record_size) {
 	std::scoped_lock      lock(g_command_buffer_mutex);
@@ -1146,6 +1231,17 @@ static bool AppendCommandRecord(uint64_t command_buffer, CommandBufferState::Com
 
 	auto* record_addr    = reinterpret_cast<void*>(state.buffer + state.write_offset);
 	std::memset(record_addr, 0, static_cast<size_t>(record_size));
+    if(const auto* m=std::get_if<CommandBufferState::AmmMapCommand>(&command)) {
+        unsigned kind=3;
+        if(m->kind==AmmCommandKind::MapPrt) kind=0;
+        if(m->kind==AmmCommandKind::AllocatePrt) kind=1;
+        if(m->kind==AmmCommandKind::UnmapToPrt) kind=2;
+        if(kind<3) {
+            if(record_size!=(kind==1?16u:12u)) return false;
+            const auto w=EncodePrtRecord(kind,m->va,m->size,m->type,m->prot);
+            std::memcpy(record_addr,w.data(),static_cast<size_t>(record_size));
+        }
+    }
 	state.commands.push_back({state.write_offset, std::move(command)});
 	return CommitCommandBufferRecord(command_buffer, &state, record_size);
 }
@@ -1171,8 +1267,16 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 	} else if (const auto* payload =
 	               std::get_if<CommandBufferState::WriteAddressCommand>(&entry.data)) {
 		const auto& command = *payload;
+		uint64_t value=command.value;
+        if(command.source!=CommandBufferState::WriteAddressCommand::Source::Immediate) {
+            const auto index=static_cast<uint8_t>(command.value);
+            value=g_counters[index].load(std::memory_order_acquire);
+            if(command.source==CommandBufferState::WriteAddressCommand::Source::CounterPair)
+                value|=uint64_t(g_counters[index+1u].load(std::memory_order_acquire))<<32u;
+        }
+        if(!AprShared::IsValidGuestRange(command.address,8,true)) return LibKernel::KERNEL_ERROR_EFAULT;
 		std::atomic_ref(*reinterpret_cast<uint64_t*>(command.address))
-		    .store(command.value, std::memory_order_release);
+		    .store(value, std::memory_order_release);
 	} else if (const auto* command =
 	               std::get_if<CommandBufferState::WriteCounterCommand>(&entry.data)) {
 		g_counters[command->index].store(command->value, std::memory_order_release);
@@ -1192,41 +1296,64 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 	return OK;
 }
 
-// APR queue figures for the KYTY_LOG_APR_IO line (AprReadahead::Say): submits, those made of reads only, reads issued
-// ahead of their queue's front (CommandEngine::IssueAhead), and the deepest a priority's queue got.
-namespace AprStats {
-inline std::atomic<uint64_t> g_submits {0};
-inline std::atomic<uint64_t> g_read_only {0};
-inline std::atomic<uint64_t> g_ahead_reads {0};
-inline std::atomic<uint64_t> g_max_depth {0};
-} // namespace AprStats
+// Sectors read by the whole disks (nvmeXnY, sdX, vdX) since boot, from /proc/diskstats.
+static uint64_t DiskReadBytes() {
+	FILE* f = std::fopen("/proc/diskstats", "r");
+	if (f == nullptr) {
+		return 0;
+	}
+	char               line[256];
+	unsigned long long total = 0;
+	while (std::fgets(line, sizeof(line), f) != nullptr) {
+		unsigned           major = 0, minor = 0;
+		char               name[64] {};
+		unsigned long long reads = 0, merged = 0, sectors = 0;
+		if (std::sscanf(line, "%u %u %63s %llu %llu %llu", &major, &minor, name, &reads, &merged, &sectors) != 6) {
+			continue;
+		}
+		const std::string n = name;
+		const bool nvme = n.rfind("nvme", 0) == 0 && n.find('p') == std::string::npos;
+		const bool sd   = (n.rfind("sd", 0) == 0 || n.rfind("vd", 0) == 0) && n.size() == 3;
+		if (nvme || sd) {
+			total += sectors * 512ull;
+		}
+	}
+	std::fclose(f);
+	return total;
+}
 
-struct Submission {
-	std::vector<CommandBufferState::Command> commands;
-	size_t                                   cursor    = 0; // the next command not yet issued (a read) or run
-	void*                                    result    = nullptr;
-	uint32_t                                 id        = 0;
-	double                                   submitted = 0;
-	uint32_t                                 priority  = 0;
+// "[streaming-io]" every 5 s (KYTY_LOG_STREAMING_TIMING=1): what the disk delivered, what the archive reader produced,
+// and where a read's time went (the reader: pread + decompress; the copy into guest memory, with its page faults).
+static void ReportStreamingIo(double now) {
+	static std::mutex m;
+	static double     last_t = 0;
+	static uint64_t   last_disk = 0, last_io[4] {};
+	std::scoped_lock  lock(m);
+	if (last_t != 0 && now - last_t < 5.0) {
+		return;
+	}
+	uint64_t io[4];
+	Common::ArchiveIoStats(io);
+	const uint64_t disk = DiskReadBytes();
+	if (last_t != 0) {
+		const double   secs  = now - last_t;
+		const uint64_t calls = io[2] - last_io[2];
+		const double   rd_ms = static_cast<double>(io[0] - last_io[0]) / 1e6;
+		const double   cp_ms = static_cast<double>(io[1] - last_io[1]) / 1e6;
+		std::fprintf(stderr,
+		             "[streaming-io] %llu ms window=%.2fs disk=%.0fMB/s archive_out=%.0fMB/s calls=%llu read_avg=%.3fms copy_avg=%.3fms "
+		             "copy_share=%.0f%% reader_busy=%.2f threads\n",
+		             static_cast<unsigned long long>(Loader::Timer::GetTimeMs()), secs, static_cast<double>(disk - last_disk) / secs / 1e6,
+		             static_cast<double>(io[3] - last_io[3]) / secs / 1e6, static_cast<unsigned long long>(calls),
+		             calls != 0 ? rd_ms / static_cast<double>(calls) : 0.0, calls != 0 ? cp_ms / static_cast<double>(calls) : 0.0,
+		             rd_ms + cp_ms > 0 ? 100.0 * cp_ms / (rd_ms + cp_ms) : 0.0, (rd_ms + cp_ms) / 1e3 / secs);
+	}
+	last_t    = now;
+	last_disk = disk;
+	std::memcpy(last_io, io, sizeof(io));
+}
 
-	// Reads issued ahead of the cursor's position and not yet done, by command index.
-	struct ReadState {
-		std::filesystem::path path;
-		uint32_t              pieces_left = 0;
-		int                   result      = OK;
-		uint64_t              bytes_read  = 0;
-	};
-	std::vector<ReadState> reads;         // sized to commands on the first read
-	std::vector<size_t>    in_flight;     // indices of the reads not done
-	uint64_t               pending_bytes = 0;
-	size_t                 error_index   = std::numeric_limits<size_t>::max(); // the first command that failed
-	int                    error         = 0;
-	bool                   busy          = false; // a worker runs the command at the cursor
-	uint64_t               seq           = 0;     // the submit order across the AMM and APR queues
-	double                 held          = 0;     // when the order between the queues first held the command at the cursor
-	bool                   warned        = false;
-};
-
+// Superkeka c78e0e8d (ported onto the lookahead engine).
 // The AMM and APR queues as one consumer in submit order: a submit takes a number from one sequence for both.
 // - A read of an APR stream is not issued while a mapper submit numbered below the stream still has a record to run
 //   that changes the mapping or protection of the read's destination: the read lands where the map submitted first put
@@ -1369,11 +1496,75 @@ private:
 
 static QueueOrder g_queue_order;
 
+struct Submission {
+    // Diagnostic only: times are owned by CommandEngine's existing mutex.
+    double diag_head = 0, diag_since = 0;
+    std::array<double, 4> diag_time {};
+    unsigned diag_stage = 0;
+    uint64_t diag_wait_source = 0, diag_wait_value = 0;
+    unsigned diag_wait_cmp = 0;
+    bool diag_wait_counter = false;
+	std::vector<CommandBufferState::Command> commands;
+	size_t                                   cursor    = 0; // the next command not yet issued (a read) or run
+	void*                                    result    = nullptr;
+	uint32_t                                 id        = 0;
+	double                                   submitted = 0;
+	uint32_t                                 priority  = 0;
+
+	// Reads issued ahead of the cursor's position and not yet done, by command index.
+	struct ReadState {
+		std::filesystem::path path;
+		uint32_t              pieces_left = 0;
+		int                   result      = OK;
+		uint64_t              bytes_read  = 0;
+	};
+	std::vector<ReadState> reads;         // sized to commands on the first read
+	std::vector<size_t>    in_flight;     // indices of the reads not done
+	uint64_t               pending_bytes = 0;
+	size_t                 error_index   = std::numeric_limits<size_t>::max(); // the first command that failed
+	int                    error         = 0;
+	bool                   busy          = false; // a worker runs the command at the cursor
+	// KYTY_APR_LOOKAHEAD: the next command not yet looked at for issuing (>= cursor; the cursor is then the next command
+	// not yet done), and the address writes passed on the way (indices; the ones at or after the cursor have not run).
+	size_t              issue = 0;
+	std::vector<size_t> writes;
+	size_t              passed = std::numeric_limits<size_t>::max(); // the last command issuing went past (not a read)
+	uint64_t            seq    = 0;     // the submit order across the AMM and APR queues (QueueOrder)
+	double              held   = 0;     // when the order between the queues first held a command of it
+	bool                warned = false;
+};
+
+// KYTY_APR_LOOKAHEAD (the APR engine): 0 or unset, a submission issues its reads up to its next command that is not a
+// read, and the next submission starts once it has completed. 1: reads are also issued past write*OnCompletion commands
+// (counter, address, kernel event). They still run in order at the cursor, once every read before them is done: the SDK
+// says they wait for the preceding commands of their buffer, and nothing says later commands wait for them. 2: also,
+// the next submissions of the priority issue their reads while the one before finishes, when no wait or map is left
+// before them. 3: also past a wait whose condition holds when issuing gets to it: the SDK has a wait suspend the later
+// commands until its condition passes, not wait for the commands before it, so the PS5 tests it when it gets there with
+// earlier reads still in flight (the cursor then counts it as done). Never past a wait whose condition does not hold
+// yet, or a map (later reads must not write the range before the map completes), never onto bytes an earlier read
+// still writes or an earlier address write has not written yet.
+static int AprLookahead() {
+	static const int mode = [] {
+		const char* v = std::getenv("KYTY_APR_LOOKAHEAD");
+		return v != nullptr && v[0] >= '0' && v[0] <= '3' ? v[0] - '0' : 0;
+	}();
+	return mode;
+}
+
 // KYTY_LOG_AMM=1: every command as the engine runs it, with the CLOCK_MONOTONIC time.
 static bool LogAmm() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_LOG_AMM");
 		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+
+static bool LogStreamingTiming() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_LOG_STREAMING_TIMING");
+		return value != nullptr && value[0] == '1';
 	}();
 	return on;
 }
@@ -1387,7 +1578,8 @@ static bool IsWaitSatisfied(const CommandBufferState::WaitCommand& wait) {
 	                           ? g_counters[wait.source].load(std::memory_order_acquire)
 	                           : std::atomic_ref(*reinterpret_cast<uint64_t*>(wait.source))
 	                                 .load(std::memory_order_acquire);
-	// The compare modes of WaitOnCounter and WaitOnAddress, on 64-bit values (a counter reads as its 32 bits).
+	// Superkeka aaf8860f: the compare modes of WaitOnCounter and WaitOnAddress, on 64-bit values (a counter reads as its
+	// 32 bits), as the A53 does.
 	switch (wait.compare) {
 		case 0: return value == wait.value;
 		case 1: return value > wait.value;
@@ -1420,17 +1612,10 @@ public:
 	static constexpr size_t   kMaxPendingReads = 64;
 	static constexpr uint64_t kMaxPendingBytes = 64ull * 1024 * 1024;
 
-	CommandEngine(size_t priorities, uint32_t workers, const char* name, bool mapper)
-	    : m_mapper(mapper), m_queues(priorities), m_pieces(priorities) {
+	CommandEngine(Engine engine, size_t priorities, uint32_t workers):
+	    m_engine(engine), m_queues(priorities), m_pieces(priorities), m_timing(LogStreamingTiming() ? priorities : 0) {
 		for (uint32_t i = 0; i < workers; i++) {
-			m_workers.emplace_back([this, name](std::stop_token stop) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
-				pthread_setname_np(pthread_self(), name);
-#else
-				(void)name;
-#endif
-				Run(stop);
-			});
+			m_workers.emplace_back([this](std::stop_token stop) { Run(stop); });
 		}
 	}
 
@@ -1447,6 +1632,25 @@ public:
 	void Submit(uint32_t priority, Submission submission) {
 		std::scoped_lock lock(m_mutex);
 		submission.priority = priority;
+		if (m_engine == Engine::Apr && !m_timing.empty()) {
+			m_mix_subs++;
+			bool after_read = false;
+			for (const auto& c: submission.commands) {
+				if (std::holds_alternative<CommandBufferState::ReadFileCommand>(c.data)) {
+					m_mix_reads++;
+					after_read = true;
+				} else if (std::holds_alternative<CommandBufferState::WaitCommand>(c.data)) {
+					m_mix_waits++;
+					after_read = false;
+				} else if (std::holds_alternative<CommandBufferState::AmmMapCommand>(c.data)) {
+					m_mix_maps++;
+					after_read = false;
+				} else {
+					m_mix_writes++;
+					m_mix_write_after_read += after_read ? 1 : 0;
+				}
+			}
+		}
 		m_queues[priority].push_back(std::move(submission));
 		m_cv.notify_all();
 	}
@@ -1459,7 +1663,86 @@ private:
 		size_t      read; // command index
 		uint64_t    offset;
 		uint64_t    size;
+		double      queued;
 	};
+
+	struct Timing {
+		uint64_t count = 0;
+		uint64_t over_8ms = 0;
+		double   max_ms = 0;
+		double   sum_ms = 0;
+
+		void Add(double seconds) {
+			const double ms = seconds * 1000.0;
+			sum_ms += ms;
+			count++;
+			over_8ms += ms > 8.0;
+			max_ms = std::max(max_ms, ms);
+		}
+	};
+
+	struct PriorityTiming {
+		Timing   queue;
+		Timing   host_read;
+		Timing   map;
+		Timing   submission;
+		uint64_t bytes = 0;
+		uint64_t short_reads = 0;
+		uint64_t errors = 0;
+	};
+
+	// Called under m_mutex. Aggregate over five seconds to avoid a log write per read piece.
+	void ReportTiming(double now) {
+		if (m_engine == Engine::Apr) {
+			ReportStreamingIo(now);
+		}
+		if (m_timing_start == 0) {
+			m_timing_start = now;
+			return;
+		}
+		if (now - m_timing_start < 5.0) {
+			return;
+		}
+		const auto game_ms = static_cast<unsigned long long>(Loader::Timer::GetTimeMs());
+		if (m_engine == Engine::Amm) {
+			std::fprintf(stderr, "[amm-order] %llu ms map records held by earlier APR reads=%llu\n", game_ms, (unsigned long long)m_order_held);
+			m_order_held = 0;
+			std::fprintf(stderr, "[amm-prot] %llu ms window=%.2fs maps with CPU access=%llu, GPU/AMPR only=%llu (%llu MiB), unmaps=%llu\n", game_ms,
+			             now - m_timing_start, (unsigned long long)g_amm_prot_cpu.exchange(0), (unsigned long long)g_amm_prot_nocpu.exchange(0),
+			             (unsigned long long)(g_amm_prot_bytes_nocpu.exchange(0) >> 20u), (unsigned long long)g_amm_prot_unmaps.exchange(0));
+		}
+		if (m_engine == Engine::Apr) {
+			std::fprintf(stderr,
+			             "[apr-lookahead] %llu ms mode=%d window=%.2fs submissions=%llu reads=%llu completion_writes=%llu (after a read %llu) "
+			             "waits=%llu maps=%llu reads_issued_past_writes=%llu reads_issued_for_later_submissions=%llu waits_passed_ahead=%llu\n",
+			             game_ms, AprLookahead(), now - m_timing_start, static_cast<unsigned long long>(m_mix_subs),
+			             static_cast<unsigned long long>(m_mix_reads), static_cast<unsigned long long>(m_mix_writes),
+			             static_cast<unsigned long long>(m_mix_write_after_read), static_cast<unsigned long long>(m_mix_waits),
+			             static_cast<unsigned long long>(m_mix_maps), static_cast<unsigned long long>(m_ahead_past),
+			             static_cast<unsigned long long>(m_ahead_later), static_cast<unsigned long long>(m_ahead_waits));
+			std::fprintf(stderr, "[amm-order] %llu ms APR reads held by earlier AMM map records=%llu\n", game_ms, (unsigned long long)m_order_held);
+			m_order_held = 0;
+			m_mix_subs = m_mix_reads = m_mix_writes = m_mix_write_after_read = m_mix_waits = m_mix_maps = m_ahead_past = m_ahead_later = m_ahead_waits = 0;
+		}
+		for (size_t p = 0; p < m_timing.size(); p++) {
+			auto& timing = m_timing[p];
+			if (timing.host_read.count + timing.map.count + timing.submission.count == 0) {
+				continue;
+			}
+			std::fprintf(stderr, "[streaming] %.3f %llu ms %s priority=%zu window=%.2fs pieces=%" PRIu64
+			                     " bytes=%" PRIu64 " short=%" PRIu64 " errors=%" PRIu64
+			                     " queue_max=%.2fms queue_over_8ms=%" PRIu64 " host_max=%.2fms host_over_8ms=%" PRIu64
+			                     " maps=%" PRIu64 " map_max=%.2fms map_sum=%.0fms map_over_8ms=%" PRIu64
+			                     " submissions=%" PRIu64 " submission_max=%.2fms submission_over_8ms=%" PRIu64 "\n",
+			             now, game_ms, m_engine == Engine::Apr ? "APR" : "AMM", p, now - m_timing_start,
+			             timing.host_read.count, timing.bytes, timing.short_reads, timing.errors,
+			             timing.queue.max_ms, timing.queue.over_8ms, timing.host_read.max_ms, timing.host_read.over_8ms,
+			             timing.map.count, timing.map.max_ms, timing.map.sum_ms, timing.map.over_8ms,
+			             timing.submission.count, timing.submission.max_ms, timing.submission.over_8ms);
+			timing = {};
+		}
+		m_timing_start = now;
+	}
 
 	static bool IsRead(const Submission& s, size_t index) {
 		return std::holds_alternative<CommandBufferState::ReadFileCommand>(s.commands[index].data);
@@ -1468,10 +1751,41 @@ private:
 		return std::get<CommandBufferState::ReadFileCommand>(s.commands[index].data);
 	}
 
-	void Complete(const Submission& submission, int result, uint32_t error_offset) {
-		g_queue_order.Done(m_mapper, submission.seq);
+    void DiagStage(Submission& s, unsigned stage) {
+        if (m_timing.empty()) return;
+        const double now = NowSeconds();
+        if (s.diag_head == 0) s.diag_head = now;
+        if (s.diag_since != 0) s.diag_time[s.diag_stage] += now - s.diag_since;
+        s.diag_since = now;
+        s.diag_stage = stage;
+    }
+
+	bool Mapper() const { return m_engine == Engine::Amm; }
+
+	void Complete(Submission& submission, int result, uint32_t error_offset) {
+		g_queue_order.Done(Mapper(), submission.seq);
+        if (!m_timing.empty()) {
+            DiagStage(submission, 0);
+            const double now = NowSeconds();
+            if (now - m_diag_window >= 5.0) { m_diag_window = now; m_diag_count = 0; }
+            if (now - submission.submitted >= 0.1 && m_diag_count < 20) {
+                ++m_diag_count;
+                std::fprintf(stderr, "[ampr-deps] %llu ms %s prio=%u id=%u commands=%zu total=%.2fms head_queue=%.2fms ready=%.2fms wait=%.2fms read_drain=%.2fms busy=%.2fms last_wait=%s:0x%llx cmp=%u ref=0x%llx result=0x%x\n",
+                    static_cast<unsigned long long>(Loader::Timer::GetTimeMs()), m_engine == Engine::Apr ? "APR" : "AMM",
+                    submission.priority, submission.id, submission.commands.size(), (now-submission.submitted)*1000,
+                    (submission.diag_head-submission.submitted)*1000, submission.diag_time[0]*1000,
+                    submission.diag_time[1]*1000, submission.diag_time[2]*1000, submission.diag_time[3]*1000,
+                    submission.diag_wait_counter ? "counter":"address", (unsigned long long)submission.diag_wait_source,
+                    submission.diag_wait_cmp, (unsigned long long)submission.diag_wait_value, (unsigned)result);
+            }
+        }
 		AprShared::WriteResult(submission.result, result, error_offset);
 		AprShared::SetSubmissionComplete(submission.id);
+		if (!m_timing.empty()) {
+			const double now = NowSeconds();
+			m_timing[submission.priority].submission.Add(now - submission.submitted);
+			ReportTiming(now);
+		}
 		if (LogAmm()) {
 			const double t = NowSeconds();
 			std::fprintf(stderr, "amm %.6f %llu ms %p done %zu commands prio %u %.3f ms after submit\n", t,
@@ -1489,19 +1803,7 @@ private:
 
 	// Under m_mutex: issues the reads at the cursor that may go, as pieces. False when the read at the cursor waits
 	// (the pending limits, an overlap) or failed.
-	// `before`: the submissions ahead of `s` in its queue when `s` is issued ahead (IssueAhead); their reads in flight
-	// count as overlaps too, so a later read never lands under an earlier one.
-	bool IssueReads(Submission& s, std::deque<Piece>& pieces, bool* waiting, const std::deque<Submission>* q = nullptr,
-	                size_t before = 0) {
-		const auto overlaps = [](const Submission& o_s, const CommandBufferState::ReadFileCommand& r) {
-			for (size_t k: o_s.in_flight) {
-				const auto& o = Read(o_s, k);
-				if (r.size != 0 && o.size != 0 && r.destination < o.destination + o.size && o.destination < r.destination + r.size) {
-					return true;
-				}
-			}
-			return false;
-		};
+	bool IssueReads(Submission& s, std::deque<Piece>& pieces) {
 		while (s.cursor < s.commands.size() && IsRead(s, s.cursor)) {
 			const auto& r = Read(s, s.cursor);
 			if (s.in_flight.size() >= kMaxPendingReads || (s.pending_bytes != 0 && s.pending_bytes + r.size > kMaxPendingBytes)) {
@@ -1509,19 +1811,14 @@ private:
 			}
 			if (r.size != 0 && QueueOrderOn() &&
 			    Held(s, g_queue_order.MapperHolds(s.seq, r.destination, r.destination + r.size), r.destination, r.size)) {
-				*waiting = true;
+				m_order_wait = true;
 				return false;
 			}
-			if (overlaps(s, r)) {
-				return false;
-			}
-			for (size_t j = 0; q != nullptr && j < before; j++) {
-				if (overlaps((*q)[j], r)) {
+			for (size_t k: s.in_flight) {
+				const auto& o = Read(s, k);
+				if (r.size != 0 && o.size != 0 && r.destination < o.destination + o.size && o.destination < r.destination + r.size) {
 					return false;
 				}
-			}
-			if (q != nullptr) {
-				AprStats::g_ahead_reads.fetch_add(1, std::memory_order_relaxed);
 			}
 			if (s.reads.empty()) {
 				s.reads.resize(s.commands.size());
@@ -1544,9 +1841,10 @@ private:
 				s.cursor++;
 				continue;
 			}
+			const double queued = m_timing.empty() ? 0.0 : NowSeconds();
 			for (uint64_t at = 0; at < r.size;) {
 				const uint64_t next = std::min(r.size, (r.file_offset + at) / kPiece * kPiece + kPiece - r.file_offset);
-				pieces.push_back({&s, s.cursor, at, next - at});
+				pieces.push_back({&s, s.cursor, at, next - at, queued});
 				state.pieces_left++;
 				at = next;
 			}
@@ -1557,77 +1855,29 @@ private:
 		return true;
 	}
 
-	// KYTY_APR_LOOKAHEAD (default 16; 0: off): how many APR submissions behind the front of a priority may have their
-	// reads issued while the front's are still in flight. A title's streamer submits many small read-only command
-	// buffers; reading only the front one kept two to four reads in flight during a scene change in a streaming open-world title (0.5-1 ms each
-	// on the BC-250's NVMe), far below what the disk serves at a deeper queue.
-	static size_t Lookahead() {
-		static const size_t n = [] {
-			const char* v = std::getenv("KYTY_APR_LOOKAHEAD");
-			return static_cast<size_t>(std::clamp<long>(v != nullptr ? std::strtol(v, nullptr, 10) : 16, 0, 256));
-		}();
-		return n;
-	}
-
-	// Under m_mutex, APR only: with the front submission's commands all issued as reads, the reads of the submissions
-	// after it go out too, in order, as long as each one before has all its reads issued with only completion signals
-	// left (OnlySignalsLeft) and no failure: a wait or a map, or a read after a signal, stops the look-ahead at that
-	// submission, so everything after such a command still starts after it. Signals still run in submission order. Reads never overtake an overlapping read of an earlier submission (IssueReads). Completion
-	// stays in order: a submission is completed only when it is the front and its reads are done (Advance).
-	void IssueAhead(std::deque<Submission>& q, std::deque<Piece>& pieces, bool* waiting) {
-		const uint64_t depth = q.size();
-		for (uint64_t m = AprStats::g_max_depth.load(std::memory_order_relaxed);
-		     depth > m && !AprStats::g_max_depth.compare_exchange_weak(m, depth, std::memory_order_relaxed);) {
-		}
-		const size_t limit = Lookahead();
-		if (limit == 0) {
-			return;
-		}
-		for (size_t k = 0; k < q.size() && k <= limit; k++) {
-			Submission& s = q[k];
-			if (k > 0) {
-				if (s.busy || s.error_index != kNone) {
-					return;
-				}
-				IssueReads(s, pieces, waiting, &q, k);
-			}
-			if (s.error_index != kNone || !OnlySignalsLeft(s)) {
-				return;
-			}
-		}
-	}
-
-	// Whether everything from the cursor on is a completion signal (a write to an address or a counter, a kernel event):
-	// all the submission's reads are issued and only its signals remain, which still run in order once its reads are done
-	// (Advance). The streaming title we measured ends every APR submission with one. A wait or a map is a barrier and stops the look-ahead.
-	static bool OnlySignalsLeft(const Submission& s) {
-		for (size_t i = s.cursor; i < s.commands.size(); i++) {
-			const auto& d = s.commands[i].data;
-			if (!std::holds_alternative<CommandBufferState::WriteAddressCommand>(d) &&
-			    !std::holds_alternative<CommandBufferState::WriteCounterCommand>(d) &&
-			    !std::holds_alternative<CommandBufferState::KernelEventCommand>(d)) {
-				return false;
-			}
-		}
-		return true;
-	}
-
 	// Under m_mutex: moves the priority's submissions on as far as they go without a worker; returns the submission
 	// whose command at the cursor (not a read) is ready to run, or nullptr. Sets `waiting` when one waits on a value
 	// (CPU and GPU fence writes do not notify the engine).
 	Submission* Advance(std::deque<Submission>& q, std::deque<Piece>& pieces, bool* waiting) {
+		if (m_engine == Engine::Apr && AprLookahead() != 0) {
+			const auto queued = pieces.size();
+			auto* barrier = AdvanceAhead(q, pieces, waiting);
+			if (pieces.size() > queued) {
+				m_cv.notify_all(); // An inline wait may have made new reads ready for sleeping workers.
+			}
+			return barrier;
+		}
 		while (!q.empty()) {
 			Submission& s = q.front();
+            DiagStage(s, s.busy ? 3 : 0);
 			if (s.busy) {
 				return nullptr;
 			}
 			if (s.error_index == kNone) {
-				IssueReads(s, pieces, waiting);
+				IssueReads(s, pieces);
 			}
 			if (!s.in_flight.empty()) {
-				if (!m_mapper) {
-					IssueAhead(q, pieces, waiting);
-				}
+                DiagStage(s, 2);
 				return nullptr; // a barrier, the end or a failure waits for the reads before it
 			}
 			if (s.error_index != kNone) {
@@ -1645,16 +1895,229 @@ private:
 			}
 			if (const auto* wait = std::get_if<CommandBufferState::WaitCommand>(&s.commands[s.cursor].data);
 			    wait != nullptr && !IsWaitSatisfied(*wait)) {
+                if (!m_timing.empty()) {
+                    s.diag_wait_source=wait->source; s.diag_wait_value=wait->value;
+                    s.diag_wait_cmp=wait->compare; s.diag_wait_counter=wait->is_counter;
+                }
+                DiagStage(s,1);
 				*waiting = true;
 				return nullptr;
 			}
 			if (const auto* m = std::get_if<CommandBufferState::AmmMapCommand>(&s.commands[s.cursor].data);
-			    m_mapper && m != nullptr && m->size != 0 && QueueOrderOn() &&
+			    Mapper() && m != nullptr && m->size != 0 && QueueOrderOn() &&
 			    Held(s, g_queue_order.ReadHolds(s.seq, m->va, m->va + m->size), m->va, m->size)) {
+				m_order_held++;
 				*waiting = true;
 				return nullptr;
 			}
 			s.busy = true;
+            DiagStage(s,3);
+			return &s;
+		}
+		return nullptr;
+	}
+
+	static constexpr size_t   kAheadReads       = 2 * kMaxPendingReads;  // in flight in one priority, all submissions
+	static constexpr uint64_t kAheadBytes       = 2 * kMaxPendingBytes;
+	static constexpr size_t   kAheadSubmissions = 8;                     // submissions issuing at once in one priority
+
+	static bool InFlight(const Submission& s, size_t index) {
+		return std::find(s.in_flight.begin(), s.in_flight.end(), index) != s.in_flight.end();
+	}
+	static bool IsCompletionWrite(const Submission& s, size_t index) {
+		const auto& d = s.commands[index].data;
+		return std::holds_alternative<CommandBufferState::WriteCounterCommand>(d) ||
+		       std::holds_alternative<CommandBufferState::WriteAddressCommand>(d) ||
+		       std::holds_alternative<CommandBufferState::KernelEventCommand>(d);
+	}
+	// A read in q[k] writing [dest, dest + size): true when an earlier read in q[0..k] still writes there or an earlier
+	// address write there has not run (program order: the writes q[j] passed at or after its cursor).
+	static bool Conflicts(const std::deque<Submission>& q, size_t k, uint64_t dest, uint64_t size) {
+		if (size == 0) {
+			return false;
+		}
+		for (size_t j = 0; j <= k; j++) {
+			const Submission& o = q[j];
+			for (size_t x: o.in_flight) {
+				const auto& r = Read(o, x);
+				if (r.size != 0 && dest < r.destination + r.size && r.destination < dest + size) {
+					return true;
+				}
+			}
+			for (size_t x: o.writes) {
+				const auto& a = std::get<CommandBufferState::WriteAddressCommand>(o.commands[x].data);
+				if (x >= o.cursor && dest < a.address + 8 && a.address < dest + size) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// Under m_mutex: issues the reads of q[k] from its issue pointer, past completion writes, up to a wait or a map, the
+	// limits or a conflict. True when it got to the end of q[k] with nothing in the way (a later submission may go).
+	bool IssueAhead(std::deque<Submission>& q, size_t k, std::deque<Piece>& pieces) {
+		Submission& s = q[k];
+		if (s.error_index != kNone) {
+			return false;
+		}
+		s.issue = std::max(s.issue, s.cursor);
+		while (s.issue < s.commands.size()) {
+			const size_t i = s.issue;
+			if (!IsRead(s, i)) {
+				if (const auto* wait = std::get_if<CommandBufferState::WaitCommand>(&s.commands[i].data);
+				    wait != nullptr && AprLookahead() >= 3) {
+					if (!IsWaitSatisfied(*wait)) {
+						return false; // what follows waits until its condition passes
+					}
+					m_ahead_waits++;
+					s.passed = i;
+					s.issue++; // passed as the PS5 would pass it here; the cursor counts it as done
+					continue;
+				}
+				if (!IsCompletionWrite(s, i)) {
+					return false; // a wait or a map: what follows waits for it to run
+				}
+				if (std::holds_alternative<CommandBufferState::WriteAddressCommand>(s.commands[i].data)) {
+					s.writes.push_back(i);
+				}
+				s.passed = i;
+				s.issue++;
+				continue;
+			}
+			const auto& r = Read(s, i);
+			size_t   reads = 0;
+			uint64_t bytes = 0;
+			for (size_t j = 0; j <= k; j++) {
+				reads += q[j].in_flight.size();
+				bytes += q[j].pending_bytes;
+			}
+			if (s.in_flight.size() >= kMaxPendingReads || (s.pending_bytes != 0 && s.pending_bytes + r.size > kMaxPendingBytes) ||
+			    reads >= kAheadReads || (bytes != 0 && bytes + r.size > kAheadBytes) || Conflicts(q, k, r.destination, r.size)) {
+				return false;
+			}
+			if (r.size != 0 && QueueOrderOn() &&
+			    Held(s, g_queue_order.MapperHolds(s.seq, r.destination, r.destination + r.size), r.destination, r.size)) {
+				m_order_wait = true; // the AMM engine does not notify this one: poll
+				m_order_held++;
+				return false;
+			}
+			if (s.reads.empty()) {
+				s.reads.resize(s.commands.size());
+			}
+			auto& state = s.reads[i];
+			int   bad   = OK;
+			if (!AprShared::TryGetHostPath(r.file_id, &state.path)) {
+				LOGF("\tAPR submit failed for unknown file id: 0x%08" PRIx32 "\n", r.file_id);
+				bad = LibKernel::KERNEL_ERROR_ENOENT;
+			} else if (r.size != 0 && !AprShared::IsValidGuestRange(r.destination, r.size, true)) {
+				bad = LibKernel::KERNEL_ERROR_EFAULT;
+			}
+			if (bad != OK) {
+				LogCommand(s.commands[i], bad, s.priority);
+				Fail(s, i, bad);
+				return false;
+			}
+			s.issue++;
+			if (k > 0) {
+				m_ahead_later++;
+			} else if (s.passed != std::numeric_limits<size_t>::max() && s.passed >= s.cursor) {
+				m_ahead_past++;
+			}
+			if (r.size == 0) {
+				LogCommand(s.commands[i], OK, s.priority);
+				continue;
+			}
+			const double queued = m_timing.empty() ? 0.0 : NowSeconds();
+			for (uint64_t at = 0; at < r.size;) {
+				const uint64_t next = std::min(r.size, (r.file_offset + at) / kPiece * kPiece + kPiece - r.file_offset);
+				pieces.push_back({&s, i, at, next - at, queued});
+				state.pieces_left++;
+				at = next;
+			}
+			s.in_flight.push_back(i);
+			s.pending_bytes += r.size;
+		}
+		return true;
+	}
+
+	// Under m_mutex, mode 2: the submissions after the head issue their reads, each once everything before it is issued
+	// with no wait or map left (and no failure).
+	void IssueLater(std::deque<Submission>& q, std::deque<Piece>& pieces) {
+		if (AprLookahead() < 2) {
+			return;
+		}
+		for (size_t k = 0; k + 1 < q.size() && k + 1 < kAheadSubmissions; k++) {
+			const Submission& prev = q[k];
+			if (prev.error_index != kNone || prev.issue < prev.commands.size()) {
+				return;
+			}
+			if (!IssueAhead(q, k + 1, pieces)) {
+				return;
+			}
+		}
+	}
+
+	// Under m_mutex: Advance with lookahead. The cursor is the next command not yet done; reads before it are done, the
+	// command at it (not a read) runs once they are, in order, as before. Completion and results stay in order.
+	Submission* AdvanceAhead(std::deque<Submission>& q, std::deque<Piece>& pieces, bool* waiting) {
+		// Periodically dispatch a wait normally so long wait-only buffers release the engine lock.
+		constexpr size_t max_inline_waits = 32;
+		size_t inline_waits = 0;
+		while (!q.empty()) {
+			Submission& s = q.front();
+			DiagStage(s, s.busy ? 3 : 0);
+			IssueAhead(q, 0, pieces);
+			if (s.busy) {
+				IssueLater(q, pieces);
+				return nullptr;
+			}
+			while (s.cursor < s.issue && s.cursor < s.error_index && IsRead(s, s.cursor) && !InFlight(s, s.cursor)) {
+				s.cursor++;
+			}
+			std::erase_if(s.writes, [&](size_t x) { return x < s.cursor; });
+			if (s.error_index != kNone && s.cursor >= s.error_index) {
+				if (!s.in_flight.empty()) {
+					DiagStage(s, 2);
+					return nullptr; // reads already issued finish first
+				}
+				Complete(s, s.error, static_cast<uint32_t>(s.commands[s.error_index].record_offset));
+				q.pop_front();
+				continue;
+			}
+			if (s.cursor == s.commands.size()) {
+				Complete(s, OK, 0); // every read was done for the cursor to pass it
+				q.pop_front();
+				continue;
+			}
+			if (IsRead(s, s.cursor)) {
+				DiagStage(s, 2); // in flight, or held by the limits or an overlap
+				IssueLater(q, pieces);
+				return nullptr;
+			}
+			if (const auto* wait = std::get_if<CommandBufferState::WaitCommand>(&s.commands[s.cursor].data)) {
+				if (!(AprLookahead() >= 3 && s.cursor < s.issue) && !IsWaitSatisfied(*wait)) {
+					if (!m_timing.empty()) {
+						s.diag_wait_source  = wait->source;
+						s.diag_wait_value   = wait->value;
+						s.diag_wait_cmp     = wait->compare;
+						s.diag_wait_counter = wait->is_counter;
+					}
+					DiagStage(s, 1);
+					*waiting = true;
+					return nullptr;
+				}
+				// ExecuteCommand has no side effect for a satisfied wait. Keep verbose logging
+				// on its ordinary path outside the engine lock.
+				if (!LogAmm() && inline_waits < max_inline_waits) {
+					++s.cursor;
+					++inline_waits;
+					continue;
+				}
+			}
+			s.busy = true;
+			DiagStage(s, 3);
+			IssueLater(q, pieces);
 			return &s;
 		}
 		return nullptr;
@@ -1691,6 +2154,9 @@ private:
 	}
 
 	void Run(const std::stop_token& stop) {
+        // Only the APR engine's ordinary host-stack workers can use the direct archive route.
+        const char* direct = std::getenv("KYTY_APR_HOST_ARCHIVE");
+        if (m_engine == Engine::Apr && direct && direct[0]=='1') Common::SetArchiveHostWorker(true);
 		std::unique_lock lock(m_mutex);
 		while (!stop.stop_requested()) {
 			bool        waiting = false;
@@ -1698,18 +2164,37 @@ private:
 			for (size_t p = 0; p < m_queues.size() && barrier == nullptr; p++) {
 				barrier = Advance(m_queues[p], m_pieces[p], &waiting);
 			}
+			if (m_order_wait) {
+				m_order_wait = false;
+				waiting      = true; // a read held by the other queue's order: poll for it
+			}
 			if (barrier != nullptr) {
 				const auto& command = barrier->commands[barrier->cursor];
+				const bool profile_map = !m_timing.empty() && std::holds_alternative<CommandBufferState::AmmMapCommand>(command.data);
 				lock.unlock();
+				const double started = profile_map ? NowSeconds() : 0.0;
 				const int result = ExecuteCommand(command);
+				const double ended = profile_map ? NowSeconds() : 0.0;
 				LogCommand(command, result, barrier->priority);
 				lock.lock();
+				if (profile_map) {
+					m_timing[barrier->priority].map.Add(ended - started);
+                    if (ended-started >= 0.008 && m_diag_maps < 3000) {
+                        ++m_diag_maps;
+                        const auto& m=std::get<CommandBufferState::AmmMapCommand>(command.data);
+                        std::fprintf(stderr,"[ampr-map] %llu ms %s prio=%u kind=%u bytes=%llu total=%.2fms result=0x%x\n",
+                          (unsigned long long)Loader::Timer::GetTimeMs(), m_engine==Engine::Apr?"APR":"AMM",
+                          barrier->priority,(unsigned)m.kind,(unsigned long long)m.size,(ended-started)*1000,(unsigned)result);
+                    }
+					ReportTiming(NowSeconds());
+				}
+                DiagStage(*barrier,0);
 				barrier->busy = false;
 				if (result != OK) {
 					Fail(*barrier, barrier->cursor, result);
 				}
 				barrier->cursor++;
-				if (m_mapper) {
+				if (Mapper()) {
 					g_queue_order.MapperRan(barrier->seq, barrier->cursor);
 				}
 				m_cv.notify_all();
@@ -1728,11 +2213,23 @@ private:
 			queue->pop_front();
 			const auto& r = Read(*piece.s, piece.read);
 			const auto  path = piece.s->reads[piece.read].path;
+			const bool profile_read = !m_timing.empty();
 			lock.unlock();
+			const double started = profile_read ? NowSeconds() : 0.0;
 			uint64_t  bytes_read = 0;
 			const int result     = ReadHostFileToGuest(r.file_id, path, r.file_offset + piece.offset, r.destination + piece.offset,
 			                                           piece.size, &bytes_read);
+			const double ended = profile_read ? NowSeconds() : 0.0;
 			lock.lock();
+			if (profile_read) {
+				auto& timing = m_timing[piece.s->priority];
+				timing.queue.Add(started - piece.queued);
+				timing.host_read.Add(ended - started);
+				timing.bytes += bytes_read;
+				timing.short_reads += result == OK && bytes_read < piece.size;
+				timing.errors += result != OK;
+				ReportTiming(NowSeconds());
+			}
 			PieceDone(piece, result, bytes_read);
 			m_cv.notify_all();
 		}
@@ -1747,7 +2244,7 @@ private:
 		const double now = NowSeconds();
 		if (holder == 0) {
 			if (LogAmm()) {
-				std::fprintf(stderr, "amq %.6f %s seq %llu va 0x%llx released after %.3f ms\n", now, m_mapper ? "map" : "read",
+				std::fprintf(stderr, "amq %.6f %s seq %llu va 0x%llx released after %.3f ms\n", now, Mapper() ? "map" : "read",
 				             static_cast<unsigned long long>(s.seq), static_cast<unsigned long long>(va), (now - s.held) * 1000.0);
 			}
 			s.held   = 0;
@@ -1757,15 +2254,15 @@ private:
 		if (s.held == 0) {
 			s.held = now;
 			if (LogAmm()) {
-				std::fprintf(stderr, "amq %.6f %s seq %llu va 0x%llx size 0x%llx held by %s seq %llu\n", now, m_mapper ? "map" : "read",
+				std::fprintf(stderr, "amq %.6f %s seq %llu va 0x%llx size 0x%llx held by %s seq %llu\n", now, Mapper() ? "map" : "read",
 				             static_cast<unsigned long long>(s.seq), static_cast<unsigned long long>(va),
-				             static_cast<unsigned long long>(size), m_mapper ? "read" : "map", static_cast<unsigned long long>(holder));
+				             static_cast<unsigned long long>(size), Mapper() ? "read" : "map", static_cast<unsigned long long>(holder));
 			}
 		} else if (!s.warned && now - s.held > 1.0) {
 			s.warned = true;
 			std::fprintf(stderr, "amm: %s of submit %llu at 0x%llx (+0x%llx) held over 1 s by %s submit %llu\n",
-			             m_mapper ? "mapper record" : "APR read", static_cast<unsigned long long>(s.seq),
-			             static_cast<unsigned long long>(va), static_cast<unsigned long long>(size), m_mapper ? "APR" : "mapper",
+			             Mapper() ? "mapper record" : "APR read", static_cast<unsigned long long>(s.seq),
+			             static_cast<unsigned long long>(va), static_cast<unsigned long long>(size), Mapper() ? "APR" : "mapper",
 			             static_cast<unsigned long long>(holder));
 		}
 		return true;
@@ -1801,11 +2298,19 @@ private:
 		}
 	}
 
-	const bool                          m_mapper;
+	Engine                              m_engine;
 	std::mutex                          m_mutex;
 	std::condition_variable             m_cv;
 	std::vector<std::deque<Submission>> m_queues;
 	std::vector<std::deque<Piece>>      m_pieces; // the pieces of each priority's reads, in order
+	std::vector<PriorityTiming>         m_timing;
+	double                              m_timing_start = 0;
+    double m_diag_window=0;
+    unsigned m_diag_count=0, m_diag_maps=0;
+	uint64_t m_ahead_past = 0, m_ahead_later = 0, m_ahead_waits = 0; // KYTY_APR_LOOKAHEAD: reads issued past a completion write, for a later submission; waits passed early
+	bool     m_order_wait = false; // under m_mutex: a read waited for the AMM queue's order
+	uint64_t m_order_held = 0;     // reads (APR) or map records (AMM) the order held, in the 5 s window
+	uint64_t m_mix_subs = 0, m_mix_reads = 0, m_mix_writes = 0, m_mix_write_after_read = 0, m_mix_waits = 0, m_mix_maps = 0;
 	std::vector<std::jthread>           m_workers;
 };
 
@@ -1837,36 +2342,23 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	                                      }),
 	                     state.commands.end());
 	const uint32_t id = out_submission_id != nullptr ? AprShared::AllocateSubmissionId() : 0;
+
 	if (out_submission_id != nullptr) {
 		AprShared::WriteGuest(reinterpret_cast<uint64_t>(out_submission_id), id);
 	}
-	static CommandEngine apr_engine(7, 8, "kyty-apr", false);
-	static CommandEngine amm_engine(3, 1, "kyty-amm", true);
+	static CommandEngine apr_engine(Engine::Apr, 7, 8);
+	static CommandEngine amm_engine(Engine::Amm, 3, 1);
 	Submission submission;
-	submission.seq = g_queue_order.Register(amm, state.commands);
-	if (LogAmm()) {
-		std::fprintf(stderr, "amq %.6f %s seq %llu prio %u %zu commands\n", NowSeconds(), amm ? "submit-amm" : "submit-apr",
-		             static_cast<unsigned long long>(submission.seq), priority, state.commands.size());
-	}
-	if (!amm) {
-		AprStats::g_submits.fetch_add(1, std::memory_order_relaxed);
-		// Reads followed only by completion signals (what IssueAhead can pass).
-		if (std::all_of(state.commands.begin(), state.commands.end(), [](const auto& c) {
-			    return !std::holds_alternative<CommandBufferState::WaitCommand>(c.data) &&
-			           !std::holds_alternative<CommandBufferState::AmmMapCommand>(c.data);
-		    })) {
-			AprStats::g_read_only.fetch_add(1, std::memory_order_relaxed);
-		}
-	}
+	submission.seq       = g_queue_order.Register(amm, state.commands);
 	submission.commands  = std::move(state.commands);
 	submission.result    = result;
 	submission.id        = id;
-	submission.submitted = LogAmm() ? NowSeconds() : 0.0;
+	submission.submitted = LogAmm() || LogStreamingTiming() ? NowSeconds() : 0.0;
 	(amm ? amm_engine : apr_engine).Submit(priority, std::move(submission));
 	return OK;
 }
 
-static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size) {
+static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size, uint32_t first_word=0) {
 	std::scoped_lock      lock(g_command_buffer_mutex);
 	CommandBufferIterator it;
 	if (!GetOrCreateCommandBufferStateLocked(command_buffer, &it)) {
@@ -1880,6 +2372,7 @@ static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size) 
 
 	std::memset(reinterpret_cast<void*>(state.buffer + state.write_offset), 0,
 	            static_cast<size_t>(record_size));
+    if(first_word && record_size>=4) std::memcpy(reinterpret_cast<void*>(state.buffer+state.write_offset),&first_word,4);
 	return CommitCommandBufferRecord(command_buffer, &state, record_size);
 }
 
@@ -1920,178 +2413,6 @@ static int AprHostFd(uint32_t file_id, const std::filesystem::path& host_path) {
 	}
 	return fd;
 }
-
-// Read-ahead for APR streams (KYTY_APR_READAHEAD_MB, 0 by default: off; 32 is a good size where it helps).
-//
-// Off by default on the BC-250: its M.2 slot is PCIe 2.0 x2, and in a scene change in a streaming open-world title the read-ahead asked
-// 480-800 MB/s of the disk while the title read 225 MB/s, so the title's own reads queued behind it (1.1-1.2 ms a
-// piece instead of 0.55-0.76 with it off). A disk with bandwidth to spare may gain from it.
-//
-// A title streams a file in reads that follow each other; the engine cuts them into pieces that eight workers read
-// at once through one shared descriptor, so the kernel's own read-ahead, which follows one reader of a descriptor,
-// sees jumps and stays small (128 KiB on an NVMe by default). Here a file read through is noticed by its file id and
-// the window after what was read is asked of the kernel's page cache (posix_fadvise WILLNEED) by a thread of its own,
-// so the next reads find their pages in memory while the disk reads on. On the BC-250 the M.2 slot is PCIe 2.0 x2
-// (about 1 GB/s): the disk then reads while the title works, not only when it asks.
-//
-// The pages are the kernel's cache, not Kyty's: under memory pressure they go first, and nothing is kept twice.
-namespace AprReadahead {
-
-static uint64_t Window() {
-	static const uint64_t window = [] {
-		const char* v  = std::getenv("KYTY_APR_READAHEAD_MB");
-		const long  mb = v != nullptr ? std::strtol(v, nullptr, 10) : 0;
-		return static_cast<uint64_t>(std::clamp<long>(mb, 0, 1024)) << 20u;
-	}();
-	return window;
-}
-
-// How far the reads of a file have come, and how far ahead the cache was asked for.
-struct Stream {
-	int      fd    = -1;
-	uint64_t next  = 0; // the end of the furthest read so far
-	uint64_t run   = 0; // bytes read in order so far
-	uint64_t ahead = 0; // asked of the cache up to here
-};
-
-// Counters for the line of KYTY_LOG_APR_IO=1: bytes read and the microseconds the reads took; pieces read and those
-// that came back faster than a disk answers (from the page cache); bytes asked ahead and the requests dropped because
-// too much was still queued.
-static std::atomic<uint64_t> g_read_bytes {0}, g_read_us {0}, g_pieces {0}, g_fast {0}, g_ahead_bytes {0}, g_dropped {0};
-
-class Prefetcher {
-public:
-	// Queues [offset, offset + size) of `fd` for the cache; dropped when 4 windows are still queued.
-	void Ask(int fd, uint64_t offset, uint64_t size) {
-		{
-			std::scoped_lock lock(m_mutex);
-			if (m_queued + size > 4 * Window()) {
-				g_dropped.fetch_add(1, std::memory_order_relaxed);
-				return;
-			}
-			m_queued += size;
-			m_asks.push_back({fd, offset, size});
-		}
-		m_cv.notify_one();
-	}
-
-	static Prefetcher& Get() {
-		static Prefetcher prefetcher;
-		return prefetcher;
-	}
-
-private:
-	struct AskEntry {
-		int      fd;
-		uint64_t offset;
-		uint64_t size;
-	};
-
-	Prefetcher()
-	    : m_thread([this](const std::stop_token& stop) {
-		      pthread_setname_np(pthread_self(), "kyty-apr-ahead");
-		      Run(stop);
-	      }) {}
-
-	void Run(const std::stop_token& stop) {
-		std::unique_lock lock(m_mutex);
-		while (!stop.stop_requested()) {
-			if (m_asks.empty()) {
-				m_cv.wait_for(lock, std::chrono::milliseconds(100));
-				continue;
-			}
-			const AskEntry a = m_asks.front();
-			m_asks.pop_front();
-			lock.unlock();
-			// Starts the reads into the page cache; the disk works on while this thread asks for the next.
-			::posix_fadvise(a.fd, static_cast<off_t>(a.offset), static_cast<off_t>(a.size), POSIX_FADV_WILLNEED);
-			g_ahead_bytes.fetch_add(a.size, std::memory_order_relaxed);
-			lock.lock();
-			m_queued -= a.size;
-		}
-	}
-
-	std::mutex              m_mutex;
-	std::condition_variable m_cv;
-	std::deque<AskEntry>    m_asks;
-	uint64_t                m_queued = 0;
-	std::jthread            m_thread;
-};
-
-// A piece of `size` bytes at `offset` of file `file_id` (open as `fd`) was read: when the file is being read through,
-// the window after it is asked for. Pieces of one stream finish out of order (eight workers), so a read counts as in
-// order when it lies near the furthest end so far.
-static void Note(uint32_t file_id, int fd, uint64_t offset, uint64_t size) {
-	const uint64_t window = Window();
-	if (window == 0 || size == 0) {
-		return;
-	}
-	static std::mutex                           mutex;
-	static std::unordered_map<uint32_t, Stream> streams;
-	constexpr uint64_t                          kNear   = 8ull << 20u;
-	constexpr uint64_t                          kStream = 2ull << 20u; // read in order this far: a stream
-	constexpr uint64_t                          kStep   = 4ull << 20u; // asked for in steps of this
-	uint64_t                                    from = 0, to = 0;
-	{
-		std::scoped_lock lock(mutex);
-		Stream&          st  = streams[file_id];
-		const uint64_t   end = offset + size;
-		if (st.fd == fd && offset + kNear >= st.next && offset <= st.next + kNear) {
-			st.run += size;
-			st.next = std::max(st.next, end);
-		} else {
-			st = Stream {fd, end, size, end};
-		}
-		if (st.run < kStream || st.ahead >= st.next + window - kStep) {
-			return;
-		}
-		from     = std::max(st.ahead, st.next);
-		to       = st.next + window;
-		st.ahead = to;
-	}
-	for (uint64_t at = from; at < to; at += kStep) {
-		Prefetcher::Get().Ask(fd, at, std::min(kStep, to - at));
-	}
-}
-
-// With KYTY_LOG_APR_IO=1: one line every 5 s while APR reads.
-static void Say() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_LOG_APR_IO");
-		return v != nullptr && v[0] == '1';
-	}();
-	if (!on) {
-		return;
-	}
-	static std::atomic<uint64_t> last_ms {0};
-	const uint64_t               now  = static_cast<uint64_t>(NowSeconds() * 1000.0);
-	uint64_t                     last = last_ms.load(std::memory_order_relaxed);
-	if (now < last + 5000 || !last_ms.compare_exchange_strong(last, now)) {
-		return;
-	}
-	if (last == 0) {
-		return;
-	}
-	const uint64_t bytes = g_read_bytes.exchange(0), us = g_read_us.exchange(0), pieces = g_pieces.exchange(0),
-	               fast = g_fast.exchange(0), ahead = g_ahead_bytes.exchange(0), dropped = g_dropped.exchange(0);
-	const double seconds = static_cast<double>(now - last) / 1000.0;
-	// In flight on average: the time all pieces took, over the time that went by (Little's law).
-	std::fprintf(stderr, "apr queue: %llu submits (%llu without a wait or map), %llu reads issued ahead, deepest queue %llu, %.1f pieces in flight on average\n",
-	             static_cast<unsigned long long>(AprStats::g_submits.exchange(0)),
-	             static_cast<unsigned long long>(AprStats::g_read_only.exchange(0)),
-	             static_cast<unsigned long long>(AprStats::g_ahead_reads.exchange(0)),
-	             static_cast<unsigned long long>(AprStats::g_max_depth.exchange(0)), static_cast<double>(us) / 1e6 / seconds);
-	std::fprintf(stderr,
-	             "apr io: %.1f MB/s read by the title (%llu pieces, %.0f%% from memory, %.2f ms a piece on average), "
-	             "%.1f MB/s asked ahead (window %llu MB, %llu asks dropped)\n",
-	             static_cast<double>(bytes) / 1e6 / seconds, static_cast<unsigned long long>(pieces),
-	             pieces != 0 ? 100.0 * static_cast<double>(fast) / static_cast<double>(pieces) : 0.0,
-	             pieces != 0 ? static_cast<double>(us) / 1000.0 / static_cast<double>(pieces) : 0.0,
-	             static_cast<double>(ahead) / 1e6 / seconds, static_cast<unsigned long long>(Window() >> 20u),
-	             static_cast<unsigned long long>(dropped));
-}
-
-} // namespace AprReadahead
 
 // Reads straight into guest memory; a destination the kernel cannot write (EFAULT: a page Kyty keeps protected) goes
 // through a buffer, so the copy takes the fault the way a CPU store does.
@@ -2138,64 +2459,62 @@ static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& ho
 	}
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 	if (const int fd = AprHostFd(file_id, host_path); fd >= 0) {
-		const auto began = std::chrono::steady_clock::now();
 		PreadToGuest(fd, file_offset, destination, size, bytes_read);
-		const auto us =
-		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
-		AprReadahead::g_read_bytes.fetch_add(*bytes_read, std::memory_order_relaxed);
-		AprReadahead::g_read_us.fetch_add(us, std::memory_order_relaxed);
-		AprReadahead::g_pieces.fetch_add(1, std::memory_order_relaxed);
-		// A 256 KiB piece the page cache holds is copied in well under this; the disk takes longer.
-		if (us < 80) {
-			AprReadahead::g_fast.fetch_add(1, std::memory_order_relaxed);
-		}
-		AprReadahead::Note(file_id, fd, file_offset, *bytes_read);
-		AprReadahead::Say();
 		return OK;
 	}
 #else
 	(void)file_id;
 #endif
 
-	Common::File file;
-	if (!file.Open(host_path, Common::File::Mode::Read)) {
+    const bool archive = Common::IsArchivePath(host_path);
+    static const bool cache_on=[] {const char* p=std::getenv("KYTY_APR_ARCHIVE_CACHE");return p && p[0]=='1';}();
+    static thread_local Common::AprArchiveCache cache;
+    std::unique_ptr<Common::File> local;
+    Common::File* file=nullptr;
+    if (archive && cache_on) file=cache.Get(file_id,host_path);
+    else {
+        local=std::make_unique<Common::File>();
+        if(local->Open(host_path,Common::File::Mode::Read)) file=local.get();
+    }
+    if (!file) {
 		LOGF("\tAPR read missing host file: %s\n", Common::PathToString(host_path).c_str());
 		return LibKernel::KERNEL_ERROR_ENOENT;
 	}
-	const auto file_size = file.Size();
+	const auto file_size = file->Size();
 	if (file_offset >= file_size) {
-		file.Close();
 		return OK;
 	}
-	if (!file.Seek(file_offset)) {
-		file.Close();
+	if (!file->Seek(file_offset)) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 
 	const auto readable = std::min<uint64_t>(size, file_size - file_offset);
 	if (readable == 0) {
-		file.Close();
 		return OK;
 	}
 
+	// ArchiveFile decompresses on a worker and copies on this calling thread,
+	// so its copy can write to guest memory and take any tracking faults itself.
 	static thread_local std::vector<uint8_t> buffer;
 	const auto buffer_size = static_cast<size_t>(std::min<uint64_t>(APR_HOST_READ_CHUNK_SIZE, readable));
-	if (buffer.size() < buffer_size) {
+	if (!archive && buffer.size() < buffer_size) {
 		buffer.resize(buffer_size);
 	}
 	while (*bytes_read < readable) {
 		const auto request =
-		    static_cast<uint32_t>(std::min<uint64_t>(buffer.size(), readable - *bytes_read));
+		    static_cast<uint32_t>(std::min<uint64_t>(buffer_size, readable - *bytes_read));
+		auto* target = reinterpret_cast<uint8_t*>(destination + *bytes_read);
 		uint32_t read = 0;
-		file.Read(buffer.data(), request, &read);
+		file->Read(archive ? target : buffer.data(), request, &read);
 		if (read == 0) {
 			break;
 		}
-		std::memcpy(reinterpret_cast<void*>(destination + *bytes_read), buffer.data(), read);
+		if (!archive) {
+			std::memcpy(target, buffer.data(), read);
+		}
 		*bytes_read += read;
 	}
 
-	file.Close();
 	return OK;
 }
 
@@ -2370,6 +2689,32 @@ static uint64_t KYTY_SYSV_ABI MeasureCommandSizeWriteKernelEventQueue(uint64_t, 
 	PRINT_NAME();
 
 	return KERNEL_EVENT_RECORD_SIZE;
+}
+
+static uint64_t KYTY_SYSV_ABI MeasureWaitAddress(uint64_t address,uint64_t value,uint8_t compare,uint8_t flush) {
+    if(!address || (address&0xffff000000000007ull) || compare>6 || flush>1)
+        return uint32_t(LibKernel::KERNEL_ERROR_EINVAL);
+    return WaitAddressRecordSize(value);
+}
+static uint64_t KYTY_SYSV_ABI MeasureWaitCounter(uint8_t,uint8_t access,uint64_t value,uint8_t compare,uint8_t mask_op,uint64_t mask,uint8_t flush) {
+    if(access>7 || compare>6 || mask_op>1 || flush>1) return uint32_t(LibKernel::KERNEL_ERROR_EINVAL);
+    return WaitCounterRecordSize(access,value,mask_op,mask);
+}
+static uint64_t KYTY_SYSV_ABI MeasureWriteCounter(uint8_t index,uint8_t access,uint64_t value,uint8_t operation) {
+    if(index>=128 || access>7 || operation>4) return uint32_t(LibKernel::KERNEL_ERROR_EINVAL);
+    return WriteCounterRecordSize(access,value,operation);
+}
+static uint64_t KYTY_SYSV_ABI MeasureTimeAddress(volatile uint64_t* addr) {
+    if(!addr || (reinterpret_cast<uint64_t>(addr)&0xffff000000000007ull)) return uint32_t(LibKernel::KERNEL_ERROR_EINVAL);
+    return 8;
+}
+static uint64_t KYTY_SYSV_ABI MeasureCounterAddress(volatile uint64_t* addr,uint8_t index) {
+    if(!addr || (reinterpret_cast<uint64_t>(addr)&0xffff000000000007ull) || index>=128) return uint32_t(LibKernel::KERNEL_ERROR_EINVAL);
+    return CounterAddressRecordSize(index);
+}
+static uint64_t KYTY_SYSV_ABI MeasureCounterPairAddress(volatile uint64_t* addr,uint8_t index) {
+    if(index&1u) return uint32_t(LibKernel::KERNEL_ERROR_EINVAL);
+    return MeasureCounterAddress(addr,index);
 }
 
 static uint64_t KYTY_SYSV_ABI MeasureCommandSizeFixed32(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -2600,8 +2945,7 @@ static int AppendNoOpCommand(void* command_buffer, uint64_t size) {
 }
 
 static int KYTY_SYSV_ABI CommandBufferWriteKernelEventQueue(void* command_buffer, uint64_t eq,
-                                                            uint64_t id, uint64_t data, uint64_t,
-                                                            uint64_t) {
+                                                            uint64_t id, uint64_t data, uint32_t mode) {
 	PRINT_NAME();
 
 	if (command_buffer == nullptr) {
@@ -2609,9 +2953,13 @@ static int KYTY_SYSV_ABI CommandBufferWriteKernelEventQueue(void* command_buffer
 	}
 
 	return AppendKernelEventRecord(reinterpret_cast<uint64_t>(command_buffer), eq,
-	                               static_cast<int32_t>(id), data)
+	                               static_cast<int32_t>(id), data, (mode&0xffu)!=0)
 	           ? OK
 	           : LibKernel::KERNEL_ERROR_EFAULT;
+}
+static int KYTY_SYSV_ABI CommandBufferWriteKernelEventQueueCompletion(void* command_buffer,uint64_t eq,
+                                                                    uint64_t id,uint64_t data) {
+    return CommandBufferWriteKernelEventQueue(command_buffer,eq,id,data,0);
 }
 
 static int KYTY_SYSV_ABI CommandBufferNop(void* command_buffer, uint32_t num_u32) {
@@ -2682,16 +3030,16 @@ static int KYTY_SYSV_ABI CommandBufferPopMarker(void* command_buffer) {
 
 static int KYTY_SYSV_ABI CommandBufferWaitOnAddress(void*              command_buffer,
                                                     volatile uint64_t* address, uint64_t value,
-                                                    uint8_t compare, uint8_t) {
+                                                    uint8_t compare, uint8_t flush) {
 	PRINT_NAME();
 	if (command_buffer == nullptr || address == nullptr ||
-	    (reinterpret_cast<uint64_t>(address) & 7) != 0 || compare > 6) {
+	    (reinterpret_cast<uint64_t>(address) & 0xffff000000000007ull) != 0 || compare > 6 || flush > 1) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
 	                           CommandBufferState::WaitCommand {
 	                               reinterpret_cast<uint64_t>(address), value, compare, false},
-	                           0x20)
+	                           WaitAddressRecordSize(value))
 	           ? OK
 	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
@@ -2707,7 +3055,7 @@ static int KYTY_SYSV_ABI CommandBufferWaitOnCounter(void* command_buffer, uint8_
 	EXIT_NOT_IMPLEMENTED(access != 1 || mask_op != 0 || flush != 0 || value > UINT32_MAX);
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
 	                           CommandBufferState::WaitCommand {index, value, compare, true},
-	                           0x20)
+	                           WaitCounterRecordSize(access,value,mask_op,0))
 	           ? OK
 	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
@@ -2753,7 +3101,7 @@ static int KYTY_SYSV_ABI CommandBufferWriteCounter(void* command_buffer, uint8_t
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
 	                           CommandBufferState::WriteCounterCommand {
 	                               index, static_cast<uint32_t>(value)},
-	                           0x20)
+	                           WriteCounterRecordSize(access,value,operation))
 	           ? OK
 	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
@@ -2782,49 +3130,43 @@ static int KYTY_SYSV_ABI CommandBufferWriteCounterOnCompletion(void* command_buf
 	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteAddressFromTimeCounter(void*              command_buffer,
-                                                                  volatile uint64_t* address,
-                                                                  uint32_t) {
-	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0}, 0x20);
+static int KYTY_SYSV_ABI CommandBufferWriteAddressFromTimeCounter(void* command_buffer, volatile uint64_t* address, uint32_t mode) {
+    PRINT_NAME();
+    if(mode>1) return LibKernel::KERNEL_ERROR_EINVAL;
+    return AppendWriteAddressCommand(command_buffer,address,uint64_t{0},8);
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteAddressFromTimeCounterOnCompletion(
-    void* command_buffer, volatile uint64_t* address) {
-	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0}, 0x20);
+static int KYTY_SYSV_ABI CommandBufferWriteAddressFromTimeCounterOnCompletion(void* command_buffer, volatile uint64_t* address) {
+    PRINT_NAME();
+    return AppendWriteAddressCommand(command_buffer,address,uint64_t{0},8);
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounter(void*              command_buffer,
-                                                              volatile uint64_t* address, uint8_t,
-                                                              uint32_t) {
-	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0}, 0x20);
+static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounter(void* command_buffer, volatile uint64_t* address, uint8_t index, uint32_t mode) {
+    PRINT_NAME();
+    if(!command_buffer || !address || (reinterpret_cast<uint64_t>(address)&0xffff000000000007ull) || index>=128 || mode>1) return LibKernel::KERNEL_ERROR_EINVAL;
+    return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
+        CommandBufferState::WriteAddressCommand{reinterpret_cast<uint64_t>(address),index,CommandBufferState::WriteAddressCommand::Source::Counter},CounterAddressRecordSize(index)) ? OK : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterOnCompletion(
-    void* command_buffer, volatile uint64_t* address, uint8_t) {
-	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0}, 0x20);
+static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterOnCompletion(void* command_buffer, volatile uint64_t* address, uint8_t index) {
+    PRINT_NAME();
+    if(!command_buffer || !address || (reinterpret_cast<uint64_t>(address)&0xffff000000000007ull) || index>=128) return LibKernel::KERNEL_ERROR_EINVAL;
+    return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
+        CommandBufferState::WriteAddressCommand{reinterpret_cast<uint64_t>(address),index,CommandBufferState::WriteAddressCommand::Source::Counter},CounterAddressRecordSize(index)) ? OK : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterPair(void*              command_buffer,
-                                                                  volatile uint64_t* address,
-                                                                  uint8_t, uint32_t) {
-	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0}, 0x20);
+static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterPair(void* command_buffer, volatile uint64_t* address, uint8_t index, uint32_t mode) {
+    PRINT_NAME();
+    if(!command_buffer || !address || (reinterpret_cast<uint64_t>(address)&0xffff000000000007ull) || index>=128 || (index&1u) || mode>1) return LibKernel::KERNEL_ERROR_EINVAL;
+    return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
+        CommandBufferState::WriteAddressCommand{reinterpret_cast<uint64_t>(address),index,CommandBufferState::WriteAddressCommand::Source::CounterPair},CounterAddressRecordSize(index)) ? OK : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterPairOnCompletion(
-    void* command_buffer, volatile uint64_t* address, uint8_t) {
-	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0}, 0x20);
+static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterPairOnCompletion(void* command_buffer, volatile uint64_t* address, uint8_t index) {
+    PRINT_NAME();
+    if(!command_buffer || !address || (reinterpret_cast<uint64_t>(address)&0xffff000000000007ull) || index>=128 || (index&1u)) return LibKernel::KERNEL_ERROR_EINVAL;
+    return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
+        CommandBufferState::WriteAddressCommand{reinterpret_cast<uint64_t>(address),index,CommandBufferState::WriteAddressCommand::Source::CounterPair},CounterAddressRecordSize(index)) ? OK : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
 static int KYTY_SYSV_ABI AprCommandBufferReadFileGather(void*    command_buffer, uint64_t, uint64_t,
@@ -2915,7 +3257,7 @@ static int KYTY_SYSV_ABI AprCommandBufferResetGatherScatterState(void* command_b
 	}
 
 	const auto command_buffer_addr = reinterpret_cast<uint64_t>(command_buffer);
-	if (AppendNoOpCommand(command_buffer, RESET_GATHER_SCATTER_SIZE) != OK) {
+	if (!AdvanceCommandBuffer(command_buffer_addr, RESET_GATHER_SCATTER_SIZE,0x2fu)) {
 		return LibKernel::KERNEL_ERROR_EFAULT;
 	}
 
@@ -2932,39 +3274,28 @@ static int KYTY_SYSV_ABI AprCommandBufferResetGatherScatterState(void* command_b
 }
 
 static int KYTY_SYSV_ABI AprCommandBufferMapBegin(void* command_buffer, uint64_t va, uint64_t size,
-                                                  int32_t, int32_t) {
-	PRINT_NAME();
+                                                  int32_t type, int32_t prot) {
+    if (!command_buffer || !ValidateAmmMapArgs(va,size)) return LibKernel::KERNEL_ERROR_EINVAL;
+    CommandBufferState::AmmMapCommand command {};
+    command.kind=AmmCommandKind::MapAuto; command.va=va; command.size=size; command.type=type; command.prot=prot;
+    if (!AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),command,APR_MAP_BEGIN_RECORD_SIZE))
+        return LibKernel::KERNEL_ERROR_EFAULT;
+    UpdateCommandBufferTypeFlags(reinterpret_cast<uint64_t>(command_buffer),APR_TYPE_MAP_ACTIVE,0);
 
-	if (command_buffer == nullptr || !ValidateAmmMapArgs(va, size)) {
-		return LibKernel::KERNEL_ERROR_EINVAL;
-	}
-
-	if (AppendNoOpCommand(command_buffer, APR_MAP_BEGIN_RECORD_SIZE) != OK) {
-		return LibKernel::KERNEL_ERROR_EFAULT;
-	}
-
-	UpdateCommandBufferTypeFlags(reinterpret_cast<uint64_t>(command_buffer), APR_TYPE_MAP_ACTIVE,
-	                             0);
-	return OK;
+    return OK;
 }
-
 static int KYTY_SYSV_ABI AprCommandBufferMapDirectBegin(void* command_buffer, uint64_t va,
                                                         uint64_t dmem_offset, uint64_t size,
-                                                        int32_t, int32_t) {
-	PRINT_NAME();
+                                                        int32_t type, int32_t prot) {
+    if (!command_buffer || !ValidateAmmMapArgs(va,size) || (dmem_offset & (AMM_PAGE_SIZE-1)))
+        return LibKernel::KERNEL_ERROR_EINVAL;
+    CommandBufferState::AmmMapCommand command {};
+    command.kind=AmmCommandKind::MapDirect; command.va=va; command.size=size; command.type=type; command.prot=prot; command.dmem_offset=dmem_offset;
+    if (!AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),command,APR_MAP_DIRECT_BEGIN_SIZE))
+        return LibKernel::KERNEL_ERROR_EFAULT;
+    UpdateCommandBufferTypeFlags(reinterpret_cast<uint64_t>(command_buffer),APR_TYPE_MAP_ACTIVE,0);
 
-	if (command_buffer == nullptr || !ValidateAmmMapArgs(va, size) ||
-	    (dmem_offset & (AMM_PAGE_SIZE - 1u)) != 0) {
-		return LibKernel::KERNEL_ERROR_EINVAL;
-	}
-
-	if (AppendNoOpCommand(command_buffer, APR_MAP_DIRECT_BEGIN_SIZE) != OK) {
-		return LibKernel::KERNEL_ERROR_EFAULT;
-	}
-
-	UpdateCommandBufferTypeFlags(reinterpret_cast<uint64_t>(command_buffer), APR_TYPE_MAP_ACTIVE,
-	                             0);
-	return OK;
+    return OK;
 }
 
 static int KYTY_SYSV_ABI AprCommandBufferMapEnd(void* command_buffer) {
@@ -3279,17 +3610,17 @@ LIB_DEFINE(InitAmpr_1) {
 	LIB_FUNC("sSAUCCU1dv4", Ampr::MeasureCommandSizeWriteKernelEventQueue);
 	LIB_FUNC("Zi3dBUjgyXI", Ampr::MeasureCommandSizeWriteKernelEventQueue);
 	LIB_FUNC("C+IEj+BsAFM", Ampr::MeasureCommandSizeWriteAddress);
-	LIB_FUNC("x7SQEXfeovg", Ampr::MeasureCommandSizeWriteAddressFromTimeCounterOnCompletion);
-	LIB_FUNC("32AcaTaBPSY", Ampr::MeasureCommandSizeWriteAddressFromCounterOnCompletion);
-	LIB_FUNC("vxC58+DRk-U", Ampr::MeasureCommandSizeWriteAddressFromCounterPairOnCompletion);
+	LIB_FUNC("x7SQEXfeovg", Ampr::MeasureTimeAddress);
+	LIB_FUNC("32AcaTaBPSY", Ampr::MeasureCounterAddress);
+	LIB_FUNC("vxC58+DRk-U", Ampr::MeasureCounterPairAddress);
 	LIB_FUNC("4muPEJ-x5N8", Ampr::MeasureCommandSizeWriteCounterOnCompletion);
-	LIB_FUNC("0BMj1hgG+kE", Ampr::MeasureCommandSizeFixed32);
-	LIB_FUNC("ClnsFLLLcss", Ampr::MeasureCommandSizeFixed32);
+	LIB_FUNC("0BMj1hgG+kE", Ampr::MeasureWaitAddress);
+	LIB_FUNC("ClnsFLLLcss", Ampr::MeasureWaitCounter);
 	LIB_FUNC("4fgtGfXDrFc", Ampr::MeasureCommandSizeWriteAddress);
-	LIB_FUNC("gAtc79UTt5E", Ampr::MeasureCommandSizeFixed32);
-	LIB_FUNC("JYd9g9L+TmE", Ampr::MeasureCommandSizeFixed32);
-	LIB_FUNC("2Hw8gjMdwSY", Ampr::MeasureCommandSizeFixed32);
-	LIB_FUNC("I-Qm+MEso5c", Ampr::MeasureCommandSizeFixed32);
+	LIB_FUNC("gAtc79UTt5E", Ampr::MeasureTimeAddress);
+	LIB_FUNC("JYd9g9L+TmE", Ampr::MeasureCounterAddress);
+	LIB_FUNC("2Hw8gjMdwSY", Ampr::MeasureCounterPairAddress);
+	LIB_FUNC("I-Qm+MEso5c", Ampr::MeasureWriteCounter);
 	LIB_FUNC("6hbai6KIXkk", Ampr::MeasureAmmCommandSizeMap);
 	LIB_FUNC("m+fYyX8oFqw", Ampr::MeasureAmmCommandSizeMapWithGpuMaskId);
 	LIB_FUNC("ZFDZoN9IbVU", Ampr::MeasureAmmCommandSizeMapDirect);
@@ -3312,7 +3643,7 @@ LIB_DEFINE(InitAmpr_1) {
 	LIB_FUNC("tZDDEo2tE5k", Ampr::CommandBufferGetSize);
 	LIB_FUNC("GnxKOHEawhk", Ampr::CommandBufferGetCurrentOffset);
 	LIB_FUNC("H896Pt-yB4I", Ampr::CommandBufferWriteKernelEventQueue);
-	LIB_FUNC("o67gODLFpls", Ampr::CommandBufferWriteKernelEventQueue);
+	LIB_FUNC("o67gODLFpls", Ampr::CommandBufferWriteKernelEventQueueCompletion);
 	LIB_FUNC("mQ16-QdKv7k", Ampr::AprCommandBufferReadFile);
 	LIB_FUNC("mZSbNJVJpV8", Ampr::AprCommandBufferReadFileGather);
 	LIB_FUNC("Jg-AgkdJHkk", Ampr::AprCommandBufferReadFileScatter);

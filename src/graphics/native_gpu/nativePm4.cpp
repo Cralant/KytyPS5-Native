@@ -196,6 +196,19 @@ uint32_t PacketSizeDw(uint32_t header) {
 
 // Type-3 header. body_dw is the dword count after the header; compute sets the shader-type bit for
 // CS SH-space writes and dispatches, matching Mesa's PKT3 predicate/shader-type encoding.
+// 64 bounded 96-byte records, disjoint from wait/producer traces,
+// GPU clock pairs and injection code. Gfx slot zero only.
+static constexpr uint32_t kIndirectCaptureOffset=0xe400,kIndirectCaptureStride=96,kIndirectCaptureCount=64;
+static_assert(kIndirectCaptureOffset >= 4096);
+static_assert(kIndirectCaptureOffset+kIndirectCaptureStride*kIndirectCaptureCount<=65536);
+static constexpr uint64_t IndirectCaptureVa(uint64_t tracker,uint32_t id) {
+    return (tracker&0xfffu)==1040u ?
+        (tracker&~0xfffull)+kIndirectCaptureOffset+(id%kIndirectCaptureCount)*kIndirectCaptureStride : 0;
+}
+static constexpr unsigned IndirectWords(uint32_t op) {
+    return op==0x24u || op==0x2cu ? 4u : op==0x25u || op==0x38u ? 5u : 0u;
+}
+
 uint32_t Pkt3(uint32_t op, uint32_t body_dw, bool compute) {
 	return (3u << 30u) | (((body_dw - 1u) & 0x3fffu) << 16u) | ((op & 0xffu) << 8u) |
 	       (compute ? (1u << 1u) : 0u);
@@ -4800,7 +4813,41 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		stats.waits_split++;
 	};
 
-	// SetAudit: what refuses the buffer, each opcode and reason once with how often, and the first one's dwords.
+	auto sdk11_capture_indirect=[&](uint32_t op,uint64_t args,uint64_t count_addr,uint32_t max_count,uint32_t stride) {
+        static const bool on=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_SDK11_INDIRECT_CAPTURE");return v&&v[0]=='1';}();
+        static const uint64_t filter=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_SDK11_INDIRECT_PS");return v?std::strtoull(v,nullptr,0):0ull;}();
+        static const unsigned every=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_SDK11_INDIRECT_EVERY");return unsigned(std::clamp<unsigned long>(v?std::strtoul(v,nullptr,0):64,1,65536));}();
+        const char* trace = std::getenv("KYTY_NATIVE_GPU_FLIP_TRACE");
+        if(!on || (trace && std::strcmp(trace,"gpu")==0) || m_compute_ring || (m_tracker_va&0xfffu)!=1040u) return;
+        const unsigned words=IndirectWords(op);
+        if(!words || !args || (args&3u))return;
+        const uint64_t ps=(uint64_t(reg(sh,0x008u))<<8u)|(uint64_t(reg(sh,0x009u)&255u)<<40u);
+        if(filter && ps!=filter)return;
+        static std::atomic<uint32_t> opportunity{0},serial{0};
+        if(++opportunity%every)return;
+        if(!label_gpu(args,4ull*words))return;
+        if(count_addr && ((count_addr&3u) || !label_gpu(count_addr,4)))return;
+        uint32_t id=++serial;
+        if(!id)id=++serial;
+        const uint64_t va=IndirectCaptureVa(m_tracker_va,id);
+        if(!va)return;
+        auto copy32=[&](uint32_t src,uint64_t value,uint32_t offset) {
+            body.insert(body.end(),{Pkt3(IT_COPY_DATA,5,false),src|(5u<<8u)|(1u<<20u),
+                uint32_t(value),uint32_t(value>>32u),uint32_t(va+offset),uint32_t((va+offset)>>32u)});
+        };
+        auto imm=[&](uint32_t v,uint32_t word){copy32(5u,v,4u*word);};
+        imm(id,0);imm(0,1);imm(op,2);imm(words,3);
+        imm(uint32_t(args),4);imm(uint32_t(args>>32u),5);
+        imm(uint32_t(count_addr),6);imm(uint32_t(count_addr>>32u),7);
+        imm(max_count,8);imm(stride,9);
+        imm(uint32_t(ps),10);imm(uint32_t(ps>>32u),11);
+        for(unsigned i=0;i<words;i++)copy32(2u,args+4ull*i,4u*(12u+i));
+        if(count_addr)copy32(2u,count_addr,4u*17u);else imm(max_count,17);
+        imm(id,1);
+        body.push_back(Pkt3(IT_PFP_SYNC_ME,1,false));body.push_back(0);
+        stats.pfp_syncs_emitted++;
+    };
+    // SetAudit: what refuses the buffer, each opcode and reason once with how often, and the first one's dwords.
 	auto note_refusal = [&](uint32_t op, uint32_t at, RefuseWhy why) {
 		if (!m_audit || why == RefuseWhy::Collected) {
 			return;
@@ -5128,6 +5175,13 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		direct      = direct_base;
 		if (CondLogOn()) {
 			CondLog(cond.addr, cond.count, m_compute_ring, cond.settled, false);
+		}
+		if (cond.settled > 0) { // the per-flip line (cond_state_*): registers only the GPU knows after the range
+			stats.cond_state_ranges++;
+			stats.cond_state_regs += static_cast<uint32_t>(cond.settled);
+			rt_dirty   = true;
+			rt_changed = true;
+			dcc_done   = 0;
 		}
 		if (cond.note != 0) {
 			CondPushNote(cond.addr, cond.count, cond.note == 1, dcb);
@@ -7010,12 +7064,17 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			}
 			case IT_DRAW_INDIRECT:       // arguments at the SET_BASE address + DATA_OFFSET; same on the gfx ring
 			case IT_DRAW_INDEX_INDIRECT: // the same, indexed through INDEX_BASE / INDEX_BUFFER_SIZE
+				if (body_count >= 1) {
+					const uint64_t args = args_base(false) + bptr[0];
+					add_ref(args, op == IT_DRAW_INDEX_INDIRECT ? 20u : 16u, false);
+				}
 				log_draw(op, 0, args_base(false) + (body_count >= 1 ? bptr[0] : 0u), false);
 				if (skip_draw()) {
 					stats.draws_skipped++;
 				} else {
 					pfp_sync_me();
 					set_typed_base(false);
+					if (!cond.active && body_count >= 4) sdk11_capture_indirect(op, args_base(false)+bptr[0], 0, 1, IndirectWords(op)*4u);
 					pass_on(dw, size, body_before, segs_before, in_place);
 				}
 				stats.draws++;
@@ -7053,7 +7112,18 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				}
 				break;
 			}
-			case IT_GET_LOD_STATS: // texture LOD statistics, which the game's texture streaming reads
+			case IT_GET_LOD_STATS: { // texture LOD statistics, which the game's texture streaming reads
+				static const bool diag = [] { const char* v = std::getenv("KYTY_LOD_DIAG"); return v && v[0] == '1'; }();
+				static std::atomic<uint64_t> requests{0}, zero{0}, malformed{0};
+				if (diag) {
+					const auto n = requests.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (body_count < 3) malformed.fetch_add(1, std::memory_order_relaxed);
+					else if (bptr[0] == 0) zero.fetch_add(1, std::memory_order_relaxed);
+					if (n <= 16 || n % 256 == 0) std::fprintf(stderr, "[lod-diag] PM4 packet=%llu zero=%llu malformed=%llu bytes=%u native=%d labels=%d\n",
+						static_cast<unsigned long long>(n), static_cast<unsigned long long>(zero.load()),
+						static_cast<unsigned long long>(malformed.load()), body_count > 0 ? bptr[0] : 0, m_lod_stats, labels);
+				}
+				if (body_count < 3) { stats.lod_stats_dropped++; break; }
 				// BU_SIZE == 0 is the per-frame disable: no buffer the streamer reads, so it must not
 				// close the window (those samples belong to the next real report).
 				if (m_lod_scan && body_count >= 3 && bptr[0] != 0) {
@@ -7083,11 +7153,13 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					}
 				}
 				break;
+			}
 			case IT_DRAW_INDEX_AUTO: { // a non-indexed draw: no index buffer to reference
 				log_draw(op, body_count >= 1 ? bptr[0] : 0, 0, false);
 				bool skipped = skip_draw();
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				uint64_t composite_ud = 0;
+				uint32_t composite_user = 0;
 				const uint64_t raster_ps = (static_cast<uint64_t>(reg(sh, 0x008)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009) & 0xffu) << 40u);
                 // Native 4K uses a raster postprocess consumer instead of the lower-resolution compute pass.
                 if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaRasterConsumerMatch(raster_ps)) {
@@ -7114,7 +7186,8 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					}
 				}
 
-				if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] == 4 && NativeUpscaler::TaaWanted()) {
+				if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 6 && NativeUpscaler::TaaWanted() &&
+				    NativeUpscaler::CompositeDrawCount(bptr[0])) {
 					uint32_t ud[16] {}, have = 0;
 					for (uint32_t i = 0; i < 16; ++i) {
 						if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { ud[i] = *v; have |= 1u << i; }
@@ -7129,8 +7202,9 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 							if (base != 0) NativeUpscaler::FgNoteDisplayWrite(base);
 						}
 						emit_upscaler_boundary(composite);
-						EmitSet(body, IT_SET_SH_REG, 0x00Cu, static_cast<uint32_t>(composite_ud), false);
-						EmitSet(body, IT_SET_SH_REG, 0x00Du, static_cast<uint32_t>(composite_ud >> 32u), false);
+						composite_user = NativeUpscaler::CompositeUserData(); // (DeS 0, PPSA38500 2)
+						EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, static_cast<uint32_t>(composite_ud), false);
+						EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, static_cast<uint32_t>(composite_ud >> 32u), false);
 					}
 				}
 #endif
@@ -7180,8 +7254,8 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				}
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				if (composite_ud != 0) {
-					EmitSet(body, IT_SET_SH_REG, 0x00Cu, PatchSh(0x00Cu, reg(sh, 0x00Cu)), false);
-					EmitSet(body, IT_SET_SH_REG, 0x00Du, PatchSh(0x00Du, reg(sh, 0x00Du)), false);
+					EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, PatchSh(0x00Cu + composite_user, reg(sh, 0x00Cu + composite_user)), false);
+					EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, PatchSh(0x00Du + composite_user, reg(sh, 0x00Du + composite_user)), false);
 				}
 #endif
 				stats.draws++;
@@ -7253,6 +7327,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 						add_ref(args, kMetadataSpan, false);
 					} else {
 						set_typed_base(true);
+						if (body_count >= 1) add_ref(args_base(true) + bptr[0], 12u, false);
 						body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 					}
 				}
