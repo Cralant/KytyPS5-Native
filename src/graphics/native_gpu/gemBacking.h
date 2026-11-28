@@ -604,6 +604,9 @@ public:
 		std::lock_guard<std::mutex> lock(m_lock);
 		const uint64_t end      = offset + size;
 		const bool     coherent = CoherentType(type);
+		if (GarlicWanted()) {
+			SetRange(m_garlic, offset, end, std::find(GarlicTypes().begin(), GarlicTypes().end(), type) != GarlicTypes().end());
+		}
 		auto           it       = m_coherent.lower_bound(offset);
 		if (it != m_coherent.begin() && std::prev(it)->second > offset) {
 			it = std::prev(it);
@@ -1573,6 +1576,75 @@ private:
 	static inline const uint32_t kRwxPageFlags =
 	    AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE | MtypeFlags();
 
+	// KYTY_NATIVE_GPU_GARLIC=1 (experiment): a block that lies wholly in GPU-only direct memory (types from
+	// KYTY_NATIVE_GPU_GARLIC_TYPES, default 11, SCE_KERNEL_MTYPE_C) gets a write-combined buffer (CPU_GTT_USWC): the
+	// GPU then reaches it without snooping the CPU caches, the way the PS5 GPU reaches its Garlic memory, and the CPU
+	// writes it through write-combining as a PS5 title expects of that type. KYTY_NATIVE_GPU_BO_USWC=1 did that for
+	// every block, which made the CPU's reads of shared memory crawl; here memory the CPU reads stays cached.
+	static bool GarlicWanted() {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_NATIVE_GPU_GARLIC");
+			return v != nullptr && v[0] == '1';
+		}();
+		return on;
+	}
+	static const std::vector<int>& GarlicTypes() {
+		static const std::vector<int> types = [] {
+			const char* v = std::getenv("KYTY_NATIVE_GPU_GARLIC_TYPES");
+			if (v == nullptr || v[0] == '\0') {
+				return std::vector<int> {11};
+			}
+			std::vector<int> t;
+			for (const char* p = v; *p != '\0';) {
+				char*      next = nullptr;
+				const long n    = std::strtol(p, &next, 0);
+				if (next == p) {
+					break;
+				}
+				t.push_back(static_cast<int>(n));
+				p = *next == ',' ? next + 1 : next;
+			}
+			return t;
+		}();
+		return types;
+	}
+	// Ranges start -> end: [s, e) in or out of `m`.
+	static void SetRange(std::map<uint64_t, uint64_t>& m, uint64_t s, uint64_t e, bool in) {
+		auto it = m.lower_bound(s);
+		if (it != m.begin() && std::prev(it)->second > s) {
+			it = std::prev(it);
+		}
+		while (it != m.end() && it->first < e) {
+			const auto [a, b] = *it;
+			it                = m.erase(it);
+			if (a < s) {
+				m.emplace(a, s);
+			}
+			if (b > e) {
+				m.emplace(e, b);
+			}
+		}
+		if (in) {
+			// merge with neighbours that touch
+			uint64_t ns = s, ne = e;
+			auto     next = m.lower_bound(s);
+			if (next != m.end() && next->first == e) {
+				ne = next->second;
+				next = m.erase(next);
+			}
+			if (next != m.begin() && std::prev(next)->second == s) {
+				ns = std::prev(next)->first;
+				m.erase(std::prev(next));
+			}
+			m.emplace(ns, ne);
+		}
+	}
+	// True when [s, e) lies in one range of `m`.
+	static bool CoversRange(const std::map<uint64_t, uint64_t>& m, uint64_t s, uint64_t e) {
+		auto it = m.upper_bound(s);
+		return it != m.begin() && std::prev(it)->second >= e;
+	}
+
 	static bool CoherentType(int type) {
 		const auto& types = CoherentTypes();
 		return std::find(types.begin(), types.end(), type) != types.end();
@@ -1978,7 +2050,7 @@ private:
 	}
 
 	// A block's buffer: always valid with AlwaysValidWanted() (no dma-buf), otherwise CreateBo.
-	bool CreateBlockBo(uint64_t size, Bo* out) const {
+	bool CreateBlockBo(uint64_t size, Bo* out, bool wc = false) const {
 		if (!AlwaysValidWanted() || m_kfd_memory) {
 			return CreateBo(size, out);
 		}
@@ -1995,7 +2067,7 @@ private:
 			const char* v = std::getenv("KYTY_NATIVE_GPU_BO_USWC");
 			return v != nullptr && v[0] == '1';
 		}();
-		if (uswc) {
+		if (uswc || wc) {
 			c.in.domain_flags |= AMDGPU_GEM_CREATE_CPU_GTT_USWC;
 		}
 		int r = Ioctl(DRM_IOCTL_AMDGPU_GEM_CREATE, &c);
@@ -2571,8 +2643,16 @@ private:
 		Block&         block = m_blocks[index];
 		const uint64_t start = index * BlockSize();
 		Bo             bo;
-		if (!(exportable ? CreateBo(block.size, &bo) : CreateBlockBo(block.size, &bo))) {
+		const bool     wc = !exportable && GarlicWanted() && CoversRange(m_garlic, start, start + block.size);
+		if (!(exportable ? CreateBo(block.size, &bo) : CreateBlockBo(block.size, &bo, wc))) {
 			return false;
+		}
+		if (wc) {
+			const uint64_t n = m_garlic_blocks.fetch_add(1, std::memory_order_relaxed) + 1;
+			if ((n & (n - 1)) == 0) { // 1, 2, 4, ...: a few lines, not one per block
+				std::fprintf(stderr, "GemBacking: %llu GPU-only blocks write-combined, no snoop (KYTY_NATIVE_GPU_GARLIC), %llu MiB\n",
+				             static_cast<unsigned long long>(n), static_cast<unsigned long long>(n * BlockSize() >> 20u));
+			}
 		}
 		uint8_t* bo_cpu   = MapBoWhole(bo, block.size);
 		uint8_t* from_cpu = block.resident ? MapBoWhole(block.bo, block.size) : nullptr;
@@ -3061,6 +3141,8 @@ private:
 	std::vector<Block>            m_blocks;
 	std::map<uint64_t, View>      m_views;     // guest VA -> view of the backing
 	std::map<uint64_t, uint64_t>  m_coherent;  // backing ranges of coherent memory types: start -> end
+	std::map<uint64_t, uint64_t>  m_garlic;    // backing ranges of GPU-only types (KYTY_NATIVE_GPU_GARLIC): start -> end
+	std::atomic<uint64_t>         m_garlic_blocks {0};
 	GpuMappingIndex              m_mapping_index; // read-only queries never acquire m_lock
 	Bo                            m_dummy;     // GPU target of every non-resident block
 	uint8_t*                      m_dummy_cpu = nullptr;
