@@ -1192,6 +1192,15 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 	return OK;
 }
 
+// APR queue figures for the KYTY_LOG_APR_IO line (AprReadahead::Say): submits, those made of reads only, reads issued
+// ahead of their queue's front (CommandEngine::IssueAhead), and the deepest a priority's queue got.
+namespace AprStats {
+inline std::atomic<uint64_t> g_submits {0};
+inline std::atomic<uint64_t> g_read_only {0};
+inline std::atomic<uint64_t> g_ahead_reads {0};
+inline std::atomic<uint64_t> g_max_depth {0};
+} // namespace AprStats
+
 struct Submission {
 	std::vector<CommandBufferState::Command> commands;
 	size_t                                   cursor    = 0; // the next command not yet issued (a read) or run
@@ -1480,7 +1489,19 @@ private:
 
 	// Under m_mutex: issues the reads at the cursor that may go, as pieces. False when the read at the cursor waits
 	// (the pending limits, an overlap) or failed.
-	bool IssueReads(Submission& s, std::deque<Piece>& pieces, bool* waiting) {
+	// `before`: the submissions ahead of `s` in its queue when `s` is issued ahead (IssueAhead); their reads in flight
+	// count as overlaps too, so a later read never lands under an earlier one.
+	bool IssueReads(Submission& s, std::deque<Piece>& pieces, bool* waiting, const std::deque<Submission>* q = nullptr,
+	                size_t before = 0) {
+		const auto overlaps = [](const Submission& o_s, const CommandBufferState::ReadFileCommand& r) {
+			for (size_t k: o_s.in_flight) {
+				const auto& o = Read(o_s, k);
+				if (r.size != 0 && o.size != 0 && r.destination < o.destination + o.size && o.destination < r.destination + r.size) {
+					return true;
+				}
+			}
+			return false;
+		};
 		while (s.cursor < s.commands.size() && IsRead(s, s.cursor)) {
 			const auto& r = Read(s, s.cursor);
 			if (s.in_flight.size() >= kMaxPendingReads || (s.pending_bytes != 0 && s.pending_bytes + r.size > kMaxPendingBytes)) {
@@ -1491,11 +1512,16 @@ private:
 				*waiting = true;
 				return false;
 			}
-			for (size_t k: s.in_flight) {
-				const auto& o = Read(s, k);
-				if (r.size != 0 && o.size != 0 && r.destination < o.destination + o.size && o.destination < r.destination + r.size) {
+			if (overlaps(s, r)) {
+				return false;
+			}
+			for (size_t j = 0; q != nullptr && j < before; j++) {
+				if (overlaps((*q)[j], r)) {
 					return false;
 				}
+			}
+			if (q != nullptr) {
+				AprStats::g_ahead_reads.fetch_add(1, std::memory_order_relaxed);
 			}
 			if (s.reads.empty()) {
 				s.reads.resize(s.commands.size());
@@ -1531,6 +1557,46 @@ private:
 		return true;
 	}
 
+	// KYTY_APR_LOOKAHEAD (default 16; 0: off): how many APR submissions behind the front of a priority may have their
+	// reads issued while the front's are still in flight. A title's streamer submits many small read-only command
+	// buffers; reading only the front one kept two to four reads in flight during a scene change in a streaming open-world title (0.5-1 ms each
+	// on the BC-250's NVMe), far below what the disk serves at a deeper queue.
+	static size_t Lookahead() {
+		static const size_t n = [] {
+			const char* v = std::getenv("KYTY_APR_LOOKAHEAD");
+			return static_cast<size_t>(std::clamp<long>(v != nullptr ? std::strtol(v, nullptr, 10) : 16, 0, 256));
+		}();
+		return n;
+	}
+
+	// Under m_mutex, APR only: with the front submission's commands all issued as reads, the reads of the submissions
+	// after it go out too, in order, as long as each one before is made of reads only (fully issued, no failure): a wait,
+	// a write, an event or a map in one stops the look-ahead at that submission, so everything after such a command
+	// still starts after it. Reads never overtake an overlapping read of an earlier submission (IssueReads). Completion
+	// stays in order: a submission is completed only when it is the front and its reads are done (Advance).
+	void IssueAhead(std::deque<Submission>& q, std::deque<Piece>& pieces, bool* waiting) {
+		const uint64_t depth = q.size();
+		for (uint64_t m = AprStats::g_max_depth.load(std::memory_order_relaxed);
+		     depth > m && !AprStats::g_max_depth.compare_exchange_weak(m, depth, std::memory_order_relaxed);) {
+		}
+		const size_t limit = Lookahead();
+		if (limit == 0) {
+			return;
+		}
+		for (size_t k = 0; k < q.size() && k <= limit; k++) {
+			Submission& s = q[k];
+			if (k > 0) {
+				if (s.busy || s.error_index != kNone) {
+					return;
+				}
+				IssueReads(s, pieces, waiting, &q, k);
+			}
+			if (s.error_index != kNone || s.cursor != s.commands.size()) {
+				return;
+			}
+		}
+	}
+
 	// Under m_mutex: moves the priority's submissions on as far as they go without a worker; returns the submission
 	// whose command at the cursor (not a read) is ready to run, or nullptr. Sets `waiting` when one waits on a value
 	// (CPU and GPU fence writes do not notify the engine).
@@ -1544,6 +1610,9 @@ private:
 				IssueReads(s, pieces, waiting);
 			}
 			if (!s.in_flight.empty()) {
+				if (!m_mapper) {
+					IssueAhead(q, pieces, waiting);
+				}
 				return nullptr; // a barrier, the end or a failure waits for the reads before it
 			}
 			if (s.error_index != kNone) {
@@ -1764,6 +1833,14 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 		std::fprintf(stderr, "amq %.6f %s seq %llu prio %u %zu commands\n", NowSeconds(), amm ? "submit-amm" : "submit-apr",
 		             static_cast<unsigned long long>(submission.seq), priority, state.commands.size());
 	}
+	if (!amm) {
+		AprStats::g_submits.fetch_add(1, std::memory_order_relaxed);
+		if (std::all_of(state.commands.begin(), state.commands.end(), [](const auto& c) {
+			    return std::holds_alternative<CommandBufferState::ReadFileCommand>(c.data);
+		    })) {
+			AprStats::g_read_only.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 	submission.commands  = std::move(state.commands);
 	submission.result    = result;
 	submission.id        = id;
@@ -1977,6 +2054,12 @@ static void Say() {
 	const uint64_t bytes = g_read_bytes.exchange(0), us = g_read_us.exchange(0), pieces = g_pieces.exchange(0),
 	               fast = g_fast.exchange(0), ahead = g_ahead_bytes.exchange(0), dropped = g_dropped.exchange(0);
 	const double seconds = static_cast<double>(now - last) / 1000.0;
+	// In flight on average: the time all pieces took, over the time that went by (Little's law).
+	std::fprintf(stderr, "apr queue: %llu submits (%llu reads only), %llu reads issued ahead, deepest queue %llu, %.1f pieces in flight on average\n",
+	             static_cast<unsigned long long>(AprStats::g_submits.exchange(0)),
+	             static_cast<unsigned long long>(AprStats::g_read_only.exchange(0)),
+	             static_cast<unsigned long long>(AprStats::g_ahead_reads.exchange(0)),
+	             static_cast<unsigned long long>(AprStats::g_max_depth.exchange(0)), static_cast<double>(us) / 1e6 / seconds);
 	std::fprintf(stderr,
 	             "apr io: %.1f MB/s read by the title (%llu pieces, %.0f%% from memory, %.2f ms a piece on average), "
 	             "%.1f MB/s asked ahead (window %llu MB, %llu asks dropped)\n",
