@@ -367,12 +367,12 @@ if isinstance(defaults, dict):
         out.append('EXTRA_ARGS+=(--native-rt)')
 
 # HDR: the composite HLX hands its output to is the profile's SDR one (upscale_composite); a title's HDR output
-# pass is another shader. Without one in the profile ("hdr_shader_hash") the game keeps its own TAA and size.
+# pass is another shader. Without one in the profile (upscale_composite.hdr) the game keeps its own TAA and size.
 taa = (((load(shipped) or {}).get('runtime') or {}).get('taa') or {}) if shipped else {}
 comp = taa.get('upscale_composite') or {}
-if E.get('HDR') == '--hdr' and comp and not comp.get('hdr_shader_hash') and not user_upscaler.startswith('hlx_') \
+if E.get('HDR') == '--hdr' and comp and not comp.get('hdr') and not user_upscaler.startswith('hlx_') \
         and E.get('KYTY_UPSCALER', 'game').startswith('hlx_'):
-    print('kytyps5-run: HDR output, and the profile knows only the SDR composite: the game keeps its own TAA', file=sys.stderr)
+    print('kytyps5-run: HDR output, and the profile has no HDR composite: the game keeps its own TAA', file=sys.stderr)
     export('KYTY_UPSCALER', 'game', force=True)
 # Render presets: the shipped profile's patch for the preset, when an HLX upscaler runs.
 if shipped and not E.get('KYTY_RENDER_PRESET_PATCH') and E.get('KYTY_UPSCALER', 'game').startswith('hlx_'):

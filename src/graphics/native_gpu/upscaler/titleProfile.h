@@ -98,6 +98,11 @@ struct TitleProfile {
 	uint32_t taa_composite_scene_format = 71; // the scene's texture format (PPSA38500: 50, 2_10_10_10 UNORM)
 	bool     taa_composite_ldr = false;      // the scene is display-referred (after tone mapping): no HDR, no auto exposure
 	std::vector<uint32_t> taa_composite_counts {4}; // the composite draw's vertex count(s) (DeS 4, PPSA38500 3)
+	// upscale_composite "hdr": the title's final pass when it outputs HDR, a shader of its own over another scene
+	// (PPSA38500: 72d4117c259f8461 over an 11_11_10 FLOAT scene, scene-referred). Same table layout as the SDR one.
+	uint64_t taa_composite_hash_hdr         = 0;
+	uint32_t taa_composite_scene_format_hdr = 0;
+	bool     taa_composite_ldr_hdr          = false;
 	float    taa_near = 0.1f, taa_far = 10000.0f, taa_fov = 1.0f;
 	bool     taa_depth_linear = false; // "depth_linear": the depth input is view depth (converted to reversed Z at near 0.1)
 	uint32_t taa_hlx_flags = 0;     // 0: Kyty's default
@@ -312,6 +317,15 @@ inline TitleProfile LoadTaaBlock(TitleProfile p, const Json* r, bool static_rout
 					if (JU64(&e, &c) && c >= 3 && c <= 6) p.taa_composite_counts.push_back(static_cast<uint32_t>(c));
 				}
 				if (p.taa_composite_counts.empty()) p.taa_composite_counts = {3};
+			}
+			if (const Json* hdr = JGet(composite, "hdr"); hdr != nullptr && hdr->is_object()) {
+				const std::string hh = JStr(JGet(hdr, "shader_hash"));
+				uint64_t          hf = 0;
+				if (!hh.empty() && JU64(JGet(hdr, "scene_format"), &hf) && hf != 0 && hf < 128) {
+					p.taa_composite_hash_hdr         = std::strtoull(hh.c_str(), nullptr, 16);
+					p.taa_composite_scene_format_hdr = static_cast<uint32_t>(hf);
+					if (const Json* d = JGet(hdr, "display_referred"); d != nullptr && d->is_boolean()) p.taa_composite_ldr_hdr = d->get<bool>();
+				}
 			}
 			p.taa_composite_hash = std::strtoull(hash.c_str(), nullptr, 16);
 		}

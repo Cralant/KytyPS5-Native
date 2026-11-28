@@ -178,6 +178,8 @@ void     FgNoteFlip(int index);
 // VideoOut, as it copies display buffer `index` for a flip: that flip's boundary (0: none known).
 uint64_t FgFlipBoundary(int index);
 // VideoOut, as the title registers a display buffer.
+// videoOut: whether the title was told its display is HDR (picks the profile's HDR final composite pass).
+void NoteTitleHdr(bool hdr);
 void FgAddDisplayBuffer(uint64_t addr, uint64_t size);
 // The translator, before each draw: whether to report colour targets (frame generation is on, buffers are known).
 bool FgWatchDisplay();

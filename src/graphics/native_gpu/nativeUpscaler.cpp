@@ -214,6 +214,23 @@ const TitleProfile& Prof() {
 	return p;
 }
 
+// The title's final composite pass: its HDR one (upscale_composite.hdr) when videoOut told the title the display is
+// HDR (NoteTitleHdr), else the SDR one. The HDR scene is scene-referred: no HUD-less frame is made from it (FidelityFX
+// interpolates without one).
+std::atomic<bool> g_title_hdr {false};
+bool CompositeHdr() {
+	return g_title_hdr.load(std::memory_order_relaxed) && Prof().taa_composite_hash_hdr != 0;
+}
+uint64_t CompositeHash() {
+	return CompositeHdr() ? Prof().taa_composite_hash_hdr : Prof().taa_composite_hash;
+}
+uint32_t CompositeSceneFormat() {
+	return CompositeHdr() ? Prof().taa_composite_scene_format_hdr : Prof().taa_composite_scene_format;
+}
+bool CompositeLdr() {
+	return CompositeHdr() ? Prof().taa_composite_ldr_hdr : Prof().taa_composite_ldr;
+}
+
 // ---- Kyty-owned GPU memory: code + descriptor tables (uncached) and linear staging (cached) ------
 struct KfdBuffer {
 	uint32_t handle = 0;
@@ -540,7 +557,7 @@ bool ConnectHlx(uint64_t total) {
 	l.flags = 0x1u | 0x8u | 0x10u | 0x40u;
 	if (Prof().taa && Prof().taa_hlx_flags != 0) l.flags = Prof().taa_hlx_flags; // (the TAA title's depth / HDR conventions)
 	CalibratedHlxFlags(&l.flags); // (a calibrated static TAA: its measured depth convention)
-	if (Prof().taa_composite_ldr && CompositeRouteWanted()) l.flags &= ~(0x1u | 0x20u); // (display-referred scene: no HDR, no auto exposure)
+	if (CompositeLdr() && CompositeRouteWanted()) l.flags &= ~(0x1u | 0x20u); // (display-referred scene: no HDR, no auto exposure)
 	if (const char* f = std::getenv("KYTY_NATIVE_UPSCALER_HLX_FLAGS")) l.flags = static_cast<uint32_t>(std::strtoul(f, nullptr, 0));
 	for (unsigned k = 0; k < 6; k++) {
 		const auto& r = g_dev.region[kHlxOrder[k]];
@@ -4562,7 +4579,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		        (Prof().taa_raster && i == kMotion && static_cast<uint32_t>(t.Format()) == 71u && r.format == 29u) ||
 		        // (a table_bicubic_v1 composite's scene, PPSA38500's 2_10_10_10: copy4 converts it into the RGBA16F colour region)
 		        (s->stage == 5 && i == kColor && Prof().taa_composite_table && r.format == 71u &&
-		         static_cast<uint32_t>(t.Format()) == Prof().taa_composite_scene_format));
+		         static_cast<uint32_t>(t.Format()) == CompositeSceneFormat()));
 	};
 	static constexpr unsigned kPack[] = {kColor, kDepth, kMotion, kReactive, kComposition, kOutput, kDilatedMotion, kDilatedDepth};
 	const uint32_t        slot    = static_cast<uint32_t>(s->id % kSlots);
@@ -4736,7 +4753,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		if (it == shaders.end()) {
 			const uint64_t hash = CodeHash64(ps);
 			if (hash == 0) return false;
-			it = shaders.emplace(ps, hash == P.taa_composite_hash).first;
+			it = shaders.emplace(ps, hash == CompositeHash()).first;
 		}
 		if (!it->second) return false;
 	}
@@ -4798,8 +4815,8 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		return false;
 	}
 	const uint32_t width = scene.Width5() + 1u, height = scene.Height5() + 1u;
-	if (static_cast<uint32_t>(scene.Format()) != P.taa_composite_scene_format) {
-		return reject("scene format", static_cast<float>(scene.Format()), static_cast<float>(P.taa_composite_scene_format), width, height);
+	if (static_cast<uint32_t>(scene.Format()) != CompositeSceneFormat()) {
+		return reject("scene format", static_cast<float>(scene.Format()), static_cast<float>(CompositeSceneFormat()), width, height);
 	}
 	const auto render = LevelSize(g_level.load());
 	if (width != render.first || height != render.second) return reject("scene size", static_cast<float>(render.first), static_cast<float>(render.second), width, height);
@@ -4890,7 +4907,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	// This composite's explicit U transform cancels the vertex shader's X
 	// reversal. Its displayed scene and guides use the native render orientation.
 	// (A display-referred scene, PPSA38500's, is already encoded: the HUD-less copy takes it as it is.)
-	EmitHudless(g_dev.hlx[kOutput], frame.id, out->after, false, P.taa_composite_ldr);
+	if (!CompositeHdr()) EmitHudless(g_dev.hlx[kOutput], frame.id, out->after, false, CompositeLdr());
 	static std::atomic<unsigned> logged {0};
 	if (logged.fetch_add(1) < 3 || frame.id % 600 == 0) {
 		LogJson("{\"event\":\"hlx_composite\",\"invocation\":%llu,\"render\":[%u,%u],\"output\":[%u,%u],\"scene_va\":\"0x%llx\",\"sampled_va\":\"0x%llx\",\"user_data\":%u}",
@@ -5070,6 +5087,12 @@ struct FgPairing {
 	uint64_t flips = 0, same = 0, earlier = 0, later = 0, no_image = 0, no_tag = 0, stale = 0;
 } g_fg_pairing; // (g_fg_display_mutex)
 } // namespace
+void NoteTitleHdr(bool hdr) {
+	if (g_title_hdr.exchange(hdr) != hdr && Prof().taa_composite_hash_hdr != 0) {
+		LogJson("{\"event\":\"composite_variant\",\"hdr\":%d,\"hash\":\"0x%016llx\",\"scene_format\":%u}", hdr ? 1 : 0,
+		        static_cast<unsigned long long>(CompositeHash()), CompositeSceneFormat());
+	}
+}
 void FgAddDisplayBuffer(uint64_t addr, uint64_t size) {
 	if (addr == 0 || size == 0) {
 		return;
@@ -5334,6 +5357,7 @@ void FgNoteFlip(int) {}
 uint64_t FgFlipBoundary(int) {
 	return 0;
 }
+void NoteTitleHdr(bool) {}
 void FgAddDisplayBuffer(uint64_t, uint64_t) {}
 bool FgHudlessWanted() {
 	return false;
