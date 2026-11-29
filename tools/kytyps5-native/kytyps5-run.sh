@@ -239,7 +239,7 @@ fi
 # the profile's "title_ids", and its version; the one made from this very executable first) runs with it: Kyty hooks
 # the game's TAA or FSR3 there and checks the live bindings before it replaces anything. The profile is copied to the
 # user's profile store (upscaler-profiles/tested), where Kyty keeps its calibration and runtime results next to it.
-# title-defaults/<title id>.json says what is on by default: upscaler, preset, output, frame generation, present mode,
+# title-defaults/<title id>.json says what is on by default (the in-game menu's last choice wins over it): upscaler, preset, output, frame generation, present mode,
 # native ray tracing ("nativeRt"), and variables of its own ("env"; "env_framegen" when frame generation is on). A
 # profile with render presets (runtime.taa.startup_render_presets) renders the preset's size: its patch is applied
 # when an HLX upscaler runs and the executable holds the bytes the patch replaces.
@@ -263,6 +263,18 @@ def load(path):
     try:
         with open(path, encoding='utf-8') as f: return json.load(f)
     except (OSError, ValueError): return None
+# The in-game menu's last choice of upscaler and frame generation (Kyty writes $CONFIG/menu/<title id> when they are
+# switched there): it wins over title-defaults; the env file wins over it.
+menu = os.path.join(config, 'menu', title)
+export('KYTY_MENU_SETTINGS', menu, force=True)
+try:
+    with open(menu, encoding='utf-8') as f:
+        for line in f:
+            k, _, v = line.strip().partition('=')
+            if k in ('KYTY_UPSCALER', 'KYTY_FRAMEGEN') and v and not E.get(k):
+                export(k, v)
+                if k == 'KYTY_UPSCALER': user_upscaler = v
+except OSError: pass
 try: version = json.loads(sys.argv[1]).get('contentVersion', '')
 except ValueError: version = ''
 _exe = []
@@ -378,7 +390,8 @@ if isinstance(defaults, dict):
     for k, v in (defaults.get('env') or {}).items(): export(k, v)
     if E.get('KYTY_UPSCALER_PROFILE'):
         up = defaults.get('upscaler', '')
-        if E.get('KYTY_UPSCALER', up).startswith('hlx_') and not hlx_setup():
+        hlx_ok = hlx_setup()  # also when the game starts with its own: the menu can switch to HLX during play
+        if E.get('KYTY_UPSCALER', up).startswith('hlx_') and not hlx_ok:
             up = 'game'; E['KYTY_UPSCALER'] = 'game'; out.append('export KYTY_UPSCALER=game')
         if up: export('KYTY_UPSCALER', up)
         if defaults.get('upscale_preset'): export('KYTY_UPSCALE_PRESET', defaults['upscale_preset'])

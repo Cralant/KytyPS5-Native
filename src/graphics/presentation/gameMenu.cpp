@@ -11,6 +11,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <mutex>
 #include <string>
 
@@ -89,6 +92,29 @@ void StepMonitoring(int step) {
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
 }
 
+// The run script passes KYTY_MENU_SETTINGS (~/.config/KytyPS5-Native/menu/<title id>): the upscaler and frame
+// generation chosen on the Upscaling page are written there, and the next start uses them.
+void SaveMenuChoice() {
+	const char* path = std::getenv("KYTY_MENU_SETTINGS");
+	if (path == nullptr || path[0] == '\0') {
+		return;
+	}
+	using namespace NativeUpscaler;
+	static const char* const kUpscaler[] = {"game", "hlx_fsr4", "hlx_dlss_e"};
+	static_assert(std::size(kUpscaler) == static_cast<size_t>(UpscalerKind::Count));
+	const auto  fg  = FrameGen();
+	const char* fgs = fg == FrameGenMode::Off ? "off" : fg == FrameGenMode::Fsr3Dynamic ? "fsr3_dynamic" : "fsr3";
+	std::error_code ec;
+	std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+	const std::string tmp = std::string(path) + ".new";
+	if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+		std::fprintf(f, "KYTY_UPSCALER=%s\nKYTY_FRAMEGEN=%s\n", kUpscaler[static_cast<int>(CurrentSettings().upscaler)], fgs);
+		if (std::fclose(f) == 0) {
+			std::rename(tmp.c_str(), path);
+		}
+	}
+}
+
 // Upscaling page: the upscaler switches live (next frame). Resolution and preset come from the game's settings in
 // the launcher, because the title sizes its frame for them.
 void StepUpscaling(int item, int step) {
@@ -97,6 +123,7 @@ void StepUpscaling(int item, int step) {
 		// (Dynamic uses the same memory as 2x and is not offered: development only, KYTY_FRAMEGEN=fsr3_dynamic.)
 		const int n = FrameGen() == FrameGenMode::Fsr3Dynamic ? static_cast<int>(FrameGenMode::Count) : static_cast<int>(FrameGenMode::Fsr3Dynamic);
 		SetFrameGen(static_cast<FrameGenMode>((static_cast<int>(FrameGen()) + (step < 0 ? n - 1 : 1)) % n));
+		SaveMenuChoice();
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
 		return;
 	}
@@ -107,6 +134,7 @@ void StepUpscaling(int item, int step) {
 	const int n = static_cast<int>(UpscalerKind::Count); // Game FSR3 -> HLX FSR 4 -> HLX DLSS (Model E) -> ...
 	s.upscaler  = static_cast<UpscalerKind>((static_cast<int>(s.upscaler) + (step < 0 ? n - 1 : 1)) % n);
 	ApplySettings(s);
+	SaveMenuChoice();
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
 }
 

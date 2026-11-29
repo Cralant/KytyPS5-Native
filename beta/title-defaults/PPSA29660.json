@@ -1,7 +1,7 @@
 {
-  "upscaler": "hlx_fsr4",
+  "upscaler": "game",
   "upscale_preset": "performance",
-  "framegen": "fsr3",
+  "framegen": "off",
   "present": "Fifo",
   "nativeRt": "1",
   "env": {
