@@ -1456,7 +1456,33 @@ bool PhysicalMemory::Available(uint64_t search_start, uint64_t search_end, size_
 	return true;
 }
 
+// The pool's pages for one AMM map. Each piece becomes a mapping of its own (CPU view, GPU binding and their
+// bookkeeping, ~0.2 ms each), so one free range that holds the whole size is taken when there is one: the smallest
+// (best fit, the lowest of equal ones), which leaves the large ranges whole. Only without one are pieces gathered
+// from the lowest addresses up. Taking the lowest pieces first cut a streaming open-world title's 64-256 KiB texture
+// tiles into ~4 pieces each (~1,000 map pieces a second downtown). KYTY_AMM_POOL_FIRST_FIT=1: the old order.
 bool PhysicalMemory::ReserveAutomatic(uint64_t size, PhysicalRanges* ranges) {
+	static const bool first_fit = [] {
+		const char* v = std::getenv("KYTY_AMM_POOL_FIRST_FIT");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (!first_fit) {
+		auto best = m_automatic_free.end();
+		for (auto it = m_automatic_free.begin(); it != m_automatic_free.end(); ++it) {
+			if (it->second >= size && (best == m_automatic_free.end() || it->second < best->second)) {
+				best = it;
+				if (it->second == size) {
+					break;
+				}
+			}
+		}
+		if (best != m_automatic_free.end()) {
+			const uint64_t start = best->first;
+			ranges->emplace_back(start, size);
+			RemoveFreeRange(m_automatic_free, start, size);
+			return true;
+		}
+	}
 	for (const auto& [start, available]: m_automatic_free) {
 		const auto length = std::min(size, available);
 		ranges->emplace_back(start, length);

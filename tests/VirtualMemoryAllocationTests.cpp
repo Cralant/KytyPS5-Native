@@ -3781,6 +3781,41 @@ void TestAutomaticMemoryReuseAndAliases() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+void TestAutomaticMemoryBestFit() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test     = "AutomaticMemoryBestFit";
+	constexpr uint64_t block    = 0x200000;
+	constexpr uint64_t page     = SceKernelPageSize;
+	constexpr uint64_t base     = kExtendedMemoryBase + 0x24000000;
+	const auto         end      = static_cast<int64_t>(KernelGetDirectMemorySize());
+	int64_t            physical = -1;
+	CheckOk(test, AllocateDirectMemory(0, end, block, block, 0, &physical, true), "allocate automatic backing");
+	CheckOk(test, MapAutomaticMemory(base, block, SceKernelMtypeC, SceKernelProtCpuRw), "map the whole pool");
+	const uint64_t at0 = Query(test, base).offset + 0;
+	const uint64_t at2 = Query(test, base + page * 2).offset + (base + page * 2 - Query(test, base + page * 2).start);
+	const uint64_t at8 = Query(test, base + page * 8).offset + (base + page * 8 - Query(test, base + page * 8).start);
+	const uint64_t at9 = Query(test, base + page * 9).offset + (base + page * 9 - Query(test, base + page * 9).start);
+	Check(test, at9 == at8 + page, "test setup: pages 8 and 9 are not physically adjacent");
+	// Free list (of these pages): one page, another page, and two adjacent pages.
+	CheckOk(test, UnmapAmmMemory(base, page), "free page 0");
+	CheckOk(test, UnmapAmmMemory(base + page * 2, page), "free page 2");
+	CheckOk(test, UnmapAmmMemory(base + page * 8, page * 2), "free pages 8-9");
+	// Two pages come from the two-page range in one piece, not from the single pages.
+	CheckOk(test, MapAutomaticMemory(base + block * 2, page * 2, SceKernelMtypeC, SceKernelProtCpuRw),
+	        "map two pages");
+	const auto two = Query(test, base + block * 2);
+	Check(test, two.start == base + block * 2 && two.offset == at8 && two.end >= base + block * 2 + page * 2,
+	      "a map that fits one free range was cut into pieces");
+	// One page takes a one-page hole (the smallest that fits).
+	CheckOk(test, MapAutomaticMemory(base + block * 3, page, SceKernelMtypeC, SceKernelProtCpuRw), "map one page");
+	const uint64_t one = Query(test, base + block * 3).offset;
+	Check(test, one == at0 || one == at2, "a one-page map did not take a one-page hole");
+	CheckOk(test, UnmapAmmMemory(base, block), "unmap the pool's view");
+	CheckOk(test, UnmapAmmMemory(base + block * 2, block * 2), "unmap the reused pages");
+	CheckOk(test, KernelCheckedReleaseDirectMemory(physical, block), "release the donation");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestAutomaticMemoryFragmentedMap() {
 	using namespace Libs::LibKernel::Memory;
 	const char*        test   = "AutomaticMemoryFragmentedMap";
@@ -5881,6 +5916,7 @@ int main(int argc, char** argv) {
 		RunTest(TestDirectMappingNamesTypesAndValidation);
 		RunTest(TestAutomaticMemoryReuseAndAliases);
 		RunTest(TestAutomaticMemoryFragmentedMap);
+		RunTest(TestAutomaticMemoryBestFit);
 		RunTest(TestFragmentedMemoryPoolBacking);
 		RunTest(TestMemoryPoolMiddleDecommitAndReuse);
 		RunTest(TestMemoryPoolMultiRangeDecommit);
@@ -6044,6 +6080,7 @@ int main(int argc, char** argv) {
 	RunTest(TestExtendedAndUserMappingsDoNotAlias);
 	RunTest(TestAutomaticMemoryReuseAndAliases);
 	RunTest(TestAutomaticMemoryFragmentedMap);
+		RunTest(TestAutomaticMemoryBestFit);
 	RunTest(TestMemoryPoolReserveInsideReservation);
 	RunTest(TestMemoryPoolAlignmentContracts);
 	RunTest(TestProsperoSampleMemoryPoolExpandCommit);
