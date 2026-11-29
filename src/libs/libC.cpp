@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "common/singleton.h"
 #include "common/stringUtils.h"
+#include "common/threads.h"
 #include "graphics/host_gpu/hostMemory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
@@ -489,7 +490,7 @@ static KYTY_SYSV_ABI int std_execute_once(int* flag, execute_once_func_t func, v
 	{
 		std::unique_lock lock(g_execute_once_mutex);
 		while (*flag == once_running) {
-			g_execute_once_cv.wait_for(lock, std::chrono::microseconds(10000));
+			g_execute_once_cv.wait_for(lock, std::chrono::microseconds(Common::GuestWaitSliceMicros()));
 			if (*flag == once_running) {
 				lock.unlock();
 				LibKernel::KernelDispatchPendingSignalForCurrentThread();

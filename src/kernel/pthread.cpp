@@ -111,7 +111,10 @@ constexpr size_t   PTHREAD_STACK_INITIAL   = 0x200000;
 constexpr size_t   PTHREAD_STACK_EXTRA     = 0x100000;
 constexpr uint64_t PTHREAD_STACK_TOP       = 0x7efff8000ull;
 constexpr uint64_t PTHREAD_STACK_BOTTOM    = 0x0000040000ull;
-constexpr uint32_t SIGNAL_APC_POLL_MICROS  = 10000;
+// A guest wait's slice between looks for pending guest signals (Common::GuestWaitSliceMicros), read at first use.
+inline uint32_t SignalApcPollMicros() {
+	return Common::GuestWaitSliceMicros();
+}
 
 static constexpr KernelClockid KERNEL_CLOCK_REALTIME          = 0;
 static constexpr KernelClockid KERNEL_CLOCK_VIRTUAL           = 1;
@@ -664,7 +667,7 @@ static void SleepNanoWithSignalPoll(uint64_t nanoseconds) {
 		return;
 	}
 
-	constexpr uint64_t poll_nanos = static_cast<uint64_t>(SIGNAL_APC_POLL_MICROS) * 1000ull;
+	const uint64_t poll_nanos = static_cast<uint64_t>(SignalApcPollMicros()) * 1000ull;
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 	constexpr uint64_t NANOS_PER_SEC = 1000000000ull;
 
@@ -1738,7 +1741,7 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 			break;
 		}
 		waiter.cv.wait_until(lock, std::min(deadline, now +
-		    std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+		    std::chrono::microseconds(SignalApcPollMicros())));
 		if (mutex->owner != self) {
 			lock.unlock();
 			KernelDispatchPendingSignalForCurrentThread();
@@ -2852,13 +2855,13 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 				}
 
 				const auto remaining = deadline - now;
-				const auto poll = (remaining < std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)
+				const auto poll = (remaining < std::chrono::microseconds(SignalApcPollMicros())
 				                       ? remaining
 				                       : std::chrono::steady_clock::duration(
-				                             std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+				                             std::chrono::microseconds(SignalApcPollMicros())));
 				rwlock->cv.wait_for(lock, poll);
 			} else {
-				rwlock->cv.wait_for(lock, std::chrono::microseconds(SIGNAL_APC_POLL_MICROS));
+				rwlock->cv.wait_for(lock, std::chrono::microseconds(SignalApcPollMicros()));
 			}
 		}
 
@@ -3347,10 +3350,10 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 			}
 
 			const auto remaining = deadline - now;
-			const auto poll      = (remaining < std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)
+			const auto poll      = (remaining < std::chrono::microseconds(SignalApcPollMicros())
 			                            ? remaining
 			                            : std::chrono::steady_clock::duration(
-			                                  std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+			                                  std::chrono::microseconds(SignalApcPollMicros())));
 			thread->cond_cv.wait_for(cond_lock, poll);
 
 			if (!ready()) {
@@ -3433,10 +3436,10 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 		}
 
 		const auto remaining = deadline - now;
-		const auto poll      = (remaining < std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)
+		const auto poll      = (remaining < std::chrono::microseconds(SignalApcPollMicros())
 		                            ? remaining
 		                            : std::chrono::steady_clock::duration(
-		                                  std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+		                                  std::chrono::microseconds(SignalApcPollMicros())));
 		thread->cond_cv.wait_for(cond_lock, poll);
 
 		if (!ready()) {
@@ -3504,7 +3507,7 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
 
 	while (!ready()) {
-		thread->cond_cv.wait_for(cond_lock, std::chrono::microseconds(SIGNAL_APC_POLL_MICROS));
+		thread->cond_cv.wait_for(cond_lock, std::chrono::microseconds(SignalApcPollMicros()));
 		if (!ready()) {
 			cond_lock.unlock();
 			KernelDispatchPendingSignalForCurrentThread();
@@ -3666,6 +3669,14 @@ static void* RunThread(void* arg) {
 #endif
 	thread->host_thread_id = os_thread_id;
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	{
+		// A thread created inside a guest signal handler starts with the dispatch signal blocked; its waits no
+		// longer poll for pending signals, so it must take the host signal (nmzik, KytyPS5 db7035c3).
+		sigset_t dispatch_signal;
+		sigemptyset(&dispatch_signal);
+		sigaddset(&dispatch_signal, Common::HostException::GuestSignalDispatchSignal());
+		pthread_sigmask(SIG_UNBLOCK, &dispatch_signal, nullptr);
+	}
 	if (!thread->name.empty()) {
 #if defined(__APPLE__)
 		pthread_setname_np(thread->name.substr(0, 63).c_str());
@@ -4507,7 +4518,7 @@ int KYTY_SYSV_ABI pthread_once(void* once_control, void(KYTY_SYSV_ABI* init_rout
 					once->state = PTHREAD_ONCE_WAIT;
 					while (once->state == PTHREAD_ONCE_WAIT) {
 						g_pthread_once_cv.wait_for(
-						    lock, std::chrono::microseconds(LibKernel::SIGNAL_APC_POLL_MICROS));
+						    lock, std::chrono::microseconds(LibKernel::SignalApcPollMicros()));
 						if (once->state == PTHREAD_ONCE_WAIT) {
 							lock.unlock();
 							LibKernel::KernelDispatchPendingSignalForCurrentThread();

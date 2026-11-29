@@ -2867,6 +2867,9 @@ void CheckSocketWakeup() {
 } // namespace
 
 int main(int argc, char** argv) {
+  // The mutex cases queue a guest signal without its host signal and need the waits to poll for it: the slices
+  // Windows uses (Linux waits sleep until signalled, see Common::GuestWaitSliceMicros).
+  ::setenv("KYTY_GUEST_WAIT_SLICE_US", "10000", 0);
   Common::InitializeThreads();
   Common::Subsystems subsystems;
   subsystems.Initialize<Config::Lifecycle>();

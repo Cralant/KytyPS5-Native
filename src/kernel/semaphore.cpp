@@ -23,7 +23,9 @@ namespace Libs::LibKernel::Semaphore {
 
 LIB_NAME("libkernel", "libkernel");
 
-constexpr uint32_t SIGNAL_APC_POLL_MICROS = 10000;
+inline uint32_t SignalApcPollMicros() { // a wait's slice, Common::GuestWaitSliceMicros (read at first use)
+	return Common::GuestWaitSliceMicros();
+}
 
 class KernelSemaPrivate {
 public:
@@ -224,7 +226,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 			return Result::TimedOut;
 		}
 
-		waiter.cond_var.WaitFor(&m_mutex, infinitely ? SIGNAL_APC_POLL_MICROS : micros - elapsed);
+		waiter.cond_var.WaitFor(&m_mutex, infinitely ? SignalApcPollMicros() : micros - elapsed);
 
 		m_mutex.Unlock();
 		LibKernel::KernelDispatchPendingSignalForCurrentThread();
@@ -372,7 +374,9 @@ namespace {
 
 constexpr uint16_t POSIX_SEM_MAGIC        = 0x09fa;
 constexpr int      POSIX_SEM_VALUE_MAX    = 0x7fffffff;
-constexpr uint32_t SIGNAL_APC_POLL_MICROS = 10000;
+inline uint32_t SignalApcPollMicros() { // a wait's slice, Common::GuestWaitSliceMicros (read at first use)
+	return Common::GuestWaitSliceMicros();
+}
 
 struct PosixSemGuest {
 	uint16_t          magic;
@@ -410,7 +414,7 @@ public:
 			if (timed_wait) {
 				m_cond_var.WaitFor(&m_mutex, *micros - elapsed);
 			} else {
-				m_cond_var.WaitFor(&m_mutex, SIGNAL_APC_POLL_MICROS);
+				m_cond_var.WaitFor(&m_mutex, SignalApcPollMicros());
 			}
 
 			m_mutex.Unlock();
