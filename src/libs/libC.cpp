@@ -32,7 +32,7 @@
 namespace Libs {
 
 namespace LibKernel {
-void KernelDispatchPendingSignalForCurrentThread();
+void KernelPollPendingSignalsForCurrentThread();
 } // namespace LibKernel
 
 namespace LibC {
@@ -493,7 +493,7 @@ static KYTY_SYSV_ABI int std_execute_once(int* flag, execute_once_func_t func, v
 			g_execute_once_cv.wait_for(lock, std::chrono::microseconds(Common::GuestWaitSliceMicros()));
 			if (*flag == once_running) {
 				lock.unlock();
-				LibKernel::KernelDispatchPendingSignalForCurrentThread();
+				LibKernel::KernelPollPendingSignalsForCurrentThread();
 				lock.lock();
 			}
 		}

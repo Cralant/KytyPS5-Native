@@ -525,6 +525,7 @@ struct PthreadPrivate {
 	int                   unique_id;
 	std::atomic_bool      detached;
 	std::atomic_bool      almost_done;
+	std::atomic_bool      signals_closed; // exiting: guest signal handlers would run on freed TLS
 	std::atomic_bool      free;
 	uint64_t              host_thread_id;
 	uintptr_t             guest_host_rbx;
@@ -632,7 +633,7 @@ void PthreadWakeForSignal(Pthread thread) {
 	}
 }
 
-void KernelDispatchPendingSignalForCurrentThread();
+void KernelPollPendingSignalsForCurrentThread();
 
 // FIFO and round robin, the only policies a title can set, with their priorities: a smaller number is
 // more important.
@@ -663,7 +664,7 @@ static void SchedulerBackoffOnce() {
 // A sleep is one absolute deadline, as on the PS5, whatever number of slices the signal polls cut it in.
 static void SleepNanoWithSignalPoll(uint64_t nanoseconds) {
 	if (nanoseconds == 0) {
-		KernelDispatchPendingSignalForCurrentThread();
+		KernelPollPendingSignalsForCurrentThread();
 		return;
 	}
 
@@ -681,14 +682,14 @@ static void SleepNanoWithSignalPoll(uint64_t nanoseconds) {
 		const uint64_t target = std::min(deadline, current + poll_nanos);
 		const timespec until  = {.tv_sec = static_cast<time_t>(target / NANOS_PER_SEC), .tv_nsec = static_cast<long>(target % NANOS_PER_SEC)};
 		clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, nullptr);
-		KernelDispatchPendingSignalForCurrentThread();
+		KernelPollPendingSignalsForCurrentThread();
 	}
 #else
 	while (nanoseconds > 0) {
 		const auto step = std::min<uint64_t>(nanoseconds, poll_nanos);
 		Common::Thread::SleepNano(step);
 		nanoseconds -= step;
-		KernelDispatchPendingSignalForCurrentThread();
+		KernelPollPendingSignalsForCurrentThread();
 	}
 #endif
 }
@@ -1205,6 +1206,7 @@ void PthreadInitSelfForMainThread() {
 	g_pthread_self->free            = false;
 	g_pthread_self->detached        = false;
 	g_pthread_self->almost_done     = false;
+	g_pthread_self->signals_closed  = false;
 	g_pthread_self->entry           = nullptr;
 	g_pthread_self->arg             = nullptr;
 
@@ -1271,7 +1273,9 @@ void Initialize() {
 
 	g_pthread_context->SetPthreadStaticObjects(new PthreadStaticObjects);
 	g_pthread_context->SetPthreadPool(new PthreadPool);
-	Common::CondVar::SetWaitPollCallback(KernelDispatchPendingSignalForCurrentThread);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	Common::CondVar::SetWaitPollCallback(KernelPollPendingSignalsForCurrentThread);
+#endif
 
 	PthreadMutexattr  default_mutexattr  = nullptr;
 	PthreadRwlockattr default_rwlockattr = nullptr;
@@ -1744,7 +1748,7 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 		    std::chrono::microseconds(SignalApcPollMicros())));
 		if (mutex->owner != self) {
 			lock.unlock();
-			KernelDispatchPendingSignalForCurrentThread();
+			KernelPollPendingSignalsForCurrentThread();
 			lock.lock();
 		}
 	}
@@ -1965,6 +1969,7 @@ Pthread PthreadPool::Create() {
 	ret->free        = false;
 	ret->detached    = false;
 	ret->almost_done = false;
+	ret->signals_closed = false;
 	ret->attr        = nullptr;
 
 	m_threads.push_back(ret);
@@ -2865,7 +2870,7 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 			}
 		}
 
-		KernelDispatchPendingSignalForCurrentThread();
+		KernelPollPendingSignalsForCurrentThread();
 	}
 }
 
@@ -3358,7 +3363,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 
 			if (!ready()) {
 				cond_lock.unlock();
-				KernelDispatchPendingSignalForCurrentThread();
+				KernelPollPendingSignalsForCurrentThread();
 				cond_lock.lock();
 			}
 		}
@@ -3444,7 +3449,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 
 		if (!ready()) {
 			cond_lock.unlock();
-			KernelDispatchPendingSignalForCurrentThread();
+			KernelPollPendingSignalsForCurrentThread();
 			cond_lock.lock();
 		}
 	}
@@ -3510,7 +3515,7 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 		thread->cond_cv.wait_for(cond_lock, std::chrono::microseconds(SignalApcPollMicros()));
 		if (!ready()) {
 			cond_lock.unlock();
-			KernelDispatchPendingSignalForCurrentThread();
+			KernelPollPendingSignalsForCurrentThread();
 			cond_lock.lock();
 		}
 	}
@@ -3583,7 +3588,7 @@ bool PthreadHasAnyPendingSignal(Pthread thread) {
 }
 
 bool PthreadTakePendingSignal(Pthread thread, int signum) {
-	if (thread == nullptr || signum < 0 || signum >= 64) {
+	if (thread == nullptr || thread->signals_closed.load(std::memory_order_acquire) || signum < 0 || signum >= 64) {
 		return false;
 	}
 
@@ -3632,6 +3637,8 @@ static void CleanupThread(void* arg) {
 
 	DestructPthreadSpecific();
 
+	// Guest signal handlers stop here: they would run on freed TLS (as KytyPS5's thread exit).
+	thread->signals_closed = true;
 	auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
 	rt->DeleteTlss(thread->unique_id);
 
@@ -3768,6 +3775,7 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 		created_thread->arg             = arg;
 		created_thread->guest.thread_id = ++g_pthread_thread_id;
 		created_thread->almost_done     = false;
+		created_thread->signals_closed  = false;
 		created_thread->detached        = created_thread->attr->detached;
 		created_thread->unique_id       = -1;
 
@@ -3839,8 +3847,10 @@ int KYTY_SYSV_ABI PthreadJoin(Pthread thread, void** value) {
 
 	if (result == 0) {
 		FreeGuestStack(thread->attr);
+		thread->pending_signal_mask.store(0, std::memory_order_relaxed); // signals the exiting thread did not take
 
 		thread->almost_done = false;
+		thread->signals_closed = false;
 		thread->free        = true;
 	}
 
@@ -4521,7 +4531,7 @@ int KYTY_SYSV_ABI pthread_once(void* once_control, void(KYTY_SYSV_ABI* init_rout
 						    lock, std::chrono::microseconds(LibKernel::SignalApcPollMicros()));
 						if (once->state == PTHREAD_ONCE_WAIT) {
 							lock.unlock();
-							LibKernel::KernelDispatchPendingSignalForCurrentThread();
+							LibKernel::KernelPollPendingSignalsForCurrentThread();
 							lock.lock();
 						}
 					}

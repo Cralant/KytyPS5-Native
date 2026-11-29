@@ -16,7 +16,7 @@
 #include <vector>
 
 namespace Libs::LibKernel {
-void KernelDispatchPendingSignalForCurrentThread();
+void KernelPollPendingSignalsForCurrentThread();
 } // namespace Libs::LibKernel
 
 namespace Libs::LibKernel::Semaphore {
@@ -229,7 +229,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 		waiter.cond_var.WaitFor(&m_mutex, infinitely ? SignalApcPollMicros() : micros - elapsed);
 
 		m_mutex.Unlock();
-		LibKernel::KernelDispatchPendingSignalForCurrentThread();
+		LibKernel::KernelPollPendingSignalsForCurrentThread();
 		m_mutex.Lock();
 
 		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
@@ -418,7 +418,7 @@ public:
 			}
 
 			m_mutex.Unlock();
-			LibKernel::KernelDispatchPendingSignalForCurrentThread();
+			LibKernel::KernelPollPendingSignalsForCurrentThread();
 			m_mutex.Lock();
 
 			m_waiters--;
