@@ -83,6 +83,7 @@ struct TitleProfile {
 	float    taa_mv_sign = -1.0f;   // motion vectors in UV units, current minus previous: FSR's scale is -render size
 	bool     taa_display_mirror_x = false; // final composite reverses X; FG's colour, guides and jitter use display coordinates
 	bool     taa_startup_presets = false; // the launcher applied the profile's render constants before title initialization
+	bool     taa_has_startup_presets = false; // the profile has render presets (applied at start when HLX runs)
 	uint64_t taa_composite_hash = 0; // optional lower-resolution scene/UI composite to replace with HLX's output
 	Path     taa_composite_scene;
 	// upscale_composite kind "table_bicubic_v1" (PPSA38500): the composite reads its scene T# from a table
@@ -281,6 +282,7 @@ inline TitleProfile LoadTaaBlock(TitleProfile p, const Json* r, bool static_rout
 	if (const Json* mirror = JGet(t, "display_mirror_x"); mirror != nullptr && mirror->is_boolean()) {
 		p.taa_display_mirror_x = mirror->get<bool>();
 	}
+	p.taa_has_startup_presets = JGet(t, "startup_render_presets") != nullptr;
 	const char* preset_plan = std::getenv("KYTY_RENDER_PRESET_PATCH");
 	p.taa_startup_presets = preset_plan != nullptr && *preset_plan != '\0' &&
 	                        JGet(t, "startup_render_presets") != nullptr;

@@ -178,6 +178,10 @@ void     FgNoteFlip(int index);
 // VideoOut, as it copies display buffer `index` for a flip: that flip's boundary (0: none known).
 uint64_t FgFlipBoundary(int index);
 // VideoOut, as the title registers a display buffer.
+// A title with render presets gets its render size at start: the preset's when it starts with HLX, its own native
+// one with the game's upscaler. 1: started at a preset's size, the game's upscaler is chosen now; 2: started at the
+// native size, HLX is chosen now; 0: the size matches the choice. (Menu: a restart applies it.)
+int  RenderSizeRestart();
 // videoOut: whether the title was told its display is HDR (picks the profile's HDR final composite pass).
 void NoteTitleHdr(bool hdr);
 void FgAddDisplayBuffer(uint64_t addr, uint64_t size);

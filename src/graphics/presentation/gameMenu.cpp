@@ -400,11 +400,21 @@ void DrawGameMenu(vk::Extent2D extent) {
                                    s.output_h);
             }
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.28f, 1.0f)); // amber
+            if (const int restart = RenderSizeRestart(); restart == 1) {
+                ImGui::TextWrapped("Restart the game for its native resolution: it was started with HLX's %s preset and keeps that "
+                                   "render resolution until it restarts (this choice is kept for the next start).",
+                                   PresetName(s.preset));
+            } else if (restart == 2) {
+                ImGui::TextWrapped("Restart the game for the %s preset's render resolution: it was started with its own upscaler and "
+                                   "renders at its native resolution until it restarts (this choice is kept for the next start).",
+                                   PresetName(s.preset));
+            }
             ImGui::TextWrapped("Warning: changing the upscaler during play restarts it and can crash the system on the BC-250 when memory is "
                                "tight (with frame generation in particular). Choose it in the launcher before starting the game.");
             ImGui::PopStyleColor();
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            ImGui::TextWrapped("Left / Right: switch upscaler (next frame). Preset and output resolution: game settings in the launcher.");
+            ImGui::TextWrapped("Left / Right: switch upscaler (next frame; the render resolution at the next start). Preset and output "
+                               "resolution: game settings in the launcher.");
             ImGui::PopStyleColor();
             ImGui::PopFont();
         }

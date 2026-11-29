@@ -5104,6 +5104,11 @@ struct FgPairing {
 	uint64_t flips = 0, same = 0, earlier = 0, later = 0, no_image = 0, no_tag = 0, stale = 0;
 } g_fg_pairing; // (g_fg_display_mutex)
 } // namespace
+int RenderSizeRestart() {
+	if (!Prof().taa_has_startup_presets) return 0;
+	const bool hlx = CurrentSettings().upscaler != UpscalerKind::Game;
+	return Prof().taa_startup_presets && !hlx ? 1 : !Prof().taa_startup_presets && hlx ? 2 : 0;
+}
 void NoteTitleHdr(bool hdr) {
 	g_title_hdr.store(hdr, std::memory_order_relaxed);
 }
@@ -5369,6 +5374,9 @@ int FgBufferFd(uint64_t*, uint64_t*) {
 }
 void FgNoteFlip(int) {}
 uint64_t FgFlipBoundary(int) {
+	return 0;
+}
+int  RenderSizeRestart() {
 	return 0;
 }
 void NoteTitleHdr(bool) {}
