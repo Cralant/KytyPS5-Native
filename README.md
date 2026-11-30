@@ -53,7 +53,7 @@ rename it, run `--add-shortcuts` (and `--install-desktop`) again.
 | **VRAM 512 MB** in the BIOS | yes, for large games | The rest of the 16 GB is RAM: large games use 12-14 GB of it. Modded P3.00 "Chipset Menu" BIOS: *Chipset → GFX Configuration → UMA Frame Buffer Size → 512M*. Stock BIOS, without flashing: `sudo ./bc250memcfg UMA_SIZE 512` with [bc250_memcfg](https://github.com/fanoush/bc250_memcfg). `cat /sys/class/drm/card*/device/mem_info_vram_total` then shows 536870912. |
 | **`ttm.pages_limit=3670016`** | yes | 14 GiB of GTT. Without it games over 8 GiB of memory stall while loading. |
 | **`amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0`** | yes | Lets Kyty run the game's async compute on KFD queues. Without them games heavy on async compute stop on a black screen or are unplayable. They apply to every program on the board. |
-| **`amdgpu.bc250_cc_write_mode=3`** | recommended | All compute units: 40 on most boards (36 or 38 on some) instead of the 24 the stock driver leaves on, about 60% of the GPU. linux-cachyos-bc250 has the patch; on SteamOS build the module with [`tools/bc250-amdgpu`](tools/bc250-amdgpu/README.md). |
+| **All compute units unlocked** | recommended | 40 on most boards (36 or 38 on some) instead of the fused 24, about 60% of the GPU. Either `amdgpu.bc250_cc_write_mode=3` on linux-cachyos-bc250 (or the module from [`tools/bc250-amdgpu`](tools/bc250-amdgpu/README.md) on SteamOS), or a tool that unlocks them after boot through umr. After a umr unlock the driver still reports the fused count, so `--doctor` only shows the number. |
 | **Member of the group `render`** | yes | `/dev/kfd` and the GPU helper's socket belong to it. `--install-helper` adds you. Log out and back in afterwards. |
 | **The GPU helper `kyty-lodhw`** | recommended | A small service running as root: [below](#the-gpu-helper-kyty-lodhw). `--install-helper` installs it. |
 | **Mesa RADV** | yes | Vulkan for presentation and fallback: the distribution's, or linux-cachyos-bc250's `mesa-git`. |
@@ -87,7 +87,7 @@ ttm.pages_limit=3670016 amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cws
 - **Bazzite / Fedora Atomic**: `rpm-ostree kargs --append-if-missing=ttm.pages_limit=3670016` and the same for each
   of the others.
 
-Leave out `amdgpu.bc250_cc_write_mode=3` on a kernel without the BC-250 patch. Reboot, then:
+Leave out `amdgpu.bc250_cc_write_mode=3` on a kernel without the BC-250 patch, or when a umr-based tool unlocks the compute units. Reboot, then:
 
 ```sh
 ~/Applications/KytyPS5-Native-x86_64.AppImage --install-helper   # GPU helper + group render (asks for your password)

@@ -22,7 +22,7 @@ the same name (or use AppImageUpdate / Gear Lever; the update information is emb
 | VRAM 512 MB (BIOS) | yes, for large games | UMA Frame Buffer Size 512M, or `sudo ./bc250memcfg UMA_SIZE 512` ([bc250_memcfg](https://github.com/fanoush/bc250_memcfg)) on the stock BIOS. The rest of the 16 GB is RAM the games need. |
 | `ttm.pages_limit=3670016` | yes | 14 GiB of GTT (kernel command line). Without it games over 8 GiB stall while loading. |
 | `amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0` | yes | The game's async compute on KFD queues. Without them games heavy on it hang on a black screen. |
-| `amdgpu.bc250_cc_write_mode=3` | recommended | All 40 compute units (36 or 38 on some boards) instead of 24: linux-cachyos-bc250, or [`tools/bc250-amdgpu`](https://github.com/MastaG/KytyPS5-Native/blob/bc250/tools/bc250-amdgpu/README.md) on SteamOS. |
+| All compute units unlocked | recommended | 40 (36 or 38 on some boards) instead of the fused 24: `amdgpu.bc250_cc_write_mode=3` on linux-cachyos-bc250, [`tools/bc250-amdgpu`](https://github.com/MastaG/KytyPS5-Native/blob/bc250/tools/bc250-amdgpu/README.md) on SteamOS, or a umr-based unlock tool after boot (the driver then still reports the fused count). |
 | Group `render` | yes | `/dev/kfd` and the GPU helper's socket. `--install-helper` adds you; log out and back in after. |
 | GPU helper `kyty-lodhw` | recommended | A small root service (`--install-helper`): texture LOD statistics, KFD TLB flushes, PS5 GPU register settings, GPU power gating off while a game runs. |
 | Mesa RADV | yes | For presentation (the distribution's, or linux-cachyos-bc250's `mesa-git`). |

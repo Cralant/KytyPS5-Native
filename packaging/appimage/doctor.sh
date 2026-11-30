@@ -34,17 +34,18 @@ else
 		warn "VRAM is ${mib} MiB: 512 MiB is recommended (BIOS: UMA Frame Buffer Size 512M), the rest is RAM the larger games need"
 	fi
 fi
-# Active compute units from the KFD topology: 40 on most boards (36 or 38 on some) with the BC-250 amdgpu patch
-# (amdgpu.bc250_cc_write_mode=3), 24 on the stock driver (about 60% of the GPU).
+# Compute units as the driver counts them (KFD topology). Information only: a userspace unlock after boot (umr, as
+# the BC-250 toolkits do) activates all 40 while the driver keeps reporting the fused count. With
+# amdgpu.bc250_cc_write_mode=3 (linux-cachyos-bc250) the driver itself unlocks them and reports 40 (36 or 38 on some).
 cus=0
 for props in /sys/class/kfd/kfd/topology/nodes/*/properties; do
 	n=$(awk '$1 == "simd_count" { s = $2 } $1 == "simd_per_cu" { p = $2 } END { if (s > 0 && p > 0) print int(s / p); else print 0 }' "$props" 2>/dev/null)
 	[ "${n:-0}" -gt "$cus" ] && cus=$n
 done
 if [ "$cus" -ge 36 ]; then
-	ok "$cus compute units active"
+	ok "$cus compute units (unlocked by the driver)"
 elif [ "$cus" -gt 0 ]; then
-	warn "only $cus compute units active (the fused 24): amdgpu.bc250_cc_write_mode=3 on linux-cachyos-bc250, or tools/bc250-amdgpu on SteamOS, enables 36-40"
+	ok "the driver reports $cus compute units: fine if a tool unlocked them after boot (umr); otherwise amdgpu.bc250_cc_write_mode=3 (linux-cachyos-bc250) or tools/bc250-amdgpu (SteamOS) unlocks 36-40"
 else
 	fail "no KFD GPU node (/sys/class/kfd): amdgpu not loaded, or a kernel without KFD"
 fi
