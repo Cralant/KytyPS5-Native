@@ -236,6 +236,7 @@ jobs:
           ./KytyPS5-Native-x86_64.AppImage --help > /dev/null
           { ./KytyPS5-Native-x86_64.AppImage --add-shortcuts 2>&1 || true; } | grep -q usage
           ./KytyPS5-Native-x86_64.AppImage --upscaler-scan --help > /dev/null || true   # copies the program
+          test -s KytyPS5-Native-x86_64.AppImage.zsync
           echo "system libraries kyty_emulator needs:"
           ldd "$HOME/.local/share/KytyPS5-Native/appimage/kyty_emulator" 2>/dev/null | awk '{ print "  " $1 }' | sort -u || true
           test -x "$HOME/.local/share/KytyPS5-Native/appimage/kytyps5-run.sh"

@@ -10,7 +10,7 @@
 # APPIMAGE_RUNTIME name local copies. UPDATE_INFO (optional) is embedded for AppImageUpdate / Gear Lever.
 set -euo pipefail
 [ $# -eq 4 ] || { sed -n '2,10p' "$0"; exit 2; }
-install_dir=$(readlink -f "$1") version=$2 sync=$(readlink -f "$3") out=$4
+install_dir=$(readlink -f "$1") version=$2 sync=$(readlink -f "$3") out=$(readlink -f "$4")
 src=$(cd "$(dirname "$0")/../.." && pwd)
 here=$src/packaging/appimage
 work=$(mktemp -d)
@@ -68,6 +68,8 @@ printf '%s\n' "$version" > "$app/VERSION"
 sh -n "$app/AppRun" "$app/doctor.sh" "$app/helper/install-helper.sh"
 args=(--no-appstream --runtime-file "$runtime")
 [ -n "${UPDATE_INFO:-}" ] && args+=(--updateinformation "$UPDATE_INFO")
-# appimagetool is itself an AppImage: no FUSE needed this way (CI containers have none).
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$tool" "${args[@]}" "$app" "$out"
+# appimagetool is itself an AppImage: no FUSE needed this way (CI containers have none). It writes the .zsync
+# (with UPDATE_INFO) into the current folder: run it in the output's.
+mkdir -p "$(dirname "$out")"
+(cd "$(dirname "$out")" && ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$tool" "${args[@]}" "$app" "$out")
 ls -l "$out"*
