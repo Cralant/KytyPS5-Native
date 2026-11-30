@@ -125,8 +125,14 @@ if [ "$KEEP_STEAM" = 0 ] && [ -z "${KYTYPS5_DETACHED:-}" ] && steam_unit_active;
 	systemctl --user reset-failed "$unit" 2>/dev/null
 	# The unit takes the lock itself: let it go here.
 	exec 9>&-
-	exec systemd-run --user --collect --quiet --unit="$unit" -E KYTYPS5_DETACHED=1 -E DISPLAY="$DISPLAY" \
-		-E HOME="$HOME" "$0" "$@"
+	# MemorySwapMax=0: the emulator's own memory (heaps, thread stacks, the guest program, ~0.7 GB) stays
+	# in RAM. With the GPU holding ~12 GiB the kernel swapped ~0.4 GB of it to disk and every touch was a
+	# 0.1-0.25 ms disk read on a game thread: dozens per frame in the heaviest scenes. Page cache (game
+	# data) is still reclaimable. KYTYPS5_SWAP=1 lets it swap again.
+	swap=MemorySwapMax=0
+	[ "${KYTYPS5_SWAP:-0}" = 1 ] && swap=MemorySwapMax=infinity
+	exec systemd-run --user --collect --quiet --unit="$unit" -p "$swap" -E KYTYPS5_DETACHED=1 \
+		-E DISPLAY="$DISPLAY" -E HOME="$HOME" "$0" "$@"
 fi
 # ~/.config/KytyPS5-Native/env/<title id>: environment variables for this game's Kyty only, a NAME=VALUE a
 # line (# starts a comment). Read here, after the detach above, which passes on only HOME and DISPLAY.
