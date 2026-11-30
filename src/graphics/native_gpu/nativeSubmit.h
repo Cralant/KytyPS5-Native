@@ -643,7 +643,8 @@ public:
 		const uint32_t slot = slots[0];
 		__sync_synchronize();
 
-		if (std::getenv("KYTY_NATIVE_GPU_KFD_TRACE") != nullptr && m_trace_submits < 24) {
+		static const bool kfd_trace = std::getenv("KYTY_NATIVE_GPU_KFD_TRACE") != nullptr; // (per submit: read once)
+		if (kfd_trace && m_trace_submits < 24) {
 			m_trace_submits++;
 			std::fprintf(stderr, "submit: ip %u ring %u, %zu dwords, slot %u, %s\n", target.ip_type, target.ring, ib.size(), slot,
 			             Queue(target) != nullptr && m_async ? "KFD queue" : "CS");

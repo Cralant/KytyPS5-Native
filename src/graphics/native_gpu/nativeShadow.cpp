@@ -922,6 +922,12 @@ bool EnvIs(const char* name, const char* value) {
 	return v != nullptr && std::strcmp(v, value) == 0;
 }
 
+// KYTY_NATIVE_GPU_ACB_IRQ=0, read once (asked per compute submission).
+static bool AcbIrqOff() {
+	static const bool off = EnvIs("KYTY_NATIVE_GPU_ACB_IRQ", "0");
+	return off;
+}
+
 // The native GPU workers run at the CPU's top clock (Common::Thread::RunAtTopClock): the same DCB of
 // My First GT took 1.5 ms or 4 to translate as the worker woke on a fast or a slow core.
 // KYTY_NATIVE_GPU_UCLAMP=0 leaves them to the governor.
@@ -3581,7 +3587,7 @@ public:
 		// by the GPU too, and the EOP log tells its hardware queue apart (ReadEopLog).
 		const bool own = m_eop_log_open && m_kfd_queues && slot >= 1 && slot - 1 < m_kfd_guest_queue.size() &&
 		                 m_kfd_guest_queue[slot - 1].load() != 0 && m_kfd_guest_queue[slot - 1].load() != kSharedKfdQueue &&
-		                 !EnvIs("KYTY_NATIVE_GPU_ACB_IRQ", "0");
+		                 !AcbIrqOff();
 		m_acb_translator.SetGuestInterruptsOnGpu(own);
 		m_acb_translator.SetGuestInterruptsCtx0(own && m_irq_ctx0);
 #else

@@ -4817,8 +4817,9 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
         static const bool on=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_SDK11_INDIRECT_CAPTURE");return v&&v[0]=='1';}();
         static const uint64_t filter=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_SDK11_INDIRECT_PS");return v?std::strtoull(v,nullptr,0):0ull;}();
         static const unsigned every=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_SDK11_INDIRECT_EVERY");return unsigned(std::clamp<unsigned long>(v?std::strtoul(v,nullptr,0):64,1,65536));}();
-        const char* trace = std::getenv("KYTY_NATIVE_GPU_FLIP_TRACE");
-        if(!on || (trace && std::strcmp(trace,"gpu")==0) || m_compute_ring || (m_tracker_va&0xfffu)!=1040u) return;
+        // (read once: this runs per indirect draw, ~170k times a second in a busy scene)
+        static const bool trace_gpu=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_FLIP_TRACE");return v&&std::strcmp(v,"gpu")==0;}();
+        if(!on || trace_gpu || m_compute_ring || (m_tracker_va&0xfffu)!=1040u) return;
         const unsigned words=IndirectWords(op);
         if(!words || !args || (args&3u))return;
         const uint64_t ps=(uint64_t(reg(sh,0x008u))<<8u)|(uint64_t(reg(sh,0x009u)&255u)<<40u);
