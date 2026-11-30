@@ -1,3 +1,178 @@
+# KytyPS5-Native for the BC-250 (`bc250` branch)
+
+PS5 games on the **AMD BC-250**, the board with the PS5's APU, under Linux. This is MastaG's fork of
+[Superkeka's KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native) with
+[dmorazasanchez's beta](https://github.com/dmorazasanchez/KytyPS5-Native-beta) (upscalers, frame generation) and
+Superkeka's `dev` merged in, plus work from UnicronNL, erewego, onlinermm and others on asset streaming, GPU memory
+mapping and frame pacing ([what changed](docs/BC250-CHANGES.md)). The game's GPU commands run natively on the
+BC-250's GPU after a light translation.
+
+> [!IMPORTANT]
+> Unaffiliated with Sony Interactive Entertainment or PlayStation. No games, firmware, keys or saves are included.
+> Use only game files you obtained legally.
+
+[Download](#download) · [Requirements](#requirements) · [Set up the system](#set-up-the-system-once) ·
+[Play](#play) · [Steam shortcuts](#steam-shortcuts---add-shortcuts) · [The GPU helper](#the-gpu-helper-kyty-lodhw) ·
+[Files](#where-things-are) · [Troubleshooting](#troubleshooting)
+
+## Download
+
+Two ways, the same program:
+
+- **AppImage** (any distribution): `KytyPS5-Native-x86_64.AppImage` from
+  [Releases](https://github.com/MastaG/KytyPS5-Native/releases/latest). A new release is built every time this
+  branch changes.
+- **CachyOS package** `kytyps5-native-git` from the BC-250 repository of
+  [linux-cachyos-bc250](https://github.com/MastaG/linux-cachyos-bc250) (`sudo pacman -S kytyps5-native-git`, details
+  in [bc250-emulators](https://github.com/MastaG/bc250-emulators#kytyps5-native-kytyps5-native-git)). It also has the
+  HLX FSR 4 upscaler helper and the preinstalled PS Patch System files.
+
+```sh
+mkdir -p ~/Applications
+mv ~/Downloads/KytyPS5-Native-x86_64.AppImage ~/Applications/
+chmod +x ~/Applications/KytyPS5-Native-x86_64.AppImage
+```
+
+Keep the AppImage at a fixed path: Steam shortcuts and the menu entry point at it. To update, put the new file in
+its place under the same name, or let [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) or
+[Gear Lever](https://github.com/mijorus/gearlever) do it (the update information is in the AppImage). If you move or
+rename it, run `--add-shortcuts` (and `--install-desktop`) again.
+
+## Requirements
+
+`--doctor` checks all of this and changes nothing:
+
+```sh
+~/Applications/KytyPS5-Native-x86_64.AppImage --doctor
+```
+
+| What | Needed | Why |
+| --- | --- | --- |
+| **AMD BC-250** | yes | The build targets the BC-250's PS5 APU (GPU `1002:13fe`) and its Zen 2 CPU (x86-64-v3). Ordinary PC GPUs do not work. |
+| **A kernel with Valve's explicit sync** (`AMDGPU_VM_EXPLICIT_SYNC`) | highly recommended | SteamOS's kernel, or CachyOS with the [linux-cachyos-bc250](https://github.com/MastaG/linux-cachyos-bc250) kernels, which carry it (patches 0030/0031) together with the BC-250 amdgpu patches: the 40 CU unlock, KFD end-of-pipe events and TLB flushes, deferred TLB flushes (0032). Without explicit sync every change to the game's GPU memory map waits for all of the game's GPU work, and games that stream their assets stutter. The game's log says `this kernel takes no AMDGPU_VM_EXPLICIT_SYNC` when it is missing. |
+| **VRAM 512 MB** in the BIOS | yes, for large games | The rest of the 16 GB is RAM: large games use 12-14 GB of it. Modded P3.00 "Chipset Menu" BIOS: *Chipset → GFX Configuration → UMA Frame Buffer Size → 512M*. Stock BIOS, without flashing: `sudo ./bc250memcfg UMA_SIZE 512` with [bc250_memcfg](https://github.com/fanoush/bc250_memcfg). `cat /sys/class/drm/card*/device/mem_info_vram_total` then shows 536870912. |
+| **`ttm.pages_limit=3670016`** | yes | 14 GiB of GTT. Without it games over 8 GiB of memory stall while loading. |
+| **`amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0`** | yes | Lets Kyty run the game's async compute on KFD queues. Without them games heavy on async compute stop on a black screen or are unplayable. They apply to every program on the board. |
+| **`amdgpu.bc250_cc_write_mode=3`** | recommended | All compute units: 40 on most boards (36 or 38 on some) instead of the 24 the stock driver leaves on, about 60% of the GPU. linux-cachyos-bc250 has the patch; on SteamOS build the module with [`tools/bc250-amdgpu`](tools/bc250-amdgpu/README.md). |
+| **Member of the group `render`** | yes | `/dev/kfd` and the GPU helper's socket belong to it. `--install-helper` adds you. Log out and back in afterwards. |
+| **The GPU helper `kyty-lodhw`** | recommended | A small service running as root: [below](#the-gpu-helper-kyty-lodhw). `--install-helper` installs it. |
+| **Mesa RADV** | yes | Vulkan for presentation and fallback: the distribution's, or linux-cachyos-bc250's `mesa-git`. |
+| **A GPU clock governor** | recommended | [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor) (`cyan-skillfish-governor-smu` in the BC-250 repository; on SteamOS through [bc250-steamos](https://github.com/keyboardspecialist/bc250-steamos)). Without one the GPU stays near 1500 MHz. |
+| **`python3`, `xprop`, systemd** | yes | The game runner and `--add-shortcuts` are scripts. `xprop` (`xorg-xprop`, `x11-utils`) is needed for games started from Steam. Pillow (`python-pillow`) converts a game's `.dds` pictures for Steam. SteamOS, CachyOS and Bazzite have them. |
+| **FUSE** | for the AppImage | SteamOS, CachyOS and Bazzite have it. Without it: `./KytyPS5-Native-x86_64.AppImage --appimage-extract` and run `squashfs-root/AppRun` instead. |
+| **Your games** | yes | Decrypted dumps: a folder with `eboot.bin` and `sce_sys/param.json`, or a ZArchive (`.zar`) of one. No firmware or keys are needed. |
+
+Also good to know:
+
+- **btrfs compression** (CachyOS default `compress=zstd`) makes streaming games read 1.5 times what they ask for.
+  Turn it off for the games folder before copying games into it: `mkdir -p ~/Games/PS5 && chattr +m ~/Games/PS5`.
+- **Memory**: no zram (`systemd.zram=0`), swap or zswap instead; `vm.max_map_count=1048576` or more. A game started
+  from a Steam shortcut stops Steam while it runs (2-3 GB more RAM; `--keep-steam` in the launch options keeps it).
+
+## Set up the system (once)
+
+The kernel parameters, in one line:
+
+```
+ttm.pages_limit=3670016 amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0 amdgpu.bc250_cc_write_mode=3
+```
+
+- **CachyOS with Limine** (appends inside the quotes of the `KERNEL_CMDLINE[default]+="…"` line):
+  ```sh
+  sudo sed -i 's|^\(KERNEL_CMDLINE\[default\]+=".*\)"$|\1 ttm.pages_limit=3670016 amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0 amdgpu.bc250_cc_write_mode=3"|' /etc/default/limine
+  sudo limine-mkinitcpio
+  ```
+- **GRUB** (Arch, SteamOS): add them to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, then
+  `sudo grub-mkconfig -o /boot/grub/grub.cfg` (SteamOS: `sudo update-grub`).
+- **Bazzite / Fedora Atomic**: `rpm-ostree kargs --append-if-missing=ttm.pages_limit=3670016` and the same for each
+  of the others.
+
+Leave out `amdgpu.bc250_cc_write_mode=3` on a kernel without the BC-250 patch. Reboot, then:
+
+```sh
+~/Applications/KytyPS5-Native-x86_64.AppImage --install-helper   # GPU helper + group render (asks for your password)
+# log out and back in (or reboot) for the group
+~/Applications/KytyPS5-Native-x86_64.AppImage --doctor           # every line "ok"
+```
+
+## Play
+
+- **Launcher**: `~/Applications/KytyPS5-Native-x86_64.AppImage` (or `--install-desktop` for a menu entry), then add
+  your games folder.
+- **Steam / Gaming Mode**: [`--add-shortcuts`](#steam-shortcuts---add-shortcuts) below. Then turn **Steam Input off**
+  in each game shortcut's controller settings: with it on, the game sees only Steam's virtual pad (no motion
+  controls, haptics, adaptive triggers or controller speaker).
+- **HDR**: off by default from Steam. `mkdir -p ~/.config/KytyPS5-Native && touch ~/.config/KytyPS5-Native/hdr`
+  turns it on when gamescope outputs HDR (Steam: Settings → Display).
+- **Per-game settings** go in `~/.config/KytyPS5-Native/env/<title id>`, one `NAME=value` per line (see
+  [docs/BC250-CHANGES.md](docs/BC250-CHANGES.md) for the switches). The in-game menu (PS / HOME button) chooses the
+  upscaler and frame generation per game.
+- **Patches**: PS Patch System `.xml` files go in `~/.config/KytyPS5-Native/patches/<title id>.xml`; turn them on in
+  the in-game menu.
+- **A USB DualSense** gets speaker 50% and haptics 90% at every start (`KYTYPS5_DS_SPEAKER=…`,
+  `KYTYPS5_DS_HAPTICS=…`, or `off`).
+
+Everything the AppImage can do: `--help`.
+
+## Steam shortcuts: `--add-shortcuts`
+
+```sh
+~/Applications/KytyPS5-Native-x86_64.AppImage --add-shortcuts ~/Games/PS5           # add new games
+~/Applications/KytyPS5-Native-x86_64.AppImage --add-shortcuts ~/Games/PS5 --prune   # and remove gone ones
+```
+
+Every game in the folder (a subfolder with `eboot.bin`, or a `.zar`) gets a Steam shortcut with the game's own name
+and pictures (` (PS5)` behind the name), starting `"<the AppImage>" "<game>"`. They all go into the Steam collection
+**KytyPS5**, made when it does not exist yet. Running it again adds only new games. `--prune` removes the shortcuts
+(and their artwork) of games no longer in the folder; without it you are asked for each. Shortcuts of games in the
+folder that start through another runner (the AppImage at its old path, or the CachyOS package's `kytyps5-run`) are
+pointed at this AppImage.
+
+Steam reads its shortcuts when it starts, so it is stopped while the list is written and started again (you are
+asked; `--yes` does not ask). `--dry-run` and `--list` show what would happen. Add-on content: an `addcont` folder
+inside the game folder, or for a `.zar` in a folder named like the archive without `.zar` next to it.
+
+## The GPU helper `kyty-lodhw`
+
+On a PS5 the system kernel does a few privileged things for a game. On Linux they need root, so a small helper does
+them and the emulator talks to it over the socket `/run/kyty-lodhw.sock` (group `render`):
+
+- the GPU's **texture LOD statistics** (`GET_LOD_STATS`, games that stream textures use them to pick what to load);
+- **TLB flushes for the KFD queues** the emulator runs the game's async compute on;
+- the **PS5's GPU register settings** that Linux programs differently, restored when the game exits;
+- **GPU power gating (GFXOFF) off while a game runs**, as on a PS5 (ASTRO BOT had five times the late frames with it);
+- ending a hung game's own GPU waves.
+
+It reaches the GPU registers through debugfs, so it cannot run inside the AppImage. `--install-helper` copies it out
+and installs it as the system service `kyty-lodhw.service` (to `/usr/local/bin`, `/var/usrlocal/bin` on Bazzite,
+`/var/lib/kyty-lodhw` on SteamOS), and adds you to `render`. Run it again after an update of the AppImage: it
+replaces the helper and restarts it. `--remove-helper` removes it. Without the helper games start, with the
+emulator's own fallbacks. With Secure Boot (kernel lockdown) it cannot reach the registers.
+
+## Where things are
+
+| Path | What |
+| --- | --- |
+| `~/.local/share/KytyPS5-Native/appimage/` | The program, copied out of the AppImage at the first start of each version (the emulator writes next to itself); the launcher's saves and caches |
+| `~/.local/share/KytyPS5-Native/data/` | Saves and caches of games started from Steam |
+| `~/.local/share/KytyPS5-Native/logs/<title id>.log` | A game's log |
+| `~/.config/KytyPS5-Native/` | `env/`, `patches/`, `addcont/`, `menu/`, `hdr` |
+| `~/.config/Kyty/Kyty.ini` | Launcher settings |
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| Large game stops while loading | `ttm.pages_limit=3670016` missing (`--doctor`). |
+| Black screen, or the game stops at its first frames | The amdgpu options (`sched_policy=2 vm_update_mode=0 cwsr_enable=0`) are not active. |
+| Stutter while the game streams (driving, camera pans) | A kernel without explicit sync: see the game log. |
+| `/dev/kfd not accessible` | Not in `render`, or not logged in again after `--install-helper`. |
+| Game sees no motion, haptics or adaptive triggers | Steam Input is on for the shortcut. |
+| The AppImage does not start | No FUSE: `--appimage-extract`, then `squashfs-root/AppRun`. |
+
+<details>
+<summary>The beta fork's README (dmorazasanchez's packages, which have their own installer)</summary>
+
 # KytyPS5-Native BC-250 — plug-and-play beta
 
 A ready-to-play package of this community **GitHub fork of [Superkeka's KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native)** (not a separate emulator, not an official Sony project) for the
@@ -332,6 +507,8 @@ emulator is GPL-2.0 ([LICENSE](LICENSE)); [Kyty MIT notice](LICENSES/Kyty-MIT.tx
 in the package's `licenses/` folder ([THIRD-PARTY](beta/packaging/THIRD-PARTY.md), [source notes](beta/SOURCE.md)).
 Not included: games, firmware, Lossless Scaling, NVIDIA's DLSS (HLX DLSS is built from it on your PC), and NVIDIA NGX
 SDK headers (needed only to rebuild the HLX helper).
+
+</details>
 
 <details>
 <summary>Original upstream README and build instructions</summary>

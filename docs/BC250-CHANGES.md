@@ -66,6 +66,13 @@ Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<titl
 | Run a game without logging | `KYTYPS5_LOG=0` |
 | Direct present: the log names the video-out format; `KYTY_DIRECT_PRESENT_RGBA_TEST=1` shows R8G8B8A8 buffers as XRGB8888 (colours swapped, measurement only) | test only |
 
+## Packaging
+
+| Change | Notes |
+|---|---|
+| An AppImage, `KytyPS5-Native-x86_64.AppImage`, built and released by CI on every push to `bc250` (`packaging/appimage/`) | `--doctor` checks the requirements, `--install-helper` installs kyty-lodhw as a service and adds the user to `render`, `--add-shortcuts <folder> [--prune]` adds the folder's games to Steam (collection KytyPS5) with bc250-emulators' syncer; update information for AppImageUpdate |
+| CI builds the fork with the native upscaler and frame generation, for x86-64-v3 / Zen 2 (as the kytyps5-native-git package) | |
+
 ## Kernel (linux-cachyos-bc250, stable and RC)
 
 | Patch | What |
