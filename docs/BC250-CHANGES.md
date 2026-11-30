@@ -1,0 +1,89 @@
+# BC-250 branch: changes since the beta and dev merge
+
+This branch (`bc250` in MastaG/KytyPS5-Native) starts from dmorazasanchez's beta line (its upscalers and frame
+generation) with superkeka's `dev` merged in (`baf8c118`, 2026-11-28). Everything below came after that, most of it
+while getting a streaming open-world title (PPSA38500, 01.002.001) to run well on an AMD BC-250 with the
+linux-cachyos-bc250 kernels. Contributors: MastaG, Kim Hagen (UnicronNL), erewego, onlinermm, with Claude.
+
+Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<title>`, title defaults in
+`beta/title-defaults/`). "Default" means what you get without setting anything.
+
+## Asset streaming (APR / AMM)
+
+| Change | Switch | Default |
+|---|---|---|
+| The title's files are opened with `POSIX_FADV_RANDOM`: the page cache no longer reads ahead data the title never asks for (disk reads ~1.5x the title's before, ~1x after) | `KYTY_APR_FADVISE=random\|normal\|sequential` | random |
+| Reads of the submissions behind a queue's front are issued early; submissions that end in completion signals are passed too | `KYTY_APR_LOOKAHEAD=<n>` | title default 4 |
+| APR read-ahead into the page cache (Kim Hagen) | `KYTY_APR_READAHEAD_MB=32` | off |
+| AMM automatic pool: a map takes one free range that holds it (best fit) before gathering pieces. Tile commits were cut into ~4 physical pieces each; the single AMM worker was busy 2.3-3.2 s of every 5 s while driving, now 0.9-1.7 s | - | on |
+| Direct memory arena: `KYTY_DIRECT_MEMORY_MB` raises (never lowers) the direct arena; PPSA38500 asks 121 MiB more than a base console reports (onlinermm, #2) | `KYTY_DIRECT_MEMORY_MB` | 12800 for PPSA38500 |
+| A submission's map commands can share one GPU TLB flush (needs kernel patch 0032 below; the flag is only sent when `/sys/module/amdgpu/parameters/bc250_va_defer_tlb_flush` reads 1) | `KYTY_NATIVE_GPU_VA_BATCH=1` | off |
+
+## GPU mapping and submission
+
+| Change | Switch | Default |
+|---|---|---|
+| GPU mapping calls return at once; the wait moves to the next GPU submission. Better in play on the BC-250 | `KYTY_NATIVE_GPU_VA_DEFER=1` | on for PPSA38500 |
+| Page-table updates use `AMDGPU_VM_EXPLICIT_SYNC` when the kernel has it (kernel 0030/0031): a remap no longer waits for all of the title's GPU work | probed at start | on |
+| A ring's highest finished sequence answers `WAIT_CS` for every earlier one (Kim Hagen) | - | on |
+| GPU-only memory (type 11) as write-combined, unsnooped buffers. Dead end for this title: its watchdog asserts | `KYTY_NATIVE_GPU_GARLIC=1` | off |
+| Settings the PM4 translator read per draw and per submission (one ~170,000 times a second) are read once: ~4% of the translator thread | - | on |
+| GemBacking's lock without timing (plain mutex) | `KYTY_GEM_LOCK_STATS=0` | stats on |
+
+## Threads and waits (Linux)
+
+| Change | Switch | Default |
+|---|---|---|
+| Event flags wake only the waiters a set releases, in order, each one's clear mode applied before the next (Kim Hagen) | `KYTY_EVENT_FLAG_WAKE_ALL=1` restores wake-all | on |
+| Guest waits sleep until signalled instead of waking every 10 ms | `KYTY_GUEST_WAIT_SLICE_US=10000` restores slices | on |
+| Guest signals arrive only as host signals; exiting threads stop taking them before their TLS is freed (from nmzik's signal-poll work) | - | on |
+| `KYTY_FLIP_RATE=0\|1\|2` overrides the flip rate a title asks for (Kim Hagen) | `KYTY_FLIP_RATE` | title's own (we run PPSA38500 with 0) |
+
+## Upscaling, frame generation, HDR
+
+| Change | Notes |
+|---|---|
+| Upscaler profiles: `kytyps5-run.sh` picks a tested profile and its title defaults by itself; a TAA profile for PPSA38500 (`beta/title-profiles/`, also its US/EU and JP ids) | game TAA, HLX (FSR 4 / HelixSR), FSR 3 FG |
+| Merged the beta fork's main through `b37cf543`: HLX profile, render presets as eboot patches (quality 1440p->4K, balanced 1296p, performance 1080p); the run script sets up HLX (HelixSR zip, helper, Proton) by itself | |
+| HDR: a title's HDR final composite (`upscale_composite.hdr`; PPSA38500's from Vad). The final pass the title actually draws picks the variant. In HDR a profile with only an SDR composite keeps the game's TAA | |
+| In-game menu: the upscaler and frame generation choice is saved per title (`~/.config/KytyPS5-Native/menu/<title>`) and sticks across restarts (env file > menu > title defaults); PPSA38500 starts with the game's TAA at native resolution. The menu says when a render resolution change needs a restart | |
+| Frame generation HUD-less frame from the title's own composite, so FSR 3 stops interpolating the HUD (minimap, money, prompts); also at output 1080 and at a working height in fixed 2x (onlinermm, #3). SDR only | `KYTY_FRAMEGEN_HUDLESS=0` turns it off |
+
+## Patches and menus
+
+| Change | Notes |
+|---|---|
+| PS Patch System XML files: `--game-patch <file>.xml`; patch numbers kept as written | |
+| `kytyps5-run.sh` installs shipped PS Patch System files on first start (bc250-emulators ships deFIATer's pack, and ZiZc3's VI-Patch v1.7 for PPSA38500 01.002.001); a local copy in the package's `patches/` wins | |
+| Game menu: the patch list fits the screen (smaller rows, the window follows the selection, a scroll bar) | |
+| `--addcont-dir=` in the launch options; a missing `.zar`'s folder is found | |
+
+## Audio, logging, diagnostics
+
+| Change | Switch |
+|---|---|
+| ACM convolution reverb and its FFT run: phone calls and boomboxes were silent (erewego) | - |
+| Run a game without logging | `KYTYPS5_LOG=0` |
+| Direct present: the log names the video-out format; `KYTY_DIRECT_PRESENT_RGBA_TEST=1` shows R8G8B8A8 buffers as XRGB8888 (colours swapped, measurement only) | test only |
+
+## Kernel (linux-cachyos-bc250, stable and RC)
+
+| Patch | What |
+|---|---|
+| 0024-0028 | KFD EOP events, NO_HWS static-VMID TLB flush, TLB flush type knob, KFD VMID flushes over MMIO (from this fork's bc250-amdgpu work) |
+| 0030/0031 | `AMDGPU_VM_EXPLICIT_SYNC` for GEM_VA (Natalie Vock's series as Valve carries it, ported to 7.3.6 and 7.4-rc4) |
+| 0032 | `AMDGPU_VM_BC250_DEFER_TLB_FLUSH`: a GEM_VA can skip its TLB flush, the next update of the VM pays it; `amdgpu.bc250_va_defer_tlb_flush` (default 1) is the marker and the off switch |
+
+## Measured and ruled out
+
+- The title is GPU-bound on the BC-250: GPU 98-100% busy at native 1440p (2100 MHz), ~30 fps steady.
+- Frame "spikes" of 50 ms on the overlay are mostly 60 Hz quantisation of 34-45 ms frames (no VRR: the monitor's
+  range is 40-60 Hz, below which the title runs). Camera pans add real 50-67 ms frames: the PM4 translator thread
+  goes from 64% to 76% busy and the GPU works ~10 ms more while new content streams in.
+- TLB flush storms during pans are real (~280 per slow frame) but not the cause: kernel 0032 with batching removed
+  90% of them without better frame times.
+- Direct scanout is not possible in HDR (10-bit PQ buffers need a depth-30 X pixmap that gamescope's Xwayland lacks);
+  the Vulkan present path costs ~1 ms per frame.
+- No gain: snooped vs unsnooped vs VRAM bandwidth (all ~435 GB/s), GPU TLB (92% of PTEs are 2 MiB), memory
+  compaction before launch, Low Local Shadows patch, 2230 MHz (rejected), GARLIC.
+- Scheduler: scx_lavd preferred over BORE by feel (shorter spikes; BORE ~2 fps more on average).
