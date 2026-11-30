@@ -541,6 +541,15 @@ void DirectPresenter::Disable(const char* why) {
 uint8_t DirectPresenter::DepthFor(uint64_t video_out_pixel_format) const {
 	switch (video_out_pixel_format) {
 		case 0x8000000000000000ull: return 24;                          // B8G8R8A8 sRGB: XRGB8888
+		case 0x8000000022000000ull: {
+			// R8G8B8A8 sRGB has no X depth (XRGB8888 is B,G,R in memory). KYTY_DIRECT_PRESENT_RGBA_TEST=1 shows it as
+			// XRGB8888 anyway, red and blue swapped: only to measure what direct presentation saves.
+			static const bool test = [] {
+				const char* v = std::getenv("KYTY_DIRECT_PRESENT_RGBA_TEST");
+				return v != nullptr && v[0] == '1';
+			}();
+			return test ? 24 : 0;
+		}
 		case 0x8100000000000000ull: return m_impl->depth30 ? 30 : 0;     // A2R10G10B10: XRGB2101010
 		default: return 0;
 	}

@@ -2511,8 +2511,9 @@ static DirectSlot MakeDirectSlot(Graphics::DirectPresenter& direct, Graphics::Pr
 		}
 	}
 	if (why != nullptr) {
-		std::fprintf(stderr, "direct present: buffer %d (0x%016" PRIx64 ", %ux%u) takes the Vulkan path: %s\n", index,
-		             info.data.address, info.extent.width, info.extent.height, why);
+		std::fprintf(stderr, "direct present: buffer %d (0x%016" PRIx64 ", %ux%u, format 0x%016" PRIx64 ") takes the Vulkan path: %s\n",
+		             index, info.data.address, info.extent.width, info.extent.height,
+		             static_cast<uint64_t>(group.attribute.pixel_format), why);
 		return slot;
 	}
 	std::fprintf(stderr,
