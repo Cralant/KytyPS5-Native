@@ -1612,6 +1612,7 @@ public:
 	static constexpr size_t   kMaxPendingReads = 64;
 	static constexpr uint64_t kMaxPendingBytes = 64ull * 1024 * 1024;
 
+	const Submission* m_va_batch_sub = nullptr; // (bc250) the submission whose VA batch is open on this worker
 	CommandEngine(Engine engine, size_t priorities, uint32_t workers):
 	    m_engine(engine), m_queues(priorities), m_pieces(priorities), m_timing(LogStreamingTiming() ? priorities : 0) {
 		for (uint32_t i = 0; i < workers; i++) {
@@ -2168,12 +2169,35 @@ private:
 				m_order_wait = false;
 				waiting      = true; // a read held by the other queue's order: poll for it
 			}
+			// (bc250) An open VA batch closes before anything but its submission's next map command runs, and before
+			// the worker sleeps: its TLB flush is never left owed.
+			if (m_va_batch_sub != nullptr &&
+			    (barrier != m_va_batch_sub ||
+			     !std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[barrier->cursor].data))) {
+				m_va_batch_sub = nullptr;
+				lock.unlock();
+				LibKernel::Memory::GpuVaBatchEnd();
+				lock.lock();
+			}
 			if (barrier != nullptr) {
 				const auto& command = barrier->commands[barrier->cursor];
 				const bool profile_map = !m_timing.empty() && std::holds_alternative<CommandBufferState::AmmMapCommand>(command.data);
+				// (bc250) A submission's consecutive map commands share one GPU TLB flush (KYTY_NATIVE_GPU_VA_BATCH=1): the
+				// batch closes after the last of them, before the submission can complete or anything else runs.
+				const bool va_batch = m_engine == Engine::Amm && std::holds_alternative<CommandBufferState::AmmMapCommand>(command.data);
+				const bool va_batch_more =
+				    va_batch && barrier->cursor + 1 < barrier->commands.size() &&
+				    std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[barrier->cursor + 1].data);
 				lock.unlock();
 				const double started = profile_map ? NowSeconds() : 0.0;
+				if (va_batch) {
+					LibKernel::Memory::GpuVaBatchBegin();
+				}
 				const int result = ExecuteCommand(command);
+				if (va_batch && (!va_batch_more || result != OK)) {
+					LibKernel::Memory::GpuVaBatchEnd();
+				}
+				const bool va_batch_open = va_batch && va_batch_more && result == OK && LibKernel::Memory::GpuVaBatchOpen();
 				const double ended = profile_map ? NowSeconds() : 0.0;
 				LogCommand(command, result, barrier->priority);
 				lock.lock();
@@ -2189,6 +2213,7 @@ private:
 					ReportTiming(NowSeconds());
 				}
                 DiagStage(*barrier,0);
+				m_va_batch_sub = va_batch_open ? barrier : nullptr;
 				barrier->busy = false;
 				if (result != OK) {
 					Fail(*barrier, barrier->cursor, result);

@@ -997,6 +997,30 @@ Libs::Graphics::NativeGpu::GemBacking* GetGemBacking() {
 #endif
 }
 
+void GpuVaBatchBegin() {
+#if KYTY_GEM_BACKING_SUPPORTED
+	if (auto* gem = GetGemBacking(); gem != nullptr) {
+		gem->BeginVaBatch();
+	}
+#endif
+}
+
+bool GpuVaBatchOpen() {
+#if KYTY_GEM_BACKING_SUPPORTED
+	return Libs::Graphics::NativeGpu::t_va_defer;
+#else
+	return false;
+#endif
+}
+
+void GpuVaBatchEnd() {
+#if KYTY_GEM_BACKING_SUPPORTED
+	if (auto* gem = GetGemBacking(); gem != nullptr) {
+		gem->EndVaBatch();
+	}
+#endif
+}
+
 // With the GEM backing, runtime memory (not code or stacks) lives in a region of the backing past
 // the physical memory, mapped like direct memory. The GPU then reaches them through ordinary
 // blocks: as anonymous pages they needed userptr buffers, whose pages every submission revalidates

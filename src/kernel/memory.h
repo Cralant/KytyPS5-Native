@@ -150,6 +150,11 @@ void                   InstallGpuResources(Graphics::RenderContext* renderer) no
 // switch is on and it was created. The BC-250 native GPU shadow path binds guest ranges into, and
 // submits commands on, this backing's DRM file. See src/graphics/native_gpu/gemBacking.h.
 [[nodiscard]] Libs::Graphics::NativeGpu::GemBacking* GetGemBacking();
+// (bc250) GPU VA batch on this thread (GemBacking::BeginVaBatch/EndVaBatch, KYTY_NATIVE_GPU_VA_BATCH=1): the GPU
+// mapping updates in between share one TLB flush, paid by GpuVaBatchEnd. No-ops without the GEM backing.
+void GpuVaBatchBegin();
+void GpuVaBatchEnd();
+[[nodiscard]] bool GpuVaBatchOpen();
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 
 int KYTY_SYSV_ABI KernelMapNamedFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags,

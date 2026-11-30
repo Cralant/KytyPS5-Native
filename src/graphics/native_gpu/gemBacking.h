@@ -249,6 +249,11 @@ struct GemLockSite {
 	~GemLockSite() { TimedMutex::t_site = prev; }
 };
 
+// (bc250) GEM_VA flag of the linux-cachyos-bc250 kernel: skip this update's TLB flush (GemBacking::EndVaBatch).
+inline constexpr uint32_t kBc250DeferTlbFlush = 1u << 15u;
+// (bc250) Whether this thread is inside a VA batch (GemBacking::BeginVaBatch / EndVaBatch).
+inline thread_local bool t_va_defer = false;
+
 class GemBacking {
 public:
 	// Residency granularity. Listed in every submission, small blocks once cost CS time (16 MiB was
@@ -899,6 +904,62 @@ public:
 		if (gpu) {
 			BindView(vaddr, size, offset);
 			MarkVaStale(); // KFD queues may hold the old translations
+		}
+	}
+
+	// (bc250) A VA batch: the GEM_VAs this thread issues until EndVaBatch skip their TLB flush
+	// (AMDGPU_VM_BC250_DEFER_TLB_FLUSH, a linux-cachyos-bc250 kernel patch), and EndVaBatch pays the one flush owed by
+	// repeating the batch's last update without the flag (same handle, range and flags: the page tables do not change).
+	// The AMM engine wraps a submission's consecutive map commands in one, so a pan's hundreds of tile commits and
+	// releases cost one TLB flush and one gfx-ring VM flush per submission instead of one each. Off unless
+	// KYTY_NATIVE_GPU_VA_BATCH=1, and only on a kernel that has the flag: its amdgpu module parameter
+	// bc250_va_defer_tlb_flush exists and is 1. Any other kernel never gets the flag (bit 15 may mean something else
+	// there); a kernel that still answers EINVAL turns batches off at the first update.
+	static bool VaBatchWanted() {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_NATIVE_GPU_VA_BATCH");
+			if (v == nullptr || v[0] != '1') {
+				return false;
+			}
+			char  c = '0';
+			FILE* f = std::fopen("/sys/module/amdgpu/parameters/bc250_va_defer_tlb_flush", "r");
+			if (f != nullptr) {
+				c = static_cast<char>(std::fgetc(f));
+				std::fclose(f);
+			}
+			if (c != '1') {
+				std::fprintf(stderr, "GemBacking: KYTY_NATIVE_GPU_VA_BATCH=1 but the kernel has no deferred TLB flush "
+				                     "(amdgpu.bc250_va_defer_tlb_flush %s): every update flushes as before\n",
+				             f != nullptr ? "is 0" : "is missing");
+				return false;
+			}
+			return true;
+		}();
+		return on;
+	}
+	void BeginVaBatch() const {
+		if (VaBatchWanted() && m_defer_support.load(std::memory_order_relaxed) >= 0) {
+			t_va_defer = true;
+		}
+	}
+	void EndVaBatch() const {
+		if (!t_va_defer) {
+			return;
+		}
+		t_va_defer = false;
+		GemLockSite gem_lock_site(__func__);
+		std::lock_guard<TimedMutex> lock(m_lock);
+		if (!m_defer_owed) {
+			return;
+		}
+		const DeferredOp last = m_defer_last;
+		VaOp(last.op, last.handle, last.vaddr, last.offset, last.size, last.page_flags);
+		if (m_defer_owed) { // the repeat failed: keep the VM safe with a flush another way
+			MarkVaStale();
+		}
+		if (++m_defer_closes % 20000 == 1) {
+			std::fprintf(stderr, "[va-batch] deferred updates %llu, closing flushes %llu\n",
+			             static_cast<unsigned long long>(m_defer_ops), static_cast<unsigned long long>(m_defer_closes));
 		}
 	}
 
@@ -2365,6 +2426,12 @@ private:
 		v.va_address   = vaddr;
 		v.offset_in_bo = offset_in_bo;
 		v.map_size     = size;
+		// (bc250) Inside a VA batch (KYTY_NATIVE_GPU_VA_BATCH=1, EndVaBatch) the kernel skips this update's TLB flush
+		// and owes one, paid by the batch's closing update (or any other update of this VM).
+		const bool defer = t_va_defer && m_defer_support.load(std::memory_order_relaxed) >= 0;
+		if (defer) {
+			v.flags |= kBc250DeferTlbFlush;
+		}
 		if (m_va_syncobj != 0) {
 			v.vm_timeline_syncobj_out = m_va_syncobj;
 			v.vm_timeline_point       = ++m_va_next_point;
@@ -2374,9 +2441,33 @@ private:
 		}
 		struct timespec va_t0 {};
 		clock_gettime(CLOCK_MONOTONIC, &va_t0);
-		const int r = Ioctl(m_va_syncobj != 0 ? static_cast<unsigned long>(DRM_IOW(DRM_COMMAND_BASE + DRM_AMDGPU_GEM_VA, GemVaTimeline))
-		                                      : static_cast<unsigned long>(DRM_IOCTL_AMDGPU_GEM_VA),
-		                    &v);
+		const auto va_ioctl = [&] {
+			return Ioctl(m_va_syncobj != 0 ? static_cast<unsigned long>(DRM_IOW(DRM_COMMAND_BASE + DRM_AMDGPU_GEM_VA, GemVaTimeline))
+			                               : static_cast<unsigned long>(DRM_IOCTL_AMDGPU_GEM_VA),
+			             &v);
+		};
+		int r = va_ioctl();
+		if (defer && r == -EINVAL && m_defer_support.load(std::memory_order_relaxed) == 0) {
+			// A kernel without AMDGPU_VM_BC250_DEFER_TLB_FLUSH: batches off for good, this update as before.
+			m_defer_support.store(-1, std::memory_order_relaxed);
+			std::fprintf(stderr, "GemBacking: the kernel has no deferred TLB flush; KYTY_NATIVE_GPU_VA_BATCH is off\n");
+			v.flags &= ~kBc250DeferTlbFlush;
+			if (m_va_syncobj != 0) {
+				v.vm_timeline_point = ++m_va_next_point;
+			}
+			r = va_ioctl();
+		} else if (r == 0) {
+			if (defer) {
+				if (m_defer_support.exchange(1, std::memory_order_relaxed) == 0) {
+					std::fprintf(stderr, "GemBacking: deferred TLB flush on (KYTY_NATIVE_GPU_VA_BATCH=1)\n");
+				}
+				m_defer_owed = true;
+				m_defer_last = {op, handle, page_flags, vaddr, offset_in_bo, size};
+				m_defer_ops++;
+			} else {
+				m_defer_owed = false; // this update flushed what was owed
+			}
+		}
 		if (VaJournal::On()) {
 			struct timespec va_t1 {};
 			clock_gettime(CLOCK_MONOTONIC, &va_t1);
@@ -3787,6 +3878,15 @@ private:
 	uint32_t                      m_va_syncobj = 0;       // GEM_VA update fences (InitVaTimeline), 0 without
     mutable uint64_t m_va_point=0; // latest accepted VaOp, under backing lock
     mutable uint64_t m_va_next_point=0; // unique request sequence (including failures)
+	// (bc250) Deferred TLB flushes (VaOp, EndVaBatch): 0 unknown, 1 the kernel takes the flag, -1 it does not.
+	mutable std::atomic<int> m_defer_support {0};
+	struct DeferredOp {
+		uint32_t op = 0, handle = 0, page_flags = 0;
+		uint64_t vaddr = 0, offset = 0, size = 0;
+	};
+	mutable bool       m_defer_owed = false; // under m_lock: a deferred update's flush is still owed
+	mutable DeferredOp m_defer_last {};      // under m_lock: the last deferred update, repeated to pay it
+	mutable uint64_t   m_defer_ops = 0, m_defer_closes = 0;
     mutable VmCompletionTracker m_vm_completion;
     mutable std::atomic<uint64_t> m_unlocked_waits{0};
 	mutable uint64_t              m_va_waits   = 0;       // WaitVaUpdates calls
