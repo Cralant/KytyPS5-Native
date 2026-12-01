@@ -249,9 +249,9 @@ fi
 # native ray tracing ("nativeRt"), and variables of its own ("env"; "env_framegen" when frame generation is on). A
 # profile with render presets (runtime.taa.startup_render_presets) renders the preset's size: its patch is applied
 # when an HLX upscaler runs and the executable holds the bytes the patch replaces.
-# HLX: the helper (hlx/ next to this script, built with the package), the official HelixSR release (the helixsr
-# package, /usr/share/helixsr; its FSR 4 DLL is unpacked into ~/.local/share/KytyPS5-Native/hlx) and Proton 11.0
-# (proton-cachyos-native-bc250, or Steam's Proton 11.0). Without them an HLX upscaler falls back to the game's own.
+# HLX: the helper (hlx/ next to this script, built with the package or the AppImage), the official HelixSR release
+# (helixsr/ next to this script in the AppImage, else the helixsr package's /usr/share/helixsr; its FSR 4 DLL is
+# unpacked into ~/.local/share/KytyPS5-Native/hlx) and Proton 11.0 (proton-cachyos-native-bc250, or Steam's Proton 11.0). Without them an HLX upscaler falls back to the game's own.
 # Variables from the env file above win.
 EXTRA_ARGS=()
 SETUP=$(HDR=$HDR_ARGS HERE=$HERE CONFIG=$CONFIG SHARE=$SHARE TITLE=$TITLE GAME=$GAME EMU=$EMU PRESENT_SET=${#PRESENT_ARGS[@]} \
@@ -301,7 +301,8 @@ def hlx_setup():
     if E.get('KYTY_HLX_HOME'):
         return os.path.isfile(os.path.join(E['KYTY_HLX_HOME'], 'helper/hlx_server.exe.so'))
     helper = os.path.join(here, 'hlx')
-    zips = sorted(glob.glob('/usr/share/helixsr/HelixSR-*.zip'))
+    # The AppImage's copy next to this script, or the helixsr package's.
+    zips = sorted(glob.glob(os.path.join(here, 'helixsr/HelixSR-*.zip'))) or sorted(glob.glob('/usr/share/helixsr/HelixSR-*.zip'))
     protons = [E.get('KYTY_HLX_PROTON', ''), '/usr/share/steam/compatibilitytools.d/proton-cachyos-native-bc250/files',
                os.path.expanduser('~/.local/share/Steam/steamapps/common/Proton 11.0/files')]
     proton = next((p for p in protons if p and os.access(os.path.join(p, 'bin/wine'), os.X_OK)), None)

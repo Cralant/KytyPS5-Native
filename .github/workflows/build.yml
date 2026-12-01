@@ -216,9 +216,19 @@ jobs:
           name: KytyPS5-Linux-x86_64
           path: _Build/install
 
+      - name: Build the HLX helper, fetch HelixSR and the patch files
+        shell: bash
+        run: |
+          # wineg++ from Arch's wine, as the kytyps5-native-git package builds the helper.
+          docker run --rm -v "$PWD":/src -w /src archlinux:base-devel bash -c '
+            pacman -Syu --noconfirm --needed wine libarchive curl >/dev/null
+            packaging/appimage/hlx-extras.sh _Build/hlx-extras
+            chown -R '"$(id -u):$(id -g)"' _Build/hlx-extras'
+
       - name: Build AppImage
         shell: bash
         env:
+          HLX_EXTRAS: _Build/hlx-extras
           UPDATE_INFO: gh-releases-zsync|MastaG|KytyPS5-Native|latest|KytyPS5-Native-x86_64.AppImage.zsync
         run: |
           sudo apt-get update
@@ -240,6 +250,9 @@ jobs:
           echo "system libraries kyty_emulator needs:"
           ldd "$HOME/.local/share/KytyPS5-Native/appimage/kyty_emulator" 2>/dev/null | awk '{ print "  " $1 }' | sort -u || true
           test -x "$HOME/.local/share/KytyPS5-Native/appimage/kytyps5-run.sh"
+          test -s "$HOME/.local/share/KytyPS5-Native/appimage/hlx/hlx_server.exe.so"
+          ls "$HOME/.local/share/KytyPS5-Native/appimage/helixsr/"HelixSR-*.zip
+          test -s "$HOME/.local/share/KytyPS5-Native/appimage/patches/PPSA38500.xml"
           sha256sum KytyPS5-Native-x86_64.AppImage > KytyPS5-Native-x86_64.AppImage.sha256
 
       - name: Upload AppImage

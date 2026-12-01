@@ -8,6 +8,8 @@
 # (packages/kytyps5-native-git/kytyps5-steam-sync); the AppImage runs it for --add-shortcuts.
 # appimagetool 1.9.1 and the type2 runtime 20251108 are downloaded (checksums pinned) unless APPIMAGETOOL /
 # APPIMAGE_RUNTIME name local copies. UPDATE_INFO (optional) is embedded for AppImageUpdate / Gear Lever.
+# HLX_EXTRAS (optional) is the output of packaging/appimage/hlx-extras.sh: the HLX helper, the HelixSR release and
+# the PS Patch System files, as the kytyps5-native-git package ships them.
 set -euo pipefail
 [ $# -eq 4 ] || { sed -n '2,10p' "$0"; exit 2; }
 install_dir=$(readlink -f "$1") version=$2 sync=$(readlink -f "$3") out=$(readlink -f "$4")
@@ -52,6 +54,13 @@ rm -rf "$app/program/tools/upscaler-scan/tests"
 find "$app/program" -name __pycache__ -prune -exec rm -rf {} +
 install -m755 "$sync" "$app/program/kytyps5-steam-sync"
 install -m644 "$src/LICENSE" "$app/program/LICENSE"
+# HLX and the patch files, next to kytyps5-run.sh where it looks for them (hlx/, helixsr/, patches/).
+if [ -n "${HLX_EXTRAS:-}" ]; then
+	for d in hlx helixsr patches licenses; do
+		test -d "$HLX_EXTRAS/$d" || { echo "missing $d in $HLX_EXTRAS" >&2; exit 1; }
+	done
+	cp -r "$HLX_EXTRAS/hlx" "$HLX_EXTRAS/helixsr" "$HLX_EXTRAS/patches" "$HLX_EXTRAS/licenses" "$app/program/"
+fi
 
 # The GPU helper: installed out of the AppImage as a system service (--install-helper).
 install -m755 "$install_dir/kyty-lodhw" "$app/helper/kyty-lodhw"

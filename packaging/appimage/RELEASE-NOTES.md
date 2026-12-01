@@ -33,6 +33,8 @@ In Steam, turn **Steam Input off** for each game's shortcut, or the game only se
 haptics, adaptive triggers or controller speaker). Full instructions:
 [README](https://github.com/MastaG/KytyPS5-Native/blob/bc250/README.md).
 
-Not in the AppImage (the [kytyps5-native-git](https://github.com/MastaG/bc250-emulators) package for CachyOS has
-them): the HLX FSR 4 upscaler helper and the preinstalled PS Patch System files. The game's own upscaling and FSR 3
-frame generation are included.
+Included, as in the [kytyps5-native-git](https://github.com/MastaG/bc250-emulators) package for CachyOS: the HLX
+upscaler helper with the official [HelixSR](https://github.com/lonewolf0622/HelixSR) 3.4.1 release (complete and
+unmodified, as its licence asks; HLX FSR 4 needs Steam's Proton 11.0 installed), the preinstalled PS Patch System
+file for PPSA38500 ([VI-Patch](https://github.com/ZiZc3/VI-Patch) v1.7, every patch off until you turn it on in the
+in-game menu), the game's own upscaling and FSR 3 frame generation.
