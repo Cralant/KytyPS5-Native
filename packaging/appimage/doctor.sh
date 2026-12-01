@@ -69,6 +69,13 @@ if uname -r | grep -q 'cachyos.*bc250'; then
 	if [ "$(param amdgpu bc250_va_defer_tlb_flush)" = 1 ]; then
 		ok "  with deferred TLB flushes (patch 0032; KYTY_NATIVE_GPU_VA_BATCH=1 uses them)"
 	fi
+	if [ "$(param amdgpu bc250_prt_remainder)" = Y ]; then
+		ok "  keeps partial-unmap remainders mapped (patch 0033): no PRT pre-splits"
+	else
+		warn "  an older linux-cachyos-bc250 kernel: update it (fixes GPU page faults on 7.4-rc5, one GPU mapping call less per streamed map)"
+	fi
+	pf=$(param amdgpu bc250_fault_prefault)
+	[ -n "$pf" ] && ok "  $pf pages per GPU-memory CPU fault (patch 0034, amdgpu.bc250_fault_prefault)"
 elif grep -qs '^ID=steamos' /etc/os-release || uname -r | grep -qi 'valve\|neptune'; then
 	ok "SteamOS (Valve) kernel: explicit sync is expected; the game log says if it is missing"
 else
@@ -92,6 +99,12 @@ done
 lockdown=$(sed -n 's/.*\[\(.*\)\].*/\1/p' /sys/kernel/security/lockdown 2>/dev/null)
 if [ -n "$lockdown" ] && [ "$lockdown" != none ]; then
 	warn "kernel lockdown is on (Secure Boot): the GPU helper cannot reach the GPU registers through debugfs"
+fi
+if [ "$(param zswap enabled)" = Y ]; then
+	case $(param zswap shrinker_enabled) in
+	N) ok "zswap on, shrinker off (compressed pages stay in RAM)" ;;
+	Y) warn "zswap's shrinker is on: it writes cold pages to the swap device in the background, and streaming games then stall on the disk. --install-helper turns it off" ;;
+	esac
 fi
 mmc=$(cat /proc/sys/vm/max_map_count 2>/dev/null || echo 0)
 if [ "$mmc" -ge 1048576 ]; then

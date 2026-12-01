@@ -2,7 +2,9 @@
 # kyty-lodhw as a system service, from the AppImage (KytyPS5-Native.AppImage --install-helper runs this as root
 # through sudo or pkexec). The socket /run/kyty-lodhw.sock belongs to the group "render" (every systemd
 # distribution has it); --user <name> also puts that user in it. --remove takes the service away again (the
-# group membership stays).
+# group membership stays). It also turns zswap's shrinker off (/etc/tmpfiles.d/kytyps5-zswap.conf): with it on, zswap
+# writes cold pages out to the swap device in the background, and the emulator's threads then wait on the disk for
+# them while a game streams. --remove takes that away too.
 set -eu
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 user= remove=
@@ -14,6 +16,8 @@ while [ $# -gt 0 ]; do
 	esac
 done
 unit=/etc/systemd/system/kyty-lodhw.service
+zswap_conf=/etc/tmpfiles.d/kytyps5-zswap.conf
+zswap_param=/sys/module/zswap/parameters/shrinker_enabled
 # SteamOS keeps /usr read-only and replaces it on updates: the helper goes under /var there. Fedora Atomic
 # (Bazzite) has /usr/local as /var/usrlocal, which stays.
 bin=/usr/local/bin
@@ -27,6 +31,10 @@ if [ -n "$remove" ]; then
 	rm -f "$unit" /usr/local/bin/kyty-lodhw /var/usrlocal/bin/kyty-lodhw /var/lib/kyty-lodhw/kyty-lodhw
 	systemctl daemon-reload
 	echo "kyty-lodhw removed"
+	if [ -e "$zswap_conf" ]; then
+		rm -f "$zswap_conf"
+		echo "$zswap_conf removed (zswap's shrinker comes back with the next boot)"
+	fi
 	exit 0
 fi
 getent group render >/dev/null || { echo "this system has no group 'render'" >&2; exit 1; }
@@ -49,3 +57,11 @@ if [ -n "$user" ] && [ "$user" != root ]; then
 	fi
 fi
 echo "kyty-lodhw installed: $bin/kyty-lodhw, $unit (socket /run/kyty-lodhw.sock, group render)"
+# Only where the kernel has zswap's shrinker switch (zswap built in); without zswap nothing changes.
+if [ -e "$zswap_param" ]; then
+	printf '# KytyPS5-Native (--install-helper): zswap keeps compressed pages in RAM instead of writing them\n# to the swap device in the background. Remove with --install-helper --remove.\nw %s - - - - N\n' \
+		"$zswap_param" > "$zswap_conf"
+	chmod 644 "$zswap_conf"
+	echo N > "$zswap_param" 2>/dev/null || true
+	echo "zswap shrinker off: $zswap_conf (now and at every boot)"
+fi
