@@ -66,21 +66,19 @@ echo "kernel $(uname -r)"
 # page-table update waits for all of the game's GPU work and streaming games stutter.
 if uname -r | grep -q 'cachyos.*bc250'; then
 	ok "linux-cachyos-bc250 kernel (explicit sync and the BC-250 amdgpu patches)"
-	if [ "$(param amdgpu bc250_va_defer_tlb_flush)" = 1 ]; then
-		ok "  with deferred TLB flushes (patch 0032; KYTY_NATIVE_GPU_VA_BATCH=1 uses them)"
-	fi
-	if [ "$(param amdgpu bc250_prt_remainder)" = Y ]; then
-		ok "  keeps partial-unmap remainders mapped (patch 0033): no PRT pre-splits"
-	else
+	[ "$(param amdgpu bc250_prt_remainder)" = Y ] ||
 		warn "  an older linux-cachyos-bc250 kernel: update it (fixes GPU page faults on 7.4-rc5, one GPU mapping call less per streamed map)"
-	fi
-	pf=$(param amdgpu bc250_fault_prefault)
-	[ -n "$pf" ] && ok "  $pf pages per GPU-memory CPU fault (patch 0034, amdgpu.bc250_fault_prefault)"
 elif grep -qs '^ID=steamos' /etc/os-release || uname -r | grep -qi 'valve\|neptune'; then
 	ok "SteamOS (Valve) kernel: explicit sync is expected; the game log says if it is missing"
 else
-	warn "kernel not known to have explicit sync (AMDGPU_VM_EXPLICIT_SYNC): use SteamOS's or linux-cachyos-bc250 (highly recommended); the game log says 'this kernel takes no AMDGPU_VM_EXPLICIT_SYNC' when it is missing"
+	warn "kernel not known to have explicit sync (AMDGPU_VM_EXPLICIT_SYNC): SteamOS's kernel and linux-cachyos-bc250 have it; others (Bazzite, distribution kernels) may not. The game log says 'this kernel takes no AMDGPU_VM_EXPLICIT_SYNC' when it is missing, and the game then stutters while streaming"
 fi
+# The BC-250 amdgpu extras by what the running module offers, whatever the distribution or kernel name (a
+# linux-cachyos-bc250 build, or the same patches in another kernel). Information only: none of them is required.
+[ "$(param amdgpu bc250_va_defer_tlb_flush)" = 1 ] && ok "  deferred TLB flushes (patch 0032; KYTY_NATIVE_GPU_VA_BATCH=1 uses them)"
+[ "$(param amdgpu bc250_prt_remainder)" = Y ] && ok "  partial unmaps keep the rest mapped (patch 0033): no PRT pre-splits"
+pf=$(param amdgpu bc250_fault_prefault)
+[ -n "$pf" ] && ok "  $pf pages per CPU fault on GPU memory (patch 0034)"
 pages=$(param ttm pages_limit)
 if [ -n "$pages" ] && [ "$pages" -ge 3670016 ] 2>/dev/null; then
 	ok "GTT limit ttm.pages_limit=$pages ($((pages / 262144)) GiB)"
