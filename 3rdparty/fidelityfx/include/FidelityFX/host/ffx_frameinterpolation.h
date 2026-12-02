@@ -285,6 +285,8 @@ typedef struct FfxFrameInterpolationDispatchDescription {
     // then stores it when the next pair begins).
     float                               kytyPhase;
     uint32_t                            kytyFlags;
+    // kyty: fallbacks to the current frame, {x, lo, hi}; x >= 2 = at the screen's border (a source off screen).
+    float                               kytyLocal[3];
 } FfxFrameInterpolationDispatchDescription;
 
 FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext* context, const FfxFrameInterpolationDispatchDescription* params);

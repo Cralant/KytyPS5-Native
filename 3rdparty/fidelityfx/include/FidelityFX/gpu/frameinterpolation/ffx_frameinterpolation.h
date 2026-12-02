@@ -166,6 +166,26 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
         fGameMvBias = ffxLerp(fGameMvBias, 1.0f, fFrameIndexFactor);
 
         fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, ffxSaturate(fGameMvBias));
+
+        // kyty: GetDebugBarColor() carries Kyty's fallback parameters (ffxFrameInterpolationDispatch): x >= 2 = the border.
+        // Where a source position falls outside the screen FSR has one frame only, moved from elsewhere: a vignette drawn
+        // over the picture becomes a visible frame in fast motion. There the current frame's own pixel, faded in over the
+        // last part of the way to the border.
+        const FfxBoolean bKytyEdge = GetDebugBarColor().x >= 2.0f;
+        if (bKytyEdge)
+        {
+            const FfxFloat32x2 fMvPx   = gameMv.fMotionVector * fUvLetterBoxScale * FfxFloat32x2(DisplaySize());
+            const FfxFloat32x2 fA      = FfxFloat32x2(iPxPos) + fMvPx * KytyPrevScale();
+            const FfxFloat32x2 fB      = FfxFloat32x2(iPxPos) - fMvPx * KytyCurScale();
+            const FfxFloat32x2 fMin    = FfxFloat32x2(InterpolationRectBase());
+            const FfxFloat32x2 fMax    = fMin + FfxFloat32x2(InterpolationRectSize()) - 1.0f;
+            const FfxFloat32x2 fIn     = ffxMin(ffxMin(fA, fB) - fMin, fMax - ffxMax(fA, fB));
+            const FfxFloat32   fInside = ffxMin(fIn.x, fIn.y); // < 0: a source is off screen
+            const FfxFloat32   fSoft   = ffxMax(1.0f, ffxMin(32.0f, 0.25f * length(fMvPx)));
+            const FfxFloat32   fEdge   = length(fMvPx) < 1.0f ? 0.0f : 1.0f - ffxSaturate(fInside / fSoft);
+            fInterpolatedColor         = ffxLerp(fInterpolatedColor, LoadCurrentBackbuffer(FfxInt32x2(iPxPos)), fEdge);
+            fInPaintingWeight          = fInPaintingWeight * (1.0f - fEdge);
+        }
     }
 }
 

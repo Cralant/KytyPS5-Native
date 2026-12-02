@@ -224,6 +224,15 @@ struct Generator::Impl {
 
 	NativeUpscaler::FgFrame             frame {};
 	uint64_t                            last_seq = 0, frame_id = 0;
+
+	// Fallbacks to the current frame (FfxFrameInterpolationDispatchDescription::kytyLocal).
+	static void SetLocal(FfxFrameInterpolationDispatchDescription& d) {
+		static const bool edge = [] { // KYTY_FRAMEGEN_EDGE=0: off
+			const char* e = std::getenv("KYTY_FRAMEGEN_EDGE");
+			return e == nullptr || e[0] != '0';
+		}();
+		d.kytyLocal[0] = edge ? 2.0f : 0.0f;
+	}
 	bool                                reset = true;
 	// Dynamic mode: the pair's id (FSR's frameID for every frame generated between the same two) and whether the
 	// next generation primes the history.
@@ -1017,6 +1026,7 @@ struct Generator::Impl {
 		d.reconstructedPrevDepth          = b.fpGetResource(&b, previous_depth);
 		d.kytyPhase                       = std::clamp(phase, 0.01f, 0.99f);
 		d.kytyFlags                       = KYTY_FI_DISPATCH_NO_STORE;
+		SetLocal(d);
 		KYTY_FG_CHECK2(ffxFrameInterpolationDispatch(&interpolation, &d));
 		const bool shown = !fi_reset_pending;
 		fi_reset_pending = false;
@@ -1092,6 +1102,7 @@ struct Generator::Impl {
 		d.dilatedDepth                    = dd;
 		d.dilatedMotionVectors            = dm;
 		d.reconstructedPrevDepth          = pd;
+		SetLocal(d);
 		KYTY_FG_CHECK(ffxFrameInterpolationDispatch(&interpolation, &d));
 		static unsigned logged = 0;
 		if (logged++ < 4 || frame_id % 1800 == 0) {
