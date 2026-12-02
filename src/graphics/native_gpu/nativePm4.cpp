@@ -2563,6 +2563,7 @@ bool StaleCheckOn() {
 bool FlattenIndirectBuffers(std::span<const uint32_t> in, std::vector<uint32_t>* out, std::string* why,
                             std::vector<SourcePiece>* pieces, std::vector<uint32_t>* marks) {
 	out->clear();
+	out->reserve(in.size()); // a flattened buffer is at least as long as its top level (no-op once reused)
 	if (pieces != nullptr) {
 		pieces->clear();
 	}

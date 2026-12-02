@@ -37,6 +37,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <sched.h>
 #include <linux/falloc.h>
 #include <sys/ioctl.h>
@@ -253,6 +254,78 @@ struct GemLockSite {
 inline constexpr uint32_t kBc250DeferTlbFlush = 1u << 15u;
 // (bc250) Whether this thread is inside a VA batch (GemBacking::BeginVaBatch / EndVaBatch).
 inline thread_local bool t_va_defer = false;
+
+// (bc250) View pre-touch (KYTY_NATIVE_GPU_PRETOUCH=1, default off; KYTY_NATIVE_GPU_PRETOUCH_KB = step, default 64): a
+// helper thread faults in each fresh buffer-backed CPU view right after it is mapped, so the guest's own threads find its
+// pages present instead of taking the CPU fault themselves (a GEM fault takes the BO's reservation, which an always-valid
+// BO shares with the VM root that every CS and GEM_VA holds; the guest thread then waits behind submissions). One byte per
+// step goes through pwrite() into a memfd: the kernel's copy from user runs the normal fault handler, and an address that
+// was unmapped or trapped again meanwhile gives EFAULT instead of a signal. GUP-based MADV_POPULATE_* refuses PFN maps.
+class ViewPretouch {
+public:
+	static ViewPretouch* Get() {
+		static ViewPretouch* p = [] () -> ViewPretouch* {
+			const char* v = std::getenv("KYTY_NATIVE_GPU_PRETOUCH");
+			if (v == nullptr || v[0] != '1') return nullptr;
+			return new ViewPretouch;
+		}();
+		return p;
+	}
+	void Queue(uint64_t vaddr, uint64_t size) {
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			if (m_queue.size() >= 8192) {
+				m_queue.erase(m_queue.begin());
+				m_dropped++;
+			}
+			m_queue.emplace_back(vaddr, size);
+		}
+		m_cv.notify_one();
+	}
+
+private:
+	ViewPretouch() {
+		const char* kb = std::getenv("KYTY_NATIVE_GPU_PRETOUCH_KB");
+		const uint64_t step_kb = kb != nullptr ? std::strtoull(kb, nullptr, 10) : 64;
+		m_step = std::max<uint64_t>(4, step_kb) * 1024;
+		m_fd = ::memfd_create("KytyViewPretouch", MFD_CLOEXEC);
+		std::thread([this] { Run(); }).detach();
+		std::fprintf(stderr, "GemBacking: view pre-touch on (step %llu KiB)\n", static_cast<unsigned long long>(m_step / 1024));
+	}
+	void Run() {
+		pthread_setname_np(pthread_self(), "kyty-pretouch");
+		uint64_t views = 0, touches = 0, faults_lost = 0;
+		for (;;) {
+			std::pair<uint64_t, uint64_t> job;
+			{
+				std::unique_lock<std::mutex> lock(m_mutex);
+				m_cv.wait(lock, [&] { return !m_queue.empty(); });
+				job = m_queue.front();
+				m_queue.erase(m_queue.begin());
+			}
+			const uint64_t start = job.first & ~uint64_t {0xfff};
+			const uint64_t end   = job.first + job.second;
+			for (uint64_t a = start; a < end; a += m_step) {
+				touches++;
+				if (::pwrite(m_fd, reinterpret_cast<const void*>(a), 1, 0) != 1) {
+					faults_lost++;
+					break;
+				}
+			}
+			if (++views % 50000 == 0) {
+				std::fprintf(stderr, "[pretouch] views %llu, touches %llu, stopped early %llu, dropped %llu\n",
+				             static_cast<unsigned long long>(views), static_cast<unsigned long long>(touches),
+				             static_cast<unsigned long long>(faults_lost), static_cast<unsigned long long>(m_dropped));
+			}
+		}
+	}
+	std::mutex                                  m_mutex;
+	std::condition_variable                     m_cv;
+	std::vector<std::pair<uint64_t, uint64_t>>  m_queue;
+	uint64_t                                    m_dropped = 0;
+	uint64_t                                    m_step    = 64 * 1024;
+	int                                         m_fd      = -1;
+};
 
 class GemBacking {
 public:
@@ -663,12 +736,18 @@ public:
 		if (size == 0 || !EnsureRange(offset, size)) {
 			return false;
 		}
+		ViewPretouch* const pretouch = ViewPretouch::Get();
+		std::array<std::pair<uint64_t, uint64_t>, 8> touch {};
+		size_t touch_count = 0;
 		GemLockSite gem_lock_site(__func__);
-		std::lock_guard<TimedMutex> lock(m_lock);
+		std::unique_lock<TimedMutex> lock(m_lock);
 		m_mapping_index.Erase(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
 		bool ok = ForEachBackingPiece(offset, size,
 		                              [&](const Bo& bo, uint64_t bo_size, uint64_t inner, bool resident, bool carved, uint64_t done, uint64_t part) {
 			void* const dst = reinterpret_cast<void*>(vaddr + done);
+			if (pretouch != nullptr && resident && touch_count < touch.size()) {
+				touch[touch_count++] = {vaddr + done, part};
+			}
 			const bool  mapped =
 			    resident ? MapBoPiece(bo, bo_size, inner, part, prot, dst)
 			             : ::mmap(dst, part, prot, MAP_SHARED | MAP_FIXED, m_mem_fd, static_cast<off_t>(offset + done)) == dst;
@@ -685,6 +764,12 @@ public:
 			EraseViewsUnlocked(vaddr, size);
 			m_views[vaddr] = View {size, offset, false};
 			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, false});
+		}
+		lock.unlock();
+		if (ok) {
+			for (size_t i = 0; i < touch_count; i++) {
+				pretouch->Queue(touch[i].first, touch[i].second);
+			}
 		}
 		return ok;
 	}

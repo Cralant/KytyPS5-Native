@@ -224,6 +224,9 @@ private:
 	uint32_t                           m_open_dcb = 0, m_open_acb = 0;
 };
 thread_local uint64_t t_trace_job = 0; // the submission the worker is translating
+// KYTY_NATIVE_GPU_FLIP_TRACE=gpu: when the guest submitted the buffer the worker is translating, and when the worker took it.
+thread_local double t_trace_enqueued = 0.0;
+thread_local double t_trace_picked   = 0.0;
 // KYTY_NATIVE_GPU_VA_DEFER: set while a LabelPipeline job (stamped with its page-table point when the guest submitted it)
 // is translated; Shadow::Submit stamps any other submission with the point when it runs.
 thread_local bool t_va_job = false;
@@ -1621,7 +1624,21 @@ public:
 		// Command buffers written in chunks (INDIRECT_BUFFER chains, REWIND) are translated as the CP
 		// fetches them. A buffer with `source` comes from TranslateChunks, which inlined it already: a second
 		// pass would only walk it to find nothing to inline.
+		// The flattened copy reuses the last one's capacity (m_flat_scratch, under m_mutex): growing a fresh vector
+		// for every buffer was ~5% of the translator thread (reallocation and copy in _M_range_insert).
 		std::vector<uint32_t>    flat;
+		flat.swap(m_flat_scratch);
+		flat.clear();
+		struct FlatBack {
+			std::vector<uint32_t>& flat;
+			std::vector<uint32_t>& keep;
+			~FlatBack() {
+				if (flat.capacity() <= (8u << 20u)) { // keep at most 32 MiB around
+					flat.clear();
+					keep.swap(flat);
+				}
+			}
+		} flat_back {flat, m_flat_scratch};
 		std::string              flat_why;
 		std::vector<SourcePiece> pieces;
 		const bool               direct = m_direct_min_dw != 0 && !acb;
@@ -1677,7 +1694,15 @@ public:
 			ArmInjectLocked(acb, agr);
 		}
 		const double       t_core      = NowSecShadow();
+		const uint64_t     spans_from  = m_translator.GpuSpansNext();
 		Pm4TranslateResult result      = pre != nullptr ? std::move(pre->result) : tr.Translate(dcb);
+		if (m_trace_gpu && !acb) {
+			const double t_done = NowSecShadow();
+			for (uint64_t sp = spans_from; sp < m_translator.GpuSpansNext(); sp++) {
+				m_span_times[sp % kGpuTimesPairs] = SpanTimes {t_trace_enqueued != 0 ? t_trace_enqueued : t_core,
+				                                               t_trace_picked != 0 ? t_trace_picked : t_core, t_done, 0.0, 0.0, 0.0};
+			}
+		}
 		if (result.injected) {
 			std::fprintf(stderr, "native inject: %s at dcb %llu (%s %llu carries it on scratch + %u)\n", InjectName(),
 			             static_cast<unsigned long long>(m_frames), kind, static_cast<unsigned long long>(frame), kInjectOffset);
@@ -2162,6 +2187,9 @@ public:
 				wrapped = std::move(d.ib);
 			}
 			AppendToBatchLocked(wrapped);
+			if (m_trace_gpu && !acb) {
+				StampSpansLocked(m_span_append_from, [](auto& t, double now) { t.appended = now; });
+			}
 			if (!acb && m_acb_defer) {
 				for (const auto& [a, v]: result.label_writes) {
 					if (a != 0) {
@@ -2189,6 +2217,9 @@ public:
 			r       = m_submitter->Submit(ib, handles, m_timeout_sec);
 		}
 		SetStage(Stage::Idle, frame);
+		if (m_trace_gpu && r.submitted && !acb) {
+			StampSpansSubmittedLocked();
+		}
 
 		const bool detail = frame < 3 || (frame % 120 == 0);
 		if (!r.submitted) {
@@ -2674,6 +2705,35 @@ public:
 		m_chain_max_s = std::max(m_chain_max_s, latency);
 	}
 
+	template <typename Set>
+	void StampSpansLocked(uint64_t& from, Set set) {
+		const double now = NowSecShadow();
+		for (const uint64_t next = m_translator.GpuSpansNext(); from < next; from++) {
+			set(m_span_times[from % kGpuTimesPairs], now);
+		}
+	}
+	void StampSpansSubmittedLocked() {
+		const double now = NowSecShadow();
+		for (const uint64_t next = m_translator.GpuSpansNext(); m_span_submit_from < next; m_span_submit_from++) {
+			m_span_times[m_span_submit_from % kGpuTimesPairs].submitted = now;
+		}
+	}
+	// The CPU time (NowSecShadow) of GPU clock 0: AMDGPU_INFO_TIMESTAMP between two CPU reads.
+	double GpuClockOffset() {
+		uint64_t ticks = 0;
+		struct drm_amdgpu_info request;
+		std::memset(&request, 0, sizeof(request));
+		request.return_pointer = reinterpret_cast<uintptr_t>(&ticks);
+		request.return_size    = sizeof(ticks);
+		request.query          = AMDGPU_INFO_TIMESTAMP;
+		const double a = NowSecShadow();
+		if (::ioctl(m_submitter->DrmFd(), DRM_IOCTL_AMDGPU_INFO, &request) != 0) {
+			return 0.0;
+		}
+		const double b = NowSecShadow();
+		return (a + b) / 2 - static_cast<double>(ticks) / kGpuClockHz;
+	}
+
 	// KYTY_NATIVE_GPU_FLIP_TRACE=gpu: when each buffer writing a label was translated, and when each DCB
 	// whose GPU waits are timed was, to tell a GPU wait for compute work from one for our own latency.
 	void NoteLabelWriters(bool acb, const Pm4TranslateResult& result) {
@@ -2750,6 +2810,30 @@ public:
 			uint64_t n = 0, met = 0;
 		};
 		static std::map<std::string, WaitAgg> by_writer;
+		// The gfx ring idle between two timed buffers, split by what the next one was still waiting for at each moment:
+		// the guest's submission (game), the worker taking it (queue), its translation, the CS ioctl, or nothing of
+		// ours (kernel: scheduler, dependencies, Kyty's own jobs in between). [0..4], ms this flip; bad: a buffer that
+		// started on the GPU before its ioctl returned by over 1 ms (the clock mapping is off).
+		static uint64_t prev_end = 0;
+		double         gap[7] = {0, 0, 0, 0, 0, 0, 0};
+		uint32_t       clock_bad = 0;
+		const double   clock_off = m_trace_gpu ? GpuClockOffset() : 0.0;
+		auto split_gap = [&](uint64_t from_tick, uint64_t to_tick, const SpanTimes& st) {
+			const double g0 = clock_off + static_cast<double>(from_tick) / kGpuClockHz;
+			const double g1 = clock_off + static_cast<double>(to_tick) / kGpuClockHz;
+			if (st.submitted != 0 && g1 + 1e-3 < st.submitted) {
+				clock_bad++;
+			}
+			// A stamp never taken (0) adds nothing: the time goes to the next stage that was stamped.
+			const double marks[6] = {st.guest, st.picked, st.translated, st.appended, st.flushing, st.submitted != 0 ? st.submitted : g1};
+			double       at       = g0;
+			for (int k = 0; k < 6; k++) {
+				const double upto = std::min(g1, std::max(at, marks[k]));
+				gap[k] += (upto - at) * 1e3;
+				at = upto;
+			}
+			gap[6] += (g1 - at) * 1e3;
+		};
 		auto take = [&](uint64_t offset, uint64_t& from, uint64_t next, uint32_t* n, bool label_waits) {
 			double ms = 0;
 			for (; from < next; from++) {
@@ -2757,6 +2841,12 @@ public:
 				const uint64_t b = p[0], e = p[1];
 				if (e == 0 && next - from < 64) {
 					break; // still on the GPU
+				}
+				if (!label_waits && b != 0 && e >= b) {
+					if (prev_end != 0 && b > prev_end && b - prev_end < 100000000ull) {
+						split_gap(prev_end, b, m_span_times[from % kGpuTimesPairs]);
+					}
+					prev_end = e;
 				}
 				if (b != 0 && e >= b) {
 					const double one = static_cast<double>(e - b) * 1e-5; // 100 MHz
@@ -2802,6 +2892,16 @@ public:
 			for (const auto& [key, agg]: by_writer) {
 				total += agg.ms;
 			}
+			static std::FILE* wf = std::fopen("flipwaits.txt", "w");
+			if (wf != nullptr) {
+				std::fprintf(wf, "flip %llu: %.2f ms a flip\n", static_cast<unsigned long long>(flip), total / 600.0);
+				for (const auto& [key, agg]: by_writer) {
+					std::fprintf(wf, "  %s: %.2f ms a flip, %.1f waits, %.3f ms each (max %.2f), writer %+.2f ms after the DCB, met %.0f%%\n",
+					             key.c_str(), agg.ms / 600.0, static_cast<double>(agg.n) / 600.0, agg.ms / static_cast<double>(agg.n), agg.max_ms,
+					             agg.lag_ms / static_cast<double>(agg.n), 100.0 * static_cast<double>(agg.met) / static_cast<double>(agg.n));
+				}
+				std::fflush(wf);
+			}
 			std::fprintf(stderr, "native trace: gfx GPU waits over 600 flips: %.2f ms a flip, by the label's writer:\n", total / 600.0);
 			for (const auto& [key, agg]: by_writer) {
 				std::fprintf(stderr,
@@ -2822,9 +2922,10 @@ public:
 			}
 			std::fprintf(f, "flip,t_s,interval_ms,translate_ms,submit_ms,gpu_busy_ms,present_ms,dcbs,dcb_kdw,acbs,acb_kdw,"
 			                "interrupts,gpu_waits,labels,gfx_gpu_ms,gfx_buffers,gfx_wait_ms,gfx_waits,dcb_ago_ms,stall_max_ms,"
-			                "stalls_4ms,minflt,majflt,nvcsw,nivcsw,guest_dcb_ago_ms,irq_timeouts,dcb_latency_ms,game_gap_ms,acb_gap_ms,acb_latency_max_ms\n");
+			                "stalls_4ms,minflt,majflt,nvcsw,nivcsw,guest_dcb_ago_ms,irq_timeouts,dcb_latency_ms,game_gap_ms,acb_gap_ms,acb_latency_max_ms,"
+			                "idle_game_ms,idle_queue_ms,idle_translate_ms,idle_post_ms,idle_pump_ms,idle_flush_ms,idle_kernel_ms,clock_bad\n");
 		} else {
-			std::fprintf(f, "%llu,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,%.1f,%llu,%.1f,%llu,%llu,%llu,%.2f,%u,%.2f,%u,%.2f,%.2f,%llu,%ld,%ld,%ld,%ld,%.2f,%llu,%.2f,%.2f,%.2f,%.2f\n",
+			std::fprintf(f, "%llu,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,%.1f,%llu,%.1f,%llu,%llu,%llu,%.2f,%u,%.2f,%u,%.2f,%.2f,%llu,%ld,%ld,%ld,%ld,%.2f,%llu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%u\n",
 			             static_cast<unsigned long long>(flip), now, (now - prev.t) * 1e3, cur.translate_ms - prev.translate_ms,
 			             (cur.busy_s - prev.busy_s) * 1e3, (cur.gpu_s - prev.gpu_s) * 1e3, present_s * 1e3,
 			             static_cast<unsigned long long>(cur.dcbs - prev.dcbs), (cur.dcb_dw - prev.dcb_dw) / 1e3,
@@ -2835,7 +2936,8 @@ public:
 			             ru.ru_nvcsw - ru_prev.ru_nvcsw, ru.ru_nivcsw - ru_prev.ru_nivcsw, guest_ago_ms,
 			             static_cast<unsigned long long>(m_irq_timeouts.load(std::memory_order_relaxed) - irq_timeouts_prev),
 			             m_trace_dcb_latency.load(std::memory_order_relaxed) * 1e3, m_trace_game_gap.load(std::memory_order_relaxed) * 1e3,
-			             m_trace_acb_gap.load(std::memory_order_relaxed) * 1e3, m_trace_acb_latency_max.exchange(0.0) * 1e3);
+			             m_trace_acb_gap.load(std::memory_order_relaxed) * 1e3, m_trace_acb_latency_max.exchange(0.0) * 1e3,
+			             gap[0], gap[1], gap[2], gap[3], gap[4], gap[5], gap[6], clock_bad);
 			if ((flip & 63u) == 0) {
 				std::fflush(f);
 			}
@@ -3336,6 +3438,7 @@ public:
 			m_translator.SetGpuTimes(va, va + 16ull * kGpuTimesPairs, kGpuTimesPairs);
 			m_trace_gpu = true;
 			m_wait_dcb_time.assign(kGpuTimesPairs, 0.0);
+			m_span_times.assign(kGpuTimesPairs, SpanTimes {});
 		}
 		// Direct runs: DCB stretches passed on as written run from the title's buffer as IB2s
 		// (Pm4Translator::SetDirectRuns), as the PS5's CP runs the title's own buffer. An IB2 costs the CP
@@ -5358,6 +5461,18 @@ private:
 		}
 	}
 	void StreamFlushLocked(std::vector<uint32_t>& batch) {
+		// FLIP_TRACE=gpu: what was translated is with the GPU once this returns (a CS, or a chunk published to the stream).
+		struct StampOnExit {
+			Shadow* self;
+			~StampOnExit() {
+				if (self->m_trace_gpu) {
+					self->StampSpansSubmittedLocked();
+				}
+			}
+		} stamp_on_exit {this};
+		if (m_trace_gpu) {
+			StampSpansLocked(m_span_flush_from, [](auto& t, double now) { t.flushing = now; });
+		}
 #if KYTY_GEM_BACKING_SUPPORTED
 		if (m_stream == StreamState::Head) {
 			if (m_stream_final || m_disabled || batch.empty()) {
@@ -5568,6 +5683,9 @@ private:
 			r       = m_submitter->Submit(batch, handles, m_timeout_sec, target);
 		}
 		batch.clear();
+		if (m_trace_gpu && r.submitted && target.ip_type == AMDGPU_HW_IP_GFX) {
+			StampSpansSubmittedLocked();
+		}
 		if (!r.submitted) {
 			if (audit_job) {
 				Audit().JobFailed(slot);
@@ -7047,6 +7165,7 @@ private:
 	bool          m_pipelined        = false;
 	bool          m_labels           = false;
 	int           m_validate         = 1;
+	std::vector<uint32_t> m_flat_scratch; // Submit's flattened copy, kept for its capacity (under m_mutex)
 	uint32_t      m_validate_refused = 0;
 	uint64_t      m_labels_stats[8] = {}; // GPU labels, tracker labels, interrupts, native/cut/barrier waits, CPU timestamps, GPU timestamps
 	uint64_t      m_labels_mark[8]  = {}; // m_labels_stats at the previous flip report (per-flip deltas)
@@ -7377,6 +7496,11 @@ private:
 	bool                                      m_trace_gpu = false;
 	std::unordered_map<uint64_t, LabelWriter> m_label_writer;
 	std::vector<double>                       m_wait_dcb_time;
+	// Per gfx GPU clock pair (FLIP_TRACE=gpu): the guest's submission, the worker taking it, the translation done, the CS
+	// ioctl done; FlipTrace splits the gfx ring's idle time between buffers by which of these came last.
+	struct SpanTimes { double guest = 0, picked = 0, translated = 0, appended = 0, flushing = 0, submitted = 0; };
+	std::vector<SpanTimes>                    m_span_times;
+	uint64_t                                  m_span_submit_from = 0, m_span_append_from = 0, m_span_flush_from = 0;
 	uint64_t                                  m_wait_stamped = 0;
 	uint64_t                m_direct_ib2    = 0; // Pm4TranslateStats::direct_ib2 and direct_dw, same flips
 	uint64_t                m_direct_dw     = 0;
@@ -7663,6 +7787,16 @@ public:
 		if (m_acb_thread && buffer == nullptr) {
 			job.gate = m_acb_gate.EnqueueNull();
 		}
+		if (m_prep_on && buffer != nullptr && queue == 0) {
+			job.prep          = std::make_shared<Prep>();
+			job.prep->buffer  = buffer;
+			job.prep->size_dw = size_dw;
+			{
+				std::lock_guard<std::mutex> prep_lock(m_prep_mutex);
+				m_prep_queue.push_back(job.prep);
+			}
+			m_prep_cv.notify_one();
+		}
 		m_jobs.push_back(std::move(job));
 		m_cv.notify_one();
 	}
@@ -7744,6 +7878,80 @@ private:
 	}
 
 private:
+	// KYTY_NATIVE_GPU_PREP_THREAD=1: a thread of its own does the stateless first steps of a queue-0 graphics buffer as
+	// soon as the guest submits it, beside the worker's translation of the buffers before it: the REWIND check
+	// (FindRewindStop) and the inlining of its calls and chains (FlattenIndirectBuffers, which TranslateChunks needs). The
+	// worker takes the result when it gets to the buffer, or does the work itself if the thread has not started on it.
+	// Both read only the guest's buffer, which the guest no longer changes once submitted, but for REWIND valid bits
+	// (0 -> 1 only): a stop seen early is checked again by the worker. Off with the stale check or the command trap,
+	// whose records belong to the worker's inlining.
+	struct Prep {
+		std::atomic<int>         state {0}; // 0 queued, 1 taken, 2 done
+		const uint32_t*          buffer  = nullptr;
+		uint32_t                 size_dw = 0;
+		bool                     stop_found = false;
+		bool                     flattened  = false;
+		std::vector<uint32_t>    flat;
+		std::vector<SourcePiece> source;
+		std::string              why;
+		std::vector<uint32_t>    marks;
+		bool                     counted = false; // the worker's: g_prep_* counted it
+	};
+	static void RunPrep(Prep& p) {
+		RewindStop stop;
+		p.stop_found = FindRewindStop(std::span<const uint32_t>(p.buffer, p.size_dw), &stop);
+		if (!p.stop_found) {
+			p.flattened = FlattenIndirectBuffers(std::span<const uint32_t>(p.buffer, p.size_dw), &p.flat, &p.why, &p.source, &p.marks);
+		}
+	}
+	// The worker's side: the finished Prep for exactly this buffer, or nullptr.
+	static Prep* TakePrep(const std::shared_ptr<Prep>& prep, const uint32_t* buffer, uint32_t size_dw) {
+		if (!prep || prep->buffer != buffer || prep->size_dw != size_dw) {
+			return nullptr;
+		}
+		int expected = 0;
+		if (prep->state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+			RunPrep(*prep); // the thread has not got to it: no waiting for it
+			prep->state.store(2, std::memory_order_release);
+			if (!std::exchange(prep->counted, true)) {
+				g_prep_inline.fetch_add(1, std::memory_order_relaxed);
+			}
+		} else {
+			while (prep->state.load(std::memory_order_acquire) != 2) {
+				std::this_thread::yield();
+			}
+			if (!std::exchange(prep->counted, true)) {
+				g_prep_ahead.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		return prep.get();
+	}
+	static inline std::atomic<uint64_t> g_prep_ahead {0}, g_prep_inline {0};
+	bool                                    m_prep_on = false;
+	std::mutex                              m_prep_mutex;
+	std::condition_variable                 m_prep_cv;
+	std::deque<std::shared_ptr<Prep>>       m_prep_queue;
+	void WorkPrep() {
+		::prctl(PR_SET_NAME, "kyty-dcb-prep", 0ul, 0ul, 0ul);
+		for (uint64_t n = 1;; n++) {
+			std::shared_ptr<Prep> p;
+			{
+				std::unique_lock<std::mutex> lock(m_prep_mutex);
+				m_prep_cv.wait(lock, [this] { return !m_prep_queue.empty(); });
+				p = std::move(m_prep_queue.front());
+				m_prep_queue.pop_front();
+			}
+			int expected = 0;
+			if (p->state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+				RunPrep(*p);
+				p->state.store(2, std::memory_order_release);
+			}
+			if (n % 20000 == 0) {
+				std::fprintf(stderr, "native shadow: DCB prep thread: %llu buffers done ahead, %llu by the worker itself\n",
+				             static_cast<unsigned long long>(g_prep_ahead.load()), static_cast<unsigned long long>(g_prep_inline.load()));
+			}
+		}
+	}
 	struct Job {
 		const uint32_t* buffer;
 		uint32_t        size_dw;
@@ -7753,6 +7961,7 @@ private:
 		uint64_t        gate  = 0; // m_acb_gate's stamp, with the ACB thread: compute buffers and Kyty's own submissions
 		uint64_t        trace = 0; // SubmitTrace's id
 		uint64_t        va    = 0; // KYTY_NATIVE_GPU_VA_DEFER: the latest deferred page-table point when the guest submitted it
+		std::shared_ptr<Prep> prep; // KYTY_NATIVE_GPU_PREP_THREAD: its first steps, for this exact buffer
 	};
 	// What runs once a buffer is done.
 	struct Done {
@@ -7835,6 +8044,15 @@ private:
 		               !EnvIs("KYTY_NATIVE_GPU_ACB_AHEAD", "0");
 		if (m_acb_thread) {
 			Shadow::Instance().UseAcbThread(&m_acb_oracle);
+		}
+		m_prep_on = m_native && (m_chunk_dw != 0 || m_chunk_guest) && EnvIs("KYTY_NATIVE_GPU_PREP_THREAD", "1") && !StaleCheckOn() &&
+		            !CmdTrapOn();
+		if (m_prep_on) {
+			std::fprintf(stderr, "native shadow: DCB prep thread on (REWIND check and inlining ahead of the worker)\n");
+			std::thread([this] {
+				RunAtTopClock();
+				WorkPrep();
+			}).detach();
 		}
 		std::thread([this] {
 			RunAtTopClock();
@@ -7989,8 +8207,9 @@ private:
 					continue;
 				}
 				if (job.buffer != nullptr && job.queue == 0) {
-					RewindStop stop;
-					if (FindRewindStop(std::span<const uint32_t>(job.buffer, job.size_dw), &stop)) {
+					RewindStop  stop;
+					const Prep* prep = TakePrep(job.prep, job.buffer, job.size_dw);
+					if ((prep == nullptr || prep->stop_found) && FindRewindStop(std::span<const uint32_t>(job.buffer, job.size_dw), &stop)) {
 						Job rest = job;
 						if (stop.next != nullptr) {
 							if (stop.call && stop.at + 4u < job.size_dw) {
@@ -8030,6 +8249,14 @@ private:
 						m_acb_gate.NullPassed();
 					}
 					m_acb_cv.notify_one();
+				}
+				// KYTY_NATIVE_GPU_FLUSH_EACH=1: each buffer goes to the GPU once it is translated, not when the whole round is.
+				// A round holds every buffer queued while the worker was busy (17-56 graphics buffers a flip in the city):
+				// the last chunk of each, and each unchunked buffer, waited for the rest (the gfx ring idled ~6 ms a flip in
+				// the house). Costs a flush (a CS or a stream part) per buffer instead of one per round.
+				static const bool flush_each = EnvOn("KYTY_NATIVE_GPU_FLUSH_EACH");
+				if (flush_each && job.buffer != nullptr && !m_round.empty()) {
+					PumpAndFlush();
 				}
 			}
 			DrainAcbDone();
@@ -8072,6 +8299,8 @@ private:
 			uint64_t outer;
 			~TraceScope() { t_trace_job = outer; }
 		} trace_scope {std::exchange(t_trace_job, job.trace)};
+		t_trace_enqueued = job.enqueued;
+		t_trace_picked   = picked;
 		Shadow::Instance().NoteJobVa(job.va, !IsGuestComputeQueue(job.queue));
 		const VaJobScope va_scope;
 		auto done      = std::make_shared<Done>();
@@ -8341,7 +8570,19 @@ private:
 		std::span<const uint32_t> whole(job.buffer, job.size_dw);
 		std::string               why;
 		std::vector<uint32_t>     marks;
-		if (FlattenIndirectBuffers(whole, &flat, &why, &source, &marks)) {
+		bool                      flattened = false;
+		Prep* const               prep      = TakePrep(job.prep, job.buffer, job.size_dw);
+		if (prep != nullptr && !prep->stop_found) {
+			flattened = prep->flattened;
+			flat      = std::move(prep->flat);
+			source    = std::move(prep->source);
+			why       = std::move(prep->why);
+			marks     = std::move(prep->marks);
+			prep->buffer = nullptr; // used up: nothing takes it again
+		} else {
+			flattened = FlattenIndirectBuffers(whole, &flat, &why, &source, &marks);
+		}
+		if (flattened) {
 			whole = flat;
 		} else if (!why.empty()) {
 			// Not inlined (a REWIND the title has not validated yet, ...): the buffer goes the usual way,
@@ -8482,6 +8723,14 @@ private:
 			done->tail.insert(done->tail.end(), r.cpu_tail.begin(), r.cpu_tail.end());
 			PushPieces(r, c + 1 == chunks.size() ? done : nullptr, queue);
 			if (c + 1 < chunks.size()) {
+				// KYTY_NATIVE_GPU_FLUSH_FIRST=1: the chunk goes to the GPU before the compute buffers are translated, not
+				// after (the gfx ring idled ~3-7 ms a frame in the city with a translated chunk waiting for them); their
+				// pieces follow in a flush of their own. Compute runs on KFD queues and gfx waits are GPU waits, so
+				// neither order holds the other back.
+				static const bool flush_first = EnvOn("KYTY_NATIVE_GPU_FLUSH_FIRST");
+				if (flush_first) {
+					PumpAndFlush();
+				}
 				TranslateComputeAhead(job.queue);
 				PumpAndFlush(); // this chunk runs while the next is translated
 			}

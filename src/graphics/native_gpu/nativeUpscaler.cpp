@@ -3479,7 +3479,18 @@ bool JitterRecordOrPredict(uint64_t index, bool have, float* j) {
 	return false;
 }
 // Is the shader at `shader` the profile's TAA pass (its code hash, cached per address)?
+std::atomic<uint32_t> g_taa_shaders_gen {1}; // bumped when g_taa_shaders is cleared
 bool TaaShaderMatch(uint64_t shader) {
+	// Asked for every dispatch: a per-thread cache of answers already in g_taa_shaders skips its mutex and lookup.
+	struct Hit {
+		uint64_t shader;
+		uint32_t gen;
+		bool     match;
+	};
+	thread_local std::array<Hit, 64> hits {};
+	Hit&           hit = hits[(shader >> 8u) & 63u];
+	const uint32_t gen = g_taa_shaders_gen.load(std::memory_order_acquire);
+	if (hit.shader == shader && hit.gen == gen) return hit.match;
 	const TitleProfile& P = Prof();
 	std::lock_guard     lock(g_taa_mutex);
 	auto                it = g_taa_shaders.find(shader);
@@ -3493,12 +3504,18 @@ bool TaaShaderMatch(uint64_t shader) {
 			LogJson("{\"event\":\"taa_candidate\",\"address\":\"0x%llx\",\"hash\":\"0x%016llx\"}", static_cast<unsigned long long>(shader),
 			        static_cast<unsigned long long>(h));
 		}
-		if (g_taa_shaders.size() > 65536) g_taa_shaders.clear();
+		if (g_taa_shaders.size() > 65536) {
+			const bool match = it->second;
+			g_taa_shaders.clear();
+			g_taa_shaders_gen.fetch_add(1, std::memory_order_acq_rel);
+			return match;
+		}
 		if (it->second) {
 			LogJson("{\"event\":\"taa_shader\",\"address\":\"0x%llx\",\"hash\":\"0x%016llx\"}", static_cast<unsigned long long>(shader),
 			        static_cast<unsigned long long>(h));
 		}
 	}
+	hit = {shader, gen, it->second};
 	return it->second;
 }
 // Where the TAA pass runs and how often it is captured, every 5 s while it appears (diagnostic): direct dispatches on the
