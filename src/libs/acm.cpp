@@ -12,6 +12,8 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <pthread.h>
 #include <thread>
@@ -196,7 +198,7 @@ struct AcmFftPlan {
 };
 static const AcmFftPlan* acm_plan(uint32_t n) { // (under g_acm_conv_mutex)
 	static std::unordered_map<uint32_t, AcmFftPlan> plans;
-	if (n != 256 && n != 512 && n != 1024 && n != 2048) {
+	if (n != 256 && n != 512 && n != 1024 && n != 2048 && n != 4096 && n != 8192) {
 		return nullptr;
 	}
 	auto it = plans.find(n);
@@ -270,6 +272,206 @@ static void acm_block_spectrum(AcmSpectra* spectra, uint32_t index, const float*
 	spectra->state[index] = 1;
 }
 
+// Two-level partitioning (KYTY_ACM_TWO_LEVEL=0 turns it off). A filter's first kAcmTailFactor blocks are convolved block by
+// block as the library describes; the rest in partitions of kAcmTailFactor blocks (P = 4 x blockSize samples) through a 2P
+// transform, once every kAcmTailFactor jobs of a history. The sum is the same (up to rounding) with a quarter of the
+// spectrum products for the tail, which is where the time went: ~78-block filters, 86% of the reverb in the
+// multiply-accumulate. The history's samples are kept here in P-sample segments (the guest ring is read only to seed them),
+// so a tail partition m of group G (jobs G x F .. G x F + F - 1) uses the spectrum of [S(G-2-m) | S(G-1-m)], already complete
+// when the group's first job runs. History older than the ring's count of held blocks is zero here, and filter blocks
+// beyond the ring's length are left out, as in the block-by-block form.
+constexpr uint32_t kAcmTailFactor = 4;
+// Below this many blocks the tail's own work (its segments' transforms, a 2P inverse a group) costs more than it saves
+// (standalone bench: 16 blocks 0.6-0.9x, 32 blocks 1.25x, 78 blocks 2x, 200 blocks 2.7x).
+constexpr uint32_t kAcmTailMinBlocks = 24;
+static bool        g_acm_two_level = [] {
+    const char* v = std::getenv("KYTY_ACM_TWO_LEVEL");
+    return v == nullptr || v[0] != '0';
+}();
+struct AcmTailInput {
+	uint32_t             b = 0, depth = 0, ring_blocks = 0, last_current = 0, last_available = 0;
+	bool                 seeded = false;
+	uint64_t             seed = 0;     // which seeding (outputs made before it are stale)
+	uint64_t             jobs = 0;     // blocks fed since the seeding
+	uint64_t             segments = 0; // full segments since the seeding
+	std::vector<float>   seg, prev;    // the segment being filled, the last full one
+	std::vector<float>   re, im;       // [S(q-1) | S(q)] of the last `depth` full segments, P + 1 bins each
+	std::vector<uint8_t> loud;
+};
+struct AcmTailFilter {
+	uint32_t             b = 0, blocks = 0, chunks = 0; // blocks: the filter's, capped at the ring's
+	uint64_t             epoch = 1;                     // grows when a partition is made again
+	std::vector<float>   re, im;
+	std::vector<uint8_t> state; // per partition: 0 to make, 1 made, 2 made and all zero
+	std::vector<uint64_t> tag;  // per block: what it held when its partition was made (blocks 0..F-1 unused)
+};
+struct AcmTailOut {
+	uint64_t           group = ~0ull, seed = 0, epoch = 0;
+	bool               loud = false;
+	std::vector<float> y; // the group's P samples, normalized, before the gain
+};
+static uint64_t                                                           g_acm_tail_seeds = 0;
+static std::unordered_map<uintptr_t, AcmTailInput>                        g_acm_tail_inputs;
+static std::map<std::pair<uintptr_t, uint32_t>, AcmTailFilter>            g_acm_tail_filters;
+static std::map<std::pair<uintptr_t, uintptr_t>, AcmTailOut>              g_acm_tail_outs;
+
+static void acm_tail_push(AcmTailInput& t, const float* x, const AcmFftPlan& big, std::vector<float>* work) {
+	const uint32_t b = t.b, p = kAcmTailFactor * b;
+	float*         dst = t.seg.data() + static_cast<size_t>(t.jobs % kAcmTailFactor) * b;
+	for (uint32_t i = 0; i < b; i++) {
+		dst[i] = x != nullptr && std::isfinite(x[i]) ? x[i] : 0.0f;
+	}
+	t.jobs++;
+	if (t.jobs % kAcmTailFactor != 0) {
+		return;
+	}
+	work->resize(2 * p);
+	std::memcpy(work->data(), t.prev.data(), p * sizeof(float));
+	std::memcpy(work->data() + p, t.seg.data(), p * sizeof(float));
+	const uint32_t slot = static_cast<uint32_t>(t.segments % t.depth);
+	float*         re   = t.re.data() + static_cast<size_t>(slot) * (p + 1);
+	float*         im   = t.im.data() + static_cast<size_t>(slot) * (p + 1);
+	bool           loud = false;
+	for (uint32_t i = 0; i < 2 * p && !loud; i++) {
+		loud = (*work)[i] != 0.0f;
+	}
+	if (loud) {
+		big.Forward(work->data(), re, im);
+	}
+	t.loud[slot] = loud ? 1 : 0;
+	t.prev.swap(t.seg);
+	t.segments++;
+}
+
+// The history's state for this job, kept in step with the guest ring: (re)seeded from the ring's held blocks when the ring
+// did not move by exactly one block since the last job (a new ring, a reset, a job not seen), then fed the new block.
+static AcmTailInput& acm_tail_input(uintptr_t ring, uint32_t b, uint32_t ring_blocks, uint32_t current, uint32_t available,
+                                    const std::function<const float*(uint32_t)>& age, const AcmFftPlan& big, std::vector<float>* work) {
+	AcmTailInput& t        = g_acm_tail_inputs[ring];
+	const bool    in_step  = t.seeded && t.b == b && t.ring_blocks == ring_blocks &&
+	                         current == (t.last_current + ring_blocks - 1) % ring_blocks &&
+	                         available == std::min(t.last_available + 1, ring_blocks);
+	if (!in_step) {
+		const uint32_t p = kAcmTailFactor * b;
+		t.b              = b;
+		t.ring_blocks    = ring_blocks;
+		t.depth          = (ring_blocks + kAcmTailFactor - 1) / kAcmTailFactor + 2;
+		t.seg.assign(p, 0.0f);
+		t.prev.assign(p, 0.0f);
+		t.re.assign(static_cast<size_t>(t.depth) * (p + 1), 0.0f);
+		t.im.assign(static_cast<size_t>(t.depth) * (p + 1), 0.0f);
+		t.loud.assign(t.depth, 0);
+		t.jobs = t.segments = 0;
+		t.seed             = ++g_acm_tail_seeds;
+		t.seeded           = true;
+		for (uint32_t a = available - 1; a >= 1; a--) { // the held blocks before this one, oldest first
+			acm_tail_push(t, age(a), big, work);
+		}
+	}
+	acm_tail_push(t, age(0), big, work);
+	t.last_current   = current;
+	t.last_available = available;
+	return t;
+}
+
+// The tail partitions of a filter (its blocks kAcmTailFactor..blocks-1), made again where `dirty` says a block changed.
+static AcmTailFilter& acm_tail_filter(uintptr_t taps, uint32_t b, uint32_t blocks) {
+	AcmTailFilter& f = g_acm_tail_filters[{taps, blocks}];
+	if (f.b != b || f.blocks != blocks) {
+		const uint32_t p = kAcmTailFactor * b;
+		f.b              = b;
+		f.blocks         = blocks;
+		f.chunks         = (blocks - kAcmTailFactor + kAcmTailFactor - 1) / kAcmTailFactor;
+		f.re.assign(static_cast<size_t>(f.chunks) * (p + 1), 0.0f);
+		f.im.assign(static_cast<size_t>(f.chunks) * (p + 1), 0.0f);
+		f.state.assign(f.chunks, 0);
+		f.tag.assign(blocks, 0);
+		f.epoch++;
+	}
+	return f;
+}
+static void acm_tail_filter_make(AcmTailFilter& f, const unsigned char* tap_base, size_t filter_slot, const AcmFftPlan& big,
+                                 std::vector<float>* work) {
+	const uint32_t b = f.b, p = kAcmTailFactor * b;
+	for (uint32_t c = 0; c < f.chunks; c++) {
+		if (f.state[c] != 0) {
+			continue;
+		}
+		work->assign(2 * p, 0.0f);
+		bool loud = false;
+		for (uint32_t j = 0; j < kAcmTailFactor; j++) {
+			const uint32_t k = kAcmTailFactor + c * kAcmTailFactor + j;
+			if (k >= f.blocks) {
+				break;
+			}
+			const auto* tap = reinterpret_cast<const float*>(tap_base + static_cast<size_t>(k) * filter_slot);
+			for (uint32_t i = 0; i < b; i++) {
+				const float v                      = std::isfinite(tap[i]) ? tap[i] : 0.0f;
+				(*work)[static_cast<size_t>(j) * b + i] = v;
+				loud                               = loud || v != 0.0f;
+			}
+		}
+		float* re = f.re.data() + static_cast<size_t>(c) * (p + 1);
+		float* im = f.im.data() + static_cast<size_t>(c) * (p + 1);
+		if (loud) {
+			big.Forward(work->data(), re, im);
+		}
+		f.state[c] = loud ? 1 : 2;
+		f.epoch++;
+	}
+}
+// The group's tail samples for one history and one filter (made once per group, again if the filter changed).
+static const AcmTailOut& acm_tail_output(uintptr_t ring, uintptr_t taps, const AcmTailInput& t, const AcmTailFilter& f,
+                                         const AcmFftPlan& big, std::vector<float>* work, std::vector<float>* sum_re,
+                                         std::vector<float>* sum_im, uint64_t* products) {
+	AcmTailOut&    o     = g_acm_tail_outs[{ring, taps}];
+	const uint64_t group = (t.jobs - 1) / kAcmTailFactor;
+	if (o.group == group && o.seed == t.seed && o.epoch == f.epoch) {
+		return o;
+	}
+	const uint32_t b = t.b, p = kAcmTailFactor * b;
+	o.group = group;
+	o.seed  = t.seed;
+	o.epoch = f.epoch;
+	sum_re->assign(p + 1, 0.0f);
+	sum_im->assign(p + 1, 0.0f);
+	bool loud = false;
+	for (uint32_t m = 0; m < f.chunks && m + 1 <= group; m++) {
+		const uint64_t q = group - 1 - m; // the segment whose [S(q-1) | S(q)] spectrum partition m takes
+		if (t.segments - q > t.depth) {
+			break; // (cannot happen: depth covers the ring)
+		}
+		const uint32_t slot = static_cast<uint32_t>(q % t.depth);
+		if (t.loud[slot] == 0 || f.state[m] != 1) {
+			continue;
+		}
+		const float* __restrict xr = t.re.data() + static_cast<size_t>(slot) * (p + 1);
+		const float* __restrict xi = t.im.data() + static_cast<size_t>(slot) * (p + 1);
+		const float* __restrict hr = f.re.data() + static_cast<size_t>(m) * (p + 1);
+		const float* __restrict hi = f.im.data() + static_cast<size_t>(m) * (p + 1);
+		float* __restrict       sr = sum_re->data();
+		float* __restrict       si = sum_im->data();
+		for (uint32_t bin = 0; bin <= p; bin++) {
+			sr[bin] = std::fma(xr[bin], hr[bin], std::fma(-xi[bin], hi[bin], sr[bin]));
+			si[bin] = std::fma(xr[bin], hi[bin], std::fma(xi[bin], hr[bin], si[bin]));
+		}
+		loud = true;
+		(*products)++;
+	}
+	o.loud = loud;
+	if (!loud) {
+		return o;
+	}
+	work->resize(2 * p);
+	big.Inverse(sum_re->data(), sum_im->data(), work->data());
+	o.y.resize(p);
+	const float scale = 1.0f / static_cast<float>(2 * p);
+	for (uint32_t i = 0; i < p; i++) {
+		o.y[i] = (*work)[p + i] * scale;
+	}
+	return o;
+}
+
 // sceAcm_FFT, real and forward: each input block's samples are kept in its output slot (see above).
 static void acm_fft_execute(int size, int count, int input_format, const void* const input[], int output_format, void* const output[],
                             uint32_t flags) {
@@ -322,7 +524,8 @@ static void acm_conv_run(const AcmConvJob& job) {
 	if (plan == nullptr) {
 		return;
 	}
-	static std::vector<float> work_re, work_im, sum_re, sum_im;
+	static std::vector<float> work_re, work_im, sum_re, sum_im, tail_re, tail_im;
+	const AcmFftPlan*         big = g_acm_two_level && blocks >= kAcmTailMinBlocks ? acm_plan(2 * kAcmTailFactor * b) : nullptr;
 	uint64_t                  used_blocks = 0;
 	bool                      any_loud    = false;
 
@@ -356,6 +559,17 @@ static void acm_conv_run(const AcmConvJob& job) {
 			continue;
 		}
 
+		// Fed only while a long filter takes this history: a job that skipped it is seen as a ring out of step, and the
+		// next one seeds the history again from the ring.
+		AcmTailInput* tail_in = nullptr;
+		auto          tail    = [&]() -> AcmTailInput* {
+			if (tail_in == nullptr) {
+				tail_in = &acm_tail_input(reinterpret_cast<uintptr_t>(ring), b, blocks, current, available, [&](uint32_t a) {
+					return static_cast<const float*>(slot(a));
+				}, *big, &work_re);
+			}
+			return tail_in;
+		};
 		AcmSpectra& past = g_acm_histories[reinterpret_cast<uintptr_t>(ring)];
 		past.Shape(b, blocks);
 		// The newest block's spectrum, over [the block before it | it]. Older ones were made when they were the newest;
@@ -395,7 +609,29 @@ static void acm_conv_run(const AcmConvJob& job) {
 				// quarter of the reverb's time. Blocks never seen are read at once; the others an eighth at a time, so a
 				// block the title fills later is seen within 8 of this filter's jobs.
 				const uint32_t check = response.check++ & 7u;
-				for (uint32_t k = 0; k < length; k++) {
+				// Two-level: blocks 0..F-1 here, the rest as the tail's partitions (acm_tail_*).
+				const uint32_t tail_blocks = std::min(filter->block_count, blocks);
+				const bool     two         = big != nullptr && tail_blocks >= kAcmTailMinBlocks && tail() != nullptr;
+				const uint32_t head        = two ? std::min(length, kAcmTailFactor) : length;
+				const AcmTailOut* tail_out = nullptr;
+				if (two) {
+					AcmTailFilter& tf = acm_tail_filter(reinterpret_cast<uintptr_t>(tap_base), b, tail_blocks);
+					for (uint32_t k = kAcmTailFactor; k < tail_blocks; k++) {
+						if (tf.tag[k] == 0 || (k & 7u) == check) {
+							const uint64_t tag = acm_block_tag(reinterpret_cast<const float*>(tap_base + static_cast<size_t>(k) * filter_slot), b);
+							if (tf.tag[k] != tag) {
+								tf.tag[k]                                    = tag;
+								tf.state[(k - kAcmTailFactor) / kAcmTailFactor] = 0;
+							}
+						}
+					}
+					acm_tail_filter_make(tf, tap_base, filter_slot, *big, &work_re);
+					uint64_t products = 0;
+					tail_out = &acm_tail_output(reinterpret_cast<uintptr_t>(ring), reinterpret_cast<uintptr_t>(tap_base), *tail_in, tf, *big,
+					                            &work_re, &tail_re, &tail_im, &products);
+					used_blocks += products * kAcmTailFactor;
+				}
+				for (uint32_t k = 0; k < head; k++) {
 					const uint32_t at = (current + k) % blocks;
 					if (past.state[at] == 0) {
 						acm_block_spectrum(&past, at, k + 1 < available ? slot(k + 1) : nullptr, slot(k), *plan, &work_re, &work_im);
@@ -427,16 +663,30 @@ static void acm_conv_run(const AcmConvJob& job) {
 					loud = true;
 					used_blocks++;
 				}
-				auto* target = static_cast<float*>(output->samples[oc]);
-				if (!loud) {
+				auto*      target    = static_cast<float*>(output->samples[oc]);
+				const bool tail_loud = tail_out != nullptr && tail_out->loud;
+				if (!loud && !tail_loud) {
 					std::memset(target, 0, static_cast<size_t>(b) * sizeof(float));
 					continue;
 				}
-				work_re.resize(2 * b);
-				plan->Inverse(sum_re.data(), sum_im.data(), work_re.data()); // (a real signal: the upper bins mirror these)
+				if (loud) {
+					work_re.resize(2 * b);
+					plan->Inverse(sum_re.data(), sum_im.data(), work_re.data()); // (a real signal: the upper bins mirror these)
+					for (uint32_t i = 0; i < b; i++) {
+						target[i] = work_re[b + i] * scale;
+					}
+				} else {
+					std::memset(target, 0, static_cast<size_t>(b) * sizeof(float));
+				}
+				if (tail_loud) {
+					const float  g = gain != nullptr ? gain[o] : 1.0f;
+					const float* y = tail_out->y.data() + static_cast<size_t>((tail_in->jobs - 1) % kAcmTailFactor) * b;
+					for (uint32_t i = 0; i < b; i++) {
+						target[i] += g * y[i];
+					}
+				}
 				for (uint32_t i = 0; i < b; i++) {
-					const float v = work_re[b + i] * scale;
-					target[i]     = std::isfinite(v) ? v : 0.0f;
+					target[i] = std::isfinite(target[i]) ? target[i] : 0.0f;
 				}
 				any_loud = true;
 			}
