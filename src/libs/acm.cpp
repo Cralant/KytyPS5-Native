@@ -9,8 +9,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <mutex>
+#include <pthread.h>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -88,12 +92,12 @@ static bool acm_pointer(const void* p) {
 	return v >= 0x10000 && v < 0x800000000000ull && (v & 3u) == 0;
 }
 
-// Radix-2 complex FFT, in place, for the sizes the library takes (twice a block: 256 to 2048).
-struct AcmFftPlan {
+// Radix-2 complex FFT, in place, with each stage's twiddles in a row of their own (no strided table walk).
+struct AcmComplexFft {
 	uint32_t              n = 0;
 	std::vector<uint32_t> reverse;
-	std::vector<float>    cosine, sine;
-	explicit AcmFftPlan(uint32_t size): n(size), reverse(size), cosine(size / 2), sine(size / 2) {
+	std::vector<float>    cosine, sine; // stage len = 2, 4, ... n: len / 2 twiddles each, one after the other
+	explicit AcmComplexFft(uint32_t size): n(size), reverse(size) {
 		uint32_t bits = 0;
 		while ((1u << bits) < n) {
 			bits++;
@@ -105,13 +109,15 @@ struct AcmFftPlan {
 			}
 			reverse[i] = r;
 		}
-		for (uint32_t i = 0; i < n / 2; i++) {
-			const double a = -2.0 * 3.14159265358979323846 * i / n;
-			cosine[i]      = static_cast<float>(std::cos(a));
-			sine[i]        = static_cast<float>(std::sin(a));
+		for (uint32_t len = 2; len <= n; len <<= 1) {
+			for (uint32_t k = 0; k < len / 2; k++) {
+				const double a = -2.0 * 3.14159265358979323846 * k / len;
+				cosine.push_back(static_cast<float>(std::cos(a)));
+				sine.push_back(static_cast<float>(std::sin(a)));
+			}
 		}
 	}
-	void Run(float* re, float* im, bool inverse) const {
+	void Run(float* __restrict re, float* __restrict im, bool inverse) const {
 		for (uint32_t i = 0; i < n; i++) {
 			const uint32_t j = reverse[i];
 			if (j > i) {
@@ -119,19 +125,72 @@ struct AcmFftPlan {
 				std::swap(im[i], im[j]);
 			}
 		}
+		const float sign   = inverse ? -1.0f : 1.0f;
+		size_t      offset = 0;
 		for (uint32_t len = 2; len <= n; len <<= 1) {
-			const uint32_t half = len / 2, step = n / len;
+			const uint32_t            half = len / 2;
+			const float* __restrict tc   = cosine.data() + offset;
+			const float* __restrict ts   = sine.data() + offset;
+			offset += half;
 			for (uint32_t start = 0; start < n; start += len) {
+				float* __restrict ar = re + start;
+				float* __restrict ai = im + start;
+				float* __restrict br = re + start + half;
+				float* __restrict bi = im + start + half;
 				for (uint32_t k = 0; k < half; k++) {
-					const float c = cosine[k * step], s = inverse ? -sine[k * step] : sine[k * step];
-					const uint32_t a = start + k, b = a + half;
-					const float    tr = re[b] * c - im[b] * s, ti = re[b] * s + im[b] * c;
-					re[b] = re[a] - tr;
-					im[b] = im[a] - ti;
-					re[a] += tr;
-					im[a] += ti;
+					const float c = tc[k], s = sign * ts[k];
+					const float tr = br[k] * c - bi[k] * s, ti = br[k] * s + bi[k] * c;
+					br[k] = ar[k] - tr;
+					bi[k] = ai[k] - ti;
+					ar[k] += tr;
+					ai[k] += ti;
 				}
 			}
+		}
+	}
+};
+// The transform of a real signal of n samples (twice a block: 256 to 2048) through a complex one of n / 2: half the work
+// of transforming it as complex. Forward gives bins 0..n/2; Inverse takes them (the rest mirror them) and gives the n
+// samples, unnormalized like the complex inverse of n.
+struct AcmFftPlan {
+	uint32_t              n = 0, half = 0;
+	AcmComplexFft         fft;
+	std::vector<float>    wr, wi;
+	mutable std::vector<float> zr, zi;
+	explicit AcmFftPlan(uint32_t size): n(size), half(size / 2), fft(size / 2), wr(size / 2 + 1), wi(size / 2 + 1), zr(size / 2), zi(size / 2) {
+		for (uint32_t k = 0; k <= half; k++) {
+			const double a = -2.0 * 3.14159265358979323846 * k / n;
+			wr[k]          = static_cast<float>(std::cos(a));
+			wi[k]          = static_cast<float>(std::sin(a));
+		}
+	}
+	void Forward(const float* x, float* re, float* im) const {
+		for (uint32_t m = 0; m < half; m++) {
+			zr[m] = x[2 * m];
+			zi[m] = x[2 * m + 1];
+		}
+		fft.Run(zr.data(), zi.data(), false);
+		for (uint32_t k = 0; k <= half; k++) {
+			const uint32_t a = k % half, b = (half - k) % half;
+			const float    er = 0.5f * (zr[a] + zr[b]), ei = 0.5f * (zi[a] - zi[b]);
+			const float    odd_r = 0.5f * (zi[a] + zi[b]), odd_i = -0.5f * (zr[a] - zr[b]);
+			re[k] = er + wr[k] * odd_r - wi[k] * odd_i;
+			im[k] = ei + wr[k] * odd_i + wi[k] * odd_r;
+		}
+	}
+	void Inverse(const float* re, const float* im, float* x) const {
+		for (uint32_t k = 0; k < half; k++) {
+			const uint32_t j  = half - k;
+			const float    er = re[k] + re[j], ei = im[k] - im[j];
+			const float    dr = re[k] - re[j], di = im[k] + im[j];
+			const float    odd_r = dr * wr[k] + di * wi[k], odd_i = di * wr[k] - dr * wi[k];
+			zr[k] = er - odd_i;
+			zi[k] = ei + odd_r;
+		}
+		fft.Run(zr.data(), zi.data(), true);
+		for (uint32_t m = 0; m < half; m++) {
+			x[2 * m]     = zr[m];
+			x[2 * m + 1] = zi[m];
 		}
 	}
 };
@@ -153,6 +212,7 @@ struct AcmSpectra {
 	std::vector<float>    re, im;
 	std::vector<uint64_t> tag;   // filters: what the block held when its spectrum was made
 	std::vector<uint8_t>  state; // 0 not made, 1 made, 2 made and all zero
+	uint32_t              check = 0; // filters: which eighth of the blocks this job re-reads (acm_conv_run)
 	void Shape(uint32_t size, uint32_t count) {
 		if (size == block_size && count == block_count) {
 			return;
@@ -188,14 +248,15 @@ static uint64_t acm_block_tag(const float* block, uint32_t block_size) {
 static void acm_block_spectrum(AcmSpectra* spectra, uint32_t index, const float* first, const float* second, const AcmFftPlan& plan,
                                std::vector<float>* work_re, std::vector<float>* work_im) {
 	const uint32_t b = spectra->block_size, n = 2 * b;
-	work_re->assign(n, 0.0f);
-	work_im->assign(n, 0.0f);
-	bool loud = false;
+	(void)work_im;
+	work_re->resize(n);
+	float* x    = work_re->data();
+	bool   loud = false;
 	for (uint32_t i = 0; i < b; i++) {
-		const float x = first != nullptr ? first[i] : 0.0f, y = second != nullptr ? second[i] : 0.0f;
-		(*work_re)[i]     = std::isfinite(x) ? x : 0.0f;
-		(*work_re)[b + i] = std::isfinite(y) ? y : 0.0f;
-		loud              = loud || (*work_re)[i] != 0.0f || (*work_re)[b + i] != 0.0f;
+		const float v = first != nullptr ? first[i] : 0.0f, w = second != nullptr ? second[i] : 0.0f;
+		x[i]          = std::isfinite(v) ? v : 0.0f;
+		x[b + i]      = std::isfinite(w) ? w : 0.0f;
+		loud          = loud || x[i] != 0.0f || x[b + i] != 0.0f;
 	}
 	float* re = spectra->re.data() + static_cast<size_t>(index) * (b + 1);
 	float* im = spectra->im.data() + static_cast<size_t>(index) * (b + 1);
@@ -205,9 +266,7 @@ static void acm_block_spectrum(AcmSpectra* spectra, uint32_t index, const float*
 		spectra->state[index] = 2;
 		return;
 	}
-	plan.Run(work_re->data(), work_im->data(), false);
-	std::memcpy(re, work_re->data(), (b + 1) * sizeof(float));
-	std::memcpy(im, work_im->data(), (b + 1) * sizeof(float));
+	plan.Forward(x, re, im);
 	spectra->state[index] = 1;
 }
 
@@ -276,6 +335,26 @@ static void acm_conv_run(const AcmConvJob& job) {
 		auto* ring = static_cast<unsigned char*>(history->samples);
 		auto  slot = [&](uint32_t age) { return reinterpret_cast<float*>(ring + static_cast<size_t>((current + age) % blocks) * slot_bytes); };
 		std::memmove(slot(0), fresh, static_cast<size_t>(b) * sizeof(float));
+		// KYTY_ACM_BYPASS=1 (test): the history ring is kept as the library keeps it, but no convolution runs and every
+		// output is silent, to see what the reverb's CPU time costs the title's frames.
+		static const bool bypass = [] {
+			const char* v = std::getenv("KYTY_ACM_BYPASS");
+			return v != nullptr && v[0] == '1';
+		}();
+		if (bypass) {
+			for (uint32_t o = 0; o < count; o++) {
+				const auto* output = static_cast<const AcmReverbOutput*>(out[o]);
+				if (!acm_pointer(output) || output->block_size != b || !acm_pointer(output->samples)) {
+					continue;
+				}
+				for (uint32_t oc = 0; oc < output->channel_count && oc < 16; oc++) {
+					if (acm_pointer(output->samples[oc])) {
+						std::memset(output->samples[oc], 0, static_cast<size_t>(b) * sizeof(float));
+					}
+				}
+			}
+			continue;
+		}
 
 		AcmSpectra& past = g_acm_histories[reinterpret_cast<uintptr_t>(ring)];
 		past.Shape(b, blocks);
@@ -309,9 +388,13 @@ static void acm_conv_run(const AcmConvJob& job) {
 				const auto*  tap_base    = static_cast<const unsigned char*>(taps->samples);
 				AcmSpectra&  response    = g_acm_filters[reinterpret_cast<uintptr_t>(tap_base)];
 				response.Shape(b, filter->block_count);
-				sum_re.assign(2 * b, 0.0f);
-				sum_im.assign(2 * b, 0.0f);
+				sum_re.assign(b + 1, 0.0f);
+				sum_im.assign(b + 1, 0.0f);
 				bool loud = false;
+				// A block's fingerprint reads 24 words spread over it: for all of a long filter on every job that was a
+				// quarter of the reverb's time. Blocks never seen are read at once; the others an eighth at a time, so a
+				// block the title fills later is seen within 8 of this filter's jobs.
+				const uint32_t check = response.check++ & 7u;
 				for (uint32_t k = 0; k < length; k++) {
 					const uint32_t at = (current + k) % blocks;
 					if (past.state[at] == 0) {
@@ -321,23 +404,25 @@ static void acm_conv_run(const AcmConvJob& job) {
 						continue;
 					}
 					const auto*    tap = reinterpret_cast<const float*>(tap_base + static_cast<size_t>(k) * filter_slot);
-					const uint64_t tag = acm_block_tag(tap, b);
-					if (response.tag[k] != tag) {
-						acm_block_spectrum(&response, k, tap, nullptr, *plan, &work_re, &work_im);
-						response.tag[k] = tag;
+					if (response.tag[k] == 0 || (k & 7u) == check) {
+						const uint64_t tag = acm_block_tag(tap, b);
+						if (response.tag[k] != tag) {
+							acm_block_spectrum(&response, k, tap, nullptr, *plan, &work_re, &work_im);
+							response.tag[k] = tag;
+						}
 					}
 					if (response.state[k] != 1) {
 						continue;
 					}
-					const float* xr = past.re.data() + static_cast<size_t>(at) * (b + 1);
-					const float* xi = past.im.data() + static_cast<size_t>(at) * (b + 1);
-					const float* hr = response.re.data() + static_cast<size_t>(k) * (b + 1);
-					const float* hi = response.im.data() + static_cast<size_t>(k) * (b + 1);
-					float*       sr = sum_re.data();
-					float*       si = sum_im.data();
+					const float* __restrict xr = past.re.data() + static_cast<size_t>(at) * (b + 1);
+					const float* __restrict xi = past.im.data() + static_cast<size_t>(at) * (b + 1);
+					const float* __restrict hr = response.re.data() + static_cast<size_t>(k) * (b + 1);
+					const float* __restrict hi = response.im.data() + static_cast<size_t>(k) * (b + 1);
+					float* __restrict       sr = sum_re.data();
+					float* __restrict       si = sum_im.data();
 					for (uint32_t bin = 0; bin <= b; bin++) {
-						sr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
-						si[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+						sr[bin] = std::fma(xr[bin], hr[bin], std::fma(-xi[bin], hi[bin], sr[bin]));
+						si[bin] = std::fma(xr[bin], hi[bin], std::fma(xi[bin], hr[bin], si[bin]));
 					}
 					loud = true;
 					used_blocks++;
@@ -347,13 +432,10 @@ static void acm_conv_run(const AcmConvJob& job) {
 					std::memset(target, 0, static_cast<size_t>(b) * sizeof(float));
 					continue;
 				}
-				for (uint32_t bin = 1; bin < b; bin++) { // (a real signal's upper half mirrors the lower)
-					sum_re[2 * b - bin] = sum_re[bin];
-					sum_im[2 * b - bin] = -sum_im[bin];
-				}
-				plan->Run(sum_re.data(), sum_im.data(), true);
+				work_re.resize(2 * b);
+				plan->Inverse(sum_re.data(), sum_im.data(), work_re.data()); // (a real signal: the upper bins mirror these)
 				for (uint32_t i = 0; i < b; i++) {
-					const float v = sum_re[b + i] * scale;
+					const float v = work_re[b + i] * scale;
 					target[i]     = std::isfinite(v) ? v : 0.0f;
 				}
 				any_loud = true;
@@ -416,6 +498,76 @@ static void acm_conv_record(void* in, uint32_t count, const void* const ir[], co
 	g_acm_pending.push_back(job);
 }
 
+// KYTY_ACM_ASYNC=1: a started batch's jobs run on a thread of their own, as the console's DSP runs them beside the title,
+// and AcmBatchWait waits for them (the title reads the outputs only after its wait). Off: they run when the batch starts.
+static bool acm_async() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_ACM_ASYNC");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+static std::mutex                                              g_acm_async_mutex;
+static std::condition_variable                                 g_acm_async_cv, g_acm_async_done_cv;
+static std::deque<std::pair<uint32_t, std::vector<AcmConvJob>>> g_acm_async_queue;
+static uint32_t                                                g_acm_async_done = 0; // the last batch the thread finished
+static uint64_t g_acm_async_waits = 0, g_acm_async_blocked = 0, g_acm_async_blocked_ns = 0;
+static void acm_async_start(uint32_t batch, std::vector<AcmConvJob>&& jobs) {
+	static const bool started = [] {
+		std::thread([] {
+			pthread_setname_np(pthread_self(), "kyty-acm");
+			for (;;) {
+				std::pair<uint32_t, std::vector<AcmConvJob>> work;
+				{
+					std::unique_lock lock(g_acm_async_mutex);
+					g_acm_async_cv.wait(lock, [] { return !g_acm_async_queue.empty(); });
+					work = std::move(g_acm_async_queue.front());
+					g_acm_async_queue.pop_front();
+				}
+				for (const auto& job: work.second) {
+					acm_conv_run(job);
+				}
+				{
+					std::lock_guard lock(g_acm_async_mutex);
+					g_acm_async_done = work.first;
+				}
+				g_acm_async_done_cv.notify_all();
+			}
+		}).detach();
+		return true;
+	}();
+	(void)started;
+	{
+		std::lock_guard lock(g_acm_async_mutex);
+		g_acm_async_queue.emplace_back(batch, std::move(jobs));
+	}
+	g_acm_async_cv.notify_one();
+}
+// Until the thread has finished `batch` and everything started before it (batch ids grow by one; at most 100 ms).
+static void acm_async_wait(uint32_t batch) {
+	const auto t0 = std::chrono::steady_clock::now();
+	bool       blocked = false;
+	{
+		std::unique_lock lock(g_acm_async_mutex);
+		const auto done = [&] { return static_cast<int32_t>(g_acm_async_done - batch) >= 0; };
+		if (!done()) {
+			blocked = true;
+			g_acm_async_done_cv.wait_for(lock, std::chrono::milliseconds(100), done);
+		}
+		g_acm_async_waits++;
+		if (blocked) {
+			g_acm_async_blocked++;
+			g_acm_async_blocked_ns += static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		}
+		if (g_acm_async_waits % 20000 == 0) {
+			std::fprintf(stderr, "[acm] async: %llu waits, %llu blocked (%.1f us each)\n", static_cast<unsigned long long>(g_acm_async_waits),
+			             static_cast<unsigned long long>(g_acm_async_blocked),
+			             g_acm_async_blocked != 0 ? static_cast<double>(g_acm_async_blocked_ns) / 1000.0 / g_acm_async_blocked : 0.0);
+		}
+	}
+}
+
 // A batch starts (or is waited for): the jobs recorded so far run, in order.
 static void acm_conv_flush() {
 	std::vector<AcmConvJob> jobs;
@@ -450,7 +602,10 @@ int KYTY_SYSV_ABI AcmBatchStartBuffer(AcmContextId context, const void* batch_co
                                       size_t batch_size, AcmBatchError* batch_error,
                                       AcmBatchId* batch) {
 	PRINT_NAME();
-	acm_conv_flush();
+	const bool async = acm_async();
+	if (!async) {
+		acm_conv_flush();
+	}
 
 	EXIT_NOT_IMPLEMENTED(batch == nullptr);
 
@@ -459,6 +614,14 @@ int KYTY_SYSV_ABI AcmBatchStartBuffer(AcmContextId context, const void* batch_co
 	}
 
 	*batch = g_acm_next_batch.fetch_add(1, std::memory_order_relaxed);
+	if (async) {
+		std::vector<AcmConvJob> jobs;
+		{
+			std::lock_guard lock(g_acm_pending_mutex);
+			jobs.swap(g_acm_pending);
+		}
+		acm_async_start(*batch, std::move(jobs));
+	}
 
 	return OK;
 }
@@ -467,7 +630,10 @@ int KYTY_SYSV_ABI AcmBatchStartBuffers(AcmContextId context, uint32_t batch_info
                                        const AcmBatchInfo* const batch_info[],
                                        AcmBatchError* batch_error, AcmBatchId* batch) {
 	PRINT_NAME();
-	acm_conv_flush();
+	const bool async = acm_async();
+	if (!async) {
+		acm_conv_flush();
+	}
 
 	EXIT_NOT_IMPLEMENTED(batch_info_count != 0 && batch_info == nullptr);
 	EXIT_NOT_IMPLEMENTED(batch == nullptr);
@@ -477,12 +643,31 @@ int KYTY_SYSV_ABI AcmBatchStartBuffers(AcmContextId context, uint32_t batch_info
 	}
 
 	*batch = g_acm_next_batch.fetch_add(1, std::memory_order_relaxed);
+	if (async) {
+		std::vector<AcmConvJob> jobs;
+		{
+			std::lock_guard lock(g_acm_pending_mutex);
+			jobs.swap(g_acm_pending);
+		}
+		acm_async_start(*batch, std::move(jobs));
+	}
 
 	return OK;
 }
 
 int KYTY_SYSV_ABI AcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t timeout) {
-	acm_conv_flush();
+	if (acm_async()) {
+		acm_async_wait(batch);
+		bool pending = false;
+		{
+			std::lock_guard lock(g_acm_pending_mutex);
+			pending = !g_acm_pending.empty();
+		}
+		if (pending) { // they run now, as before, but after every batch started before them
+			acm_async_wait(g_acm_next_batch.load(std::memory_order_relaxed) - 1);
+		}
+	}
+	acm_conv_flush(); // jobs recorded but not started yet run now, as before
 	return OK;
 }
 
