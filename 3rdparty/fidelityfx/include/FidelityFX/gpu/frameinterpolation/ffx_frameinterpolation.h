@@ -186,6 +186,53 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
             fInterpolatedColor         = ffxLerp(fInterpolatedColor, LoadCurrentBackbuffer(FfxInt32x2(iPxPos)), fEdge);
             fInPaintingWeight          = fInPaintingWeight * (1.0f - fEdge);
         }
+
+        // kyty: the local fallback. x (less 2 for the border) is its strength, y and z the mismatch where it starts and is
+        // full. The two source colours along the vectors disagree, and the unmoved pixel agrees better: the content did not
+        // move with its vector (a shadow that stays on screen over ground that moves): fade to the current frame there.
+        const FfxFloat32x3 fLocal   = FfxFloat32x3(GetDebugBarColor().x - (bKytyEdge ? 2.0f : 0.0f), GetDebugBarColor().yz);
+        const FfxFloat32x2 fLocalMv = gameMv.fMotionVector * fUvLetterBoxScale;
+        if (fLocal.x > 0.0f && fPrevColorGame.fBilinearWeightSum > 0.0f && fCurrColorGame.fBilinearWeightSum > 0.0f
+            && length(fLocalMv * FfxFloat32x2(DisplaySize())) > 0.5f)
+        {
+            // Nine taps around the pixel of both frames, in place and along the vectors. Their mean mismatch is a soft mask.
+            // Their mean luminances find what it misses: inside a shadow that stays on screen while its ground moves, the
+            // two sources can both be lit ground, agree, and leave a hole; but then they differ from the two frames'
+            // agreeing luminance here. Tuned offline on this title's dumps against real middle frames.
+            const FfxFloat32x3 fLumaW  = FfxFloat32x3(0.2126f, 0.7152f, 0.0722f);
+            const FfxFloat32x2 fTap    = FfxFloat32x2(1.0f, 1.0f) * (FfxFloat32(DisplaySize().y) / 360.0f) / FfxFloat32x2(DisplaySize());
+            const FfxFloat32x2 fToPrev = fLocalMv * KytyPrevScale();
+            const FfxFloat32x2 fToCur  = -fLocalMv * KytyCurScale();
+            FfxFloat32 fMask = 0.0f, fMaskMax = 0.0f, fP = 0.0f, fQ = 0.0f, fA = 0.0f, fB = 0.0f;
+            for (FfxInt32 iY = -1; iY <= 1; iY++)
+            {
+                for (FfxInt32 iX = -1; iX <= 1; iX++)
+                {
+                    const FfxFloat32x2 fUvT = fUvInScreenSpace + FfxFloat32x2(iX, iY) * fTap;
+                    const FfxFloat32   fPt  = dot(SamplePreviousBackbuffer(fUvT), fLumaW);
+                    const FfxFloat32   fQt  = dot(SampleCurrentBackbuffer(fUvT), fLumaW);
+                    const FfxFloat32   fAt  = dot(SamplePreviousBackbuffer(fUvT + fToPrev), fLumaW);
+                    const FfxFloat32   fBt  = dot(SampleCurrentBackbuffer(fUvT + fToCur), fLumaW);
+                    const FfxFloat32   fErr = abs(fAt - fBt) / (fBt + 0.05f);
+                    const FfxFloat32   fSt  = abs(fPt - fQt) / (fQt + 0.05f);
+                    const FfxFloat32   fM   = ffxSaturate((fErr - fLocal.y) / ffxMax(0.001f, fLocal.z - fLocal.y)) * ffxSaturate((fErr - fSt) / ffxMax(0.001f, fErr));
+                    fMask += fM;
+                    fMaskMax = ffxMax(fMaskMax, fM);
+                    fP += fPt;
+                    fQ += fQt;
+                    fA += fAt;
+                    fB += fBt;
+                }
+            }
+            // Half the mean, half the largest: the dragged copy of a shadow left its soft edge outside a mean mask (an
+            // outline beside the shadow).
+            fMask = (fMask * (1.0f / 18.0f) + fMaskMax * 0.5f) * (1.0f - ffxSaturate(fDisoccludedFactor));
+            const FfxFloat32 fStill = (fP + fQ) * (1.0f / 18.0f);
+            const FfxFloat32 fDiff  = abs((fA + fB) * (1.0f / 18.0f) - fStill) / (fStill + 0.05f);
+            const FfxFloat32 fSelf  = abs(fP - fQ) * (1.0f / 9.0f) / (fStill + 0.05f);
+            const FfxFloat32 fHole  = ffxSaturate((fDiff - 0.12f) / 0.23f) * ffxSaturate(3.0f * (0.4f * fDiff - fSelf) / ffxMax(0.001f, fDiff));
+            fInterpolatedColor      = ffxLerp(fInterpolatedColor, LoadCurrentBackbuffer(FfxInt32x2(iPxPos)), fLocal.x * ffxMax(fMask, fHole));
+        }
     }
 }
 

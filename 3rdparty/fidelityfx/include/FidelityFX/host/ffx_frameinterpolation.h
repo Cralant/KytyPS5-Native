@@ -285,7 +285,9 @@ typedef struct FfxFrameInterpolationDispatchDescription {
     // then stores it when the next pair begins).
     float                               kytyPhase;
     uint32_t                            kytyFlags;
-    // kyty: fallbacks to the current frame, {x, lo, hi}; x >= 2 = at the screen's border (a source off screen).
+    // kyty: fallbacks to the current frame, {x, lo, hi}. x: the strength (0..1) of the local one, plus 2 for the screen's
+    // border (a source off screen). Local: where the previous and current frame, followed along the vectors, disagree by more
+    // than lo (fully above hi, relative luma), while the same screen position agrees better.
     float                               kytyLocal[3];
 } FfxFrameInterpolationDispatchDescription;
 
