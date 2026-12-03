@@ -28,6 +28,7 @@ KytyPS5-Native $version (BC-250 AppImage)
         --prune also removes shortcuts of games that are no longer in <folder>.
         More: --dry-run, --list, --yes (stop and restart Steam without asking), --keep-steam
   $(basename "$self") --install-desktop        a menu entry for the launcher
+  $(basename "$self") --setup-helix-dlss       build HLX DLSS once on this PC (HelixSR's setup; asks before downloading NVIDIA's DLL)
   $(basename "$self") --emulator <args>        kyty_emulator itself (--help for its options)
   $(basename "$self") --upscaler-scan <args>   kyty-upscaler-scan (a game's upscaler profile)
   $(basename "$self") --version
@@ -138,6 +139,12 @@ Categories=Game;Emulator;
 Terminal=false
 EOF
 	echo "menu entry: $apps/kytyps5-native-appimage.desktop -> $APPIMAGE"
+	;;
+--setup-helix-dlss)
+	# HLX DLSS's network, built once on this PC by HelixSR's own setup (it asks before downloading NVIDIA's DLL)
+	shift
+	sync_program
+	exec "$dst/kytyps5-setup-helix-dlss.sh" "$@"
 	;;
 --emulator)
 	shift

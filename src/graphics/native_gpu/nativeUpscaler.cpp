@@ -462,6 +462,13 @@ bool ImportTexture(int fd, uint64_t va, uint64_t size, uint32_t format, uint32_t
 // Starts helper/hlx_server.exe.so under the validated Proton 11.0 runtime (the server checks its Wine version
 // itself). Paths: KYTY_HLX_HOME (the experiment directory: helper/, dlls/hlx/, wine-prefix/, cache/) and
 // KYTY_HLX_PROTON. The server exits when this process closes the socket.
+// HLX DLSS's network is built on each PC (kytyps5-setup-helix-dlss.sh, HelixSR's own setup from NVIDIA's DLL): until
+// then dlls/hlx-dlss/helixsr.dll is missing and the helper cannot load it.
+static bool HlxDlssMissing() {
+	const char* home = std::getenv("KYTY_HLX_HOME");
+	return home != nullptr && access((std::string(home) + "/dlls/hlx-dlss/helixsr.dll").c_str(), R_OK) != 0;
+}
+
 std::string SpawnHlxServer() {
 	const char* home   = std::getenv("KYTY_HLX_HOME");
 	const char* proton = std::getenv("KYTY_HLX_PROTON");
@@ -2879,6 +2886,9 @@ std::string Status() {
 		              GetMode() == Mode::Hlx ? hlx : UpscalerName(UpscalerKind::Game), size);
 	} else if (GetMode() != Mode::Hlx) {
 		std::snprintf(line, sizeof(line), "%s, %s", UpscalerName(UpscalerKind::Game), size);
+	} else if (static_cast<UpscalerKind>(g_upscaler.load()) == UpscalerKind::HlxDlss && HlxDlssMissing()) {
+		std::snprintf(line, sizeof(line), "%s is not set up on this PC yet: run 'kytyps5-native --setup-helix-dlss' "
+		              "(AppImage: --setup-helix-dlss) once. Game FSR3 is running", hlx);
 	} else if (!g_hlx_healthy.load()) {
 		std::snprintf(line, sizeof(line), "%s stopped after an error; game FSR3 is running (%s)", hlx, size);
 	} else if (g_server_state.load() == -1 || g_dev.state.load() == -1) {
