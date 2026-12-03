@@ -1,8 +1,8 @@
 #!/bin/bash
 # HLX DLSS, once per PC: HelixSR's own setup builds its DLSS Model E network here from NVIDIA's DLSS DLL (it asks
 # before downloading that DLL). The built files contain NVIDIA's work, so they are made on each PC and never shipped.
-# kytyps5-run.sh starts it by itself with --auto after a game exits (unattended: HelixSR's --yes, which downloads
-# NVIDIA's DLL under NVIDIA's license; KYTYPS5_HLX_DLSS_AUTO=0 turns that off). By hand, with HelixSR's questions:
+# kytyps5-helix-dlss@<user>.service (the AppImage's --install-helper) runs it with --auto: unattended, HelixSR's
+# --yes, which downloads NVIDIA's DLL under NVIDIA's license. By hand, with HelixSR's questions:
 # `kytyps5-native --setup-helix-dlss` (package) or `KytyPS5-Native-x86_64.AppImage --setup-helix-dlss`; other
 # arguments go to helixsr-setup.sh. The result goes where kytyps5-run.sh's HLX home expects it:
 #   ${XDG_DATA_HOME:-~/.local/share}/KytyPS5-Native/hlx/dlls/hlx-dlss/helixsr.dll (+ helixsr.ini)
@@ -19,8 +19,7 @@ cleanup() {
 }
 trap cleanup EXIT
 if [ "${1:-}" = --auto ]; then
-	# Unattended (kytyps5-run.sh, in a user unit of its own at idle priority): no questions, a log, and a stamp
-	# after a failure so the next exits do not retry for a day.
+	# Unattended (kytyps5-helix-dlss@<user>.service at idle priority): no questions, a log.
 	AUTO=1
 	shift
 	mkdir -p "$SHARE/hlx/logs" "$SHARE/hlx/dlls"
