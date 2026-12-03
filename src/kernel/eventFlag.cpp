@@ -2,6 +2,7 @@
 #include "kernel/longWait.h"
 
 #include "common/assert.h"
+#include "common/liveFlags.h"
 #include "common/common.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -10,6 +11,8 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <vector>
 
@@ -59,6 +62,13 @@ private:
 		uint64_t        result   = 0;
 	};
 
+	// Live (common/liveFlags.h). Off by default: 400 was a little worse in the dense city on the BC-250 (2026-12-03),
+	// the spin takes time from the SMT sibling of a busy worker.
+	static int SpinIterations() {
+		static const Common::Live::Int n("KYTY_EVENT_FLAG_SPIN", 0);
+		return std::max(0, n.Get());
+	}
+
 	static bool Met(uint64_t bits, WaitMode wait_mode, uint64_t value) {
 		return (wait_mode == WaitMode::And && (value & bits) == bits) || (wait_mode == WaitMode::Or && (value & bits) != 0);
 	}
@@ -84,7 +94,9 @@ private:
 	int                  m_waiting_threads = 0;
 	std::string          m_name;
 	bool                 m_single_thread = false;
-	uint64_t             m_bits          = 0;
+	// Written under m_mutex only; read without it by a waiter's spin (Wait), which then rechecks under the lock.
+	std::atomic<uint64_t> m_bits {0};
+	std::atomic<Status>   m_status_seen {Status::Set}; // m_status for the spin, which may not take the lock
 };
 
 namespace {
@@ -125,6 +137,7 @@ KernelEventFlagPrivate::~KernelEventFlagPrivate() {
 	}
 
 	m_status = Status::Deleted;
+	m_status_seen.store(Status::Deleted, std::memory_order_relaxed);
 
 	WakeAll();
 
@@ -160,6 +173,8 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 		return Result::AlreadyWaiting;
 	}
 
+	bool spun = false;
+
 	while (!Met(bits, wait_mode, m_bits)) {
 		if ((elapsed >= micros && !infinitely)) {
 			if (result != nullptr) {
@@ -167,6 +182,36 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 			}
 			update_timeout();
 			return Result::TimedOut;
+		}
+
+		// A short spin before sleeping: a job system's flags are often set within microseconds, and a waiter that sees
+		// that here skips the futex sleep, the wake syscall in Set and the context switch, and runs on sooner. Once per
+		// Wait; counted in m_waiting_threads meanwhile, so a delete or cancel waits for it. KYTY_EVENT_FLAG_SPIN=<pause
+		// iterations> (0 = off, the default; 400 is a few microseconds).
+		if (!spun) {
+			spun = true;
+			if (const int spin = SpinIterations(); spin > 0) {
+				m_waiting_threads++;
+				m_mutex.Unlock();
+				for (int i = 0; i < spin; i++) {
+					if (Met(bits, wait_mode, m_bits.load(std::memory_order_acquire)) ||
+					    m_status_seen.load(std::memory_order_relaxed) != Status::Set) {
+						break;
+					}
+					__builtin_ia32_pause();
+				}
+				m_mutex.Lock();
+				m_waiting_threads--;
+				if (m_status != Status::Set) {
+					if (result != nullptr) {
+						*result = m_bits;
+					}
+					update_timeout();
+					return m_status == Status::Canceled ? Result::Canceled : Result::Deleted;
+				}
+				elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
+				continue; // met now, or the timeout and the sleep below
+			}
 		}
 
 		Waiter waiter {bits, wait_mode, clear_mode, {}};
@@ -288,6 +333,7 @@ void KernelEventFlagPrivate::Cancel(uint64_t bits, int* num_waiting_threads) {
 	}
 
 	m_status = Status::Canceled;
+	m_status_seen.store(Status::Canceled, std::memory_order_relaxed);
 	m_bits   = bits;
 
 	WakeAll();
@@ -299,6 +345,7 @@ void KernelEventFlagPrivate::Cancel(uint64_t bits, int* num_waiting_threads) {
 	}
 
 	m_status = Status::Set;
+	m_status_seen.store(Status::Set, std::memory_order_relaxed);
 }
 
 int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, uint32_t attr,

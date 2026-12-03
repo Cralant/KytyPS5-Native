@@ -1,3 +1,5 @@
+#include "common/liveFlags.h"
+#include <cstdarg>
 #include "common/abi.h"
 #include "common/archive.h"
 #include "common/aprArchiveCache.h"
@@ -1322,6 +1324,8 @@ static uint64_t DiskReadBytes() {
 	return total;
 }
 
+[[gnu::format(printf, 1, 2)]] static void StreamLog(const char* format, ...);
+
 // "[streaming-io]" every 5 s (KYTY_LOG_STREAMING_TIMING=1): what the disk delivered, what the archive reader produced,
 // and where a read's time went (the reader: pread + decompress; the copy into guest memory, with its page faults).
 static void ReportStreamingIo(double now) {
@@ -1340,7 +1344,7 @@ static void ReportStreamingIo(double now) {
 		const uint64_t calls = io[2] - last_io[2];
 		const double   rd_ms = static_cast<double>(io[0] - last_io[0]) / 1e6;
 		const double   cp_ms = static_cast<double>(io[1] - last_io[1]) / 1e6;
-		std::fprintf(stderr,
+		StreamLog(
 		             "[streaming-io] %llu ms window=%.2fs disk=%.0fMB/s archive_out=%.0fMB/s calls=%llu read_avg=%.3fms copy_avg=%.3fms "
 		             "copy_share=%.0f%% reader_busy=%.2f threads\n",
 		             static_cast<unsigned long long>(Loader::Timer::GetTimeMs()), secs, static_cast<double>(disk - last_disk) / secs / 1e6,
@@ -1561,12 +1565,25 @@ static bool LogAmm() {
 	return on;
 }
 
+// Live (common/liveFlags.h): the statistics can be switched on and off while a game runs; their lines also go to
+// logs/live.log, so a measurement needs no KYTYPS5_LOG.
 static bool LogStreamingTiming() {
-	static const bool on = [] {
-		const char* value = std::getenv("KYTY_LOG_STREAMING_TIMING");
-		return value != nullptr && value[0] == '1';
-	}();
-	return on;
+	static const Common::Live::Int on("KYTY_LOG_STREAMING_TIMING", 0);
+	return on.Get() == 1;
+}
+
+// A statistics line: stderr (the game's log) and live.log.
+[[gnu::format(printf, 1, 2)]] static void StreamLog(const char* format, ...) {
+	char    line[1024];
+	va_list args;
+	va_start(args, format);
+	std::vsnprintf(line, sizeof(line), format, args);
+	va_end(args);
+	std::fputs(line, stderr);
+	if (const size_t n = std::strlen(line); n != 0 && line[n - 1] == '\n') {
+		line[n - 1] = '\0';
+	}
+	Common::Live::Stat(line);
 }
 
 static double NowSeconds() {
@@ -1614,7 +1631,7 @@ public:
 
 	const Submission* m_va_batch_sub = nullptr; // (bc250) the submission whose VA batch is open on this worker
 	CommandEngine(Engine engine, size_t priorities, uint32_t workers):
-	    m_engine(engine), m_queues(priorities), m_pieces(priorities), m_timing(LogStreamingTiming() ? priorities : 0) {
+	    m_engine(engine), m_queues(priorities), m_pieces(priorities), m_timing(priorities) {
 		for (uint32_t i = 0; i < workers; i++) {
 			m_workers.emplace_back([this](std::stop_token stop) { Run(stop); });
 		}
@@ -1633,7 +1650,7 @@ public:
 	void Submit(uint32_t priority, Submission submission) {
 		std::scoped_lock lock(m_mutex);
 		submission.priority = priority;
-		if (m_engine == Engine::Apr && !m_timing.empty()) {
+		if (m_engine == Engine::Apr && LogStreamingTiming()) {
 			m_mix_subs++;
 			bool after_read = false;
 			for (const auto& c: submission.commands) {
@@ -1706,14 +1723,14 @@ private:
 		}
 		const auto game_ms = static_cast<unsigned long long>(Loader::Timer::GetTimeMs());
 		if (m_engine == Engine::Amm) {
-			std::fprintf(stderr, "[amm-order] %llu ms map records held by earlier APR reads=%llu\n", game_ms, (unsigned long long)m_order_held);
+			StreamLog("[amm-order] %llu ms map records held by earlier APR reads=%llu\n", game_ms, (unsigned long long)m_order_held);
 			m_order_held = 0;
-			std::fprintf(stderr, "[amm-prot] %llu ms window=%.2fs maps with CPU access=%llu, GPU/AMPR only=%llu (%llu MiB), unmaps=%llu\n", game_ms,
+			StreamLog("[amm-prot] %llu ms window=%.2fs maps with CPU access=%llu, GPU/AMPR only=%llu (%llu MiB), unmaps=%llu\n", game_ms,
 			             now - m_timing_start, (unsigned long long)g_amm_prot_cpu.exchange(0), (unsigned long long)g_amm_prot_nocpu.exchange(0),
 			             (unsigned long long)(g_amm_prot_bytes_nocpu.exchange(0) >> 20u), (unsigned long long)g_amm_prot_unmaps.exchange(0));
 		}
 		if (m_engine == Engine::Apr) {
-			std::fprintf(stderr,
+			StreamLog(
 			             "[apr-lookahead] %llu ms mode=%d window=%.2fs submissions=%llu reads=%llu completion_writes=%llu (after a read %llu) "
 			             "waits=%llu maps=%llu reads_issued_past_writes=%llu reads_issued_for_later_submissions=%llu waits_passed_ahead=%llu\n",
 			             game_ms, AprLookahead(), now - m_timing_start, static_cast<unsigned long long>(m_mix_subs),
@@ -1721,7 +1738,7 @@ private:
 			             static_cast<unsigned long long>(m_mix_write_after_read), static_cast<unsigned long long>(m_mix_waits),
 			             static_cast<unsigned long long>(m_mix_maps), static_cast<unsigned long long>(m_ahead_past),
 			             static_cast<unsigned long long>(m_ahead_later), static_cast<unsigned long long>(m_ahead_waits));
-			std::fprintf(stderr, "[amm-order] %llu ms APR reads held by earlier AMM map records=%llu\n", game_ms, (unsigned long long)m_order_held);
+			StreamLog("[amm-order] %llu ms APR reads held by earlier AMM map records=%llu\n", game_ms, (unsigned long long)m_order_held);
 			m_order_held = 0;
 			m_mix_subs = m_mix_reads = m_mix_writes = m_mix_write_after_read = m_mix_waits = m_mix_maps = m_ahead_past = m_ahead_later = m_ahead_waits = 0;
 		}
@@ -1730,7 +1747,7 @@ private:
 			if (timing.host_read.count + timing.map.count + timing.submission.count == 0) {
 				continue;
 			}
-			std::fprintf(stderr, "[streaming] %.3f %llu ms %s priority=%zu window=%.2fs pieces=%" PRIu64
+			StreamLog("[streaming] %.3f %llu ms %s priority=%zu window=%.2fs pieces=%" PRIu64
 			                     " bytes=%" PRIu64 " short=%" PRIu64 " errors=%" PRIu64
 			                     " queue_max=%.2fms queue_over_8ms=%" PRIu64 " host_max=%.2fms host_over_8ms=%" PRIu64
 			                     " maps=%" PRIu64 " map_max=%.2fms map_sum=%.0fms map_over_8ms=%" PRIu64
@@ -1753,7 +1770,7 @@ private:
 	}
 
     void DiagStage(Submission& s, unsigned stage) {
-        if (m_timing.empty()) return;
+        if (!LogStreamingTiming()) return;
         const double now = NowSeconds();
         if (s.diag_head == 0) s.diag_head = now;
         if (s.diag_since != 0) s.diag_time[s.diag_stage] += now - s.diag_since;
@@ -1765,7 +1782,7 @@ private:
 
 	void Complete(Submission& submission, int result, uint32_t error_offset) {
 		g_queue_order.Done(Mapper(), submission.seq);
-        if (!m_timing.empty()) {
+        if (LogStreamingTiming()) {
             DiagStage(submission, 0);
             const double now = NowSeconds();
             if (now - m_diag_window >= 5.0) { m_diag_window = now; m_diag_count = 0; }
@@ -1782,9 +1799,11 @@ private:
         }
 		AprShared::WriteResult(submission.result, result, error_offset);
 		AprShared::SetSubmissionComplete(submission.id);
-		if (!m_timing.empty()) {
+		if (LogStreamingTiming()) {
 			const double now = NowSeconds();
-			m_timing[submission.priority].submission.Add(now - submission.submitted);
+			if (submission.submitted != 0) { // submitted while the statistics were on
+				m_timing[submission.priority].submission.Add(now - submission.submitted);
+			}
 			ReportTiming(now);
 		}
 		if (LogAmm()) {
@@ -1842,7 +1861,7 @@ private:
 				s.cursor++;
 				continue;
 			}
-			const double queued = m_timing.empty() ? 0.0 : NowSeconds();
+			const double queued = !LogStreamingTiming() ? 0.0 : NowSeconds();
 			for (uint64_t at = 0; at < r.size;) {
 				const uint64_t next = std::min(r.size, (r.file_offset + at) / kPiece * kPiece + kPiece - r.file_offset);
 				pieces.push_back({&s, s.cursor, at, next - at, queued});
@@ -1896,7 +1915,7 @@ private:
 			}
 			if (const auto* wait = std::get_if<CommandBufferState::WaitCommand>(&s.commands[s.cursor].data);
 			    wait != nullptr && !IsWaitSatisfied(*wait)) {
-                if (!m_timing.empty()) {
+                if (LogStreamingTiming()) {
                     s.diag_wait_source=wait->source; s.diag_wait_value=wait->value;
                     s.diag_wait_cmp=wait->compare; s.diag_wait_counter=wait->is_counter;
                 }
@@ -2029,7 +2048,7 @@ private:
 				LogCommand(s.commands[i], OK, s.priority);
 				continue;
 			}
-			const double queued = m_timing.empty() ? 0.0 : NowSeconds();
+			const double queued = !LogStreamingTiming() ? 0.0 : NowSeconds();
 			for (uint64_t at = 0; at < r.size;) {
 				const uint64_t next = std::min(r.size, (r.file_offset + at) / kPiece * kPiece + kPiece - r.file_offset);
 				pieces.push_back({&s, i, at, next - at, queued});
@@ -2098,7 +2117,7 @@ private:
 			}
 			if (const auto* wait = std::get_if<CommandBufferState::WaitCommand>(&s.commands[s.cursor].data)) {
 				if (!(AprLookahead() >= 3 && s.cursor < s.issue) && !IsWaitSatisfied(*wait)) {
-					if (!m_timing.empty()) {
+					if (LogStreamingTiming()) {
 						s.diag_wait_source  = wait->source;
 						s.diag_wait_value   = wait->value;
 						s.diag_wait_cmp     = wait->compare;
@@ -2181,7 +2200,7 @@ private:
 			}
 			if (barrier != nullptr) {
 				const auto& command = barrier->commands[barrier->cursor];
-				const bool profile_map = !m_timing.empty() && std::holds_alternative<CommandBufferState::AmmMapCommand>(command.data);
+				const bool profile_map = LogStreamingTiming() && std::holds_alternative<CommandBufferState::AmmMapCommand>(command.data);
 				// (bc250) A submission's consecutive map commands share one GPU TLB flush (KYTY_NATIVE_GPU_VA_BATCH=1): the
 				// batch closes after the last of them, before the submission can complete or anything else runs.
 				const bool va_batch = m_engine == Engine::Amm && std::holds_alternative<CommandBufferState::AmmMapCommand>(command.data);
@@ -2238,7 +2257,7 @@ private:
 			queue->pop_front();
 			const auto& r = Read(*piece.s, piece.read);
 			const auto  path = piece.s->reads[piece.read].path;
-			const bool profile_read = !m_timing.empty();
+			const bool profile_read = LogStreamingTiming();
 			lock.unlock();
 			const double started = profile_read ? NowSeconds() : 0.0;
 			uint64_t  bytes_read = 0;
@@ -2248,7 +2267,9 @@ private:
 			lock.lock();
 			if (profile_read) {
 				auto& timing = m_timing[piece.s->priority];
-				timing.queue.Add(started - piece.queued);
+				if (piece.queued != 0) { // queued while the statistics were on
+					timing.queue.Add(started - piece.queued);
+				}
 				timing.host_read.Add(ended - started);
 				timing.bytes += bytes_read;
 				timing.short_reads += result == OK && bytes_read < piece.size;

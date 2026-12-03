@@ -525,12 +525,18 @@ private:
 	             FailureReason* failure_reason) {
 #if KYTY_GEM_BACKING_SUPPORTED
 		if (m_gem != nullptr) {
-			if (!m_gem->MapView(vaddr, size, backing_offset, GetProtect(mode))) {
+			AmmPhase view_phase("direct.host.map_view"); // the CPU mapping (mmap of the GEM views)
+			const bool viewed = m_gem->MapView(vaddr, size, backing_offset, GetProtect(mode));
+			view_phase.Done();
+			if (!viewed) {
 				SetFailure(failure_reason, FailureReason::FixedMapViewFailed);
 				return false;
 			}
 			// The CPU view stays usable even if the GPU VM refuses the range.
-			if (!m_gem->BindView(vaddr, size, backing_offset)) {
+			AmmPhase bind_phase("direct.host.bind_view"); // the GPU binding (GEM_VA)
+			const bool bound = m_gem->BindView(vaddr, size, backing_offset);
+			bind_phase.Done();
+			if (!bound) {
 				LOGF_COLOR(Log::Color::Red,
 				           "\t direct-memory backing: GPU bind of 0x%016" PRIx64 " size 0x%" PRIx64
 				           " failed\n",

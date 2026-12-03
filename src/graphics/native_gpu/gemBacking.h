@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_NATIVE_GPU_GEMBACKING_H_
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_GEMBACKING_H_
 
+#include "common/liveFlags.h"
 #include <cstdint>
 
 // amdgpu GEM backing for guest "physical" memory on the BC-250 native GPU backend. Only real
@@ -1000,12 +1001,14 @@ public:
 	// KYTY_NATIVE_GPU_VA_BATCH=1, and only on a kernel that has the flag: its amdgpu module parameter
 	// bc250_va_defer_tlb_flush exists and is 1. Any other kernel never gets the flag (bit 15 may mean something else
 	// there); a kernel that still answers EINVAL turns batches off at the first update.
+	// Live (common/liveFlags.h): KYTY_NATIVE_GPU_VA_BATCH can be switched while a game runs; it is looked at when a
+	// batch begins (EndVaBatch only closes what BeginVaBatch opened). The kernel check below is made once.
 	static bool VaBatchWanted() {
+		static const Common::Live::Int want("KYTY_NATIVE_GPU_VA_BATCH", 0);
+		if (want.Get() != 1) {
+			return false;
+		}
 		static const bool on = [] {
-			const char* v = std::getenv("KYTY_NATIVE_GPU_VA_BATCH");
-			if (v == nullptr || v[0] != '1') {
-				return false;
-			}
 			char  c = '0';
 			FILE* f = std::fopen("/sys/module/amdgpu/parameters/bc250_va_defer_tlb_flush", "r");
 			if (f != nullptr) {

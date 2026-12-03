@@ -1,3 +1,4 @@
+#include "common/liveFlags.h"
 #include "kernel/memory.h"
 #include "kernel/memoryBudget.h"
 
@@ -220,9 +221,31 @@ struct AmmPhase {
     const char* name;
     Clock::time_point start;
     bool enabled;
+    // Live (common/liveFlags.h): switched on and off while a game runs; the window line also goes to logs/live.log.
     static bool On() {
-        static const bool v=[] { const char* p=std::getenv("KYTY_LOG_STREAMING_TIMING"); return p && p[0]=='1'; }();
-        return v;
+        static const Common::Live::Int v("KYTY_LOG_STREAMING_TIMING", 0);
+        return v.Get()==1;
+    }
+    // TLB shootdown interrupts of all CPUs so far (/proc/interrupts "TLB"); each window reports the difference.
+    static uint64_t TlbShootdowns() {
+        std::FILE* f=std::fopen("/proc/interrupts","r");
+        if(f==nullptr) return 0;
+        char line[4096];
+        uint64_t sum=0;
+        while(std::fgets(line,sizeof(line),f)!=nullptr) {
+            const char* p=line;
+            while(*p==' ') p++;
+            if(std::strncmp(p,"TLB:",4)!=0) continue;
+            p+=4;
+            for(;;) {
+                char* end=nullptr;
+                const unsigned long long v=std::strtoull(p,&end,10);
+                if(end==p) break;
+                sum+=v; p=end;
+            }
+        }
+        std::fclose(f);
+        return sum;
     }
     explicit AmmPhase(const char* n):name(n),enabled(On()) { if(enabled) start=Clock::now(); }
     void Done() {
@@ -264,7 +287,14 @@ struct AmmPhase {
             sums[k].n = 0;
             sums[k].total = sums[k].max = 0;
         }
-        std::fprintf(stderr, "[amm-phases] window=%.2fs (count/total/max)%s\n", secs, line.c_str());
+        static uint64_t tlb_last = 0;
+        const uint64_t tlb = TlbShootdowns();
+        char head[96];
+        std::snprintf(head, sizeof(head), "[amm-phases] window=%.2fs tlb_shootdowns=%.0f/s (count/total/max)", secs,
+                      tlb_last != 0 && tlb >= tlb_last ? static_cast<double>(tlb - tlb_last) / secs : 0.0);
+        tlb_last = tlb;
+        std::fprintf(stderr, "%s%s\n", head, line.c_str());
+        Common::Live::Stat((std::string(head) + line).c_str());
         window = Clock::now();
     }
 };
