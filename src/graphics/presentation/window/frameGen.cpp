@@ -224,6 +224,38 @@ struct Generator::Impl {
 
 	NativeUpscaler::FgFrame             frame {};
 	uint64_t                            last_seq = 0, frame_id = 0;
+
+	// Fallbacks to the current frame (FfxFrameInterpolationDispatchDescription::kytyLocal).
+	static void SetLocal(FfxFrameInterpolationDispatchDescription& d) {
+		static const bool edge = [] { // KYTY_FRAMEGEN_EDGE=0: off
+			const char* e = std::getenv("KYTY_FRAMEGEN_EDGE");
+			return e == nullptr || e[0] != '0';
+		}();
+		// KYTY_FRAMEGEN_LOCAL=strength,lo,hi (default 1,0.10,0.30; strength 0 = off; relative luma)
+		static const auto local = [] {
+			std::array<float, 3> r {1.0f, 0.10f, 0.30f};
+			if (const char* e = std::getenv("KYTY_FRAMEGEN_LOCAL"); e != nullptr && *e != '\0') {
+				float s = 0, lo = r[1], hi = r[2];
+				std::sscanf(e, "%f,%f,%f", &s, &lo, &hi);
+				r[0] = std::clamp(s, 0.0f, 1.0f);
+				if (lo >= 0.0f && hi > lo) {
+					r[1] = lo;
+					r[2] = hi;
+				}
+			}
+			return r;
+		}();
+		for (size_t i = 0; i < local.size(); i++) d.kytyLocal[i] = local[i];
+		if (edge) d.kytyLocal[0] += 2.0f;
+		static const auto on = [](const char* name) { // default on; =0: off
+			const char* e = std::getenv(name);
+			return e == nullptr || e[0] != '0';
+		};
+		static const bool occluder = on("KYTY_FRAMEGEN_PG"); // the edge of a still occluder over fast ground
+		if (occluder) d.kytyLocal[0] += 4.0f;
+		static const bool steady = on("KYTY_FRAMEGEN_STEADY"); // the steadier local mask
+		if (steady) d.kytyLocal[0] += 8.0f;
+	}
 	bool                                reset = true;
 	// Dynamic mode: the pair's id (FSR's frameID for every frame generated between the same two) and whether the
 	// next generation primes the history.
@@ -1017,6 +1049,7 @@ struct Generator::Impl {
 		d.reconstructedPrevDepth          = b.fpGetResource(&b, previous_depth);
 		d.kytyPhase                       = std::clamp(phase, 0.01f, 0.99f);
 		d.kytyFlags                       = KYTY_FI_DISPATCH_NO_STORE;
+		SetLocal(d);
 		KYTY_FG_CHECK2(ffxFrameInterpolationDispatch(&interpolation, &d));
 		const bool shown = !fi_reset_pending;
 		fi_reset_pending = false;
@@ -1092,6 +1125,7 @@ struct Generator::Impl {
 		d.dilatedDepth                    = dd;
 		d.dilatedMotionVectors            = dm;
 		d.reconstructedPrevDepth          = pd;
+		SetLocal(d);
 		KYTY_FG_CHECK(ffxFrameInterpolationDispatch(&interpolation, &d));
 		static unsigned logged = 0;
 		if (logged++ < 4 || frame_id % 1800 == 0) {

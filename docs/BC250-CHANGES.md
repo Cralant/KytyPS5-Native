@@ -49,6 +49,8 @@ Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<titl
 | HLX composite route (PPSA38500): the colour copy into HLX clamps each pixel to its 8 neighbours (`despeckle4.s`), since the route skips the title's TAA that averaged away single-pixel noise; fixes black specks on water with HLX FSR 4 / DLSS (lonewolf0622x) | `KYTY_HLX_DESPECKLE=0` turns it off |
 | In-game menu: the upscaler and frame generation choice is saved per title (`~/.config/KytyPS5-Native/menu/<title>`) and sticks across restarts (env file > menu > title defaults); PPSA38500 starts with the game's TAA at native resolution. The menu says when a render resolution change needs a restart | |
 | Frame generation HUD-less frame from the title's own composite, so FSR 3 stops interpolating the HUD (minimap, money, prompts); also at output 1080 and at a working height in fixed 2x (onlinermm, #3). SDR only | `KYTY_FRAMEGEN_HUDLESS=0` turns it off |
+| Frame generation: at the screen's border, where a source position is off screen, the current frame's own pixel, faded in: a vignette no longer shows as a frame in fast motion | `KYTY_FRAMEGEN_EDGE=0` turns it off |
+| Frame generation: a shadow that stays on screen over moving ground (the player's or a vehicle's own) is no longer dragged with the ground's vectors: where the sources disagree and the unmoved pixel agrees better, the current frame | `KYTY_FRAMEGEN_LOCAL=0` turns it off; `strength,lo,hi` tunes it (default `1,0.10,0.30`) |
 
 ## Patches and menus
 
