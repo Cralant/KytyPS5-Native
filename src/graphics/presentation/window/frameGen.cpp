@@ -253,6 +253,8 @@ struct Generator::Impl {
 		};
 		static const bool occluder = on("KYTY_FRAMEGEN_PG"); // the edge of a still occluder over fast ground
 		if (occluder) d.kytyLocal[0] += 4.0f;
+		static const bool steady = on("KYTY_FRAMEGEN_STEADY"); // the steadier local mask
+		if (steady) d.kytyLocal[0] += 8.0f;
 	}
 	bool                                reset = true;
 	// Dynamic mode: the pair's id (FSR's frameID for every frame generated between the same two) and whether the
