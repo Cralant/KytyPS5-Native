@@ -1522,42 +1522,73 @@ bool PhysicalMemory::Available(uint64_t search_start, uint64_t search_end, size_
 	return true;
 }
 
-// The pool's pages for one AMM map. Each piece becomes a mapping of its own (CPU view, GPU binding and their
-// bookkeeping, ~0.2 ms each), so one free range that holds the whole size is taken when there is one: the smallest
-// (best fit, the lowest of equal ones), which leaves the large ranges whole. Only without one are pieces gathered
-// from the lowest addresses up. Taking the lowest pieces first cut a streaming open-world title's 64-256 KiB texture
-// tiles into ~4 pieces each (~1,000 map pieces a second downtown). KYTY_AMM_POOL_FIRST_FIT=1: the old order.
+// The pool's pages for one AMM map, in as few contiguous pieces as the free list allows: each piece is a host mapping
+// and a GPU page-table update of its own (the PS5 maps any pages with one page-table write, so its pieces cost nothing).
+// The smallest free range that holds it all, placed so it stays inside one GEM block (16 MiB) where that range allows;
+// otherwise the lowest free addresses first. KYTY_AMM_FIRST_FIT=1 (or the older KYTY_AMM_POOL_FIRST_FIT=1): always the
+// lowest free addresses first, as before.
 bool PhysicalMemory::ReserveAutomatic(uint64_t size, PhysicalRanges* ranges) {
 	static const bool first_fit = [] {
-		const char* v = std::getenv("KYTY_AMM_POOL_FIRST_FIT");
+		const char* v = std::getenv("KYTY_AMM_FIRST_FIT");
+		if (v == nullptr) {
+			v = std::getenv("KYTY_AMM_POOL_FIRST_FIT"); // the bc250 fork's earlier name
+		}
 		return v != nullptr && v[0] == '1';
 	}();
-	if (!first_fit) {
-		auto best = m_automatic_free.end();
-		for (auto it = m_automatic_free.begin(); it != m_automatic_free.end(); ++it) {
-			if (it->second >= size && (best == m_automatic_free.end() || it->second < best->second)) {
-				best = it;
-				if (it->second == size) {
-					break;
-				}
+	auto take = [&] {
+		for (const auto& [offset, length]: *ranges) {
+			RemoveFreeRange(m_automatic_free, offset, length);
+		}
+		return true;
+	};
+	if (first_fit) {
+		for (const auto& [start, available]: m_automatic_free) {
+			const auto length = std::min(size, available);
+			ranges->emplace_back(start, length);
+			size -= length;
+			if (size == 0) {
+				return take();
 			}
 		}
-		if (best != m_automatic_free.end()) {
-			const uint64_t start = best->first;
-			ranges->emplace_back(start, size);
-			RemoveFreeRange(m_automatic_free, start, size);
-			return true;
+		ranges->clear();
+		return false;
+	}
+	constexpr uint64_t kBlock    = uint64_t {16} << 20u;
+	uint64_t           best      = 0;
+	uint64_t           best_size = UINT64_MAX;
+	bool               best_in   = false; // fits inside one block
+	uint64_t           total     = 0;
+	for (const auto& [start, available]: m_automatic_free) {
+		total += available;
+		if (available < size) {
+			continue;
 		}
+		// Inside one block: at the range's start, or from the next block boundary in it.
+		uint64_t   at = start;
+		const bool in = (start / kBlock == (start + size - 1) / kBlock) ||
+		                ((at = (start / kBlock + 1) * kBlock) + size <= start + available && size <= kBlock);
+		if (!in) {
+			at = start;
+		}
+		if ((in && !best_in) || (in == best_in && available < best_size)) {
+			best      = at;
+			best_size = available;
+			best_in   = in;
+		}
+	}
+	if (best_size != UINT64_MAX) {
+		ranges->emplace_back(best, size);
+		return take();
+	}
+	if (total < size) {
+		return false;
 	}
 	for (const auto& [start, available]: m_automatic_free) {
 		const auto length = std::min(size, available);
 		ranges->emplace_back(start, length);
 		size -= length;
 		if (size == 0) {
-			for (const auto& [offset, length]: *ranges) {
-				RemoveFreeRange(m_automatic_free, offset, length);
-			}
-			return true;
+			return take();
 		}
 	}
 	ranges->clear();

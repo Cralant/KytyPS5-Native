@@ -51,8 +51,9 @@ public:
 	static constexpr uint32_t kSlots     = 128;
 	// The last bytes of the IB buffer are a scratch area the IB itself may write into (pipeline
 	// statistics samples); IBs must stay below it.
-	// 4 KiB of scratch slots, then two 32 KiB rings of GPU clock pairs (Pm4Translator::SetGpuTimes).
-	static constexpr uint64_t kScratchSize = 4096 + 65536;
+	// 4 KiB of scratch slots, then five 32 KiB rings of GPU clock pairs (Pm4Translator::SetGpuTimes): the gfx ring's
+	// buffers, waits and what follows its waits, the ACBs' buffers and waits.
+	static constexpr uint64_t kScratchSize = 4096 + 163840;
 	static constexpr uint64_t kSlotSize    = ((kIbSize - kScratchSize) / kSlots) & ~0xfffull;
 	// CP register shadowing's buffer S (Pm4Translator::SetCpShadow) in the gap between the last slot and the
 	// scratch area: the IB buffer is uncached for the GPU, CPU-mapped and in every CS's BO list, and no write of

@@ -2392,7 +2392,13 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	if (out_submission_id != nullptr) {
 		AprShared::WriteGuest(reinterpret_cast<uint64_t>(out_submission_id), id);
 	}
-	static CommandEngine apr_engine(Engine::Apr, 7, 8);
+	// KYTY_APR_WORKERS=N: N threads run the APR engine's reads (8 by default) (superkeka ecdcf1e4).
+	static const uint32_t apr_workers = [] {
+		const char*         v = std::getenv("KYTY_APR_WORKERS");
+		const unsigned long n = v != nullptr ? std::strtoul(v, nullptr, 0) : 0ul;
+		return n >= 1 && n <= 32 ? static_cast<uint32_t>(n) : 8u;
+	}();
+	static CommandEngine apr_engine(Engine::Apr, 7, apr_workers);
 	static CommandEngine amm_engine(Engine::Amm, 3, 1);
 	Submission submission;
 	submission.seq       = g_queue_order.Register(amm, state.commands);

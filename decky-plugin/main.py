@@ -62,6 +62,14 @@ PATCHES_DIR = os.path.join(CONFIG_DIR, "patches")
 # the wrapper also takes Immediate, written by hand.
 PRESENT_DIR = os.path.join(CONFIG_DIR, "present-mode")
 PRESENT_MODES = ("Mailbox", "Fifo")
+# While a game runs the wrapper turns Decky's plugins off (kytyps5-decky.py). The names of the ones to leave on, a
+# line each (a * line: all of them); this plugin is always left on.
+KEEP_PLUGINS = os.path.join(CONFIG_DIR, "keep-plugins")
+# The refresh rate Kyty gives the games, in Hz (--vblank-frequency): vblank-default for every game and, for
+# a game, vblank/<title id>, which wins. 60 is Kyty's default.
+VBLANK_DEFAULT = os.path.join(CONFIG_DIR, "vblank-default")
+VBLANK_DIR = os.path.join(CONFIG_DIR, "vblank")
+VBLANK_RATES = ("60", "90", "120")
 PATCH_CACHE = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "patches")
 PATCH_SOURCE = "https://raw.githubusercontent.com/TeeKay87/HEN-Cheats-Collection/master/cheats/"
 # Sony's PS5 boot and shutdown animations: not ours to ship, fetched from where fans host them.
@@ -99,6 +107,57 @@ def _mkdir_user(path):
     while p.startswith(HOME + "/"):
         os.lchown(p, uid, gid)
         p = os.path.dirname(p)
+
+
+def _plugin_names():
+    """The names Decky knows the installed plugins by (their plugin.json), without this one."""
+    root = os.path.dirname(decky.DECKY_PLUGIN_DIR)
+    names = set()
+    try:
+        folders = os.listdir(root)
+    except OSError:
+        return []
+    for folder in folders:
+        try:
+            with open(os.path.join(root, folder, "plugin.json")) as f:
+                name = json.load(f).get("name")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(name, str) and name and name != "KytyPS5-Native":
+            names.add(name)
+    return sorted(names, key=str.lower)
+
+
+def _keep_read():
+    """The names in keep-plugins; "*" in it stands for all of them."""
+    try:
+        with open(KEEP_PLUGINS) as f:
+            lines = [line.strip() for line in f]
+    except OSError:
+        return set()
+    return {line for line in lines if line and not line.startswith("#")}
+
+
+def _keep_write(names):
+    """keep-plugins holds these names; no file at all when there is none."""
+    if not names:
+        if os.path.lexists(KEEP_PLUGINS):
+            os.remove(KEEP_PLUGINS)
+        return
+    _mkdir_user(CONFIG_DIR)
+    tmp = KEEP_PLUGINS + ".tmp"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    # Root writes in the user's folder: never through a link put there.
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "w") as f:
+        f.write("".join(name + "\n" for name in sorted(names, key=str.lower)))
+    os.replace(tmp, KEEP_PLUGINS)
+    os.lchown(KEEP_PLUGINS, *_ids())
+
+
+def _plugins_state():
+    keep = _keep_read()
+    return [{"name": n, "keep": "*" in keep or n in keep} for n in _plugin_names()]
 
 
 def _load():
@@ -151,10 +210,10 @@ def _read(path):
 
 
 def _ps5_apu():
-    """The PS5's APU (BC-250 1002:13fe, PS5 1002:13da): the native backend, its kernel settings and the
-    root helper. Elsewhere Kyty runs on its Vulkan path and needs none of them."""
+    """The PS5's APU (BC-250 1002:13fe, PS5 1002:13da or 1002:13fc): the native backend, its kernel
+    settings and the root helper. Elsewhere Kyty runs on its Vulkan path and needs none of them."""
     for dev in glob.glob("/sys/class/drm/card*/device"):
-        if _read(f"{dev}/vendor") == "0x1002" and _read(f"{dev}/device") in ("0x13fe", "0x13da"):
+        if _read(f"{dev}/vendor") == "0x1002" and _read(f"{dev}/device") in ("0x13fe", "0x13da", "0x13fc"):
             return True
     return False
 
@@ -670,6 +729,33 @@ def _present_mode(tid):
     return word if word in PRESENT_MODES + ("Immediate",) else PRESENT_MODES[0]
 
 
+def _vblank_read(path):
+    """The refresh rate in this file, or None when there is none (or it is not one of the rates)."""
+    try:
+        with open(path) as f:
+            word = "".join(f.readline().split())
+    except OSError:
+        return None
+    return word if word in VBLANK_RATES else None
+
+
+def _vblank_write(path, rate):
+    """The file the wrapper reads; none when rate is None."""
+    if rate is None:
+        if os.path.lexists(path):
+            os.remove(path)
+        return
+    _mkdir_user(os.path.dirname(path))
+    tmp = path + ".tmp"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    # Root writes in the user's folder: never through a link put there.
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "w") as f:
+        f.write(rate + "\n")
+    os.replace(tmp, path)
+    os.lchown(path, *_ids())
+
+
 def _present_mode_write(tid, mode):
     """The file the wrapper reads; none for the default."""
     path = os.path.join(PRESENT_DIR, tid)
@@ -1060,6 +1146,8 @@ class Plugin:
             "gone": {k: v for k, v in known.items() if k not in {g["title_id"] for g in games} and v.get("appid")},
             "videos": {k: os.path.exists(os.path.join(CONFIG_DIR, k + ".webm")) for k in VIDEOS},
             "hdr": not os.path.exists(SDR_FLAG),
+            "plugins": _plugins_state(),
+            "vblank": _vblank_read(VBLANK_DEFAULT) or "60",
             "ps5_apu": _ps5_apu(),
             "kernel": _kernel_status(),
             "game_running": _game_running(),
@@ -1351,6 +1439,7 @@ class Plugin:
             # False while the game's executable is still being read for the first time.
             "addons_known": bool(entry) and entry.get("key") == _addon_key(g["path"]),
             "present_mode": _present_mode(title_id),
+            "vblank": _vblank_read(os.path.join(VBLANK_DIR, title_id)) or "global",
             "game_running": _game_running(),
         }
 
@@ -1376,6 +1465,26 @@ class Plugin:
             await asyncio.to_thread(_present_mode_write, title_id, mode)
         except OSError as e:
             decky.logger.exception("present mode file")
+            return {"ok": False, "log": str(e)}
+        return {"ok": True}
+
+    async def set_vblank(self, title_id, rate):
+        if rate not in VBLANK_RATES + ("global",) or not title_id or os.path.basename(title_id) != title_id or title_id in (".", ".."):
+            return {"ok": False, "log": "not a refresh rate of a game"}
+        try:
+            await asyncio.to_thread(_vblank_write, os.path.join(VBLANK_DIR, title_id), None if rate == "global" else rate)
+        except OSError as e:
+            decky.logger.exception("refresh rate file")
+            return {"ok": False, "log": str(e)}
+        return {"ok": True}
+
+    async def set_vblank_default(self, rate):
+        if rate not in VBLANK_RATES:
+            return {"ok": False, "log": "not a refresh rate"}
+        try:
+            await asyncio.to_thread(_vblank_write, VBLANK_DEFAULT, None if rate == VBLANK_RATES[0] else rate)
+        except OSError as e:
+            decky.logger.exception("refresh rate default file")
             return {"ok": False, "log": str(e)}
         return {"ok": True}
 
@@ -1478,6 +1587,23 @@ class Plugin:
             return {"ok": False, "log": str(e)}
 
     # --- videos -----------------------------------------------------------------------------------
+
+    async def set_plugin_keep(self, name, keep):
+        """Leave this plugin on while a game runs (keep), or turn it off with the others."""
+        installed = _plugin_names()
+        if name not in installed:
+            return {"ok": False, "log": "not an installed Decky plugin"}
+        try:
+            names = _keep_read()
+            if "*" in names:
+                # Everything was kept: the list now says which, by name.
+                names = (names - {"*"}) | set(installed)
+            names.add(name) if keep else names.discard(name)
+            await asyncio.to_thread(_keep_write, names)
+        except OSError as e:
+            decky.logger.exception("keep-plugins file")
+            return {"ok": False, "log": str(e)}
+        return {"ok": True}
 
     async def set_video(self, kind, on):
         path = os.path.join(CONFIG_DIR, kind + ".webm")

@@ -1,6 +1,8 @@
 #include "libs/acm.h"
 
 #include "common/assert.h"
+#include "common/deviceThread.h"
+#include "common/threads.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
