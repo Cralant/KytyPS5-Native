@@ -1,3 +1,4 @@
+#include "common/liveFlags.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/nativePassCapture.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
@@ -94,12 +95,40 @@ std::atomic<uint64_t> g_dcb_jobs {0};
 std::atomic<uint64_t> g_rewind_stops {0}, g_rewind_stop_us {0}, g_rewind_stop_max_us {0}; // m_rewind_rest: stop to seen valid
 std::atomic<uint64_t> g_rewind_deep_stops {0}; // RewindStop::deep splits
 // KYTY_NATIVE_GPU_REWIND_STREAM=1: a DCB cut at a REWIND keeps its stream open for the rest (LabelPipeline::Work).
+// Live (common/liveFlags.h); on by default.
 static bool RewindStreamOn() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_NATIVE_GPU_REWIND_STREAM");
-		return v == nullptr || std::strcmp(v, "0") != 0;
-	}();
-	return on;
+	static const Common::Live::Int on("KYTY_NATIVE_GPU_REWIND_STREAM", 1);
+	return on.Get() != 0;
+}
+// The REWIND stops for live.log (KYTY_LOG_STREAMING_TIMING=1, live): every 5 s, what the per-flip report
+// (KYTY_NATIVE_GPU_FLIP_STATS) gives, without it: stops, how long until the title set the rest valid, the switches.
+std::atomic<uint64_t> g_rw_live_stops {0}, g_rw_live_us {0}, g_rw_live_max_us {0}, g_rw_live_deep {0};
+static void ReportRewindLive(double now) {
+	static const Common::Live::Int stats("KYTY_LOG_STREAMING_TIMING", 0);
+	static std::atomic<double>     last {0.0};
+	if (stats.Get() != 1) {
+		return;
+	}
+	double prev = last.load(std::memory_order_relaxed);
+	if (prev == 0.0) {
+		last.compare_exchange_strong(prev, now);
+		return;
+	}
+	if (now - prev < 5.0 || !last.compare_exchange_strong(prev, now)) {
+		return;
+	}
+	const double   secs  = now - prev;
+	const uint64_t stops = g_rw_live_stops.exchange(0), us = g_rw_live_us.exchange(0), max_us = g_rw_live_max_us.exchange(0);
+	const uint64_t deep  = g_rw_live_deep.exchange(0);
+	char           line[256];
+	std::snprintf(line, sizeof(line),
+	              "[rewind] window=%.2fs stops=%.1f/s (%.1f/s down a chain) until_valid avg=%.3fms max=%.3fms total=%.1fms/s "
+	              "stream=%d poll_us=%d hops=%d",
+	              secs, static_cast<double>(stops) / secs, static_cast<double>(deep) / secs,
+	              stops != 0 ? static_cast<double>(us) / 1e3 / static_cast<double>(stops) : 0.0, static_cast<double>(max_us) / 1e3,
+	              static_cast<double>(us) / 1e3 / secs, RewindStreamOn() ? 1 : 0, Common::Live::Lookup("KYTY_NATIVE_GPU_REWIND_POLL_US", 2000),
+	              Common::Live::Lookup("KYTY_NATIVE_GPU_REWIND_HOPS", 65536));
+	Common::Live::Stat(line);
 }
 double                g_rewind_stop_t0 = 0.0;
 std::atomic<uint64_t> g_dcb_guest_dw {0};
@@ -8498,11 +8527,10 @@ private:
 					// A label with no GPU writer shows up in memory when the tracker writes it, or when
 					// the GPU does and the fence (or this timeout) says so. Not a 50 us poll. A REWIND's valid
 					// bit only shows up in memory.
-					// KYTY_NATIVE_GPU_REWIND_POLL_US: how often a REWIND the title has not set valid yet is looked at again.
-					static const auto poll = std::chrono::microseconds([] {
-						const char* v = std::getenv("KYTY_NATIVE_GPU_REWIND_POLL_US");
-						return v != nullptr && v[0] != '\0' ? std::max(20l, std::strtol(v, nullptr, 10)) : 2000l;
-					}());
+					// KYTY_NATIVE_GPU_REWIND_POLL_US: how often a REWIND the title has not set valid yet is looked at again
+					// (live; 2000 by default, at least 20).
+					static const Common::Live::Int poll_us("KYTY_NATIVE_GPU_REWIND_POLL_US", 2000);
+					const auto poll = std::chrono::microseconds(std::max(20, poll_us.Get()));
 					const bool open = m_rewind_rest && m_rewind_rest->continues;
 					m_cv.wait_for(lock, open ? std::chrono::microseconds(100) : m_rewind_rest ? poll : std::chrono::microseconds(2000),
 					              [this] { return !m_jobs.empty() || m_wake || !m_acb_done.empty(); });
@@ -8518,6 +8546,7 @@ private:
 				m_round.swap(m_jobs);
 			}
 			const double picked = NowSecShadow();
+			ReportRewindLive(picked);
 			if (m_rewind_rest && (__atomic_load_n(&m_rewind_rest->buffer[1], __ATOMIC_ACQUIRE) & 0x80000000u) != 0) {
 				// The title set the REWIND valid: the rest of its buffer, then what waited behind it, then the new jobs.
 				std::deque<Job> round;
@@ -8526,6 +8555,11 @@ private:
 				{
 					const auto us = static_cast<uint64_t>((picked - g_rewind_stop_t0) * 1e6);
 					g_rewind_stops.fetch_add(1, std::memory_order_relaxed);
+					g_rw_live_stops.fetch_add(1, std::memory_order_relaxed);
+					g_rw_live_us.fetch_add(us, std::memory_order_relaxed);
+					for (uint64_t m = g_rw_live_max_us.load(std::memory_order_relaxed);
+					     m < us && !g_rw_live_max_us.compare_exchange_weak(m, us, std::memory_order_relaxed);) {
+					}
 					g_rewind_stop_us.fetch_add(us, std::memory_order_relaxed);
 					if (us > g_rewind_stop_max_us.load(std::memory_order_relaxed)) {
 						g_rewind_stop_max_us.store(us, std::memory_order_relaxed);
@@ -8565,6 +8599,7 @@ private:
 							m_round.push_front(std::move(rest));
 							job.flatten_stop = stop.deep;
 							g_rewind_deep_stops.fetch_add(1, std::memory_order_relaxed);
+							g_rw_live_deep.fetch_add(1, std::memory_order_relaxed);
 						} else if (stop.next != nullptr) {
 							if (stop.call && stop.at + 4u < job.size_dw) {
 								Job back = job; // the caller's dwords after the call, once the target is done

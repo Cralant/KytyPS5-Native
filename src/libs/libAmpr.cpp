@@ -1162,7 +1162,27 @@ static int NormalizeAmmProtection(int prot) {
 }
 
 static std::atomic<uint64_t> g_amm_prot_cpu {0}, g_amm_prot_nocpu {0}, g_amm_prot_bytes_nocpu {0}, g_amm_prot_unmaps {0};
+// For [amm-prot]: commands by kind, and how many follow the previous one of the same kind back to back (its VA right
+// after the previous one's end, same type and protection; a MapDirect also with its direct memory right after): what
+// merging neighbouring maps and unmaps into one host call would save. (Measured on the one AMM worker, across
+// submissions: an upper bound.)
+static std::atomic<uint64_t> g_amm_kind_n[6] {}, g_amm_kind_adjacent[6] {};
+static void CountAmmAdjacency(const CommandBufferState::AmmMapCommand& c) {
+	static thread_local CommandBufferState::AmmMapCommand prev {};
+	static thread_local bool                              have = false;
+	const auto                                            k    = static_cast<size_t>(c.kind);
+	if (k < 6) {
+		g_amm_kind_n[k].fetch_add(1, std::memory_order_relaxed);
+		if (have && prev.kind == c.kind && prev.va + prev.size == c.va && prev.type == c.type && prev.prot == c.prot &&
+		    (c.kind != AmmCommandKind::MapDirect || prev.dmem_offset + prev.size == c.dmem_offset)) {
+			g_amm_kind_adjacent[k].fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	prev = c;
+	have = true;
+}
 static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command) {
+	CountAmmAdjacency(command);
 	if (command.kind == AmmCommandKind::Unmap || command.kind == AmmCommandKind::UnmapToPrt) {
 		g_amm_prot_unmaps.fetch_add(1, std::memory_order_relaxed);
 	} else if ((command.prot & (PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC)) != 0) {
@@ -1728,6 +1748,19 @@ private:
 			StreamLog("[amm-prot] %llu ms window=%.2fs maps with CPU access=%llu, GPU/AMPR only=%llu (%llu MiB), unmaps=%llu\n", game_ms,
 			             now - m_timing_start, (unsigned long long)g_amm_prot_cpu.exchange(0), (unsigned long long)g_amm_prot_nocpu.exchange(0),
 			             (unsigned long long)(g_amm_prot_bytes_nocpu.exchange(0) >> 20u), (unsigned long long)g_amm_prot_unmaps.exchange(0));
+			{
+				static const char* const kKinds[6] = {"map_auto", "map_direct", "unmap", "map_prt", "alloc_prt", "unmap_to_prt"};
+				std::string             kinds;
+				for (size_t k = 0; k < 6; k++) {
+					const uint64_t n = g_amm_kind_n[k].exchange(0), adj = g_amm_kind_adjacent[k].exchange(0);
+					if (n != 0) {
+						char one[80];
+						std::snprintf(one, sizeof(one), " %s=%llu(adjacent %llu)", kKinds[k], (unsigned long long)n, (unsigned long long)adj);
+						kinds += one;
+					}
+				}
+				StreamLog("[amm-kinds] %llu ms window=%.2fs%s\n", game_ms, now - m_timing_start, kinds.c_str());
+			}
 		}
 		if (m_engine == Engine::Apr) {
 			StreamLog(

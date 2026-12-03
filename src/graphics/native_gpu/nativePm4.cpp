@@ -1,3 +1,4 @@
+#include "common/liveFlags.h"
 #include "graphics/native_gpu/nativePm4.h"
 #include "graphics/native_gpu/nativePassCapture.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
@@ -2432,10 +2433,9 @@ void SetFlattenStop(const uint32_t* at) {
 // chain as RewindStop::deep, so what the title has written so far runs while it writes the rest, as the CP runs it.
 // KYTY_NATIVE_GPU_REWIND_HOPS=N: follow N chains at most (64: the old search, each chain hop its own job).
 bool FindRewindStop(std::span<const uint32_t> in, RewindStop* out) {
-	static const uint32_t max_hops = [] {
-		const char* v = std::getenv("KYTY_NATIVE_GPU_REWIND_HOPS");
-		return v != nullptr && v[0] != '\0' ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 65536u;
-	}();
+	// Live (common/liveFlags.h).
+	static const Common::Live::Int hops("KYTY_NATIVE_GPU_REWIND_HOPS", 65536);
+	const uint32_t                 max_hops = static_cast<uint32_t>(std::max(1, hops.Get()));
 	if (max_hops <= 64) {
 		return StopsAtRewind(in, out, static_cast<int>(max_hops));
 	}
@@ -7393,7 +7393,14 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					// The copy is only ever of a video-out buffer (a draw into another surface with the composite's code
 					// leaves the HUD-less slots alone). FgNoteDisplayWrite answers that without recording it again.
 					std::vector<uint32_t> copy;
-					if (NativeUpscaler::FgNoteDisplayWrite(target.base) && NativeUpscaler::FgHudlessDisplayCopy(target, copy)) {
+					const bool display = NativeUpscaler::FgNoteDisplayWrite(target.base);
+					if (static std::atomic<unsigned> seen {0}; !display && seen.fetch_add(1) < 4) {
+						std::fprintf(stderr, "[native upscaler] {\"event\":\"hudless_not_display\",\"target\":\"0x%llx\",\"size\":[%u,%u],"
+						                     "\"tile\":%u,\"format\":%u,\"order\":%u,\"dcc\":%u}\n",
+						             static_cast<unsigned long long>(target.base), target.width, target.height, target.tile, target.format,
+						             target.order, target.dcc ? 1u : 0u);
+					}
+					if (display && NativeUpscaler::FgHudlessDisplayCopy(target, copy)) {
 						emit_barrier_raw(true); // the composite's colour writes visible to the copy's image reads
 						body.insert(body.end(), copy.begin(), copy.end());
 						body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
