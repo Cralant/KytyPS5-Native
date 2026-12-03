@@ -438,6 +438,38 @@ if shipped and not E.get('KYTY_RENDER_PRESET_PATCH') and E.get('KYTY_UPSCALER', 
 print('\n'.join(out))
 PY
 ) && eval "$SETUP"
+# HLX DLSS, once per PC, before the game: HelixSR's own setup builds its network here from NVIDIA's DLSS DLL (its
+# files are never shipped). Unattended, behind a full-screen progress window (kyty_emulator --progress-screen; under
+# gamescope in front like the videos), so nobody looks at a black screen. A failure (no network, ...) is shown for a
+# few seconds, the game starts anyway, and the next start tries again. KYTYPS5_HLX_DLSS_AUTO=0 (the env file) skips it.
+helix_dlss_first_start() {
+	[ "${KYTYPS5_HLX_DLSS_AUTO:-1}" = 0 ] && return 0
+	local hlx=$SHARE/hlx script status rc
+	[ -f "$hlx/helper/hlx_server.exe.so" ] || return 0     # HLX is not set up here (no helper, release or Proton)
+	[ -f "$hlx/dlls/hlx-dlss/helixsr.dll" ] && return 0     # built already
+	for script in "$HERE/kytyps5-setup-helix-dlss.sh" /usr/lib/kytyps5-native/kytyps5-setup-helix-dlss.sh; do
+		[ -x "$script" ] && break
+	done
+	[ -x "$script" ] || return 0
+	status=$SHARE/.helix-dlss-status
+	printf 'title=Setting up HLX DLSS (one time)\nstate=running\npercent=-1\ntext=Starting...\nnote=This happens once. The game starts by itself when it is done.\n' > "$status"
+	touch "$VIDEO_FLAG"
+	front "$VIDEO_APPID"
+	KYTY_GAMESCOPE_APPID=$VIDEO_APPID "$EMU" --progress-screen "$status" >> "$LOG" 2>&1 &
+	local screen=$!
+	echo "== $(date) HLX DLSS: first-time setup ($hlx/logs/helix-dlss-setup.log)" >> "$LOG"
+	rc=0
+	"$script" --auto --status "$status" || rc=$?
+	echo "== $(date) HLX DLSS setup: $([ $rc = 0 ] && echo ready || echo "failed (exit $rc), tried again at the next start")" >> "$LOG"
+	# The screen closes by itself on done, a few seconds after failed; it never outlives this.
+	( sleep 15; kill $screen 2>/dev/null ) &
+	local guard=$!
+	wait $screen 2>/dev/null
+	kill $guard 2>/dev/null
+	rm -f "$status" "$VIDEO_FLAG"
+	return 0
+}
+helix_dlss_first_start
 MARKER=$SHARE/data/.exit-$TITLE
 rm -f "$MARKER" "$VIDEO_FLAG"
 front "$GAME_APPID"

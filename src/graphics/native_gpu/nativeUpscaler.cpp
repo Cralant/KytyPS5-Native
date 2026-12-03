@@ -2887,8 +2887,8 @@ std::string Status() {
 	} else if (GetMode() != Mode::Hlx) {
 		std::snprintf(line, sizeof(line), "%s, %s", UpscalerName(UpscalerKind::Game), size);
 	} else if (static_cast<UpscalerKind>(g_upscaler.load()) == UpscalerKind::HlxDlss && HlxDlssMissing()) {
-		std::snprintf(line, sizeof(line), "%s is not built on this PC yet (the AppImage's --install-helper builds it, a "
-		              "few minutes; or kytyps5-native --setup-helix-dlss). Game FSR3 is running", hlx);
+		std::snprintf(line, sizeof(line), "%s is not set up on this PC yet: the next game start sets it up (a few "
+		              "minutes, needs internet). Game FSR3 is running", hlx);
 	} else if (!g_hlx_healthy.load()) {
 		std::snprintf(line, sizeof(line), "%s stopped after an error; game FSR3 is running (%s)", hlx, size);
 	} else if (g_server_state.load() == -1 || g_dev.state.load() == -1) {

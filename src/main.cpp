@@ -8,6 +8,7 @@
 #include "emulator.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/presentation/exitVideo.h"
+#include "graphics/presentation/progressScreen.h"
 #include "kytyGitVersion.h"
 
 #include <algorithm>
@@ -507,6 +508,9 @@ static int ListActivities(const char* game) {
 static int Main(int argc, char* argv[]) {
 	if (argc == 3 && std::string_view(argv[1]) == "--play-video") {
 		return Libs::Graphics::PlayExitVideo(argv[2]);
+	}
+	if (argc == 3 && std::string_view(argv[1]) == "--progress-screen") {
+		return Libs::Graphics::ShowProgressScreen(argv[2]);
 	}
 	if (argc == 4 && std::string_view(argv[1]) == "--zar-cat") {
 		return ZarCat(argv[2], argv[3]);

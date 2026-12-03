@@ -66,8 +66,6 @@ fi
 install -m755 "$install_dir/kyty-lodhw" "$app/helper/kyty-lodhw"
 install -m755 "$here/install-helper.sh" "$app/helper/install-helper.sh"
 install -m644 "$here/kyty-lodhw.service" "$app/helper/kyty-lodhw.service"
-# HLX DLSS's one-time build service (install-helper.sh fills in the setup script's path)
-install -m644 "$src/tools/kytyps5-native/kytyps5-helix-dlss@.service.in" "$app/helper/kytyps5-helix-dlss@.service.in"
 
 install -m755 "$here/AppRun" "$app/AppRun"
 install -m755 "$here/doctor.sh" "$app/doctor.sh"

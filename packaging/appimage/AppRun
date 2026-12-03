@@ -105,10 +105,7 @@ case ${1:-} in
 	;;
 --install-helper)
 	shift
-	# HLX DLSS's build service reads the setup and the HelixSR release from the user's copy (root cannot read the
-	# AppImage's FUSE mount).
-	sync_program
-	as_root --helixsr "$dst/helixsr" --setup "$dst/kytyps5-setup-helix-dlss.sh" "$@"
+	as_root "$@"
 	;;
 --remove-helper)
 	shift
