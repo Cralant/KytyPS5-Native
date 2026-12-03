@@ -354,14 +354,13 @@ bool LabelEventOk(uint32_t event) {
 // followed by a wait of the same DCB that waited on the write-back too, ~1 ms of GPU a frame), and a
 // label the same buffer waits on is a GPU sync: its write-back is taken off again once that wait is
 // seen (StripLabelWriteBack), and the data reaches memory with the next label that keeps one or the
-// segment's tracker store. KYTY_NATIVE_GPU_LABEL_WB: 1 every label (as before), 0 none (experiment:
-// freezes), unset: all but the GPU-waited ones.
+// segment's tracker store. KYTY_NATIVE_GPU_LABEL_WB (live, read per buffer translated): 1 every label (as before),
+// 0 none, 2 (unset) all but the GPU-waited ones. The freezes with 0 came before the title's shared memory (type 12) mapped
+// C_RW_S as on the PS5 (GemBacking::CoherentTypes); with it, 0 leaves only the title's own cache actions, the PS5's form.
 int LabelWriteBackMode() {
-	static const int mode = [] {
-		const char* v = std::getenv("KYTY_NATIVE_GPU_LABEL_WB");
-		return v == nullptr || v[0] == '\0' ? 2 : (v[0] == '0' ? 0 : 1);
-	}();
-	return mode;
+	static const Common::Live::Int mode("KYTY_NATIVE_GPU_LABEL_WB", 2);
+	const int v = mode.Get();
+	return v == 0 ? 0 : (v == 1 ? 1 : 2);
 }
 bool LabelWriteBack() { return LabelWriteBackMode() != 0; }
 // The write-back bits LabelEventCntl added to `guest_event` that a GPU-waited label can drop: GL2_WB,

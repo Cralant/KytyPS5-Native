@@ -70,8 +70,11 @@ endif()
 add_executable(native_gpu_pm4_translator_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/NativeGpuPm4TranslatorTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativePm4.cpp"
+	"${KYTY_SOURCE_DIR}/common/liveFlags.cpp"
 )
 target_include_directories(native_gpu_pm4_translator_tests PRIVATE ${inc_headers})
+find_package(Threads REQUIRED)
+target_link_libraries(native_gpu_pm4_translator_tests PRIVATE Threads::Threads)
 
 if(BUILD_TESTING)
 	add_test(NAME native_gpu_pm4_translator COMMAND $<TARGET_FILE:native_gpu_pm4_translator_tests>)
