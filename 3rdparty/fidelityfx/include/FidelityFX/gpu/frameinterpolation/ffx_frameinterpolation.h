@@ -171,7 +171,14 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
         // Where a source position falls outside the screen FSR has one frame only, moved from elsewhere: a vignette drawn
         // over the picture becomes a visible frame in fast motion. There the current frame's own pixel, faded in over the
         // last part of the way to the border.
-        const FfxBoolean bKytyEdge = GetDebugBarColor().x >= 2.0f;
+        // x + 4 = also the edge of something still on screen (below).
+        FfxFloat32x3     fLocal        = GetDebugBarColor();
+        const FfxBoolean bKytyOccluder = fLocal.x >= 4.0f;
+        if (bKytyOccluder)
+            fLocal.x -= 4.0f;
+        const FfxBoolean bKytyEdge = fLocal.x >= 2.0f;
+        if (bKytyEdge)
+            fLocal.x -= 2.0f;
         if (bKytyEdge)
         {
             const FfxFloat32x2 fMvPx   = gameMv.fMotionVector * fUvLetterBoxScale * FfxFloat32x2(DisplaySize());
@@ -187,10 +194,9 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
             fInPaintingWeight          = fInPaintingWeight * (1.0f - fEdge);
         }
 
-        // kyty: the local fallback. x (less 2 for the border) is its strength, y and z the mismatch where it starts and is
+        // kyty: the local fallback. x (less the flags) is its strength, y and z the mismatch where it starts and is
         // full. The two source colours along the vectors disagree, and the unmoved pixel agrees better: the content did not
         // move with its vector (a shadow that stays on screen over ground that moves): fade to the current frame there.
-        const FfxFloat32x3 fLocal   = FfxFloat32x3(GetDebugBarColor().x - (bKytyEdge ? 2.0f : 0.0f), GetDebugBarColor().yz);
         const FfxFloat32x2 fLocalMv = gameMv.fMotionVector * fUvLetterBoxScale;
         if (fLocal.x > 0.0f && fPrevColorGame.fBilinearWeightSum > 0.0f && fCurrColorGame.fBilinearWeightSum > 0.0f
             && length(fLocalMv * FfxFloat32x2(DisplaySize())) > 0.5f)
@@ -232,6 +238,42 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
             const FfxFloat32 fSelf  = abs(fP - fQ) * (1.0f / 9.0f) / (fStill + 0.05f);
             const FfxFloat32 fHole  = ffxSaturate((fDiff - 0.12f) / 0.23f) * ffxSaturate(3.0f * (0.4f * fDiff - fSelf) / ffxMax(0.001f, fDiff));
             fInterpolatedColor      = ffxLerp(fInterpolatedColor, LoadCurrentBackbuffer(FfxInt32x2(iPxPos)), fLocal.x * ffxMax(fMask, fHole));
+        }
+        if (bKytyOccluder)
+        {
+            // The edge of something that stays on screen in front of fast ground (the player on a motorbike): a source of the
+            // ground's vector lands on it, where the field itself barely moves, and drags a copy of it. Five looks at the field
+            // around each source; the current frame, softly, where they do.
+            const FfxFloat32x2 fDisp = FfxFloat32x2(DisplaySize());
+            const FfxFloat32x2 fFull = 2.0f * fLocalMv * fDisp * (1080.0f / fDisp.y); // whole frame's motion, 1080p pixels
+            const FfxFloat32   fMag  = length(fFull);
+            if (fMag > 8.0f)
+            {
+                const FfxFloat32x2 fStep = FfxFloat32x2(5.0f, 5.0f) * (fDisp.y / 1080.0f) / fDisp;
+                FfxFloat32x2 fHit = FfxFloat32x2(0.0f, 0.0f);
+                for (FfxInt32 iTap = 0; iTap < 5; iTap++)
+                {
+                    const FfxFloat32x2 fOff = iTap == 0 ? FfxFloat32x2(0.0f, 0.0f)
+                        : (iTap < 3 ? FfxFloat32x2(iTap == 1 ? 1.0f : -1.0f, 0.0f) : FfxFloat32x2(0.0f, iTap == 3 ? 1.0f : -1.0f));
+                    for (FfxInt32 iSide = 0; iSide < 2; iSide++)
+                    {
+                        const FfxFloat32x2 fMove = gameMv.fMotionVector * (iSide == 0 ? KytyPrevScale() : -KytyCurScale());
+                        const FfxFloat32x2 fUvS  = clamp(fUvInInterpolationRect + fMove + fOff * fStep, FfxFloat32x2(0.0f, 0.0f), FfxFloat32x2(0.999f, 0.999f));
+                        VectorFieldEntry there;
+                        LoadInpaintedGameFieldMv(fUvS, there);
+                        const FfxFloat32x2 fThere = 2.0f * there.fMotionVector * fUvLetterBoxScale * fDisp * (1080.0f / fDisp.y);
+                        const FfxFloat32   fW     = ffxSaturate((length(fThere - fFull) - 0.35f * fMag) / (0.35f * fMag + 4.0f))
+                                               * (1.0f - ffxSaturate((length(fThere) - 0.2f * fMag) / (0.2f * fMag + 1.0f)));
+                        if (iSide == 0)
+                            fHit.x += fW;
+                        else
+                            fHit.y += fW;
+                    }
+                }
+                const FfxFloat32 fEdgeW = ffxSaturate(0.4f * ffxMax(fHit.x, fHit.y)) * ffxSaturate((fMag - 8.0f) / 16.0f);
+                fInterpolatedColor = ffxLerp(fInterpolatedColor, LoadCurrentBackbuffer(FfxInt32x2(iPxPos)), fEdgeW);
+                fInPaintingWeight  = fInPaintingWeight * (1.0f - fEdgeW);
+            }
         }
     }
 }

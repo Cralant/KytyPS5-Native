@@ -247,6 +247,12 @@ struct Generator::Impl {
 		}();
 		for (size_t i = 0; i < local.size(); i++) d.kytyLocal[i] = local[i];
 		if (edge) d.kytyLocal[0] += 2.0f;
+		static const auto on = [](const char* name) { // default on; =0: off
+			const char* e = std::getenv(name);
+			return e == nullptr || e[0] != '0';
+		};
+		static const bool occluder = on("KYTY_FRAMEGEN_PG"); // the edge of a still occluder over fast ground
+		if (occluder) d.kytyLocal[0] += 4.0f;
 	}
 	bool                                reset = true;
 	// Dynamic mode: the pair's id (FSR's frameID for every frame generated between the same two) and whether the
