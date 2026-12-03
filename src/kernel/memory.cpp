@@ -1027,6 +1027,16 @@ Libs::Graphics::NativeGpu::GemBacking* GetGemBacking() {
 #endif
 }
 
+uint8_t* GuestAliasSpan(uint64_t vaddr, uint64_t size, uint64_t* n) {
+	*n = 0;
+#if KYTY_GEM_BACKING_SUPPORTED
+	if (auto* gem = GetGemBacking(); gem != nullptr) {
+		return gem->AliasSpan(vaddr, size, n);
+	}
+#endif
+	return nullptr;
+}
+
 void GpuVaBatchBegin() {
 #if KYTY_GEM_BACKING_SUPPORTED
 	if (auto* gem = GetGemBacking(); gem != nullptr) {

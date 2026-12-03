@@ -1530,6 +1530,23 @@ public:
 		return n;
 	}
 
+	// Where guest bytes [vaddr, vaddr + size) live in the alias, clipped to the view holding `vaddr`: *n bytes from the
+	// result (nullptr, *n 0: not backed). For a writer that should not touch the guest's own mapping, so that mapping
+	// never gets CPU page tables (and its unmap frees none: no TLB shootdown). The pointer stays valid while the guest
+	// keeps the memory mapped; a promotion meanwhile write-protects the alias too, so a write then fails with EFAULT.
+	uint8_t* AliasSpan(uint64_t vaddr, uint64_t size, uint64_t* n) const {
+		*n = 0;
+		GemLockSite gem_lock_site(__func__);
+		std::lock_guard<TimedMutex> lock(m_lock);
+		auto it = FindViewUnlocked(vaddr);
+		if (it == m_views.end()) {
+			return nullptr;
+		}
+		const uint64_t skip = vaddr - it->first;
+		*n                  = std::min(size, it->second.size - skip);
+		return m_alias + it->second.offset + skip;
+	}
+
 	// True (once) when the GPU has written into the dummy buffer since the last call, i.e. a
 	// submission wrote to guest memory that was not resident; the dummy is cleared again. Call it
 	// only while the GPU is idle.

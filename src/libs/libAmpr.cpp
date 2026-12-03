@@ -1344,6 +1344,9 @@ static uint64_t DiskReadBytes() {
 	return total;
 }
 
+// KYTY_APR_VIA_ALIAS (PreadToGuest)
+static std::atomic<uint64_t> g_alias_reads {0}, g_alias_bytes {0}, g_alias_no_view {0}, g_alias_efault {0};
+static const Common::Live::Int g_apr_via_alias("KYTY_APR_VIA_ALIAS", 0);
 [[gnu::format(printf, 1, 2)]] static void StreamLog(const char* format, ...);
 
 // "[streaming-io]" every 5 s (KYTY_LOG_STREAMING_TIMING=1): what the disk delivered, what the archive reader produced,
@@ -1761,6 +1764,13 @@ private:
 				}
 				StreamLog("[amm-kinds] %llu ms window=%.2fs%s\n", game_ms, now - m_timing_start, kinds.c_str());
 			}
+		}
+		if (const uint64_t ar = g_alias_reads.exchange(0), ab = g_alias_bytes.exchange(0), anv = g_alias_no_view.exchange(0),
+		                   aef = g_alias_efault.exchange(0);
+		    ar + anv + aef != 0) {
+			StreamLog("[apr-alias] %llu ms window=%.2fs via_alias=%d reads=%llu MiB=%llu no_view=%llu efault=%llu\n", game_ms,
+			          now - m_timing_start, g_apr_via_alias.Get(), (unsigned long long)ar, (unsigned long long)(ab >> 20u),
+			          (unsigned long long)anv, (unsigned long long)aef);
 		}
 		if (m_engine == Engine::Apr) {
 			StreamLog(
@@ -2501,8 +2511,49 @@ static int AprHostFd(uint32_t file_id, const std::filesystem::path& host_path) {
 
 // Reads straight into guest memory; a destination the kernel cannot write (EFAULT: a page Kyty keeps protected) goes
 // through a buffer, so the copy takes the fault the way a CPU store does.
+// KYTY_APR_VIA_ALIAS=1 (live): reads land in the GEM backing's alias instead of the guest's mapping. The guest's view
+// then never gets CPU page tables from streaming, so its later unmap frees none and sends no TLB shootdown (city
+// 12-03: ~56% of all shootdowns came from tearing down views). Outside a view, or on EFAULT (a promotion has the alias
+// write-protected), the read goes the usual way. [apr-alias] counts it per window.
+
+static bool PreadViaAlias(int fd, uint64_t file_offset, uint64_t destination, uint64_t size, uint64_t* bytes_read) {
+	while (*bytes_read < size) {
+		uint64_t       n_span = 0;
+		uint8_t* const span   = LibKernel::Memory::GuestAliasSpan(destination + *bytes_read, size - *bytes_read, &n_span);
+		if (span == nullptr || n_span == 0) {
+			g_alias_no_view.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		uint64_t done = 0;
+		while (done < n_span) {
+			const ssize_t n = ::pread(fd, span + done, static_cast<size_t>(std::min<uint64_t>(n_span - done, 1ull << 30u)),
+			                          static_cast<off_t>(file_offset + *bytes_read + done));
+			if (n < 0 && errno == EINTR) {
+				continue;
+			}
+			if (n < 0 && errno == EFAULT) {
+				g_alias_efault.fetch_add(1, std::memory_order_relaxed);
+				*bytes_read += done;
+				return false;
+			}
+			if (n <= 0) {
+				*bytes_read += done;
+				return true; // end of file or an error: as the plain path, stop here
+			}
+			done += static_cast<uint64_t>(n);
+		}
+		*bytes_read += done;
+		g_alias_bytes.fetch_add(done, std::memory_order_relaxed);
+	}
+	g_alias_reads.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
 static void PreadToGuest(int fd, uint64_t file_offset, uint64_t destination, uint64_t size, uint64_t* bytes_read) {
 	static thread_local std::vector<uint8_t> buffer;
+	if (g_apr_via_alias.Get() != 0 && PreadViaAlias(fd, file_offset, destination, size, bytes_read)) {
+		return;
+	}
 	while (*bytes_read < size) {
 		const uint64_t left = size - *bytes_read;
 		const auto     at   = static_cast<off_t>(file_offset + *bytes_read);
