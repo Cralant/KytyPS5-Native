@@ -41,6 +41,7 @@ endif()
 if(LINUX)
 	add_executable(native_gpu_mapping_sync_tests EXCLUDE_FROM_ALL
 		"${KYTY_TESTS_DIR}/NativeGpuMappingSyncTests.cpp"
+		"${KYTY_SOURCE_DIR}/common/liveFlags.cpp" # gemBacking.h's live switches
 	)
 	target_include_directories(native_gpu_mapping_sync_tests PRIVATE ${inc_headers})
 	target_link_libraries(native_gpu_mapping_sync_tests PRIVATE Threads::Threads)
@@ -54,8 +55,10 @@ endif()
 # GEM backing is header-only; this hardware test skips cleanly off the board.
 add_executable(native_gpu_gem_backing_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/NativeGpuGemBackingTests.cpp"
+	"${KYTY_SOURCE_DIR}/common/liveFlags.cpp" # gemBacking.h's live switches
 )
 target_include_directories(native_gpu_gem_backing_tests PRIVATE ${inc_headers})
+target_link_libraries(native_gpu_gem_backing_tests PRIVATE Threads::Threads)
 
 if(BUILD_TESTING)
 	add_test(NAME native_gpu_gem_backing COMMAND $<TARGET_FILE:native_gpu_gem_backing_tests>)

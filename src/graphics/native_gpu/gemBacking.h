@@ -763,7 +763,7 @@ public:
 		});
 		if (ok) {
 			EraseViewsUnlocked(vaddr, size);
-			m_views[vaddr] = View {size, offset, false};
+			SetViewUnlocked(vaddr, View {size, offset, false});
 			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, false});
 		}
 		lock.unlock();
@@ -895,7 +895,7 @@ public:
 			it->second.gpu = ok;
 		} else {
 			EraseViewsUnlocked(vaddr, size);
-			m_views[vaddr] = View {size, offset, ok};
+			SetViewUnlocked(vaddr, View {size, offset, ok});
 		}
 		// Publish only after the existing page-table wait. Unrelated lookups can proceed while
 		// it waits; a pending/replaced range is not advertised as ready for GPU writes.
@@ -1060,7 +1060,9 @@ public:
 		}
 		GemLockSite gem_lock_site(__func__);
 		std::lock_guard<TimedMutex> lock(m_lock);
+		const KeptWindows kept = KeptWindowsUnlocked(vaddr, size);
 		EraseViewsUnlocked(vaddr, size);
+		RemapKeptUnlocked(vaddr, size, kept);
 		// With explicit sync the unmap does not wait for this VM's jobs, so a job still running on the range must not
 		// fault (on this board a GPU VM fault halts the wave and the ring with it): the range goes PRT, which reads zeros
 		// and drops writes, the way a PRT aperture's holes behave, and the next mapping there replaces it.
@@ -1080,6 +1082,78 @@ public:
 		MapNetHolesUnlocked(vaddr, size, true);
 		return ok;
 	}
+
+	// (superkeka 0d82c96d) The 2 MiB windows around the ends of a range about to be unmapped, when one GPU-mapped view
+	// covers the whole window: amdgpu may then hold its mapping as one 2 MiB entry. On a kernel that clears the whole old
+	// mapping on a partial unmap (upstream 8b899b15, 7.4-rc5, Cc stable) the kept part waits for its buffer's next update,
+	// and a job still running on it faults; RemapKeptUnlocked maps the kept part again by itself first, so the split
+	// writes it in the same ioctl. A kernel with our 0033 (amdgpu.bc250_prt_remainder=Y) keeps the remainders' entries,
+	// so there it is not needed and costs a GEM_VA. KYTY_NATIVE_GPU_KEPT_REMAP (live): 1 on, 0 off, unset: on only when
+	// the kernel lacks bc250_prt_remainder (SteamOS and stock kernels, the AppImage's users).
+	struct KeptWindows {
+		bool head = false; // the window holding vaddr, when vaddr is not 2 MiB aligned
+		bool tail = false; // the window holding vaddr + size, when that is not 2 MiB aligned
+	};
+	static constexpr uint64_t kHugeEntry = 2ull << 20u;
+	static bool KeptRemap() {
+		static const Common::Live::Int want("KYTY_NATIVE_GPU_KEPT_REMAP", -1);
+		const int v = want.Get();
+		return v == 1 || (v != 0 && !KernelPrtRemainder());
+	}
+	KeptWindows KeptWindowsUnlocked(uint64_t vaddr, uint64_t size) const {
+		KeptWindows k;
+		if (!KeptRemap()) {
+			return k;
+		}
+		const auto covered = [&](uint64_t window) {
+			auto it = m_views.upper_bound(window);
+			if (it == m_views.begin()) {
+				return false;
+			}
+			--it;
+			return it->second.gpu && it->first <= window && it->first + it->second.size >= window + kHugeEntry;
+		};
+		const uint64_t end = vaddr + size;
+		k.head             = (vaddr & (kHugeEntry - 1)) != 0 && covered(vaddr & ~(kHugeEntry - 1));
+		k.tail             = (end & (kHugeEntry - 1)) != 0 && covered(end & ~(kHugeEntry - 1));
+		return k;
+	}
+	// Maps again, as BindView does, what the views still map of the windows KeptWindowsUnlocked found, outside the range.
+	void RemapKeptUnlocked(uint64_t vaddr, uint64_t size, const KeptWindows& k) {
+		const auto remap = [&](uint64_t lo, uint64_t hi) {
+			auto it = m_views.upper_bound(lo);
+			if (it != m_views.begin()) {
+				--it;
+			}
+			for (; it != m_views.end() && it->first < hi; ++it) {
+				const uint64_t vs = std::max(lo, it->first);
+				const uint64_t ve = std::min(hi, it->first + it->second.size);
+				if (vs >= ve || !it->second.gpu) {
+					continue;
+				}
+				const uint64_t offset = it->second.offset + (vs - it->first);
+				ForEachBackingPiece(offset, ve - vs,
+				                    [&](const Bo& bo, uint64_t, uint64_t inner, bool resident, bool carved, uint64_t done, uint64_t part) {
+					                    if (carved) {
+						                    return VaOp(AMDGPU_VA_OP_REPLACE, bo.handle, vs + done, inner, part) == 0;
+					                    }
+					                    return VaReplace(resident ? bo.handle : m_dummy.handle, vs + done, inner, offset + done, part) == 0;
+				                    });
+				if (m_kept_remaps.fetch_add(1, std::memory_order_relaxed) < 4) {
+					std::fprintf(stderr, "GemBacking: 0x%llx (+0x%llx) mapped again before an unmap cuts its 2 MiB window\n",
+					             static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ve - vs));
+				}
+			}
+		};
+		const uint64_t end = vaddr + size;
+		if (k.head) {
+			remap(vaddr & ~(kHugeEntry - 1), vaddr);
+		}
+		if (k.tail) {
+			remap(end, (end & ~(kHugeEntry - 1)) + kHugeEntry);
+		}
+	}
+	mutable std::atomic<uint64_t> m_kept_remaps {0}; // RemapKeptUnlocked's maps of kept parts
 
 	// True when [vaddr, vaddr + size) lies in one PRT aperture, whose unmapped pages read zeros on the GPU.
 	bool InPrtApertureUnlocked(uint64_t vaddr, uint64_t size) const {
@@ -1309,7 +1383,7 @@ public:
 		});
 		std::optional<HostMaps>                       maps;
 		std::vector<std::array<uint64_t, 3>>          gpu; // (guest address, offset in block, length)
-		for (const auto& [view_addr, view]: m_views) {
+		for (const auto& [view_addr, view]: ViewsOverlappingUnlocked(start, block.size)) {
 			const uint64_t vs = std::max(view.offset, start);
 			const uint64_t ve = std::min(view.offset + view.size, start + block.size);
 			if (vs >= ve) {
@@ -1913,7 +1987,7 @@ public:
 		if (ok) {
 			job->pieces.push_back(MovePiece {reinterpret_cast<uint64_t>(m_alias + b), size, PROT_READ | PROT_WRITE, 0});
 			std::optional<HostMaps> maps;
-			for (const auto& [view_addr, view]: m_views) {
+			for (const auto& [view_addr, view]: ViewsOverlappingUnlocked(b, size)) {
 				const uint64_t vs = std::max(view.offset, b);
 				const uint64_t ve = std::min(view.offset + view.size, b + size);
 				if (vs >= ve) {
@@ -2044,6 +2118,91 @@ private:
 		uint64_t offset = 0;
 		bool     gpu    = false;
 	};
+
+	// Adds the view at `vaddr` to (or removes it from) the lists of the blocks its bytes lie in (m_block_views).
+	void IndexViewUnlocked(uint64_t vaddr, const View& view, bool add) {
+		if (view.size == 0) {
+			return;
+		}
+		const uint64_t first = view.offset / BlockSize();
+		const uint64_t last  = (view.offset + view.size - 1) / BlockSize();
+		if (add && m_block_views.size() <= last) {
+			m_block_views.resize(last + 1);
+		}
+		for (uint64_t b = first; b <= last && b < m_block_views.size(); b++) {
+			auto& list = m_block_views[b];
+			if (add) {
+				list.push_back(vaddr);
+			} else if (auto it = std::find(list.begin(), list.end(), vaddr); it != list.end()) {
+				*it = list.back();
+				list.pop_back();
+			}
+		}
+	}
+	// Records the view at `vaddr`, replacing one that starts there, and keeps the block index in step.
+	void SetViewUnlocked(uint64_t vaddr, const View& view) {
+		if (auto it = m_views.find(vaddr); it != m_views.end()) {
+			IndexViewUnlocked(vaddr, it->second, false);
+			it->second = view;
+		} else {
+			m_views.emplace(vaddr, view);
+		}
+		IndexViewUnlocked(vaddr, view, true);
+	}
+	// The views that may map bytes of backing [offset, offset + size), in guest-VA order (as a walk of m_views gives
+	// them; callers still clip each one). KYTY_NATIVE_GPU_VIEW_INDEX (live; 1 by default): the blocks' lists; 0: every view.
+	std::vector<std::pair<uint64_t, View>> ViewsOverlappingUnlocked(uint64_t offset, uint64_t size) const {
+		static const Common::Live::Int use_index("KYTY_NATIVE_GPU_VIEW_INDEX", 1);
+		std::vector<std::pair<uint64_t, View>> out;
+		if (size == 0) {
+			return out;
+		}
+		if (use_index.Get() == 0) {
+			out.assign(m_views.begin(), m_views.end());
+			return out;
+		}
+		std::vector<uint64_t> addrs;
+		const uint64_t        first = offset / BlockSize();
+		const uint64_t        last  = (offset + size - 1) / BlockSize();
+		for (uint64_t b = first; b <= last && b < m_block_views.size(); b++) {
+			addrs.insert(addrs.end(), m_block_views[b].begin(), m_block_views[b].end());
+		}
+		std::sort(addrs.begin(), addrs.end());
+		addrs.erase(std::unique(addrs.begin(), addrs.end()), addrs.end());
+		out.reserve(addrs.size());
+		for (const uint64_t a: addrs) {
+			if (const auto it = m_views.find(a); it != m_views.end()) {
+				out.emplace_back(a, it->second);
+			}
+		}
+		// KYTY_NATIVE_GPU_VIEW_INDEX_CHECK=1 (live): compare with a walk of every view; a view the walk finds overlapping
+		// the range and the index does not is logged (the index would leave it out of a promotion).
+		static const Common::Live::Int check("KYTY_NATIVE_GPU_VIEW_INDEX_CHECK", 0);
+		if (check.Get() == 1) {
+			size_t missing = 0;
+			for (const auto& [va, v]: m_views) {
+				if (v.offset < offset + size && offset < v.offset + v.size &&
+				    !std::binary_search(addrs.begin(), addrs.end(), va)) {
+					missing++;
+				}
+			}
+			static std::atomic<uint64_t> checks {0}, bad {0};
+			const uint64_t               n = checks.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (missing != 0) {
+				bad.fetch_add(1, std::memory_order_relaxed);
+				std::fprintf(stderr, "GemBacking: view index misses %zu view(s) of backing 0x%llx +0x%llx\n", missing,
+				             static_cast<unsigned long long>(offset), static_cast<unsigned long long>(size));
+			}
+			if (missing != 0 || n % 200 == 1) {
+				char line[160];
+				std::snprintf(line, sizeof(line), "[view-index] checks=%llu mismatches=%llu views=%zu", static_cast<unsigned long long>(n),
+				              static_cast<unsigned long long>(bad.load()), m_views.size());
+				Common::Live::Stat(line);
+			}
+		}
+		return out;
+	}
+
 
 	GemBacking() = default;
 	friend struct GemBackingMappingTest;
@@ -3110,6 +3269,7 @@ private:
 				continue;
 			}
 			const View view = it->second;
+			IndexViewUnlocked(vs, view, false);
 			it              = m_views.erase(it);
 			if (vs < vaddr) {
 				keep.emplace_back(vs, View {vaddr - vs, view.offset, view.gpu});
@@ -3119,7 +3279,7 @@ private:
 			}
 		}
 		for (const auto& [at, view]: keep) {
-			m_views[at] = view;
+			SetViewUnlocked(at, view);
 		}
 	}
 
@@ -3402,7 +3562,7 @@ private:
 		});
 		bool                  executable = false;
 		std::optional<HostMaps> maps; // read once, at the first view of the block
-		for (const auto& [view_addr, view]: m_views) {
+		for (const auto& [view_addr, view]: ViewsOverlappingUnlocked(start, block.size)) {
 			const uint64_t vs = std::max(view.offset, start);
 			const uint64_t ve = std::min(view.offset + view.size, start + block.size);
 			if (vs >= ve) {
@@ -4014,6 +4174,10 @@ private:
 	uint64_t                      m_touched_bytes  = 0;
 	std::vector<Block>            m_blocks;
 	std::map<uint64_t, View>      m_views;     // guest VA -> view of the backing
+	// (superkeka 1091faa3) For each 16 MiB block of the backing, the guest VAs of the views that map some of its bytes
+	// (IndexViewUnlocked), so promoting, demoting or carving a block visits its own views, not all of them: a title maps
+	// tens of thousands of views.
+	std::vector<std::vector<uint64_t>> m_block_views;
 	std::map<uint64_t, uint64_t>  m_coherent;  // backing ranges of coherent memory types: start -> end
 	std::map<uint64_t, uint64_t>  m_garlic;    // backing ranges of GPU-only types (KYTY_NATIVE_GPU_GARLIC): start -> end
 	std::atomic<uint64_t>         m_garlic_blocks {0};
