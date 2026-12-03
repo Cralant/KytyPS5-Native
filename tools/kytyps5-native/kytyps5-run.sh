@@ -142,6 +142,10 @@ if [ -f "$CONFIG/env/$TITLE" ]; then
 		printf '%s' "$line" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*=' && export "$line"
 	done < "$CONFIG/env/$TITLE"
 fi
+# HLX DLSS's network is built by itself on this PC after a game exits (end of this script); a build still running
+# when a game starts gives way to it (CPU and memory are the game's) and runs again after this one.
+HELIX_UNIT=kytyps5-helix-dlss.service
+systemctl --user stop "$HELIX_UNIT" 2>/dev/null
 
 APPID=${SteamAppId:-${SteamGameId:-0}}
 if [ -n "${KYTYPS5_DETACHED:-}" ]; then
@@ -487,3 +491,30 @@ while kill -0 $EMUPID 2>/dev/null; do
 done
 wait $EMUPID
 wait $WATCH
+
+# HLX DLSS, once per PC: HelixSR's own setup builds its network here from NVIDIA's DLSS DLL (its files may not be
+# shipped). Unattended (HelixSR's --yes, NVIDIA's license), after the game, in a user unit of its own at idle
+# priority, so it never runs beside a game; a failure waits a day. KYTYPS5_HLX_DLSS_AUTO=0 (the env file) turns it
+# off; by hand: kytyps5-native --setup-helix-dlss, or the AppImage's --setup-helix-dlss. Log:
+# ~/.local/share/KytyPS5-Native/hlx/logs/helix-dlss-setup.log
+helix_dlss_auto() {
+	[ "${KYTYPS5_HLX_DLSS_AUTO:-1}" = 0 ] && return 0
+	local hlx=$SHARE/hlx script
+	[ -f "$hlx/helper/hlx_server.exe.so" ] || return 0            # HLX itself is not set up here
+	[ -f "$hlx/dlls/hlx-dlss/helixsr.dll" ] && return 0          # built already
+	[ -n "$(find "$hlx/dlls/.hlx-dlss-failed" -mmin -1440 2>/dev/null)" ] && return 0
+	for script in "$HERE/kytyps5-setup-helix-dlss.sh" /usr/lib/kytyps5-native/kytyps5-setup-helix-dlss.sh; do
+		[ -x "$script" ] && break
+	done
+	[ -x "$script" ] || return 0
+	systemctl --user is-active --quiet "$HELIX_UNIT" && return 0
+	systemctl --user reset-failed "$HELIX_UNIT" 2>/dev/null
+	# In a unit of its own: this script's own unit (the game's) ends right after, and would take it along.
+	if ! systemd-run --user --collect --quiet --unit="$HELIX_UNIT" -p Nice=19 -p CPUSchedulingPolicy=idle \
+		-p IOSchedulingClass=idle -E HOME="$HOME" ${XDG_DATA_HOME:+-E XDG_DATA_HOME="$XDG_DATA_HOME"} \
+		"$script" --auto 2>/dev/null; then
+		setsid nice -n 19 "$script" --auto </dev/null >/dev/null 2>&1 &
+	fi
+	echo "== $(date) HLX DLSS: building it now, once ($hlx/logs/helix-dlss-setup.log)" >> "$LOG"
+}
+helix_dlss_auto

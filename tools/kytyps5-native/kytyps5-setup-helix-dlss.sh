@@ -1,12 +1,35 @@
 #!/bin/bash
 # HLX DLSS, once per PC: HelixSR's own setup builds its DLSS Model E network here from NVIDIA's DLSS DLL (it asks
 # before downloading that DLL). The built files contain NVIDIA's work, so they are made on each PC and never shipped.
-# Started by `kytyps5-native --setup-helix-dlss` (package) or `KytyPS5-Native-x86_64.AppImage --setup-helix-dlss`;
-# extra arguments go to helixsr-setup.sh. The result goes where kytyps5-run.sh's HLX home expects it:
+# kytyps5-run.sh starts it by itself with --auto after a game exits (unattended: HelixSR's --yes, which downloads
+# NVIDIA's DLL under NVIDIA's license; KYTYPS5_HLX_DLSS_AUTO=0 turns that off). By hand, with HelixSR's questions:
+# `kytyps5-native --setup-helix-dlss` (package) or `KytyPS5-Native-x86_64.AppImage --setup-helix-dlss`; other
+# arguments go to helixsr-setup.sh. The result goes where kytyps5-run.sh's HLX home expects it:
 #   ${XDG_DATA_HOME:-~/.local/share}/KytyPS5-Native/hlx/dlls/hlx-dlss/helixsr.dll (+ helixsr.ini)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 SHARE=${XDG_DATA_HOME:-$HOME/.local/share}/KytyPS5-Native
+AUTO=0
+shim=
+cleanup() {
+	[ -n "$shim" ] && rm -rf -- "$shim"
+	# --auto: a failure (any exit without the DLL) waits a day before the next automatic try
+	[ $AUTO = 1 ] && [ ! -f "$SHARE/hlx/dlls/hlx-dlss/helixsr.dll" ] && touch "$SHARE/hlx/dlls/.hlx-dlss-failed"
+	return 0
+}
+trap cleanup EXIT
+if [ "${1:-}" = --auto ]; then
+	# Unattended (kytyps5-run.sh, in a user unit of its own at idle priority): no questions, a log, and a stamp
+	# after a failure so the next exits do not retry for a day.
+	AUTO=1
+	shift
+	mkdir -p "$SHARE/hlx/logs" "$SHARE/hlx/dlls"
+	exec >>"$SHARE/hlx/logs/helix-dlss-setup.log" 2>&1 </dev/null
+	echo "== $(date) automatic HLX DLSS setup"
+	set -- --yes "$@"
+	# HelixSR would offer to install numpy with sudo: never from here (its portable Python instead, ~67 MB once)
+	python3 -c 'import numpy' 2>/dev/null || export HELIXSR_FORCE_PORTABLE=1
+fi
 
 # The HelixSR release: the AppImage's copy next to this script, else the helixsr package's (as kytyps5-run.sh).
 ZIP=$(ls "$HERE"/helixsr/HelixSR-*.zip 2>/dev/null | sort | tail -1 || true)
@@ -33,11 +56,12 @@ if [ ! -x "$REL/helixsr-setup.sh" ]; then
 fi
 
 shim=$(mktemp -d "${TMPDIR:-/tmp}/kyty-helix-wine.XXXXXXXX")
-trap 'rm -rf -- "$shim"' EXIT
 ln -s "$WINE" "$shim/wine"
-echo "HelixSR's setup will ask before downloading NVIDIA's DLSS DLL. When it shows a list of PC games at the"
-echo "end, press Enter on an empty line: KytyPS5-Native does not need HelixSR in any PC game."
-echo
+if [ $AUTO = 0 ]; then
+	echo "HelixSR's setup will ask before downloading NVIDIA's DLSS DLL. When it shows a list of PC games at the"
+	echo "end, press Enter on an empty line: KytyPS5-Native does not need HelixSR in any PC game."
+	echo
+fi
 PATH="$shim:$PATH" "$REL/helixsr-setup.sh" --no-fg "$@" || true
 
 # The ZIP's helixsr.dll holds only code; the built one carries the network (several times larger).
@@ -45,6 +69,7 @@ DLL=$REL/HelixSR/helixsr.dll
 if [ -f "$DLL" ] && [ "$(stat -c %s "$DLL")" -ge 20000000 ]; then
 	mkdir -p "$DEST"
 	cp -p "$DLL" "$REL/HelixSR/helixsr.ini" "$DEST/"
+	rm -f "$SHARE/hlx/dlls/.hlx-dlss-failed"
 	echo
 	echo "HLX DLSS is ready: choose it as the upscaler before starting a game (launcher, or the in-game menu)."
 else
