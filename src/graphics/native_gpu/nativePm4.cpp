@@ -355,19 +355,19 @@ bool LabelEventOk(uint32_t event) {
 // label the same buffer waits on is a GPU sync: its write-back is taken off again once that wait is
 // seen (StripLabelWriteBack), and the data reaches memory with the next label that keeps one or the
 // segment's tracker store. KYTY_NATIVE_GPU_LABEL_WB (live, read per buffer translated): 1 every label (as before),
-// 0 none, 2 (unset) all but the GPU-waited ones. The freezes with 0 came before the title's shared memory (type 12) mapped
+// 0 none, 2 (unset) all but the GPU-waited ones, 3 as 2 and also the labels a GPU wait of another buffer or queue was
+// seen on before (GpuWaitedLabels). The freezes with 0 came before the title's shared memory (type 12) mapped
 // C_RW_S as on the PS5 (GemBacking::CoherentTypes); with it, 0 leaves only the title's own cache actions, the PS5's form.
 int LabelWriteBackMode() {
 	static const Common::Live::Int mode("KYTY_NATIVE_GPU_LABEL_WB", 2);
 	const int v = mode.Get();
-	return v == 0 ? 0 : (v == 1 ? 1 : 2);
+	return v == 0 ? 0 : (v == 1 ? 1 : (v == 3 ? 3 : 2));
 }
-bool LabelWriteBack() { return LabelWriteBackMode() != 0; }
 // The write-back bits LabelEventCntl added to `guest_event` that a GPU-waited label can drop: GL2_WB,
 // and GLM_WB unless the guest's own GL2_WB or GLM_INV still needs it (the metadata cache is written
-// back whenever GL2 is, or dropped).
-uint32_t StrippableWriteBack(uint32_t guest_event, uint32_t event) {
-	if (LabelWriteBackMode() != 2 || event == kFlushEventCntl) {
+// back whenever GL2 is, or dropped). `mode`: LabelWriteBackMode() as the buffer's translation read it.
+uint32_t StrippableWriteBack(uint32_t guest_event, uint32_t event, int mode) {
+	if (mode < 2 || event == kFlushEventCntl) {
 		return 0u;
 	}
 	uint32_t strip = event & ~guest_event & kGcrGl2Wb;
@@ -376,6 +376,60 @@ uint32_t StrippableWriteBack(uint32_t guest_event, uint32_t event) {
 	}
 	return strip;
 }
+// Labels a GPU wait of another buffer or queue was seen on (wait_mem: no write of the waiting buffer decides it, and
+// the GPU waits): GPU-to-GPU syncs, whose waiters read the label and the results before it through GL2, like the
+// labels a wait of the same buffer takes the write-backs off in mode 2. With KYTY_NATIVE_GPU_LABEL_WB=3 their later
+// releases go without the added write-backs from the start; the results still reach memory with the next label that
+// keeps them or the segment's tracker store. Learned in every mode, so a switch to 3 acts at once. Process-wide (the
+// gfx and compute translators share it), lock-free, fixed size: a full table learns no more, which only keeps
+// write-backs. A 64-bit wait is kept as its address | 1 (labels are 4-byte aligned).
+class GpuWaitedLabels {
+public:
+	static void Note(uint64_t addr, bool wide) {
+		const uint64_t key = wide ? (addr | 1u) : addr;
+		if (addr == 0) {
+			return;
+		}
+		for (uint32_t i = 0, slot = Slot(key); i < kProbes; i++, slot = (slot + 1u) & (kSlots - 1u)) {
+			uint64_t cur = s_slots[slot].load(std::memory_order_relaxed);
+			if (cur == 0 && s_slots[slot].compare_exchange_strong(cur, key, std::memory_order_relaxed)) {
+				s_count.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+			if (cur == key) {
+				return; // known (or another translator just noted it)
+			}
+		}
+	}
+	// Whether a release of `bytes` (4 or 8) at `addr` writes a label such a wait read: the same dword, a 64-bit wait
+	// over it, or for a 64-bit release a 32-bit wait on either half.
+	static bool Covers(uint64_t addr, uint32_t bytes) {
+		if (bytes == 8u) {
+			return Has(addr | 1u) || Has(addr) || Has(addr + 4u);
+		}
+		return Has(addr) || Has((addr & ~7ull) | 1u);
+	}
+	static uint32_t Count() { return s_count.load(std::memory_order_relaxed); }
+
+private:
+	static constexpr uint32_t kSlots  = 1u << 15u;
+	static constexpr uint32_t kProbes = 32u;
+	static uint32_t           Slot(uint64_t key) { return static_cast<uint32_t>(((key >> 2u) * 0x9E3779B97F4A7C15ull) >> 49u); }
+	static bool               Has(uint64_t key) {
+		for (uint32_t i = 0, slot = Slot(key); i < kProbes; i++, slot = (slot + 1u) & (kSlots - 1u)) {
+			const uint64_t cur = s_slots[slot].load(std::memory_order_relaxed);
+			if (cur == key) {
+				return true;
+			}
+			if (cur == 0) {
+				return false;
+			}
+		}
+		return false;
+	}
+	static inline std::array<std::atomic<uint64_t>, kSlots> s_slots {};
+	static inline std::atomic<uint32_t>                     s_count {0};
+};
 // Releases as the title wrote them (1.11): whether the CPU sees a label while the GPU job still runs is up to the
 // release's CACHE_POLICY, not its DST_SEL. With STREAM, NOA or BYPASS the label written to L2 (DST_SEL 1, as
 // libSceAgc writes them) reaches the CPU within ~30 us, 32- or 64-bit, on the gfx ring and on compute; with LRU it
@@ -449,9 +503,10 @@ bool EndOfShaderEvent(uint32_t event) {
 	return (type == 0x2fu || type == 0x30u) && ((event >> 8u) & 0xfu) == 6u;
 }
 
-uint32_t LabelEventCntl(uint32_t guest_event) {
+// `write_back`: LabelWriteBackMode() != 0, as the buffer's translation read it.
+uint32_t LabelEventCntl(uint32_t guest_event, bool write_back) {
 	const uint32_t event =
-	    (guest_event & (0x3fu | 0xf00u | kReleaseGcrMask | kReleasePolicy)) | (LabelWriteBack() ? kGcrGlmWb | kGcrGl2Wb : 0u);
+	    (guest_event & (0x3fu | 0xf00u | kReleaseGcrMask | kReleasePolicy)) | (write_back ? kGcrGlmWb | kGcrGl2Wb : 0u);
 	return !FullLabelFlush() && LabelEventOk(event) ? event : kFlushEventCntl;
 }
 
@@ -2721,6 +2776,10 @@ void SetMemSemaphoreValidation(bool asis) {
 	g_mem_semaphore_asis.store(asis, std::memory_order_relaxed);
 }
 
+uint32_t GpuWaitedLabelCount() {
+	return GpuWaitedLabels::Count();
+}
+
 void EmitCpShadowOff(std::vector<uint32_t>& ib) {
 	ib.insert(ib.end(), kCpShadowOff.begin(), kCpShadowOff.end());
 }
@@ -3552,6 +3611,8 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		EmitClockCopy(body, span_pair, m_compute_ring);
 	}
 	Pm4TranslateStats stats;
+	// KYTY_NATIVE_GPU_LABEL_WB once per buffer (SetLabelWriteBackMode overrides it).
+	const int wb_mode = m_label_wb_mode >= 0 ? m_label_wb_mode : LabelWriteBackMode();
 
 	// A scratch copy of the shadow so a refusal mid-DCB does not leave it half-updated.
 	// (Unknown packets are collected in r.unknown_ops and refuse the DCB once the walk is done.)
@@ -4728,9 +4789,15 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	std::vector<LabelRelease> label_releases;
 	// The label's note_write follows, as local_writes' next entry.
 	auto emit_label = [&](uint64_t addr, uint32_t value, uint32_t guest_event) {
-		const uint32_t event = LabelEventCntl(guest_event);
+		uint32_t event = LabelEventCntl(guest_event, wb_mode != 0);
+		uint32_t strip = StrippableWriteBack(guest_event, event, wb_mode);
+		if (strip != 0u && wb_mode == 3 && GpuWaitedLabels::Covers(addr, 4u)) {
+			event &= ~strip; // a GPU sync with another buffer or queue: no write-back from the start
+			strip = 0u;
+			stats.label_wb_learned++;
+		}
 		EmitRelease32(body, addr, value, m_compute_ring, event);
-		if (const uint32_t strip = StrippableWriteBack(guest_event, event); strip != 0u) {
+		if (strip != 0u) {
 			label_releases.push_back({local_writes.size(), body.size() - 7u, strip});
 		}
 	};
@@ -5536,6 +5603,10 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				r.sync.policy_lost[static_cast<size_t>(wide ? AuditSync::Wait64 : AuditSync::Wait)]++;
 			}
 			const bool emitted = plan == LabelOracle::Plan::Native && (as_written || EmitNativeWait(wait_pk, w, m_compute_ring));
+			// The GPU waits on a label no write of this buffer decides: a GPU-to-GPU sync with another buffer or queue.
+			if (emitted && !decided && !own) {
+				GpuWaitedLabels::Note(addr, wide);
+			}
 			// SetCpShadowWaitOff: the clock copies and the guard inside the wrap, nothing that SETs or LOADs.
 			const bool wrap = emitted && wait_wrap;
 			if (wrap) {
@@ -6049,10 +6120,16 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 						// write-backs LabelEventCntl adds, and they come off again where a wait of the same buffer
 						// shows it is a GPU sync (StrippableWriteBack): Gran Turismo 7 froze without them.
 						if (whole) {
-							const size_t   ev    = body.size() - size + 1u;
-							const uint32_t event = body[ev] | (LabelWriteBack() ? kGcrGlmWb | kGcrGl2Wb : 0u);
-							body[ev]             = event;
-							if (const uint32_t strip = StrippableWriteBack(bptr[0], event); strip != 0u) {
+							const size_t ev    = body.size() - size + 1u;
+							uint32_t     event = body[ev] | (wb_mode != 0 ? kGcrGlmWb | kGcrGl2Wb : 0u);
+							uint32_t     strip = StrippableWriteBack(bptr[0], event, wb_mode);
+							if (strip != 0u && wb_mode == 3 && GpuWaitedLabels::Covers(dst, sel == 2 ? 8u : 4u)) {
+								event &= ~strip; // a GPU sync with another buffer or queue: no write-back from the start
+								strip = 0u;
+								stats.label_wb_learned++;
+							}
+							body[ev] = event;
+							if (strip != 0u) {
 								label_releases.push_back({local_writes.size(), ev, strip});
 							}
 						}
@@ -6079,7 +6156,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					} else if (!cpu_point && (data_sel == 0 || !data_kept) && sel != 5 && as_written) {
 						write_as_written(); // cache actions and the event alone (an interrupt is the tracker's)
 					} else if (!interrupt && !cpu_point && ((bptr[0] >> 12u) & 0x1fffu) != 0) {
-						EmitRelease32(body, m_tracker_va + 8, 0u, m_compute_ring, LabelEventCntl(bptr[0]));
+						EmitRelease32(body, m_tracker_va + 8, 0u, m_compute_ring, LabelEventCntl(bptr[0], wb_mode != 0));
 					}
 					seg_effects = true;
 					if (sel != 0) {
@@ -6110,7 +6187,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 						if (!m_compute_queue && size == 8u && int_sel == 1 && data_sel == 0 && LabelEventOk(bptr[0])) {
 							write_as_written(true);
 						} else {
-							EmitRelease32(body, m_tracker_va + 8, 0u, m_compute_ring, LabelEventCntl(bptr[0]));
+							EmitRelease32(body, m_tracker_va + 8, 0u, m_compute_ring, LabelEventCntl(bptr[0], wb_mode != 0));
 							body[body.size() - 6] |= kIntSel2;
 							body.back() = guest_ctx;
 						}
@@ -6135,7 +6212,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					// LabelEventCntl's fallback to the barrier's event. GDS data keeps the guest's event dword.
 					if (m_audit && (bptr[0] & kReleasePolicy) != 0u && !as_written && sel != 5 &&
 					    (cpu_point || data_sel == 3 || (interrupt && !irq_on_gpu) ||
-					     (LabelEventCntl(bptr[0]) & kReleasePolicy) != (bptr[0] & kReleasePolicy))) {
+					     (LabelEventCntl(bptr[0], wb_mode != 0) & kReleasePolicy) != (bptr[0] & kReleasePolicy))) {
 						r.sync.policy_lost[static_cast<size_t>(op == IT_NOP ? AuditSync::ReleaseMarker : AuditSync::Release)]++;
 					}
 				} else if (marker == R_RELEASE_MEM) {
