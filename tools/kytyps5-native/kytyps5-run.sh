@@ -549,6 +549,9 @@ front "$GAME_APPID"
 			--screen-width "${SCREEN%x*}" --screen-height "${SCREEN#*x}" --fullscreen --no-splash --skip-notice-screen $HDR_ARGS $LANGUAGE_ARGS \
 			"${ADDCONT_ARGS[@]}" "${PATCH_ARGS[@]}" "${PRESENT_ARGS[@]}" "${VBLANK_ARGS[@]}" "${EXTRA_ARGS[@]}"
 	}
+	# The mouse cursor hides after 2 s without mouse activity and a mouse brings it back; the controller's touch pad
+	# moves no cursor, since kyty-lodhw holds it while the game runs. KYTYPS5_HIDE_CURSOR=0 (the env file) keeps it shown.
+	[ "${KYTYPS5_HIDE_CURSOR:-1}" = 0 ] || EXTRA_ARGS+=(--hide-cursor)
 	if [ "${KYTYPS5_LOG:-1}" = 0 ]; then
 		EXTRA_ARGS+=(--printf-direction Silent)
 		export KYTY_GEM_LOCK_STATS=${KYTY_GEM_LOCK_STATS:-0} KYTY_NATIVE_GPU_VA_JOURNAL=${KYTY_NATIVE_GPU_VA_JOURNAL:-0}
