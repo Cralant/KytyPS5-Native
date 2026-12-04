@@ -966,23 +966,24 @@ int KYTY_SYSV_ABI AudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortS
 	if (auto* port_state = audioout2_find_port_locked(port); port_state != nullptr) {
 		state->num_channels = audioout2_data_format_channels(port_state->data_format);
 		port_type           = port_state->port_type;
+		// Report where each port type plays, as sceAudioOutGetPortState does (audio.cpp). Every port
+		// used to report output 1 (the main output), so a title polling the state of its pad speaker
+		// and vibration ports saw no controller there and fed them silence (PPSA38500: no HD
+		// haptics or controller speaker). Pad ports play on the DualSense: 4.
+		if (!audioout2_port_type_is_object(port_state->port_type)) {
+			switch (audioout2_port_type_to_audio_out_type(port_state->port_type)) {
+				case AUDIO_OUT_PORT_TYPE_VOICE:
+				case AUDIO_OUT_PORT_TYPE_PERSONAL: state->output = 0x40; break;
+				case AUDIO_OUT_PORT_TYPE_PADSPK:
+				case AUDIO_OUT_PORT_TYPE_VIBRATION: state->output = 4; break;
+				case AUDIO_OUT_PORT_TYPE_AUX: state->output = 0x80; break;
+				default: state->output = 1; break;
+			}
+		}
 	}
 	g_audioout2_state_mutex.Unlock();
 
-	// Where the port plays, as AudioOutGetPortState tells it for the same port type: a pad speaker or vibration port
-	// is on the controller (0x04), a voice or personal port on headphones (0x40), an aux port external (0x80). Every port
-	// used to say "primary" (the TV): PPSA38500 then gave its pad speaker port silence and played the police scanner
-	// and phone calls through the TV, with the controller speaker on in its settings.
-	if (port_type >= 0 && !audioout2_port_type_is_object(static_cast<uint16_t>(port_type))) {
-		switch (audioout2_port_type_to_audio_out_type(static_cast<uint16_t>(port_type))) {
-			case AUDIO_OUT_PORT_TYPE_PADSPK:
-			case AUDIO_OUT_PORT_TYPE_VIBRATION: state->output = 4; break;
-			case AUDIO_OUT_PORT_TYPE_VOICE:
-			case AUDIO_OUT_PORT_TYPE_PERSONAL: state->output = 0x40; break;
-			case AUDIO_OUT_PORT_TYPE_AUX: state->output = 0x80; break;
-			default: break;
-		}
-	}
+	// What the title is told, once per port type (live.log).
 	{
 		char key[40], line[128];
 		std::snprintf(key, sizeof(key), "port2state:%d", port_type);
