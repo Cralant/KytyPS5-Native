@@ -556,7 +556,8 @@ front "$GAME_APPID"
 		EXTRA_ARGS+=(--printf-direction Silent)
 		export KYTY_GEM_LOCK_STATS=${KYTY_GEM_LOCK_STATS:-0} KYTY_NATIVE_GPU_VA_JOURNAL=${KYTY_NATIVE_GPU_VA_JOURNAL:-0}
 		echo "logging off (KYTYPS5_LOG=0)"
-		run_emu >/dev/null 2>&1
+		# KYTYPS5_STDERR=<file> (env file): keep raw stdout and stderr (native watch, stats, unresolved imports) while Kyty's printf stays silent.
+		if [ -n "${KYTYPS5_STDERR:-}" ]; then run_emu >>"$KYTYPS5_STDERR" 2>&1; else run_emu >/dev/null 2>&1; fi
 	else
 		run_emu
 	fi
