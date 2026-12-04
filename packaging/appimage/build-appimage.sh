@@ -42,7 +42,7 @@ mkdir -p "$app/program" "$app/helper"
 cp -a "$install_dir/." "$app/program/"
 rm -f "$app/program/kyty-lodhw" "$app/program/install-helper.sh" "$app/program/kyty-lodhw.service" \
 	"$app/program/kyty_updater"
-for f in kyty_launcher kyty_emulator kytyps5-run.sh; do
+for f in kyty_launcher kyty_emulator kytyps5-run.sh kyl4conv; do
 	test -x "$app/program/$f" || { echo "missing $f in $install_dir" >&2; exit 1; }
 done
 # kytyps5-run.sh looks for these next to itself: per-game defaults and tested upscaler profiles.

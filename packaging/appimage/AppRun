@@ -31,6 +31,8 @@ KytyPS5-Native $version (BC-250 AppImage)
   $(basename "$self") --setup-helix-dlss       build HLX DLSS once on this PC (HelixSR's setup; asks before downloading NVIDIA's DLL)
   $(basename "$self") --emulator <args>        kyty_emulator itself (--help for its options)
   $(basename "$self") --upscaler-scan <args>   kyty-upscaler-scan (a game's upscaler profile)
+  $(basename "$self") --kyl4conv <in.zar> <out.zar> [hc_level] [threads]
+        convert a zstd .zar into KYL4 (LZ4 blocks, faster to read; about 12% bigger)
   $(basename "$self") --version
 
 Keep the AppImage at a fixed path (for example ~/Applications/KytyPS5-Native.AppImage): Steam shortcuts
@@ -155,6 +157,11 @@ EOF
 	shift
 	sync_program
 	exec python3 "$dst/tools/upscaler-scan/kyty-upscaler-scan" "$@"
+	;;
+--kyl4conv)
+	shift
+	sync_program
+	exec "$dst/kyl4conv" "$@"
 	;;
 --run)
 	shift
