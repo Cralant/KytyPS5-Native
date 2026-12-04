@@ -49,7 +49,9 @@
 //   op 16: GFXOFF off while this client is connected (debugfs amdgpu_gfxoff, a request count in the
 //      kernel: 0 adds a request to keep GFX powered, 1 drops it), as a PS5 title's GPU never powers its
 //      graphics block down between submissions; GFXOFF cost ASTRO BOT five times the late frames. The
-//      helper holds one request while any client asks and drops it when the last one disconnects.
+//      helper holds one request while any client asks and drops it when the last one disconnects. When the last
+//      holder (a title) has gone, the page cache is dropped and memory compacted a few seconds later
+//      (MemCleanup; KYTY_LODHW_DROP_CACHES=0 turns that off).
 //   op 17 | vmid << 8, size = pasid: every wave of gfx-hub VMID `vmid` (1-7) killed, as the PS5 kernel ends a hung
 //      title's waves and as amdgpu's soft recovery does on gfx9 (gfx_v9_0_ring_soft_recovery; gfx10 has none): SQ_CMD
 //      = CMD 3 (KILL) | MODE 1 (broadcast) | CHECK_VMID | vmid << 28. Only when IH_VMID_n_LUT says that VMID serves
@@ -160,6 +162,88 @@ static uint32_t        g_gfxoff_holders;   // clients that asked for GFXOFF off 
 // One request to the kernel's GFXOFF count: 0 keeps GFX powered, 1 allows GFXOFF again. 0 or -errno.
 static int GfxoffRequest(uint32_t allow) {
 	return g_gfxoff >= 0 && pwrite(g_gfxoff, &allow, 4, 0) == 4 ? 0 : -EIO;
+}
+
+// After a title: once the last GFXOFF holder (a running title, op 16) has gone and none came back within
+// kMemSettleSec, the page cache and slab caches are dropped and memory is compacted (/proc/sys/vm/drop_caches 3,
+// compact_memory 1). A title leaves gigabytes of its files in the page cache, and the next one asks for ~12 GiB of
+// GTT faster than reclaim frees that cache: ASTRO BOT started right after another title was OOM-killed and only
+// came up on the second try. KYTY_LODHW_DROP_CACHES=0 in the service's environment turns it off.
+static const unsigned  kMemSettleSec = 3;
+static pthread_mutex_t g_mem = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t        g_mem_gen; // the latest departure; an older cleanup thread stands down
+
+static long MemAvailableMiB(void) {
+	FILE* f = fopen("/proc/meminfo", "re");
+	long  kb = -1;
+	if (f != NULL) {
+		char line[128];
+		while (fgets(line, sizeof(line), f) != NULL) {
+			if (sscanf(line, "MemAvailable: %ld kB", &kb) == 1) {
+				break;
+			}
+		}
+		fclose(f);
+	}
+	return kb < 0 ? -1 : kb / 1024;
+}
+
+static int WriteProc(const char* path, const char* value) {
+	const int fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return -errno;
+	}
+	const ssize_t n = write(fd, value, strlen(value));
+	const int     r = n == (ssize_t)strlen(value) ? 0 : -errno;
+	close(fd);
+	return r;
+}
+
+static double MemNow(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+static void* MemCleanup(void* arg) {
+	const uint64_t  gen    = (uint64_t)(uintptr_t)arg;
+	struct timespec settle = {(time_t)kMemSettleSec, 0};
+	nanosleep(&settle, NULL); // the title's GPU buffers are freed after its process has gone
+	pthread_mutex_lock(&g_hw);
+	const int back = g_gfxoff_holders != 0;
+	pthread_mutex_unlock(&g_hw);
+	pthread_mutex_lock(&g_mem);
+	const int stale = gen != g_mem_gen;
+	pthread_mutex_unlock(&g_mem);
+	if (back || stale) {
+		return NULL; // a title is running again, or a later departure does it
+	}
+	const long   before = MemAvailableMiB();
+	const double t0     = MemNow();
+	sync();
+	const int    dropped = WriteProc("/proc/sys/vm/drop_caches", "3");
+	const double t1      = MemNow();
+	const int    compact = WriteProc("/proc/sys/vm/compact_memory", "1");
+	const double t2      = MemNow();
+	fprintf(stderr, "kyty-lodhw: after the title: caches dropped %s (%.0f ms), memory compacted %s (%.0f ms), MemAvailable %ld -> %ld MiB\n",
+	        dropped == 0 ? "ok" : strerror(-dropped), (t1 - t0) * 1e3, compact == 0 ? "ok" : strerror(-compact), (t2 - t1) * 1e3, before,
+	        MemAvailableMiB());
+	return NULL;
+}
+
+// The last GFXOFF holder just left (with g_hw held).
+static void ScheduleMemCleanup(void) {
+	const char* v = getenv("KYTY_LODHW_DROP_CACHES");
+	if (v != NULL && v[0] == '0') {
+		return;
+	}
+	pthread_mutex_lock(&g_mem);
+	const uint64_t gen = ++g_mem_gen;
+	pthread_mutex_unlock(&g_mem);
+	pthread_t t;
+	if (pthread_create(&t, NULL, MemCleanup, (void*)(uintptr_t)gen) == 0) {
+		pthread_detach(t);
+	}
 }
 
 static uint32_t Rd(uint32_t reg);
@@ -632,6 +716,7 @@ static void* Client(void* arg) {
 		pthread_mutex_lock(&g_hw);
 		if (--g_gfxoff_holders == 0) {
 			GfxoffRequest(1);
+			ScheduleMemCleanup(); // the title has gone: its file cache next
 		}
 		fprintf(stderr, "kyty-lodhw: GFXOFF request dropped (%u clients left)\n", g_gfxoff_holders);
 		pthread_mutex_unlock(&g_hw);
