@@ -22,7 +22,7 @@ The only things you provide:
 
 ## Downloads
 
-**Beta 11 targets CachyOS on AMD BC-250.** The new PPSA38500 backend was built with CachyOS glibc 2.44 and tested on the patched CachyOS BC-250 kernel and RADV driver. SteamOS users can still download Beta 10 from the releases page.
+**Beta 11 targets CachyOS on AMD BC-250.** The new open-world backend was built with CachyOS glibc 2.44 and tested on the patched CachyOS BC-250 kernel and RADV driver. SteamOS users can still download Beta 10 from the releases page.
 
 From [Releases](https://github.com/dmorazasanchez/KytyPS5-Native-beta/releases), pick **one** of the first three:
 
@@ -233,11 +233,11 @@ So for the best results play in **PS5 Minimal Mode** (or Steam Game Mode), not i
 With the stock amdgpu, frame generation can still stay paused in the heaviest scenes; the
 [patched amdgpu](#required-patched-amdgpu-all-compute-units) gives it the extra room.
 
-### PPSA38500 on CachyOS
+### The streaming open-world title on CachyOS
 
-**Helix Performance + FSR 3 frame generation is the best-performing PPSA38500 preset on BC-250.** It renders at 1080p, upscales to 4K with Helix FSR 4, and interpolates using a 1440p working image. The CachyOS gameplay test measured about **30 rendered FPS and 60 displayed FPS** with FIFO and VRR. **Balanced and Quality have performance issues with frame generation enabled.** Balanced dipped to about 25–28 rendered FPS in the FIFO and VRR test. For either higher-resolution preset, turn off frame generation if you prefer steadier rendering.
+**Helix Performance + FSR 3 frame generation is the best-performing preset for that title on BC-250.** It renders at 1080p, upscales to 4K with Helix FSR 4, and interpolates using a 1440p working image. The CachyOS gameplay test measured about **30 rendered FPS and 60 displayed FPS** with FIFO and VRR. **Balanced and Quality have performance issues with frame generation enabled.** Balanced dipped to about 25–28 rendered FPS in the FIFO and VRR test. For either higher-resolution preset, turn off frame generation if you prefer steadier rendering.
 
-KytyPS5 automatically applies the tested profile for **PPSA38500 01.002.001** when the executable matches. The frame generation fix captures depth and motion vectors during the game's TAA pass, before later passes reuse those buffers. Helix FSR 4 is bundled and sets itself up on first run. VRR depends on the active compositor and display.
+KytyPS5 automatically applies the tested profile for its version **01.002.001** when the executable matches. The frame generation fix captures depth and motion vectors during the game's TAA pass, before later passes reuse those buffers. Helix FSR 4 is bundled and sets itself up on first run. VRR depends on the active compositor and display.
 
 ## Tested games
 
@@ -261,7 +261,6 @@ version-specific fixes only to the exact versions listed.
 | **Demon's Souls** (Deluxe Edition) | PPSA01341 | 01.007.000 | Scream assertion recovery on | Tested on CachyOS. Recovery skips the in-game "Scream" assertion that otherwise stops the game; turn it off in the game's settings if you do not need it. The optional HDR-pass skip only applies to 01.004.000 / 01.007.000. Cheats available. |
 | **ASTRO BOT** (EU) | PPSA21567 | 01.018.000 | HLX FSR 4, Performance preset, FSR 3 frame generation | Tested on CachyOS. Its manual upscaling presets are applied only to the exact 01.018.000 EU executable; other regions keep the automatic route. |
 | **Marvel's Wolverine** | PPSA03671 | 01.001.005 | HLX FSR 4, Balanced preset, FSR 3 frame generation | Tested on CachyOS. Runs at its PS5 frame rates (Fidelity 30, Performance ~60) after fixing the emulator's TSC rate and leaving out the game's GPU frame pacer; the shader scanner handles split shaders, and the emulator restores each compute queue’s active shader when the next command buffer starts. A player confirmed that this build passed the previous opening-area crash. HLX and frame generation use a profile tested with this exact executable; every render preset works in both graphics modes (Fidelity upscales to 4K, Performance to 1440p, which the game stretches to 4K). With frame generation on, Fidelity renders at most 1920x1080: larger sizes leave its 30 fps no room for frame generation and drop to 20-28. For the sharpest Fidelity image, turn frame generation off and use Quality (a steady 30). |
-| **PPSA38500** | PPSA38500 | 01.002.001 | HLX FSR 4, Performance preset, 4K output, FSR 3 frame generation, FIFO | Tested on CachyOS. Performance held about 30 rendered FPS and 60 displayed FPS in the gameplay test. Balanced and Quality can slow down with frame generation enabled. |
 
 **Cheats:** *game → Settings → Cheats* lists the included cheats for Ghost of Yōtei 02.002.000 (infinite health,
 one-hit kill, max resources, uncapped FPS) and Demon's Souls 01.007.000 (infinite health, infinite stamina, 9,999,999

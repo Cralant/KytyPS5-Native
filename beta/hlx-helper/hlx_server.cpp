@@ -333,7 +333,7 @@ int main(int argc, char** argv) {
 	// KYTY_HLX_QUEUE=compute (2026-11-28): the upscaler runs on a compute queue (vkd3d: a Vulkan compute queue, an
 	// amdgpu compute ring) instead of the direct queue, which shares the graphics ring with the title's native stream:
 	// there the frame's FSR 4 job waited behind the title's command submission before it could start (1.1-1.3 ms a
-	// frame on the BC-250, PPSA38500). Everything this helper records (timestamps, one resolve, the FFX dispatch) is
+	// frame on the BC-250, the open-world title). Everything this helper records (timestamps, one resolve, the FFX dispatch) is
 	// legal on a compute list. Default: the direct queue, as before.
 	static const bool compute_queue = [] {
 		const char* v = getenv("KYTY_HLX_QUEUE");

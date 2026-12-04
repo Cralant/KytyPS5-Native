@@ -7398,7 +7398,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 							if (base != 0) NativeUpscaler::FgNoteDisplayWrite(base);
 						}
 						emit_upscaler_boundary(composite);
-						composite_user = NativeUpscaler::CompositeUserData(); // (DeS 0, PPSA38500 2)
+						composite_user = NativeUpscaler::CompositeUserData(); // (DeS 0, the open-world title 2)
 						EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, static_cast<uint32_t>(composite_ud), false);
 						EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, static_cast<uint32_t>(composite_ud >> 32u), false);
 					}

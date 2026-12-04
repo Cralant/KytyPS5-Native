@@ -58,7 +58,7 @@ static void acm_advance_batch(AcmBatchInfo* info, size_t bytes) {
 //   sceAcm_ConvReverb_SharedInput    puts the new input block in the history ring at the block the real library
 //                                    moves to, and writes to each output the last `blockSize` samples of the
 //                                    uniformly partitioned convolution of the history with the filter's blocks.
-// PPSA38500 sends the sound of phone calls and of boomboxes through it; with the jobs as no-ops both are silent.
+// The open-world title sends the sound of phone calls and of boomboxes through it; with the jobs as no-ops both are silent.
 struct AcmReverbBuffer {
 	void*       samples;
 	const void* block_metadata;
@@ -81,7 +81,7 @@ struct AcmReverbFilter {
 	const void*                   block_metadata;
 	const AcmReverbBuffer* const* channels;
 };
-// AnyPS5 names the two pointer arrays `samples` and `workspace`, in that order. PPSA38500 points them 1024 bytes apart into
+// AnyPS5 names the two pointer arrays `samples` and `workspace`, in that order. The open-world title points them 1024 bytes apart into
 // one 2048-byte buffer a channel and plays the second: with a test tone in each, only the one behind `workspace` was
 // heard. The DSP presumably leaves its whole inverse transform there, the finished block in the upper half.
 struct AcmReverbOutput {

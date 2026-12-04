@@ -297,7 +297,7 @@ bool StallWanted() {
 }
  // HLX output -> the title's output at another size (scale4_a0.s; up to 0x1000 bytes)
 constexpr uint64_t kTransparentUi = 0x18000; // linear 32x32 RGBA16F; Astro UI alpha is transmittance
-// upscale_composite table_bicubic_v1 (PPSA38500): kSlots private {table (64 bytes), constants (256 bytes)}, 320 bytes each
+// upscale_composite table_bicubic_v1 (the open-world title): kSlots private {table (64 bytes), constants (256 bytes)}, 320 bytes each
 constexpr uint64_t kCompositeWideTables = 0x1A000;
 constexpr uint64_t kCompositeWideBytes  = 320;
 constexpr uint64_t kControlSize  = 0x20000;
@@ -335,7 +335,7 @@ uint32_t BytesPerElement(uint32_t format) {
 		case 22: return 4; // 32_FLOAT
 		case 29: return 4; // 16_16_FLOAT
 		case 36: return 4; // 11_11_10_FLOAT (HLX: R11G11B10_FLOAT; Marvel's Wolverine's scene colour)
-		case 50: return 4; // 2_10_10_10_UNORM (PPSA38500's display-referred composite scene; copy4 converts it into an RGBA16F region)
+		case 50: return 4; // 2_10_10_10_UNORM (the open-world title's display-referred composite scene; copy4 converts it into an RGBA16F region)
 		case 71: return 8; // 16_16_16_16_FLOAT
 		default: return 0; // deliberately narrow: each additional encoding needs its own check
 	}
@@ -1233,9 +1233,9 @@ struct FgState {
 std::atomic<uint64_t> g_fg_translated {0};
 
 bool Calibrating(); // (taa_static_v1: the title's TAA is still being calibrated; defined with the calibration below)
-// Guide / calibration planes hold at most this many lines: the profile's (PPSA38500 1080, full resolution for the
+// Guide / calibration planes hold at most this many lines: the profile's (the open-world title 1080, full resolution for the
 // image-measured jitter) while calibrating; 720 for frame generation (its factor-2 path, tested on DeS and Wolverine;
-// PPSA38500's full-resolution guides gave speckled generated frames, 11-27). The buffer is sized for the larger.
+// the open-world title's full-resolution guides gave speckled generated frames, 11-27). The buffer is sized for the larger.
 inline uint32_t GuideLines() {
 	return Calibrating() ? Prof().taa_guide_lines : std::min<uint32_t>(720u, Prof().taa_guide_lines);
 }
@@ -1258,7 +1258,7 @@ bool FgInit(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h
 	// Planes are 1/factor of the render size with factor = ceil(height / 720): never more than 720 lines, and
 	// never wider than 720 lines at the largest render size's aspect (a margin for the rounding up).
 	const uint32_t rw = std::clamp<uint32_t>(render_w, 64, 8192), rh = std::clamp<uint32_t>(render_h, 64, 8192);
-	const uint32_t lines = GuideLines(); // (720; PPSA38500 1080 while calibrating: full-resolution planes for the image-measured jitter)
+	const uint32_t lines = GuideLines(); // (720; the open-world title 1080 while calibrating: full-resolution planes for the image-measured jitter)
 	g_fg.cap_h       = std::min<uint32_t>(rh, lines);
 	g_fg.cap_w       = std::min<uint32_t>(rw, static_cast<uint32_t>((static_cast<uint64_t>(lines) * rw + rh - 1) / rh) + 2);
 	g_fg.pitch       = ((g_fg.cap_w * 4u + 255u) & ~255u) / 4u;
@@ -1710,7 +1710,7 @@ bool CalibratedHlxFlags(uint32_t* flags) {
 // TaaCapture, while calibrating: this invocation's constants (fixed-size blocks; a frame whose reads fail is skipped).
 void CalSnapshot(uint64_t id, const uint32_t* ud, uint32_t have, uint32_t rw, uint32_t rh) {
 	const TitleProfile&             P = Prof();
-	// On the translator: one lock attempt per read, as before (its size-halving retries would each wait 1.5 ms: PPSA38500
+	// On the translator: one lock attempt per read, as before (its size-halving retries would each wait 1.5 ms: the open-world title
 	// 11-27 went to 51 ms per frame). The snapshot thread (t_blocking_reads) waits for the lock instead.
 	struct NoRetry {
 		bool prev = t_no_retry;
@@ -1761,7 +1761,7 @@ void CalSnapshot(uint64_t id, const uint32_t* ud, uint32_t have, uint32_t rw, ui
 	while (g_cal_snaps.size() > 96) g_cal_snaps.erase(g_cal_snaps.begin());
 }
 // The snapshot thread: CalSnapshot with reads that wait for GemBacking's lock (t_blocking_reads), so a busy lock does not
-// lose the frame's constants (PPSA38500 11-27: 40 % of the translator's snapshots failed). The user data are copied.
+// lose the frame's constants (the open-world title 11-27: 40 % of the translator's snapshots failed). The user data are copied.
 void CalSnapshotAsync(uint64_t id, const uint32_t* ud, uint32_t have, uint32_t rw, uint32_t rh) {
 	struct Job {
 		uint64_t                 id = 0;
@@ -1871,7 +1871,7 @@ void CalVerdict() {
 		        g_cal_votes.decisive, g_cal_depth ? 1 : 0);
 	}
 	// The measured displacement (r >= 0.9 both axes, 16+ frame pairs, a unit that fits), ahead of the runner-up, and the
-	// same constant pair three evaluations running (PPSA38500 11-27: r 0.93..0.98 window to window, the same dwords each time).
+	// same constant pair three evaluations running (the open-world title 11-27: r 0.93..0.98 window to window, the same dwords each time).
 	if (Prof().taa_jitter_from_image && (g_cal_fed % 15) == 0) {
 		static uint64_t  stable_key = ~0ull;
 		static int       stable_n   = 0;
@@ -1974,7 +1974,7 @@ void CalFeed(int k) {
 	if (!g_cal_depth && depth) g_cal_depth = depth;
 	if (Prof().taa_jitter_from_image && g_cal_prev_id != 0 && g_cal_prev_id + 1 == f.seq && g_cal_prev_luma.size() == luma.size() && f.factor == 1) {
 		// With the vectors' convention known: the previous frame moved by them, the remainder is the jitter's change
-		// (the camera never quite stands still in PPSA38500). Before: "no motion" = a hundredth of a render pixel.
+		// (the camera never quite stands still in the open-world title). Before: "no motion" = a hundredth of a render pixel.
 		std::optional<Cal::Shift> sh;
 		if (const auto conv = g_cal_votes.Verdict()) {
 			sh = Cal::CompensatedShift(g_cal_prev_luma.data(), luma.data(), mv.data(), cp.in_w, cp.in_h, pitch, f.factor,
@@ -3326,7 +3326,7 @@ size_t TryRead(uint64_t va, void* dst, size_t n) {
 			LogJson("{\"event\":\"guest_read_procmem\",\"first_failure_errno\":%d,\"va\":\"0x%llx\",\"bytes\":%zu}", errno, static_cast<unsigned long long>(va), n);
 		}
 	}
-	// GPU memory while GemBacking's lock is held (PPSA38500's streaming holds it much of the time: 60 % of its TAA
+	// GPU memory while GemBacking's lock is held (the open-world title's streaming holds it much of the time: 60 % of its TAA
 	// captures lost a read, and the frame then kept the title's TAA): retry for a bounded while. Bounded, never a
 	// wait: the holder may be waiting on GPU work this thread still owes.
 	if (gem != nullptr && !t_no_retry) {
@@ -3429,7 +3429,7 @@ bool CompositeKeepsTaa() {
 }
 // KYTY_HLX_DESPECKLE=0: the composite route copies the title's scene into HLX's colour input as it is. By default the
 // copy clamps each pixel to its 8 neighbours (despeckle4.s): the route skips the title's TAA, which would have averaged
-// away the scene's single-pixel noise (PPSA38500's stochastic water reflections: black specks HLX keeps as detail).
+// away the scene's single-pixel noise (the open-world title's stochastic water reflections: black specks HLX keeps as detail).
 bool DespeckleWanted() {
 	static const bool v = [] {
 		const char* e = std::getenv("KYTY_HLX_DESPECKLE");
@@ -4150,7 +4150,7 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		                  : slot[k] == kDepth && P.taa_depth_target ? DepthForTaa(s.res[kColor].t, &r.t, &at)
 		                                                          : ReadPath(ud, ud_have, *paths[k], r.t.fields, 32, &at);
 		if (!read) {
-			// (table_bicubic_v1) A frame whose descriptors could not be read takes the last frame's: PPSA38500's TAA reads
+			// (table_bicubic_v1) A frame whose descriptors could not be read takes the last frame's: the open-world title's TAA reads
 			// the same render targets every frame; otherwise that frame would keep the title's TAA and the picture would
 			// alternate between it and HLX (seen 11-27: 25 % of frames, flicker). Only while they are recent.
 			bool reused = false;
@@ -4260,7 +4260,7 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 			jx = j[0] * ux;
 			jy = j[1] * uy;
 			if (g_cal.jitter_kx != 0 && g_cal.jitter_ky != 0) { // image-measured: FidelityFX jitter in render pixels
-				// (2026-11-28) The scale was measured at one render size (KYTY_HLX_JITTER_CAL_SIZE, default 1920x1080: PPSA38500's
+				// (2026-11-28) The scale was measured at one render size (KYTY_HLX_JITTER_CAL_SIZE, default 1920x1080: the open-world title's
 				// calibration) and the constant is in NDC, so it grows with the render size: 2304x1296 needs 1.2x, 2560x1440 1.33x.
 				static const std::pair<double, double> cal = [] {
 					unsigned    w = 1920, hh = 1080;
@@ -4580,7 +4580,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		*reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + tab + 64) = bits;
 		g_composite_armed = s->id; // (this frame's composite reconstructs with exactly these inputs)
 		// Early guides: depth and motion vectors are copied here, where the title's TAA reads them. By the final composite
-		// PPSA38500 has reused their memory for other targets; the composite points HLX and frame generation at these copies.
+		// The open-world title has reused their memory for other targets; the composite points HLX and frame generation at these copies.
 		std::vector<uint32_t> early;
 		g_early_guides = 0;
 		if (EarlyGuidesWanted() && s->res[kDepth].present && s->res[kMotion].present && g_dev.region[kDepth].bytes != 0 &&
@@ -4667,7 +4667,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		return s->res[i].present && Plain2D(t) && r.bytes != 0 && s->dims[i][0] <= r.w && s->dims[i][1] <= r.h &&
 		       (static_cast<uint32_t>(t.Format()) == r.format ||
 		        (Prof().taa_raster && i == kMotion && static_cast<uint32_t>(t.Format()) == 71u && r.format == 29u) ||
-		        // (a table_bicubic_v1 composite's scene, PPSA38500's 2_10_10_10: copy4 converts it into the RGBA16F colour region)
+		        // (a table_bicubic_v1 composite's scene, the open-world title's 2_10_10_10: copy4 converts it into the RGBA16F colour region)
 		        (s->stage == 5 && i == kColor && Prof().taa_composite_table && r.format == 71u &&
 		         static_cast<uint32_t>(t.Format()) == CompositeSceneFormat()));
 	};
@@ -4874,7 +4874,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	uint64_t scene_at = 0;
 	const uint64_t root = (static_cast<uint64_t>(ud[cu]) | (static_cast<uint64_t>(ud[cu + 1u]) << 32u)) & 0xffffffffffffull;
 	// DeS (scene_ui_bicubic_v1): root -> {globals pointer, UI pointer}, globals[0..3] = source w, h, 1/w, 1/h.
-	// PPSA38500 (table_bicubic_v1): root = a table {scene T#, ..., constants pointer}, constants[0..1] = source w, h.
+	// The open-world title (table_bicubic_v1): root = a table {scene T#, ..., constants pointer}, constants[0..1] = source w, h.
 	uint64_t pointers[2] {};
 	uint32_t globals[64] {}, table_words[16] {};
 	uint64_t consts_va = 0;
@@ -5014,7 +5014,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	}
 	// This composite's explicit U transform cancels the vertex shader's X
 	// reversal. Its displayed scene and guides use the native render orientation.
-	// (A display-referred scene, PPSA38500's, is already encoded: the HUD-less copy takes it as it is.)
+	// (A display-referred scene, the open-world title's, is already encoded: the HUD-less copy takes it as it is.)
 	if (!CompositeHdr()) EmitHudless(g_dev.hlx[kOutput], frame.id, out->after, false, CompositeLdr());
 	static std::atomic<unsigned> logged {0};
 	if (logged.fetch_add(1) < 3 || frame.id % 600 == 0) {

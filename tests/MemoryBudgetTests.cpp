@@ -6,7 +6,7 @@
 
 // The physical-memory plan a title sees. The base numbers are the ones run 20261126-234819 logged
 // (`flexible memory size = 448 MiB, direct memory size = 12288 MiB`) and the reason a title can need
-// more: PPSA38500 asks for 6,181 MiB of live direct memory plus one 6,228 MiB allocation,
+// more: the open-world title asks for 6,181 MiB of live direct memory plus one 6,228 MiB allocation,
 // all sizes hardcoded in its eboot, which is 12,409 MiB in a 12,288 MiB arena.
 
 namespace {
@@ -44,7 +44,7 @@ TEST(PlanGuestMemory, OverrideGrowsTheArenaToAnAbsoluteDirectSize) {
 	ASSERT_TRUE(plan.valid);
 	EXPECT_EQ(plan.direct, 12480ull * MiB);
 	EXPECT_EQ(plan.guest_memory, 12928ull * MiB); // direct + flexible
-	// The title's plan for PPSA38500 fits with room to spare.
+	// The title's plan for the open-world title fits with room to spare.
 	EXPECT_GE(plan.direct, (6181ull + 6228ull) * MiB);
 }
 

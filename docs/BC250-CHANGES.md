@@ -2,7 +2,7 @@
 
 This branch (`bc250` in MastaG/KytyPS5-Native) starts from dmorazasanchez's beta line (its upscalers and frame
 generation) with superkeka's `dev` merged in (`baf8c118`, 2026-11-28). Everything below came after that, most of it
-while getting a streaming open-world title (PPSA38500, 01.002.001) to run well on an AMD BC-250 with the
+while getting a streaming open-world title (version 01.002.001) to run well on an AMD BC-250 with the
 linux-cachyos-bc250 kernels. Contributors: MastaG, Kim Hagen (UnicronNL), erewego, onlinermm, with Claude.
 
 Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<title>`, title defaults in
@@ -16,14 +16,14 @@ Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<titl
 | Reads of the submissions behind a queue's front are issued early; submissions that end in completion signals are passed too | `KYTY_APR_LOOKAHEAD=<n>` | title default 4 |
 | APR read-ahead into the page cache (Kim Hagen) | `KYTY_APR_READAHEAD_MB=32` | off |
 | AMM automatic pool: a map takes one free range that holds it (best fit) before gathering pieces. Tile commits were cut into ~4 physical pieces each; the single AMM worker was busy 2.3-3.2 s of every 5 s while driving, now 0.9-1.7 s | - | on |
-| Direct memory arena: `KYTY_DIRECT_MEMORY_MB` raises (never lowers) the direct arena; PPSA38500 asks 121 MiB more than a base console reports (onlinermm, #2) | `KYTY_DIRECT_MEMORY_MB` | 12800 for PPSA38500 |
+| Direct memory arena: `KYTY_DIRECT_MEMORY_MB` raises (never lowers) the direct arena; that title asks 121 MiB more than a base console reports (onlinermm, #2) | `KYTY_DIRECT_MEMORY_MB` | 12800 for the open-world title |
 | A submission's map commands can share one GPU TLB flush (needs kernel patch 0032 below; the flag is only sent when `/sys/module/amdgpu/parameters/bc250_va_defer_tlb_flush` reads 1) | `KYTY_NATIVE_GPU_VA_BATCH=1` | off |
 
 ## GPU mapping and submission
 
 | Change | Switch | Default |
 |---|---|---|
-| GPU mapping calls return at once; the wait moves to the next GPU submission. Better in play on the BC-250 | `KYTY_NATIVE_GPU_VA_DEFER=1` | on for PPSA38500 |
+| GPU mapping calls return at once; the wait moves to the next GPU submission. Better in play on the BC-250 | `KYTY_NATIVE_GPU_VA_DEFER=1` | on for the open-world title |
 | Page-table updates use `AMDGPU_VM_EXPLICIT_SYNC` when the kernel has it (kernel 0030/0031): a remap no longer waits for all of the title's GPU work | probed at start | on |
 | A ring's highest finished sequence answers `WAIT_CS` for every earlier one (Kim Hagen) | - | on |
 | GPU-only memory (type 11) as write-combined, unsnooped buffers. Dead end for this title: its watchdog asserts | `KYTY_NATIVE_GPU_GARLIC=1` | off |
@@ -37,17 +37,17 @@ Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<titl
 | Event flags wake only the waiters a set releases, in order, each one's clear mode applied before the next (Kim Hagen) | `KYTY_EVENT_FLAG_WAKE_ALL=1` restores wake-all | on |
 | Guest waits sleep until signalled instead of waking every 10 ms | `KYTY_GUEST_WAIT_SLICE_US=10000` restores slices | on |
 | Guest signals arrive only as host signals; exiting threads stop taking them before their TLS is freed (from nmzik's signal-poll work) | - | on |
-| `KYTY_FLIP_RATE=0\|1\|2` overrides the flip rate a title asks for (Kim Hagen) | `KYTY_FLIP_RATE` | title's own (we run PPSA38500 with 0) |
+| `KYTY_FLIP_RATE=0\|1\|2` overrides the flip rate a title asks for (Kim Hagen) | `KYTY_FLIP_RATE` | title's own (the open-world title defaults to 1; HOME menu "Flip rate cap" toggles it live) |
 
 ## Upscaling, frame generation, HDR
 
 | Change | Notes |
 |---|---|
-| Upscaler profiles: `kytyps5-run.sh` picks a tested profile and its title defaults by itself; a TAA profile for PPSA38500 (`beta/title-profiles/`, also its US/EU and JP ids) | game TAA, HLX (FSR 4 / HelixSR), FSR 3 FG |
+| Upscaler profiles: `kytyps5-run.sh` picks a tested profile and its title defaults by itself; a TAA profile for the open-world title (`beta/title-profiles/`, also its US/EU and JP ids) | game TAA, HLX (FSR 4 / HelixSR), FSR 3 FG |
 | Merged the beta fork's main through `b37cf543`: HLX profile, render presets as eboot patches (quality 1440p->4K, balanced 1296p, performance 1080p); the run script sets up HLX (HelixSR zip, helper, Proton) by itself | |
-| HDR: a title's HDR final composite (`upscale_composite.hdr`; PPSA38500's from Vad). The final pass the title actually draws picks the variant. In HDR a profile with only an SDR composite keeps the game's TAA | |
-| HLX composite route (PPSA38500): the colour copy into HLX clamps each pixel to its 8 neighbours (`despeckle4.s`), since the route skips the title's TAA that averaged away single-pixel noise; fixes black specks on water with HLX FSR 4 / DLSS (lonewolf0622x) | `KYTY_HLX_DESPECKLE=0` turns it off |
-| In-game menu: the upscaler and frame generation choice is saved per title (`~/.config/KytyPS5-Native/menu/<title>`) and sticks across restarts (env file > menu > title defaults); PPSA38500 starts with the game's TAA at native resolution. The menu says when a render resolution change needs a restart | |
+| HDR: a title's HDR final composite (`upscale_composite.hdr`; the open-world title's from Vad). The final pass the title actually draws picks the variant. In HDR a profile with only an SDR composite keeps the game's TAA | |
+| HLX composite route (the open-world title): the colour copy into HLX clamps each pixel to its 8 neighbours (`despeckle4.s`), since the route skips the title's TAA that averaged away single-pixel noise; fixes black specks on water with HLX FSR 4 / DLSS (lonewolf0622x) | `KYTY_HLX_DESPECKLE=0` turns it off |
+| In-game menu: the upscaler and frame generation choice is saved per title (`~/.config/KytyPS5-Native/menu/<title>`) and sticks across restarts (env file > menu > title defaults); the open-world title starts with the game's TAA at native resolution. The menu says when a render resolution change needs a restart | |
 | Frame generation HUD-less frame from the title's own composite, so FSR 3 stops interpolating the HUD (minimap, money, prompts); also at output 1080 and at a working height in fixed 2x (onlinermm, #3). SDR only | `KYTY_FRAMEGEN_HUDLESS=0` turns it off |
 | Frame generation: at the screen's border, where a source position is off screen, the current frame's own pixel, faded in: a vignette no longer shows as a frame in fast motion | `KYTY_FRAMEGEN_EDGE=0` turns it off |
 | Frame generation: a shadow that stays on screen over moving ground (the player's or a vehicle's own) is no longer dragged with the ground's vectors: where the sources disagree and the unmoved pixel agrees better, the current frame | `KYTY_FRAMEGEN_LOCAL=0` turns it off; `strength,lo,hi` tunes it (default `1,0.10,0.30`) |
@@ -59,7 +59,7 @@ Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<titl
 | Change | Notes |
 |---|---|
 | PS Patch System XML files: `--game-patch <file>.xml`; patch numbers kept as written | |
-| `kytyps5-run.sh` installs shipped PS Patch System files on first start (bc250-emulators ships deFIATer's pack, and ZiZc3's VI-Patch v1.7 for PPSA38500 01.002.001); a local copy in the package's `patches/` wins | |
+| `kytyps5-run.sh` installs shipped PS Patch System files on first start (bc250-emulators ships deFIATer's pack, and ZiZc3's VI-Patch v1.7 for version 01.002.001); a local copy in the package's `patches/` wins | |
 | Game menu: the patch list fits the screen (smaller rows, the window follows the selection, a scroll bar) | |
 | `--addcont-dir=` in the launch options; a missing `.zar`'s folder is found | |
 
@@ -71,7 +71,7 @@ Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<titl
 | Run a game without logging | `KYTYPS5_LOG=0` |
 | A DualSense on Bluetooth can skip the HD-haptics stream (report 0x39, ~47 a second), which makes BlueZ drop the pad after minutes on some adapters (bluez#2431): its haptics then drive the rumble motors and the pad speaker's sound plays on the main output; USB and USB Bluetooth bridges unchanged (capnclaww180, PR #6) | `KYTY_DUALSENSE_BT_HAPTICS=0` |
 | The game's unit (Steam unloaded) runs with `MemorySwapMax=0`: the emulator's own memory (~0.7 GB) is never swapped to disk; swapped heaps, stacks and guest code cost a 0.1-0.25 ms disk read per touch, dozens per frame in the heaviest scenes | `KYTYPS5_SWAP=1` allows swap |
-| The AppImage ships what the kytyps5-native-git package does: the HLX upscaler helper (built with Arch's wineg++ against NVIDIA's public NGX headers), the official HelixSR 3.4.1 release zip (complete and unmodified, as its licence asks) and VI-Patch v1.7's PS Patch System file for PPSA38500; kytyps5-run finds the HelixSR zip next to itself before `/usr/share/helixsr` (`packaging/appimage/hlx-extras.sh`, CI job appimage) | - |
+| The AppImage ships what the kytyps5-native-git package does: the HLX upscaler helper (built with Arch's wineg++ against NVIDIA's public NGX headers), the official HelixSR 3.4.1 release zip (complete and unmodified, as its licence asks) and VI-Patch v1.7's PS Patch System file; kytyps5-run finds the HelixSR zip next to itself before `/usr/share/helixsr` (`packaging/appimage/hlx-extras.sh`, CI job appimage) | - |
 | Direct present: the log names the video-out format; `KYTY_DIRECT_PRESENT_RGBA_TEST=1` shows R8G8B8A8 buffers as XRGB8888 (colours swapped, measurement only) | test only |
 
 ## Packaging

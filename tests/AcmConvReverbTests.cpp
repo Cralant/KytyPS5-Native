@@ -72,7 +72,7 @@ void Convolves(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uin
 	float* taps      = Blocks(static_cast<size_t>(filter_blocks) * block);
 	float* fresh     = Blocks(block);
 	float* transform = Blocks(2 * static_cast<size_t>(block));
-	float* played    = transform + block; // (as PPSA38500 lays the two out: one buffer, the played block in its upper half)
+	float* played    = transform + block; // (as the open-world title lays the two out: one buffer, the played block in its upper half)
 	float* time_taps = Blocks(static_cast<size_t>(filter_blocks) * block);
 	std::memcpy(time_taps, h.data(), h.size() * sizeof(float));
 

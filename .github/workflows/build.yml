@@ -252,7 +252,7 @@ jobs:
           test -x "$HOME/.local/share/KytyPS5-Native/appimage/kytyps5-run.sh"
           test -s "$HOME/.local/share/KytyPS5-Native/appimage/hlx/hlx_server.exe.so"
           ls "$HOME/.local/share/KytyPS5-Native/appimage/helixsr/"HelixSR-*.zip
-          test -s "$HOME/.local/share/KytyPS5-Native/appimage/patches/PPSA38500.xml"
+          ls "$HOME/.local/share/KytyPS5-Native/appimage/patches/"*.xml
           sha256sum KytyPS5-Native-x86_64.AppImage > KytyPS5-Native-x86_64.AppImage.sha256
 
       - name: Upload AppImage

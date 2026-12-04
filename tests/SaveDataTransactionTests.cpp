@@ -9,7 +9,7 @@
 #include <sstream>
 
 namespace {
-std::string                                  g_test_title = "PPSA38500";
+std::string                                  g_test_title = "PPSA00001";
 std::map<std::string, std::filesystem::path> g_test_mounts;
 } // namespace
 
@@ -105,7 +105,7 @@ bool NoTransactionsLeft() {
 	return g_transactions.empty() && (!fs::exists(transaction_root()) || fs::is_empty(transaction_root()));
 }
 
-// PPSA38500's boot check, call for call (traced on Kyty 2026-11-27): the file written inside a cancelled update is gone.
+// The open-world title's boot check, call for call (traced on Kyty 2026-11-27): the file written inside a cancelled update is gone.
 void TestGtaViBootCheck() {
 	const int32_t r = SaveDataCreateTransactionResource(0);
 	CHECK(r > 0);
@@ -281,7 +281,7 @@ void TestFailedCopyKeepsSaving() {
 	fs::remove(transaction_root());
 }
 
-// PPSA38500's two real save paths (eboot 0x84081f8 / 0x84092c4, 2026-11-28): Mount3 CREATE2|COPY_ICON|RDONLY (0x31) or
+// The open-world title's two real save paths (eboot 0x84081f8 / 0x84092c4, 2026-11-28): Mount3 CREATE2|COPY_ICON|RDONLY (0x31) or
 // CREATE2|RDONLY (0x21) with 16384 blocks and the transaction resource, Prepare(mode 0), write, sceSaveDataCommit,
 // Umount2(DEFAULT). Its only CANCEL is the boot check. New save, then an update of it: the writes are kept every time.
 void TestGtaViRealSavePaths() {

@@ -24,8 +24,9 @@ Two ways, the same program:
   branch changes.
 - **CachyOS package** `kytyps5-native-git` from the BC-250 repository of
   [linux-cachyos-bc250](https://github.com/MastaG/linux-cachyos-bc250) (`sudo pacman -S kytyps5-native-git`, details
-  in [bc250-emulators](https://github.com/MastaG/bc250-emulators#kytyps5-native-kytyps5-native-git)). It also has the
-  HLX FSR 4 upscaler helper and the preinstalled PS Patch System files.
+  in [bc250-emulators](https://github.com/MastaG/bc250-emulators#kytyps5-native-kytyps5-native-git)).
+
+Both carry the HLX FSR 4 upscaler helper, the preinstalled PS Patch System files and `kyl4conv`.
 
 ```sh
 mkdir -p ~/Applications
@@ -49,7 +50,7 @@ rename it, run `--add-shortcuts` (and `--install-desktop`) again.
 | What | Needed | Why |
 | --- | --- | --- |
 | **AMD BC-250** | yes | The build targets the BC-250's PS5 APU (GPU `1002:13fe`) and its Zen 2 CPU (x86-64-v3). Ordinary PC GPUs do not work. |
-| **A kernel with Valve's explicit sync** (`AMDGPU_VM_EXPLICIT_SYNC`) | highly recommended | SteamOS's kernel, or CachyOS with the [linux-cachyos-bc250](https://github.com/MastaG/linux-cachyos-bc250) kernels, which carry it (patches 0030/0031) together with the BC-250 amdgpu patches: the 40 CU unlock, KFD end-of-pipe events and TLB flushes, deferred TLB flushes (0032), partial unmaps that keep the rest of a mapping mapped (0033: fixes GPU page faults on 7.4-rc5, and Kyty then skips its PRT pre-splits) and 2 MiB per CPU fault on GPU memory (0034). Without explicit sync every change to the game's GPU memory map waits for all of the game's GPU work, and games that stream their assets stutter. The game's log says `this kernel takes no AMDGPU_VM_EXPLICIT_SYNC` when it is missing. |
+| **A kernel with Valve's explicit sync** (`AMDGPU_VM_EXPLICIT_SYNC`) | highly recommended | SteamOS's kernel, or CachyOS with the [linux-cachyos-bc250](https://github.com/MastaG/linux-cachyos-bc250) kernels, which carry it (patches 0030/0031) together with the BC-250 amdgpu patches: the 40 CU unlock, KFD end-of-pipe events and TLB flushes, deferred TLB flushes (0032), partial unmaps that keep the rest of a mapping mapped (0033: fixes GPU page faults on 7.4-rc5, and Kyty then skips its PRT pre-splits), several pages mapped per CPU fault on GPU memory (0034), fast bulk unmaps (0035), page-table updates a running GPU job sees without ending it (0036, which the streaming title defaults use) and opt-in 2 MiB CPU mappings of GPU memory (0037, `amdgpu.bc250_huge_fault=1`). Without explicit sync every change to the game's GPU memory map waits for all of the game's GPU work, and games that stream their assets stutter. The game's log says `this kernel takes no AMDGPU_VM_EXPLICIT_SYNC` when it is missing. |
 | **VRAM 512 MB** in the BIOS | yes, for large games | The rest of the 16 GB is RAM: large games use 12-14 GB of it. Modded P3.00 "Chipset Menu" BIOS: *Chipset → GFX Configuration → UMA Frame Buffer Size → 512M*. Stock BIOS, without flashing: `sudo ./bc250memcfg UMA_SIZE 512` with [bc250_memcfg](https://github.com/fanoush/bc250_memcfg). `cat /sys/class/drm/card*/device/mem_info_vram_total` then shows 536870912. |
 | **`ttm.pages_limit=3670016`** | yes | 14 GiB of GTT. Without it games over 8 GiB of memory stall while loading. |
 | **`amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0`** | yes | Lets Kyty run the game's async compute on KFD queues. Without them games heavy on async compute stop on a black screen or are unplayable. They apply to every program on the board. |
@@ -99,19 +100,25 @@ Leave out `amdgpu.bc250_cc_write_mode=3` on a kernel without the BC-250 patch, o
 ## Play
 
 - **Launcher**: `~/Applications/KytyPS5-Native-x86_64.AppImage` (or `--install-desktop` for a menu entry), then add
-  your games folder.
+  your games folder. A game started there gets the same per-game defaults, patch file and HLX setup as from a Steam
+  shortcut (it starts through `kytyps5-run.sh`), with the launcher's own settings; `KYTY_LAUNCHER_DIRECT=1` starts the
+  emulator directly, without them.
 - **Steam / Gaming Mode**: [`--add-shortcuts`](#steam-shortcuts---add-shortcuts) below. Then turn **Steam Input off**
   in each game shortcut's controller settings: with it on, the game sees only Steam's virtual pad (no motion
   controls, haptics, adaptive triggers or controller speaker).
 - **HDR**: off by default from Steam. `mkdir -p ~/.config/KytyPS5-Native && touch ~/.config/KytyPS5-Native/hdr`
   turns it on when gamescope outputs HDR (Steam: Settings → Display).
 - **Per-game settings** go in `~/.config/KytyPS5-Native/env/<title id>`, one `NAME=value` per line (see
-  [docs/BC250-CHANGES.md](docs/BC250-CHANGES.md) for the switches). The in-game menu (PS / HOME button) chooses the
-  upscaler and frame generation per game.
+  [docs/BC250-CHANGES.md](docs/BC250-CHANGES.md) for the switches). Tested games also get defaults of their own
+  (`title-defaults`). The in-game menu (PS / HOME button) chooses the upscaler, frame generation and the flip rate cap
+  (30 fps at 60 Hz, or every vblank) per game, live.
 - **Patches**: PS Patch System `.xml` files go in `~/.config/KytyPS5-Native/patches/<title id>.xml`; turn them on in
   the in-game menu.
 - **A USB DualSense** gets speaker 50% and haptics 90% at every start (`KYTYPS5_DS_SPEAKER=…`,
-  `KYTYPS5_DS_HAPTICS=…`, or `off`).
+  `KYTYPS5_DS_HAPTICS=…`, or `off`). While a game runs its touch pad is the game's, not the desktop's mouse, and the
+  mouse cursor is hidden (`KYTYPS5_HIDE_CURSOR=0` in the env file keeps it).
+- **`.zar` games read faster as KYL4** (LZ4 blocks instead of zstd, about 12% bigger, thanks to Cralant):
+  `--kyl4conv <in.zar> <out.zar>` converts one; Kyty reads both kinds.
 
 Everything the AppImage can do: `--help`.
 
@@ -142,6 +149,8 @@ them and the emulator talks to it over the socket `/run/kyty-lodhw.sock` (group 
 - **TLB flushes for the KFD queues** the emulator runs the game's async compute on;
 - the **PS5's GPU register settings** that Linux programs differently, restored when the game exits;
 - **GPU power gating (GFXOFF) off while a game runs**, as on a PS5 (ASTRO BOT had five times the late frames with it);
+- the **DualSense touch pad kept from the desktop while a game runs** (it stays your mouse otherwise), and the page
+  cache dropped after a game so the next one starts with free memory;
 - ending a hung game's own GPU waves.
 
 It reaches the GPU registers through debugfs, so it cannot run inside the AppImage. `--install-helper` copies it out
@@ -198,7 +207,7 @@ The only things you provide:
 
 ## Downloads
 
-**Beta 11 targets CachyOS on AMD BC-250.** The new PPSA38500 backend was built with CachyOS glibc 2.44 and tested on the patched CachyOS BC-250 kernel and RADV driver. SteamOS users can still download Beta 10 from the releases page.
+**Beta 11 targets CachyOS on AMD BC-250.** The new open-world backend was built with CachyOS glibc 2.44 and tested on the patched CachyOS BC-250 kernel and RADV driver. SteamOS users can still download Beta 10 from the releases page.
 
 From [Releases](https://github.com/dmorazasanchez/KytyPS5-Native-beta/releases), pick **one** of the first three:
 
@@ -409,11 +418,11 @@ So for the best results play in **PS5 Minimal Mode** (or Steam Game Mode), not i
 With the stock amdgpu, frame generation can still stay paused in the heaviest scenes; the
 [patched amdgpu](#required-patched-amdgpu-all-compute-units) gives it the extra room.
 
-### PPSA38500 on CachyOS
+### The streaming open-world title on CachyOS
 
-**Helix Performance + FSR 3 frame generation is the best-performing PPSA38500 preset on BC-250.** It renders at 1080p, upscales to 4K with Helix FSR 4, and interpolates using a 1440p working image. The CachyOS gameplay test measured about **30 rendered FPS and 60 displayed FPS** with FIFO and VRR. **Balanced and Quality have performance issues with frame generation enabled.** Balanced dipped to about 25–28 rendered FPS in the FIFO and VRR test. For either higher-resolution preset, turn off frame generation if you prefer steadier rendering.
+**Helix Performance + FSR 3 frame generation is the best-performing preset for that title on BC-250.** It renders at 1080p, upscales to 4K with Helix FSR 4, and interpolates using a 1440p working image. The CachyOS gameplay test measured about **30 rendered FPS and 60 displayed FPS** with FIFO and VRR. **Balanced and Quality have performance issues with frame generation enabled.** Balanced dipped to about 25–28 rendered FPS in the FIFO and VRR test. For either higher-resolution preset, turn off frame generation if you prefer steadier rendering.
 
-KytyPS5 automatically applies the tested profile for **PPSA38500 01.002.001** when the executable matches. The frame generation fix captures depth and motion vectors during the game's TAA pass, before later passes reuse those buffers. Helix FSR 4 is bundled and sets itself up on first run. VRR depends on the active compositor and display.
+KytyPS5 automatically applies the tested profile for its version **01.002.001** when the executable matches. The frame generation fix captures depth and motion vectors during the game's TAA pass, before later passes reuse those buffers. Helix FSR 4 is bundled and sets itself up on first run. VRR depends on the active compositor and display.
 
 ## Tested games
 
@@ -437,7 +446,6 @@ version-specific fixes only to the exact versions listed.
 | **Demon's Souls** (Deluxe Edition) | PPSA01341 | 01.007.000 | Scream assertion recovery on | Tested on CachyOS. Recovery skips the in-game "Scream" assertion that otherwise stops the game; turn it off in the game's settings if you do not need it. The optional HDR-pass skip only applies to 01.004.000 / 01.007.000. Cheats available. |
 | **ASTRO BOT** (EU) | PPSA21567 | 01.018.000 | HLX FSR 4, Performance preset, FSR 3 frame generation | Tested on CachyOS. Its manual upscaling presets are applied only to the exact 01.018.000 EU executable; other regions keep the automatic route. |
 | **Marvel's Wolverine** | PPSA03671 | 01.001.005 | HLX FSR 4, Balanced preset, FSR 3 frame generation | Tested on CachyOS. Runs at its PS5 frame rates (Fidelity 30, Performance ~60) after fixing the emulator's TSC rate and leaving out the game's GPU frame pacer; the shader scanner handles split shaders, and the emulator restores each compute queue’s active shader when the next command buffer starts. A player confirmed that this build passed the previous opening-area crash. HLX and frame generation use a profile tested with this exact executable; every render preset works in both graphics modes (Fidelity upscales to 4K, Performance to 1440p, which the game stretches to 4K). With frame generation on, Fidelity renders at most 1920x1080: larger sizes leave its 30 fps no room for frame generation and drop to 20-28. For the sharpest Fidelity image, turn frame generation off and use Quality (a steady 30). |
-| **PPSA38500** | PPSA38500 | 01.002.001 | HLX FSR 4, Performance preset, 4K output, FSR 3 frame generation, FIFO | Tested on CachyOS. Performance held about 30 rendered FPS and 60 displayed FPS in the gameplay test. Balanced and Quality can slow down with frame generation enabled. |
 
 **Cheats:** *game → Settings → Cheats* lists the included cheats for Ghost of Yōtei 02.002.000 (infinite health,
 one-hit kill, max resources, uncapped FPS) and Demon's Souls 01.007.000 (infinite health, infinite stamina, 9,999,999

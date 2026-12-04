@@ -8,7 +8,7 @@
 // sees a difference over the whole scene and replaces the interpolated image with the real frame.
 // wave64, one 64-lane group per 8x8 tile, 1-D local id in v0.
 // user SGPRs: s[0:1] table {scene T# 8 dw, out V# 4 dw}, s2 width, s3 height, s4 pitch (elements); s5 TGID_X, s6 TGID_Y.
-// Table +0x38 non-zero: an 8_8_8_8 display (PPSA38500: R8G8B8A8_UNORM, R in bits 0-7, alpha 255) instead of 2_10_10_10.
+// Table +0x38 non-zero: an 8_8_8_8 display (the open-world title: R8G8B8A8_UNORM, R in bits 0-7, alpha 255) instead of 2_10_10_10.
   s_load_dwordx8 s[8:15], s[0:1], 0x0
   s_load_dwordx4 s[16:19], s[0:1], 0x20
   s_load_dword s28, s[0:1], 0x34          // display pixels already encoded

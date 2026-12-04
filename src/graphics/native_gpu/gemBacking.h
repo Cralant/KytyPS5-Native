@@ -2723,7 +2723,7 @@ private:
 	// its page-table updates (amdgpu_cs_vm_handling syncs to vm->last_update and the PRT mapping), so gfx and kernel
 	// compute rings see the mapping as the PS5's do; KFD user queues bypass that ordering, hence their wait. Without
 	// AMDGPU_VM_EXPLICIT_SYNC an update itself waits for every CS job of the VM, so the call waited for the GPU's
-	// frame (2-27 ms, hundreds of times a second while PPSA38500 streams) on the title's thread, under the backing lock.
+	// frame (2-27 ms, hundreds of times a second while the open-world title streams) on the title's thread, under the backing lock.
 	struct VaSync {
 		const GemBacking& g;
 		const uint64_t    start;

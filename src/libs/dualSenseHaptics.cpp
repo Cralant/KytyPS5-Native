@@ -507,7 +507,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 		}
 	}
 	// The DualSense has one mono speaker, fed from the right channel of the speaker pair (RouteSpeaker). Titles fill
-	// a stereo speaker port differently: PPSA38500 writes its phone and police scanner audio to the left side only and
+	// a stereo speaker port differently: the open-world title writes its phone and police scanner audio to the left side only and
 	// leaves the right one silent, so the speaker stayed mute. A block whose right side is silent while the left one is
 	// not plays the left one on both; a title that feeds the right side (ASTRO BOT) is unchanged.
 	constexpr float kSilent = 1.0f / 65536;

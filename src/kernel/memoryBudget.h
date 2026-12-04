@@ -11,7 +11,7 @@ namespace Libs::LibKernel::Memory {
 // left, because FlexibleMemory starts at PhysicalMemory::Size(). sceKernelGetDirectMemorySize()
 // reports the result, and titles size their pools from it.
 //
-// A title can plan for more direct memory than a console of this mode would give: PPSA38500 asks for
+// A title can plan for more direct memory than a console of this mode would give: the open-world title asks for
 // 6,181 MiB of live allocations plus one 6,228 MiB request, all sizes hardcoded in the eboot, which
 // is 12,409 MiB against the 12,288 MiB a base console reports (121 MiB short). KYTY_DIRECT_MEMORY_MB
 // raises the arena to an absolute direct-memory size in MiB without touching anything else; when it

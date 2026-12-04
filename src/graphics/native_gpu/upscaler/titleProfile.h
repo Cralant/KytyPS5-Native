@@ -88,7 +88,7 @@ struct TitleProfile {
 	bool     taa_has_startup_presets = false; // the profile has render presets (applied at start when HLX runs)
 	uint64_t taa_composite_hash = 0; // optional lower-resolution scene/UI composite to replace with HLX's output
 	Path     taa_composite_scene;
-	// upscale_composite kind "table_bicubic_v1" (PPSA38500): the composite reads its scene T# from a table
+	// upscale_composite kind "table_bicubic_v1" (the open-world title): the composite reads its scene T# from a table
 	// at user data pair taa_composite_ud, and its sizes through a pointer in that table (source w, h as floats at +0, +4).
 	// Kyty replaces the user data pair with a private copy of the table: HLX's output as the scene, a copy of the
 	// constants with the source size set to the output size (the bicubic lookup becomes 1:1).
@@ -98,11 +98,11 @@ struct TitleProfile {
 	uint32_t taa_composite_scene_off = 0;    // scene T# in the table
 	uint32_t taa_composite_consts_ptr = 0;   // pointer to the constants in the table
 	uint32_t taa_composite_consts_bytes = 0; // copied constants size
-	uint32_t taa_composite_scene_format = 71; // the scene's texture format (PPSA38500: 50, 2_10_10_10 UNORM)
+	uint32_t taa_composite_scene_format = 71; // the scene's texture format (the open-world title: 50, 2_10_10_10 UNORM)
 	bool     taa_composite_ldr = false;      // the scene is display-referred (after tone mapping): no HDR, no auto exposure
-	std::vector<uint32_t> taa_composite_counts {4}; // the composite draw's vertex count(s) (DeS 4, PPSA38500 3)
+	std::vector<uint32_t> taa_composite_counts {4}; // the composite draw's vertex count(s) (DeS 4, the open-world title 3)
 	// upscale_composite "hdr": the title's final pass when it outputs HDR, a shader of its own over another scene
-	// (PPSA38500: 72d4117c259f8461 over an 11_11_10 FLOAT scene, scene-referred). Same table layout as the SDR one.
+	// (the open-world title: 72d4117c259f8461 over an 11_11_10 FLOAT scene, scene-referred). Same table layout as the SDR one.
 	uint64_t taa_composite_hash_hdr         = 0;
 	uint32_t taa_composite_scene_format_hdr = 0;
 	bool     taa_composite_ldr_hdr          = false;
@@ -115,7 +115,7 @@ struct TitleProfile {
 	bool     taa_hl_rgba8  = false; // "rgba8_composite": the upscale composite saves HLX's output as an 8_8_8_8 HUD-less frame
 	uint64_t taa_hl_hash = 0;
 	// "composite_shader_hashes" (rgba8_composite only): further composites that draw the scene into the display before
-	// the UI, in output modes the main one does not run in (PPSA38500 at output 1080 composites without upscaling).
+	// the UI, in output modes the main one does not run in (the open-world title at output 1080 composites without upscaling).
 	std::vector<uint64_t> taa_hl_hashes;
 	Path     taa_hl_scene;
 	// adapter taa_static_v1 (tools/upscaler-scan static discovery, no launch): the paths come from the shaders; what only
@@ -127,7 +127,7 @@ struct TitleProfile {
 	bool              taa_depth_target = false;
 	std::vector<Path> taa_cal_buffers, taa_cal_tables;
 	uint32_t          taa_cal_buffer_bytes = 2048; // how much of each constant buffer the calibration reads (constants.buffer_bytes)
-	bool              taa_jitter_from_image = false; // the jitter is the constant pair whose change the image shows (PPSA38500: its TAA reads none)
+	bool              taa_jitter_from_image = false; // the jitter is the constant pair whose change the image shows (the open-world title: its TAA reads none)
 	uint32_t          taa_guide_lines = 720;         // guide / calibration planes are at most this many lines (factor = ceil(h / lines))
 	float             taa_mv_scale_x = 0.0f, taa_mv_scale_y = 0.0f; // calibrated: FSR scale per render pixel axis (0: unset)
 };

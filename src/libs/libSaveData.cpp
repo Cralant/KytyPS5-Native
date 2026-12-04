@@ -296,7 +296,7 @@ static Common::Mutex             g_mount_mutex;
 // it and the save returns to its state at Prepare (SDK save_data_defs.h / save_data_api.h). Kyty copies the save
 // directory at Prepare, outside every title's save root (DirNameSearch never lists it), and swaps the copy back on
 // cancel. A plain unmount of an update nobody committed keeps the changes, as Kyty always did (the SDK has that unmount
-// fail; titles that relied on the old leniency keep saving). One transaction resource may cover several mounts. PPSA38500 (PPSA38500) checks cancel at boot: it writes a file
+// fail; titles that relied on the old leniency keep saving). One transaction resource may cover several mounts. The open-world title checks cancel at boot: it writes a file
 // inside a prepared update of SAVEDATA00, unmounts with CANCEL, mounts read-only and expects the file to be gone.
 static constexpr uint32_t SAVE_DATA_UMOUNT_MODE_CANCEL    = 1u << 1u;
 struct SaveDataTransaction {

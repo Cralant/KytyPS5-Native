@@ -4,7 +4,7 @@
 #                                  NVIDIA's public NGX SDK headers; only their declarations are compiled in)
 #   <out>/helixsr/HelixSR-*.zip    the official HelixSR release, complete and unmodified (its licence allows
 #                                  redistribution only so, free of charge); kytyps5-run unpacks its FSR 4 DLL per user
-#   <out>/patches/PPSA38500.xml    ZiZc3's VI-Patch v1.7 (its 01.002.001 file), copied per game with every patch off
+#   <out>/patches/<title id>.xml   ZiZc3's VI-Patch v1.7 (its 01.002.001 file), copied per game with every patch off
 #   <out>/licenses/                HelixSR's LICENSE and THIRD_PARTY_NOTICES.md
 # Needs curl, bsdtar or unzip, and wineg++ (CI: the archlinux container's wine). Every download is pinned by checksum,
 # with the same versions as the package (MastaG/bc250-emulators packages/{helixsr,kytyps5-native-git}).

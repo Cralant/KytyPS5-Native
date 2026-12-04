@@ -134,7 +134,7 @@ void StepUpscaling(int item, int step) {
 		return;
 	}
 	if (item == UpItemFlipRate) { // KYTY_FLIP_RATE 1 (a flip every second vblank: 30 fps at 60 Hz) <-> 0 (every vblank), live
-		// Off is 0, not the title's own rate: a title that caps itself (PPSA38500 asks for 1) would stay capped.
+		// Off is 0, not the title's own rate: a title that caps itself (the open-world title asks for 1) would stay capped.
 		VideoOut::VideoOutSetFlipRateOverride(VideoOut::VideoOutFlipRateOverride() == 0 ? 1 : 0);
 		SaveMenuChoice();
 		g_revision.fetch_add(1, std::memory_order_acq_rel);

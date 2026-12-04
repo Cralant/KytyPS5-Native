@@ -25,9 +25,9 @@ void Check(bool value, const char* message) {
 	}
 }
 
-// PPSA38500's composite target on the board: 3840x2160 8_8_8_8 UNORM, standard channels, tile mode 27,
+// The open-world title's composite target on the board: 3840x2160 8_8_8_8 UNORM, standard channels, tile mode 27,
 // one sample, no DCC, no view (pass capture 2026-11-27). The HUD-less slot is 3840x2160.
-DisplayTarget Ppsa38500(uint32_t w = 3840, uint32_t h = 2160) {
+DisplayTarget OpenWorldDisplay(uint32_t w = 3840, uint32_t h = 2160) {
 	DisplayTarget t;
 	t.base    = 0x1055c20000ull;
 	t.width   = w;
@@ -40,56 +40,56 @@ DisplayTarget Ppsa38500(uint32_t w = 3840, uint32_t h = 2160) {
 }
 
 void TestAccept() {
-	Check(Refuse(Ppsa38500(), 3840, 2160) == nullptr, "the owner's 4K display is copyable");
-	Check(Refuse(Ppsa38500(2560, 1440), 3840, 2160) == nullptr, "a smaller display (another video-out class) is copyable");
+	Check(Refuse(OpenWorldDisplay(), 3840, 2160) == nullptr, "the owner's 4K display is copyable");
+	Check(Refuse(OpenWorldDisplay(2560, 1440), 3840, 2160) == nullptr, "a smaller display (another video-out class) is copyable");
 }
 
 void TestRefuse() {
 	auto why = [](DisplayTarget t) { return Refuse(t, 3840, 2160); };
-	Check(why(Ppsa38500(3840, 2160 + 1)) != nullptr, "a display taller than the slot is refused");
-	Check(why(Ppsa38500(3840 + 1, 2160)) != nullptr, "a display wider than the slot is refused");
+	Check(why(OpenWorldDisplay(3840, 2160 + 1)) != nullptr, "a display taller than the slot is refused");
+	Check(why(OpenWorldDisplay(3840 + 1, 2160)) != nullptr, "a display wider than the slot is refused");
 	{
-		DisplayTarget t = Ppsa38500();
+		DisplayTarget t = OpenWorldDisplay();
 		t.format        = 9; // 10_10_10_2: TakeComposite's 2_10_10_10 scene or another title's display
 		Check(why(t) != nullptr, "another channel layout is refused (the shader packs 8_8_8_8)");
 	}
 	{
-		DisplayTarget t = Ppsa38500();
+		DisplayTarget t = OpenWorldDisplay();
 		t.order         = 1; // ChannelOrder::kAlt: the bytes are not R,G,B,A
 		Check(why(t) != nullptr, "a swapped channel order is refused");
 	}
 	{
-		DisplayTarget t = Ppsa38500();
+		DisplayTarget t = OpenWorldDisplay();
 		t.samples       = 4;
 		Check(why(t) != nullptr, "a multisampled target is refused");
 	}
 	{
-		DisplayTarget t = Ppsa38500();
+		DisplayTarget t = OpenWorldDisplay();
 		t.dcc           = true;
 		Check(why(t) != nullptr, "a DCC target is refused (its descriptor would need the metadata)");
 	}
 	{
-		DisplayTarget t = Ppsa38500();
+		DisplayTarget t = OpenWorldDisplay();
 		t.view          = true;
 		Check(why(t) != nullptr, "a view onto another base or mip is refused");
 	}
 	{
-		DisplayTarget t = Ppsa38500();
+		DisplayTarget t = OpenWorldDisplay();
 		t.tile          = 0;
 		Check(why(t) != nullptr, "a linear target is refused (the descriptor has no pitch for it)");
 	}
 	{
-		DisplayTarget t = Ppsa38500();
+		DisplayTarget t = OpenWorldDisplay();
 		t.tile          = 32;
 		Check(why(t) != nullptr, "a tile mode the descriptor cannot hold (5 bits) is refused");
 	}
 	{
-		DisplayTarget t = Ppsa38500();
+		DisplayTarget t = OpenWorldDisplay();
 		t.base          = 0;
 		Check(why(t) != nullptr, "no target is refused");
 	}
 	{
-		DisplayTarget t = Ppsa38500();
+		DisplayTarget t = OpenWorldDisplay();
 		t.height        = 0;
 		Check(why(t) != nullptr, "a target with no extent is refused");
 	}
@@ -99,16 +99,16 @@ void TestRefuse() {
 // display's tile mode, and no DCC words.
 void TestDescriptor() {
 	uint32_t d[8] {};
-	Descriptor(Ppsa38500(), d);
+	Descriptor(OpenWorldDisplay(), d);
 	Check(d[0] == static_cast<uint32_t>(0x1055c20000ull >> 8u), "base low 32 bits at +0");
 	Check((d[1] & 0xffffu) == 0x0000u, "base bits 40..47 at +1 low (the display buffer is below 1 TiB)");
 	{
 		// A target above 1 TiB: the part the CB keeps in its extension register still reaches the descriptor.
-		DisplayTarget high = Ppsa38500();
+		DisplayTarget high = OpenWorldDisplay();
 		high.base          = 0x5a1055c20000ull;
 		Descriptor(high, d);
 		Check(d[0] == 0x1055c200u && (d[1] & 0xffffu) == 0x005au, "base bits 40..47 at +1 low");
-		Descriptor(Ppsa38500(), d);
+		Descriptor(OpenWorldDisplay(), d);
 	}
 	Check(((d[1] >> 20u) & 0xffu) == 56u, "format 56 (8_8_8_8 UNORM) at +1 bits 20..27");
 	Check((d[1] & 0xc0000000u) == 0xc0000000u, "width-1 low 2 bits (3839 = 0xEFF) at +1 bits 30..31");
@@ -119,12 +119,12 @@ void TestDescriptor() {
 	Check(((d[3] >> 28u) & 0xfu) == 9u, "TYPE 9 (a 2-D image) at +3 bits 28..31");
 	Check(d[4] == 0 && d[5] == 0 && d[6] == 0 && d[7] == 0, "no DCC / metadata words");
 	// The video-out surface stays at the same address in other video-out classes: the size and the tile mode follow it.
-	DisplayTarget small = Ppsa38500(1280, 720);
+	DisplayTarget small = OpenWorldDisplay(1280, 720);
 	Descriptor(small, d);
 	Check((d[2] & 0x3fffu) == (1279u >> 2u) && ((d[2] >> 14u) & 0x3fffu) == 719u, "a 1280x720 display sizes the descriptor");
 }
 
-// PPSA38500's composites by code hash (CodeHash64, read from guest memory on the board 29.11): ff9ad6962ce37a33 at output
+// The open-world title's composites by code hash (CodeHash64, read from guest memory on the board 29.11): ff9ad6962ce37a33 at output
 // 2160 (the profile's main one, the upscale), 8331313a188faafa at output 1080 (no upscale; the profile's further one).
 // c7603b87d980e3fb is the UI drawn over the display right after the 1080 composite: never a scene composite.
 void TestComposite() {
@@ -138,7 +138,7 @@ void TestComposite() {
 	Check(!IsComposite(k1080, 0, more, 1), "no main composite: the route is off, whatever the further ones");
 	// The display at output 1080 in the slots sized for 4K output: copied at its own size (the presenter gets the
 	// copy's 1920x1080 and copies it 1:1 into a frame of that size).
-	Check(Refuse(Ppsa38500(1920, 1080), 3840, 2160) == nullptr, "a 1920x1080 display in a 3840x2160 slot");
+	Check(Refuse(OpenWorldDisplay(1920, 1080), 3840, 2160) == nullptr, "a 1920x1080 display in a 3840x2160 slot");
 }
 
 // The profile's composite_shader_hashes entries: a mistyped one is dropped, never read as another hash.

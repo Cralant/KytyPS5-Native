@@ -1,6 +1,6 @@
 // Native upscaler image->image copy with a 3x3 despeckle (despeckle4): source T# s[8:15] (table +0), destination T#
 // s[24:31] (table +32). Each pixel's RGB is clamped to the range of its 8 neighbours (per channel); alpha is copied.
-// An isolated pixel far darker or brighter than everything around it (PPSA38500's stochastic water reflections, which
+// An isolated pixel far darker or brighter than everything around it (the open-world title's stochastic water reflections, which
 // the title's TAA would have averaged away) takes the nearest neighbouring value; edges and 1-pixel lines keep theirs
 // (their neighbours along the line span them). For the composite route's colour input to HLX, which skips the TAA.
 // user SGPRs: s[0:1] table, s2 width, s3 height, s4 unused; s5 TGID_X, s6 TGID_Y. 40 VGPRs.
