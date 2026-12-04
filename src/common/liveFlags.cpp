@@ -7,6 +7,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -131,6 +132,16 @@ int Lookup(const char* name, int fallback) {
 void Stat(const char* line) {
 	StartOnce();
 	std::lock_guard lock(g_mutex);
+	WriteLocked(line);
+}
+
+void StatOnce(const char* key, const char* line) {
+	StartOnce();
+	static std::set<std::string> seen;
+	std::lock_guard              lock(g_mutex);
+	if (seen.size() >= 1024 || !seen.insert(key).second) {
+		return;
+	}
 	WriteLocked(line);
 }
 

@@ -18,6 +18,9 @@ uint32_t Generation();
 int Lookup(const char* name, int fallback);
 // One line (a statistic, a marker) into live.log, with the time.
 void Stat(const char* line);
+// The same, once per `key` for the whole run (what a title asks for: a value seen first is worth a line, a
+// repeat is not). At most 1024 keys.
+void StatOnce(const char* key, const char* line);
 
 // A switch read on a hot path: one relaxed load while nothing changed.
 class Int {

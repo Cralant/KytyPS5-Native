@@ -1,3 +1,4 @@
+#include "common/liveFlags.h"
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -126,9 +127,15 @@ static int KYTY_SYSV_ABI SystemServiceParamGetInt(int param_id, int* value) {
 		case PARAM_ID_CC_ENABLE: v = PARAM_CC_DISABLED; break;
 		case PARAM_ID_SCREEN_READER: v = 0; break;
 		case PARAM_ID_ENTER_BUTTON_ASSIGN: v = PARAM_ENTER_BUTTON_ASSIGN_CROSS; break;
-		default:
+		default: {
 			LOGF_COLOR(Log::Color::Yellow, " unsupported param_id %d, using 0\n", param_id);
+			char key[32], line[96];
+			std::snprintf(key, sizeof(key), "sysparam:%d", param_id);
+			std::snprintf(line, sizeof(line), "[sysparam] unsupported param_id %d (0x%x): answered 0", param_id,
+			              static_cast<unsigned>(param_id));
+			Common::Live::StatOnce(key, line);
 			break;
+		}
 	}
 
 	LOGF(" %d = %d\n", param_id, v);

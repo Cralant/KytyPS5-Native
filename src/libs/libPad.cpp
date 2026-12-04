@@ -1,3 +1,4 @@
+#include "common/liveFlags.h"
 #include "common/abi.h"
 #include "common/logging/log.h"
 #include "kernel/pthread.h"
@@ -77,6 +78,7 @@ PadDeviceClassGetExtendedInformation(int handle, PadDeviceClassExtendedInformati
 	}
 
 	std::memset(info, 0, sizeof(*info));
+	Common::Live::StatOnce("pad:devclassext", "[pad-api] scePadDeviceClassGetExtendedInformation: answered all zero");
 
 	return OK;
 }
@@ -127,6 +129,7 @@ static int KYTY_SYSV_ABI PadSetTiltCorrectionState(int handle, bool enabled) {
 // PPSA02385
 static int KYTY_SYSV_ABI PadGetExtControllerInformationStub(int handle, void* info) {
 	PRINT_NAME();
+	Common::Live::StatOnce("pad:extinfo", "[pad-api] scePadGetExtControllerInformation: a stub, the title's buffer is left as it was");
 
 	LOGF("\t handle = %d\n"
 	     "\t info   = 0x%016" PRIx64 "\n",

@@ -1,5 +1,7 @@
 #include "libs/audio.h"
 
+#include "common/liveFlags.h"
+
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -613,6 +615,13 @@ Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, For
 			for (int i = 0; i < port.channels_num; i++) {
 				port.volume[i] = 32768;
 			}
+			{
+				char key[48], line[128];
+				std::snprintf(key, sizeof(key), "open:%d:%d", type, static_cast<int>(format));
+				std::snprintf(line, sizeof(line), "[audio-api] port opened: type %d, format %d (%d channels), %u Hz, %u samples", type,
+				              static_cast<int>(format), port.channels_num, freq, samples_num);
+				Common::Live::StatOnce(key, line);
+			}
 
 			// Pad speaker ports keep the main output too; it plays them whenever no DualSense does.
 			if (type != AUDIO_OUT_PORT_TYPE_VIBRATION) {
@@ -1104,6 +1113,15 @@ int KYTY_SYSV_ABI AudioOutGetPortState(int handle, AudioOutPortState* state) {
 		default: EXIT("unknown port type: %d\n", type);
 	}
 
+	// What a title is told about each port type, once (live.log): a title decides from it where its sounds go (a pad
+	// speaker port it thinks is not there gets silence, and the sound goes to the TV).
+	{
+		char key[32], line[128];
+		std::snprintf(key, sizeof(key), "portstate:%d", type);
+		std::snprintf(line, sizeof(line), "[audio-api] port state of type %d: output 0x%x, channel %u, volume %d", type,
+		              static_cast<unsigned>(state->output), static_cast<unsigned>(state->channel), static_cast<int>(state->volume));
+		Common::Live::StatOnce(key, line);
+	}
 	LOGF("\t output  = %" PRIu16 "\n"
 	     "\t channel = %" PRIu8 "\n",
 	     state->output, state->channel);
