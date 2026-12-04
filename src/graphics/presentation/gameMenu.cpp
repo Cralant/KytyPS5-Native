@@ -112,11 +112,8 @@ void SaveMenuChoice() {
 	const std::string tmp = std::string(path) + ".new";
 	if (FILE* f = std::fopen(tmp.c_str(), "w")) {
 		std::fprintf(f, "KYTY_UPSCALER=%s\nKYTY_FRAMEGEN=%s\n", kUpscaler[static_cast<int>(CurrentSettings().upscaler)], fgs);
-		// "title": no override, the title's own flip rate (an empty value would let the game's default win again).
 		if (const int flip = VideoOut::VideoOutFlipRateOverride(); flip >= 0) {
 			std::fprintf(f, "KYTY_FLIP_RATE=%d\n", flip);
-		} else {
-			std::fprintf(f, "KYTY_FLIP_RATE=title\n");
 		}
 		if (std::fclose(f) == 0) {
 			std::rename(tmp.c_str(), path);
@@ -136,8 +133,9 @@ void StepUpscaling(int item, int step) {
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
 		return;
 	}
-	if (item == UpItemFlipRate) { // KYTY_FLIP_RATE on (a flip every second vblank) <-> the title's own rate, live
-		VideoOut::VideoOutSetFlipRateOverride(VideoOut::VideoOutFlipRateOverride() >= 0 ? -1 : 1);
+	if (item == UpItemFlipRate) { // KYTY_FLIP_RATE 1 (a flip every second vblank: 30 fps at 60 Hz) <-> 0 (every vblank), live
+		// Off is 0, not the title's own rate: a title that caps itself (PPSA38500 asks for 1) would stay capped.
+		VideoOut::VideoOutSetFlipRateOverride(VideoOut::VideoOutFlipRateOverride() == 0 ? 1 : 0);
 		SaveMenuChoice();
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
 		return;
@@ -383,9 +381,10 @@ void DrawGameMenu(vk::Extent2D extent) {
             const std::string fg = std::string("< ") + FrameGenName(FrameGen()) + " >";
             row(UpItemFrameGen, "Frame generation", fg.c_str());
             const int         flip  = VideoOut::VideoOutFlipRateOverride();
-            const std::string flips = flip < 0   ? std::string("< Off (the game's own) >") :
+            const std::string flips = flip < 0   ? std::string("< The game's own >") :
+                                      flip == 0 ? std::string("< Off (every vblank) >") :
                                       flip == 1 ? std::string("< On (every 2nd vblank) >") :
-                                                  "< On (every " + std::to_string(flip + 1) + ". vblank) >";
+                                                  std::string("< On (every 3rd vblank) >");
             row(UpItemFlipRate, "Flip rate cap", flips.c_str());
             row(UpItemBack, "Back", nullptr);
             ImGui::Separator();
