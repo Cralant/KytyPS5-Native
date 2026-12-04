@@ -51,7 +51,9 @@
 //      graphics block down between submissions; GFXOFF cost ASTRO BOT five times the late frames. The
 //      helper holds one request while any client asks and drops it when the last one disconnects. When the last
 //      holder (a title) has gone, the page cache is dropped and memory compacted a few seconds later
-//      (MemCleanup; KYTY_LODHW_DROP_CACHES=0 turns that off).
+//      (MemCleanup; KYTY_LODHW_DROP_CACHES=0 turns that off). While a holder is connected, the evdev touch pad node
+//      of every DualSense, DualSense Edge and DualShock 4 is grabbed, so the compositor moves no cursor with it
+//      over the title (PadGrab; KYTY_LODHW_PAD_GRAB=0 turns that off).
 //   op 17 | vmid << 8, size = pasid: every wave of gfx-hub VMID `vmid` (1-7) killed, as the PS5 kernel ends a hung
 //      title's waves and as amdgpu's soft recovery does on gfx9 (gfx_v9_0_ring_soft_recovery; gfx10 has none): SQ_CMD
 //      = CMD 3 (KILL) | MODE 1 (broadcast) | CHECK_VMID | vmid << 28. Only when IH_VMID_n_LUT says that VMID serves
@@ -64,11 +66,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
+#include <linux/input.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -244,6 +248,142 @@ static void ScheduleMemCleanup(void) {
 	if (pthread_create(&t, NULL, MemCleanup, (void*)(uintptr_t)gen) == 0) {
 		pthread_detach(t);
 	}
+}
+
+// While a title runs (a GFXOFF holder, op 16), the evdev touch pad node of every connected DualSense, DualSense
+// Edge and DualShock 4 is grabbed (EVIOCGRAB). The compositor (gamescope, KWin) reads that node as a touchpad and
+// moved the mouse cursor with it over the title; under the grab it gets no events. The title reads the touch pad
+// through hidraw (SDL's HIDAPI driver), which the grab does not touch. The grab goes once the last holder has
+// gone, so the desktop has its touch pad back; the helper rescans every kPadScanMs for controllers connected
+// later. A global udev rule (LIBINPUT_IGNORE_DEVICE) took the touch pad from the desktop as well.
+// KYTY_LODHW_PAD_GRAB=0 in the service's environment turns it off.
+static const unsigned kPadScanMs = 1000;
+enum { kPadMax = 8 };
+struct PadGrab {
+	int   fd; // -1: the grab was refused (another process holds one); tried again at every scan
+	dev_t rdev;
+	int   seen;
+	char  node[32];
+};
+static struct PadGrab g_pads[kPadMax];
+static unsigned       g_npads;
+
+// The touch pad input device hid-playstation (and hid-sony) registers next to the controller: "Sony Interactive
+// Entertainment DualSense Wireless Controller Touchpad" over USB, "DualSense Wireless Controller Touchpad" over
+// Bluetooth, "... DualSense Edge Wireless Controller Touchpad", "... Wireless Controller Touchpad" (DualShock 4).
+static int PadIsControllerTouchpad(const char* name) {
+	static const char kSuffix[] = "Wireless Controller Touchpad";
+	const size_t      n         = strlen(name);
+	return n >= sizeof(kSuffix) - 1 && strcmp(name + n - (sizeof(kSuffix) - 1), kSuffix) == 0;
+}
+
+static void PadForget(unsigned i, const char* why) {
+	if (g_pads[i].fd >= 0) {
+		close(g_pads[i].fd); // ends the grab
+		fprintf(stderr, "kyty-lodhw: touch pad %s %s\n", g_pads[i].node, why);
+	}
+	g_pads[i] = g_pads[--g_npads];
+}
+
+static void PadScan(void) {
+	// A grabbed node whose controller went away reads ENODEV; its device number can come back with the next
+	// controller, so it goes before the scan. The events the grab collects are dropped.
+	for (unsigned i = 0; i < g_npads;) {
+		g_pads[i].seen = 0;
+		if (g_pads[i].fd >= 0) {
+			struct input_event ev[64];
+			ssize_t            r;
+			while ((r = read(g_pads[i].fd, ev, sizeof(ev))) > 0) {
+			}
+			if (r < 0 && errno == ENODEV) {
+				PadForget(i, "gone");
+				continue;
+			}
+		}
+		i++;
+	}
+	glob_t g;
+	if (glob("/sys/class/input/event*", 0, NULL, &g) == 0) {
+		for (size_t k = 0; k < g.gl_pathc; k++) {
+			char path[300];
+			char name[256] = "";
+			snprintf(path, sizeof(path), "%s/device/name", g.gl_pathv[k]);
+			FILE* f = fopen(path, "re");
+			if (f == NULL) {
+				continue;
+			}
+			const int got = fgets(name, sizeof(name), f) != NULL;
+			fclose(f);
+			name[strcspn(name, "\n")] = '\0';
+			if (!got || !PadIsControllerTouchpad(name)) {
+				continue;
+			}
+			const char* base = strrchr(g.gl_pathv[k], '/');
+			char        node[32];
+			snprintf(node, sizeof(node), "/dev/input/%s", base != NULL ? base + 1 : "");
+			struct stat st;
+			if (stat(node, &st) != 0) {
+				continue;
+			}
+			unsigned i = 0;
+			while (i < g_npads && g_pads[i].rdev != st.st_rdev) {
+				i++;
+			}
+			const int fresh = i == g_npads;
+			if (!fresh) {
+				g_pads[i].seen = 1;
+				if (g_pads[i].fd >= 0) {
+					continue;
+				}
+			} else if (g_npads < kPadMax) {
+				g_pads[g_npads] = (struct PadGrab){.fd = -1, .rdev = st.st_rdev, .seen = 1};
+				snprintf(g_pads[g_npads].node, sizeof(g_pads[g_npads].node), "%s", node);
+				g_npads++;
+			} else {
+				continue;
+			}
+			const int fd = open(node, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+			if (fd >= 0 && ioctl(fd, EVIOCGRAB, 1) == 0) {
+				g_pads[i].fd = fd;
+				fprintf(stderr, "kyty-lodhw: touch pad %s (%s) grabbed while the title runs\n", node, name);
+				continue;
+			}
+			const int err = errno;
+			if (fd >= 0) {
+				close(fd);
+			}
+			if (fresh) {
+				fprintf(stderr, "kyty-lodhw: touch pad %s (%s) not grabbed: %s\n", node, name, strerror(err));
+			}
+		}
+		globfree(&g);
+	}
+	for (unsigned i = 0; i < g_npads;) {
+		if (!g_pads[i].seen) {
+			PadForget(i, "gone");
+			continue;
+		}
+		i++;
+	}
+}
+
+static void* PadGrabThread(void* arg) {
+	(void)arg;
+	const struct timespec tick = {(time_t)(kPadScanMs / 1000), (long)(kPadScanMs % 1000) * 1000000L};
+	for (;;) {
+		pthread_mutex_lock(&g_hw);
+		const int title = g_gfxoff_holders != 0;
+		pthread_mutex_unlock(&g_hw);
+		if (title) {
+			PadScan();
+		} else {
+			while (g_npads != 0) {
+				PadForget(g_npads - 1, "released");
+			}
+		}
+		nanosleep(&tick, NULL);
+	}
+	return NULL;
 }
 
 static uint32_t Rd(uint32_t reg);
@@ -785,6 +925,13 @@ int main(int argc, char** argv) {
 	}
 	globfree(&g);
 	LoadGolden();
+	{
+		const char* v = getenv("KYTY_LODHW_PAD_GRAB");
+		pthread_t   t;
+		if ((v == NULL || v[0] != '0') && pthread_create(&t, NULL, PadGrabThread, NULL) == 0) {
+			pthread_detach(t);
+		}
+	}
 
 	const int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
 	struct sockaddr_un a;
