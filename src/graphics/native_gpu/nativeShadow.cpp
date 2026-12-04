@@ -5896,18 +5896,24 @@ private:
 		}
 		const GemBacking::LiveFlushStats lf       = m_gem->TakeLiveFlushStats();
 		const uint64_t                   released = m_submitter != nullptr ? m_submitter->TakeStreamSlotReleases() : 0;
-		char                             line[768];
+		char                             line[1024];
+		// The successful calls by whether the kernel waited for page-table updates in flight: average and longest, us.
+		const uint64_t lf_ok        = lf.calls - lf.timeouts - lf.failed;
+		const uint64_t lf_immediate = lf_ok - lf.waited;
+		const auto     us_avg       = [](uint64_t ns, uint64_t n) { return n != 0 ? static_cast<double>(ns) / 1e3 / static_cast<double>(n) : 0.0; };
 		std::snprintf(line, sizeof(line),
 		              "[stream] window=%.1fs gfx_jobs=%llu heads=%llu chunks=%llu ended: va=%llu age=%llu slot=%llu block=%llu handles=%llu "
 		              "idle=%llu reheads=%llu live_flush=%d (%s) continued=%llu failed=%llu preheads=%llu failed=%llu; flushes=%llu waited=%llu "
-		              "credited=%llu timeouts=%llu failed=%llu avg=%.1fus max=%.1fus vmids=0x%llx; slots_released=%llu rehead=%d slot_release=%d",
+		              "credited=%llu timeouts=%llu failed=%llu avg=%.1fus max=%.1fus vmids=0x%llx; slots_released=%llu rehead=%d slot_release=%d; "
+		              "flush waited: avg=%.1fus max=%.1fus, immediate: avg=%.1fus max=%.1fus",
 		              secs, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], StreamLiveFlush(),
 		              m_gem->LiveVmFlushState() < 0 ? "no kernel op" : m_gem->LiveVmFlushState() > 0 ? "kernel op" : "untried", d[10], d[11],
 		              d[12], d[13], static_cast<unsigned long long>(lf.calls), static_cast<unsigned long long>(lf.waited),
 		              static_cast<unsigned long long>(lf.credited), static_cast<unsigned long long>(lf.timeouts),
 		              static_cast<unsigned long long>(lf.failed), lf.calls != 0 ? static_cast<double>(lf.ns) / 1e3 / static_cast<double>(lf.calls) : 0.0,
 		              static_cast<double>(lf.max_ns) / 1e3, static_cast<unsigned long long>(lf.vmids), static_cast<unsigned long long>(released),
-		              StreamRehead(), StreamSlotRelease());
+		              StreamRehead(), StreamSlotRelease(), us_avg(lf.ns_waited, lf.waited), static_cast<double>(lf.max_waited_ns) / 1e3,
+		              us_avg(lf.ns_immediate, lf_immediate), static_cast<double>(lf.max_immediate_ns) / 1e3);
 		Common::Live::Stat(line);
 #endif
 	}

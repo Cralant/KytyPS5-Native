@@ -1728,13 +1728,19 @@ public:
 			return -EOPNOTSUPP;
 		}
 		const uint64_t flags = r == 0 ? vm.out.flags : 0;
+		const auto     raise = [ns](std::atomic<uint64_t>& max) {
+			uint64_t cur = max.load(std::memory_order_relaxed);
+			while (cur < ns && !max.compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {
+			}
+		};
 		m_lf_calls.fetch_add(1, std::memory_order_relaxed);
 		m_lf_ns.fetch_add(ns, std::memory_order_relaxed);
-		uint64_t cur = m_lf_max_ns.load(std::memory_order_relaxed);
-		while (cur < ns && !m_lf_max_ns.compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {
-		}
+		raise(m_lf_max_ns);
 		if (r == 0) {
-			m_lf_waited.fetch_add((flags & kVmFlushOutWaited) != 0 ? 1u : 0u, std::memory_order_relaxed);
+			const bool waited = (flags & kVmFlushOutWaited) != 0;
+			(waited ? m_lf_ns_waited : m_lf_ns_immediate).fetch_add(ns, std::memory_order_relaxed);
+			raise(waited ? m_lf_max_waited_ns : m_lf_max_immediate_ns);
+			m_lf_waited.fetch_add(waited ? 1u : 0u, std::memory_order_relaxed);
 			m_lf_credited.fetch_add((flags & kVmFlushOutCredited) != 0 ? 1u : 0u, std::memory_order_relaxed);
 			m_lf_vmids.fetch_or(flags & 0xffffffffull, std::memory_order_relaxed);
 			if (m_live_flush.exchange(1, std::memory_order_relaxed) == 0) {
@@ -1754,9 +1760,11 @@ public:
 		return r;
 	}
 	// Since the last call: live VM flushes, those that waited for updates in flight, those the kernel credited,
-	// timeouts, other failures, time in the ioctl (sum and longest, ns), and the VMIDs they invalidated (bits as above).
+	// timeouts, other failures, time in the ioctl (sum and longest, ns), and the VMIDs they invalidated (bits as above);
+	// the successful calls' time (sum and longest) split into those that waited and those that did not.
 	struct LiveFlushStats {
 		uint64_t calls = 0, waited = 0, credited = 0, timeouts = 0, failed = 0, ns = 0, max_ns = 0, vmids = 0;
+		uint64_t ns_waited = 0, max_waited_ns = 0, ns_immediate = 0, max_immediate_ns = 0;
 	};
 	LiveFlushStats TakeLiveFlushStats() const {
 		LiveFlushStats s;
@@ -1768,6 +1776,10 @@ public:
 		s.ns       = m_lf_ns.exchange(0, std::memory_order_relaxed);
 		s.max_ns   = m_lf_max_ns.exchange(0, std::memory_order_relaxed);
 		s.vmids    = m_lf_vmids.exchange(0, std::memory_order_relaxed);
+		s.ns_waited        = m_lf_ns_waited.exchange(0, std::memory_order_relaxed);
+		s.max_waited_ns    = m_lf_max_waited_ns.exchange(0, std::memory_order_relaxed);
+		s.ns_immediate     = m_lf_ns_immediate.exchange(0, std::memory_order_relaxed);
+		s.max_immediate_ns = m_lf_max_immediate_ns.exchange(0, std::memory_order_relaxed);
 		return s;
 	}
 	// -1: the kernel has no live VM flush; 0: not tried yet; 1: it answered.
@@ -4237,6 +4249,8 @@ private:
 	mutable std::atomic<int>      m_live_flush {0};
 	mutable std::atomic<uint64_t> m_lf_calls {0}, m_lf_waited {0}, m_lf_credited {0}, m_lf_timeouts {0}, m_lf_failed {0};
 	mutable std::atomic<uint64_t> m_lf_ns {0}, m_lf_max_ns {0}, m_lf_vmids {0}, m_lf_errors_logged {0};
+	// The successful calls' time split by whether the kernel waited for page-table updates still in flight.
+	mutable std::atomic<uint64_t> m_lf_ns_waited {0}, m_lf_max_waited_ns {0}, m_lf_ns_immediate {0}, m_lf_max_immediate_ns {0};
 	// (bc250) Deferred TLB flushes (VaOp, EndVaBatch): 0 unknown, 1 the kernel takes the flag, -1 it does not.
 	mutable std::atomic<int> m_defer_support {0};
 	struct DeferredOp {
