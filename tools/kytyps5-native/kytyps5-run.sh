@@ -315,7 +315,7 @@ def load(path):
     try:
         with open(path, encoding='utf-8') as f: return json.load(f)
     except (OSError, ValueError): return None
-# The in-game menu's last choice of upscaler and frame generation (Kyty writes $CONFIG/menu/<title id> when they are
+# The in-game menu's last choice of upscaler, frame generation and flip rate cap (Kyty writes $CONFIG/menu/<title id> when they are
 # switched there): it wins over title-defaults; the env file wins over it.
 menu = os.path.join(config, 'menu', title)
 export('KYTY_MENU_SETTINGS', menu, force=True)
@@ -323,7 +323,7 @@ try:
     with open(menu, encoding='utf-8') as f:
         for line in f:
             k, _, v = line.strip().partition('=')
-            if k in ('KYTY_UPSCALER', 'KYTY_FRAMEGEN') and v and not E.get(k):
+            if k in ('KYTY_UPSCALER', 'KYTY_FRAMEGEN', 'KYTY_FLIP_RATE') and v and not E.get(k):
                 export(k, v)
                 if k == 'KYTY_UPSCALER': user_upscaler = v
 except OSError: pass

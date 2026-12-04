@@ -240,6 +240,7 @@ struct VideoOutConfig {
 	VideoOutConfig*                     master      = nullptr;
 	uint32_t                            slave_count = 0;
 	int                                 flip_rate   = 0;
+	int                                 title_flip_rate = 0; // What the title asked for (VideoOutSetFlipRate).
 	uint64_t                            output_mode = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
 	float                               gamma       = 1.0f;
 	uint64_t                            pre_vblanks = 0;
@@ -948,12 +949,12 @@ VideoOutDriver::Impl::~Impl() {
 		m_present_thread.request_stop();
 		m_present_thread.join();
 	}
-	for (int handle = 1; handle < VIDEO_OUT_NUM_MAX; handle++) {
+	for (int handle = 1; handle < VideoOutDriver::Impl::VIDEO_OUT_NUM_MAX; handle++) {
 		if (m_video_out_ctx[handle].master != nullptr) {
 			(void)Close(handle);
 		}
 	}
-	for (int handle = 1; handle < VIDEO_OUT_NUM_MAX; handle++) {
+	for (int handle = 1; handle < VideoOutDriver::Impl::VIDEO_OUT_NUM_MAX; handle++) {
 		(void)Close(handle);
 	}
 }
@@ -1037,6 +1038,7 @@ bool VideoOutDriver::Impl::Close(int handle) {
 				output_mode_events = std::move(config.events->output_mode);
 			}
 			config.flip_rate   = 0;
+			config.title_flip_rate = 0;
 			master             = config.master;
 			config.master      = nullptr;
 
@@ -1246,7 +1248,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			bool any_open = false;
 			{
 				Common::LockGuard lock(m_mutex);
-				for (int handle = 1; handle < VIDEO_OUT_NUM_MAX; handle++) {
+				for (int handle = 1; handle < VideoOutDriver::Impl::VIDEO_OUT_NUM_MAX; handle++) {
 					any_open |= m_video_out_ctx[handle].opened;
 				}
 			}
@@ -2563,6 +2565,34 @@ KYTY_SYSV_ABI void VideoOutSetBufferAttribute2(VideoOutBufferAttribute2* attribu
 	attribute->dcc_control                 = dcc_control;
 }
 
+// KYTY_FLIP_RATE=0|1|2 overrides the title's rate (0: a flip at every vblank, 1: every second, 2: every third);
+// anything else leaves the title's own. A title that caps itself at 30 fps (rate 1) on a host with room for more then
+// flips up to the vblank frequency; a title whose own timing follows its frame rate may then run fast. The in-game
+// menu (Upscaling page) switches it while the game runs: VideoOutSetFlipRateOverride.
+static std::atomic<int> g_flip_rate_override {[] {
+	const char* v = std::getenv("KYTY_FLIP_RATE");
+	return v != nullptr && v[0] >= '0' && v[0] <= '2' && v[1] == '\0' ? v[0] - '0' : -1;
+}()};
+
+int VideoOutFlipRateOverride() {
+	return g_flip_rate_override.load(std::memory_order_acquire);
+}
+
+void VideoOutSetFlipRateOverride(int rate) {
+	rate = rate >= 0 && rate <= 2 ? rate : -1;
+	g_flip_rate_override.store(rate, std::memory_order_release);
+	for (int handle = 1; handle < VideoOutDriver::Impl::VIDEO_OUT_NUM_MAX; handle++) {
+		if (auto* ctx = DriverState().Get(handle); ctx != nullptr) {
+			Common::LockGuard lock(ctx->mutex);
+			ctx->flip_rate = rate >= 0 ? rate : ctx->title_flip_rate;
+			if (LogFlips()) {
+				std::fprintf(stderr, "flip [%.2f]: rate %d (menu; the title asked for %d)\n", FlipLogMs(), ctx->flip_rate,
+				             ctx->title_flip_rate);
+			}
+		}
+	}
+}
+
 KYTY_SYSV_ABI int VideoOutSetFlipRate(int handle, int rate) {
 	PRINT_NAME();
 
@@ -2577,20 +2607,15 @@ KYTY_SYSV_ABI int VideoOutSetFlipRate(int handle, int rate) {
 		return VIDEO_OUT_ERROR_INVALID_VALUE;
 	}
 
-	// KYTY_FLIP_RATE=0|1|2 overrides the title's rate (0: a flip at every vblank, 1: every second, 2: every third).
-	// A title that caps itself at 30 fps (rate 1) on a host with room for more then flips up to the vblank frequency;
-	// a title whose own timing follows its frame rate may then run fast.
-	static const int forced = [] {
-		const char* v = std::getenv("KYTY_FLIP_RATE");
-		return v != nullptr && v[0] >= '0' && v[0] <= '2' && v[1] == '\0' ? v[0] - '0' : -1;
-	}();
+	const int forced = VideoOutFlipRateOverride();
 	if (forced >= 0 && forced != rate) {
 		LOGF("\trate %d from the title, %d by KYTY_FLIP_RATE\n", rate, forced);
-		rate = forced;
 	}
 
 	Common::LockGuard lock(ctx->mutex);
-	ctx->flip_rate = rate;
+	ctx->title_flip_rate = rate;
+	ctx->flip_rate       = forced >= 0 ? forced : rate;
+	rate                 = ctx->flip_rate;
 	if (LogFlips()) {
 		std::fprintf(stderr, "flip [%.2f]: rate %d (a flip every %d vblanks)\n", FlipLogMs(), rate, rate + 1);
 	}

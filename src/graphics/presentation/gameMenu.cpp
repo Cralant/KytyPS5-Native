@@ -5,6 +5,7 @@
 #include "graphics/presentation/exitVideo.h"
 #include "loader/gamePatch.h"
 #include "graphics/presentation/performanceOverlay.h"
+#include "graphics/presentation/videoOut.h"
 #include "imgui.h"
 
 #include <SDL3/SDL.h>
@@ -24,7 +25,7 @@ namespace {
 enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, ConfirmExit };
 
 enum MainItem : int { ItemResume, ItemMonitoring, ItemUpscaling, ItemCheats, ItemExit, MainItemCount };
-enum UpscalingItem : int { UpItemUpscaler, UpItemFrameGen, UpItemBack, UpItemCount }; // resolution/preset: per-game settings, before launch
+enum UpscalingItem : int { UpItemUpscaler, UpItemFrameGen, UpItemFlipRate, UpItemBack, UpItemCount }; // resolution/preset: per-game settings, before launch
 enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel, ConfirmItemCount };
 
 struct MenuState {
@@ -94,8 +95,8 @@ void StepMonitoring(int step) {
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
 }
 
-// The run script passes KYTY_MENU_SETTINGS (~/.config/KytyPS5-Native/menu/<title id>): the upscaler and frame
-// generation chosen on the Upscaling page are written there, and the next start uses them.
+// The run script passes KYTY_MENU_SETTINGS (~/.config/KytyPS5-Native/menu/<title id>): the upscaler, frame
+// generation and flip rate cap chosen on the Upscaling page are written there, and the next start uses them.
 void SaveMenuChoice() {
 	const char* path = std::getenv("KYTY_MENU_SETTINGS");
 	if (path == nullptr || path[0] == '\0') {
@@ -111,6 +112,12 @@ void SaveMenuChoice() {
 	const std::string tmp = std::string(path) + ".new";
 	if (FILE* f = std::fopen(tmp.c_str(), "w")) {
 		std::fprintf(f, "KYTY_UPSCALER=%s\nKYTY_FRAMEGEN=%s\n", kUpscaler[static_cast<int>(CurrentSettings().upscaler)], fgs);
+		// "title": no override, the title's own flip rate (an empty value would let the game's default win again).
+		if (const int flip = VideoOut::VideoOutFlipRateOverride(); flip >= 0) {
+			std::fprintf(f, "KYTY_FLIP_RATE=%d\n", flip);
+		} else {
+			std::fprintf(f, "KYTY_FLIP_RATE=title\n");
+		}
 		if (std::fclose(f) == 0) {
 			std::rename(tmp.c_str(), path);
 		}
@@ -125,6 +132,12 @@ void StepUpscaling(int item, int step) {
 		// (Dynamic uses the same memory as 2x and is not offered: development only, KYTY_FRAMEGEN=fsr3_dynamic.)
 		const int n = FrameGen() == FrameGenMode::Fsr3Dynamic ? static_cast<int>(FrameGenMode::Count) : static_cast<int>(FrameGenMode::Fsr3Dynamic);
 		SetFrameGen(static_cast<FrameGenMode>((static_cast<int>(FrameGen()) + (step < 0 ? n - 1 : 1)) % n));
+		SaveMenuChoice();
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+		return;
+	}
+	if (item == UpItemFlipRate) { // KYTY_FLIP_RATE on (a flip every second vblank) <-> the title's own rate, live
+		VideoOut::VideoOutSetFlipRateOverride(VideoOut::VideoOutFlipRateOverride() >= 0 ? -1 : 1);
 		SaveMenuChoice();
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
 		return;
@@ -369,6 +382,11 @@ void DrawGameMenu(vk::Extent2D extent) {
             row(UpItemUpscaler, "Upscaler", up.c_str());
             const std::string fg = std::string("< ") + FrameGenName(FrameGen()) + " >";
             row(UpItemFrameGen, "Frame generation", fg.c_str());
+            const int         flip  = VideoOut::VideoOutFlipRateOverride();
+            const std::string flips = flip < 0   ? std::string("< Off (the game's own) >") :
+                                      flip == 1 ? std::string("< On (every 2nd vblank) >") :
+                                                  "< On (every " + std::to_string(flip + 1) + ". vblank) >";
+            row(UpItemFlipRate, "Flip rate cap", flips.c_str());
             row(UpItemBack, "Back", nullptr);
             ImGui::Separator();
             ImGui::PushFont(nullptr, 16.0f * scale);
