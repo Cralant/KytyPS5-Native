@@ -234,7 +234,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends --yes zsync
           chmod a+x _Build/install/kyty_launcher _Build/install/kyty_emulator _Build/install/kyty-lodhw \
-            _Build/install/kytyps5-run.sh
+            _Build/install/kytyps5-run.sh _Build/install/kyl4conv
           mkdir -p _Build/appimage
           packaging/appimage/build-appimage.sh _Build/install "${{ needs.metadata.outputs.release_tag }}" \
             _bc250-emulators/packages/kytyps5-native-git/kytyps5-steam-sync \
@@ -410,7 +410,8 @@ jobs:
             "$linux_dir/kyty_updater" \
             "$linux_dir/kyty-lodhw" \
             "$linux_dir/install-helper.sh" \
-            "$linux_dir/kytyps5-run.sh"
+            "$linux_dir/kytyps5-run.sh" \
+            "$linux_dir/kyl4conv"
           tar -C "$linux_dir" -czf \
             "$GITHUB_WORKSPACE/$RELEASE_NAME-Linux-x86_64.tar.gz" .
           cp artifacts/decky/KytyPS5-Native-Decky.zip "$GITHUB_WORKSPACE/$RELEASE_NAME-Decky.zip"
