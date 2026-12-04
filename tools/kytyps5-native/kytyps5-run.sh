@@ -2,6 +2,13 @@
 # Plays a PS5 game in KytyPS5-Native from a Steam shortcut (the Decky plugin adds them).
 # Usage (Steam launch options): kytyps5-run.sh "<game folder or .zar>" [--keep-steam] [--console-language=<0-29>]
 #                                [--addcont-dir=<folder>]
+#        (the launcher's Run): kytyps5-run.sh "<game>" --launcher -- <the emulator's arguments, --game included>
+#
+# --launcher: started from the launcher window. The game gets what a Steam shortcut gives it (the title defaults, the
+# env file, the in-game menu's last choices, the patch file, HLX's setup) with the launcher's own settings (screen,
+# present mode, add-ons, cheats) as the launcher passes them; Steam, Decky and the videos are left alone, and the game
+# runs from the launcher's folder, where its saves are. Without it the launcher ran the emulator directly and the game
+# started without any of the former.
 #
 # By default Steam is unloaded while the game runs: Steam and its web helpers hold 2-3 GB of RAM that a
 # big PS5 game needs (Gran Turismo 7 uses ~12.6 of 14.8 GB). It comes back on any exit. --keep-steam
@@ -33,11 +40,20 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 EMU=$HERE/kyty_emulator
 GAME=${1:?game folder}
 KEEP_STEAM=0
+LAUNCHER=0
+LAUNCHER_ARGS=()
 LANGUAGE_ARGS=
 ADDCONT_DIRS=()
+rest=0
 for arg in "${@:2}"; do
+	if [ "$rest" = 1 ]; then
+		LAUNCHER_ARGS+=("$arg")
+		continue
+	fi
 	case $arg in
 	--keep-steam) KEEP_STEAM=1 ;;
+	--launcher) LAUNCHER=1 KEEP_STEAM=1 ;;
+	--) [ "$LAUNCHER" = 1 ] && rest=1 ;;
 	--addcont-dir=*) ADDCONT_DIRS+=("${arg#*=}") ;;
 	--console-language=*) LANGUAGE_ARGS="--console-language ${arg#*=}" ;;
 	esac
@@ -230,14 +246,19 @@ front() {
 # Present while a video plays: the game is not brought back in front over it.
 VIDEO_FLAG=$SHARE/.video
 play_video() {
-	[ -f "$1" ] || return 0
+	[ "$LAUNCHER" = 0 ] && [ -f "$1" ] || return 0
 	touch "$VIDEO_FLAG"
 	front "$VIDEO_APPID"
 	KYTY_GAMESCOPE_APPID=$VIDEO_APPID "$EMU" --play-video "$1" >> "$LOG" 2>&1
 	rm -f "$VIDEO_FLAG"
 }
 
-cd "$SHARE/data"
+if [ "$LAUNCHER" = 1 ]; then
+	cd "$HERE"
+	echo "KytyPS5-Native: $TITLE, log in $LOG"
+else
+	cd "$SHARE/data"
+fi
 play_video "$CONFIG/boot.webm"
 
 # Notices Kyty shows in its trophy toast once the game is up, a line each.
@@ -545,13 +566,21 @@ front "$GAME_APPID"
 	# KYTYPS5_LOG=0 (the env file): Kyty's own output is dropped and its diagnostics that cost time are off (the GEM
 	# lock statistics, the page-table journal); this log keeps the start and exit lines.
 	run_emu() {
+		if [ "$LAUNCHER" = 1 ]; then
+			# The launcher's arguments, then the title's patch file unless the launcher names one (its cheats) and
+			# the title defaults' flags.
+			local patch=("${PATCH_ARGS[@]}") a
+			for a in "${LAUNCHER_ARGS[@]}"; do [ "$a" = --game-patch ] && patch=(); done
+			SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" "$EMU" "${LAUNCHER_ARGS[@]}" "${patch[@]}" "${EXTRA_ARGS[@]}"
+			return
+		fi
 		SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" KYTY_GAMESCOPE_APPID=$GAME_APPID "$EMU" --game "$GAME" \
 			--screen-width "${SCREEN%x*}" --screen-height "${SCREEN#*x}" --fullscreen --no-splash --skip-notice-screen $HDR_ARGS $LANGUAGE_ARGS \
 			"${ADDCONT_ARGS[@]}" "${PATCH_ARGS[@]}" "${PRESENT_ARGS[@]}" "${VBLANK_ARGS[@]}" "${EXTRA_ARGS[@]}"
 	}
 	# The mouse cursor hides after 2 s without mouse activity and a mouse brings it back; the controller's touch pad
 	# moves no cursor, since kyty-lodhw holds it while the game runs. KYTYPS5_HIDE_CURSOR=0 (the env file) keeps it shown.
-	[ "${KYTYPS5_HIDE_CURSOR:-1}" = 0 ] || EXTRA_ARGS+=(--hide-cursor)
+	[ "$LAUNCHER" = 1 ] || [ "${KYTYPS5_HIDE_CURSOR:-1}" = 0 ] || EXTRA_ARGS+=(--hide-cursor)
 	if [ "${KYTYPS5_LOG:-1}" = 0 ]; then
 		EXTRA_ARGS+=(--printf-direction Silent)
 		export KYTY_GEM_LOCK_STATS=${KYTY_GEM_LOCK_STATS:-0} KYTY_NATIVE_GPU_VA_JOURNAL=${KYTY_NATIVE_GPU_VA_JOURNAL:-0}

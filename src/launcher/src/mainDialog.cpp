@@ -434,14 +434,25 @@ void MainDialog::RunInterpreter(QProcess* process, const Configuration& info, bo
 	}
 
 	// Without a terminal, the emulator runs directly.
-	process->setProgram(interpreter);
+	QString program = interpreter;
+#ifdef __linux__
+	// The game runner next to the emulator (kytyps5-run.sh, BC-250 builds): a game started here gets what a Steam
+	// shortcut gives it (title defaults, env file, the in-game menu's choices, patch file, HLX's setup) along with these
+	// arguments. KYTY_LAUNCHER_DIRECT=1 starts the emulator directly, as before.
+	const QString runner = QFileInfo(interpreter).absoluteDir().filePath("kytyps5-run.sh");
+	if (QFileInfo(runner).isExecutable() && qgetenv("KYTY_LAUNCHER_DIRECT") != "1") {
+		args    = QStringList {info.basedir, "--launcher", "--"} + args;
+		program = runner;
+	}
+#endif
+	process->setProgram(program);
 	process->setArguments(args);
 #ifdef __linux__
 	QString     terminal;
 	QStringList terminal_prefix;
 	if (FindTerminal(&terminal, &terminal_prefix)) {
 		process->setProgram(terminal);
-		process->setArguments(terminal_prefix + BashCommand(interpreter, args, close_terminal));
+		process->setArguments(terminal_prefix + BashCommand(program, args, close_terminal));
 	}
 #elif defined(_WIN32)
 	// Use nativeArguments so Qt does not re-quote the /K command string.
