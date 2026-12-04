@@ -130,6 +130,37 @@ static void ReportRewindLive(double now) {
 	              Common::Live::Lookup("KYTY_NATIVE_GPU_REWIND_HOPS", 65536));
 	Common::Live::Stat(line);
 }
+// A streamed DCB's chain (Shadow::StreamFlushLocked): one CS (the head) whose IB chains on to each next chunk while the
+// ring runs it. Where it ends early, every later chunk of the DCB used to go as a CS of its own, each a job: a pipeline
+// sync (the GPU drains), a VM flush, amdgpu's frame and Kyty's full resume. Live switches (common/liveFlags.h), off by
+// default until a drive has shown them:
+// KYTY_NATIVE_GPU_STREAM_REHEAD=1: after a chain ended early (a page-table update, no free slot, the head's age, a
+//   submission that had to wait for a slot, a buffer the head's list lacks) the next chunk heads a new chain, so the rest
+//   of the DCB streams again: one job per end instead of one per chunk.
+// KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH=1: where a page-table update would end the chain, the kernel makes it visible to the
+//   head's running job instead (GemBacking::LiveVmFlush, linux-cachyos-bc250 0036: the update lands, then the TLBs of
+//   the VM's VMID are invalidated), and the chain goes on; 2: also just before a new head's CS, so with
+//   amdgpu.bc250_vm_flush=2 (the kernel credits the VMID) that job needs no VM flush and no pipeline sync before one.
+//   KYTY_NATIVE_GPU_STREAM_FLUSH_MS: how long the kernel may wait for updates in flight (8; on a timeout the chain ends
+//   as before).
+// KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE=1: a streamed chunk's IB slot is free again once the CP is past it
+//   (NativeSubmitter::StreamSlotPassed), instead of when the head's whole job ends, so long chains find slots.
+static int StreamRehead() {
+	static const Common::Live::Int v("KYTY_NATIVE_GPU_STREAM_REHEAD", 0);
+	return v.Get();
+}
+static int StreamLiveFlush() {
+	static const Common::Live::Int v("KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH", 0);
+	return v.Get();
+}
+static int StreamFlushMs() {
+	static const Common::Live::Int v("KYTY_NATIVE_GPU_STREAM_FLUSH_MS", 8);
+	return v.Get();
+}
+static int StreamSlotRelease() {
+	static const Common::Live::Int v("KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE", 0);
+	return v.Get();
+}
 double                g_rewind_stop_t0 = 0.0;
 std::atomic<uint64_t> g_dcb_guest_dw {0};
 std::atomic<uint64_t> g_dcb_chunked {0};
@@ -2713,6 +2744,7 @@ public:
 			PublishStreamLocked(m_stream_pending, 0, 0);
 			m_stream = StreamState::Off;
 			m_stream_breaks++;
+			m_stream_idle_breaks++;
 		}
 		return !m_submitter->Async() || m_submitter->WaitIdle(m_timeout_sec);
 #else
@@ -4246,6 +4278,7 @@ public:
 		if (m_stream == StreamState::Cont) {
 			PublishStreamLocked(m_stream_pending, 0, 0);
 			m_stream_breaks++;
+			m_stream_idle_breaks++;
 		}
 		m_stream       = StreamState::Off;
 		m_cp_stream_on = false;
@@ -5781,6 +5814,103 @@ private:
 			Audit().StreamClosed(NowSecShadow());
 		}
 	}
+	// KYTY_NATIVE_GPU_STREAM_REHEAD: whether a chain that just ended may go on as a new one from the next chunk.
+	bool ReheadPossibleLocked() const {
+		return StreamRehead() != 0 && !m_stream_final && !m_disabled && !m_stream_hold && !m_stopping.load(std::memory_order_acquire);
+	}
+	// KYTY_NATIVE_GPU_STREAM_REHEAD: the chain just ended early; `batch`, the DCB's next chunk, heads a new one, so the rest
+	// of the DCB streams again instead of going as CSs of their own, each a job with a pipeline sync, a VM flush and a
+	// full resume. True when it did (or, its head refusing to stream, went as a CS: `batch` is empty then); false and the
+	// caller sends `batch` as before.
+	bool ReheadLocked(std::vector<uint32_t>& batch) {
+		if (!ReheadPossibleLocked()) {
+			return false;
+		}
+		m_stream = StreamState::Head;
+		m_stream_reheads++;
+		StreamFlushLocked(batch); // the head's path: this chunk's CS chains on
+		if (!batch.empty()) {
+			SubmitBufferLocked(batch, 0); // an empty or last part does not stream: an ordinary CS
+		}
+		return true;
+	}
+	// KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH: the page-table updates issued so far become visible to the running head's job
+	// (GemBacking::LiveVmFlush: the kernel waits for those still in flight, then invalidates the TLBs of the VM's VMID)
+	// and the head takes them as its own; true when that happened. `pre_head` (=2): just before a new head's CS, so the
+	// kernel can credit the VMID and that job starts without a VM flush and the drain in front of one.
+	bool StreamLiveFlushLocked(bool pre_head) {
+#if KYTY_GEM_BACKING_SUPPORTED
+		if (StreamLiveFlush() < (pre_head ? 2 : 1) || m_gem == nullptr || m_gem->LiveVmFlushState() < 0) {
+			return false;
+		}
+		// Sampled before the ioctl: what the kernel had taken by then is what the flush covers.
+		const uint64_t generation = m_gem->VaChanges();
+		const uint64_t deferred   = VaDeferredNow();
+		const uint64_t issued     = m_gem->VaIssued();
+		if (pre_head && issued == m_live_flush_issued) {
+			return false; // no update since the last one
+		}
+		if (m_gem->LiveVmFlush(static_cast<uint32_t>(std::max(1, StreamFlushMs()))) != 0) {
+			(pre_head ? m_stream_prehead_fails : m_stream_live_fails)++;
+			return false;
+		}
+		m_live_flush_issued = issued;
+		if (pre_head) {
+			m_stream_preheads++;
+		} else {
+			m_stream_head_generation = generation;
+			m_stream_head_va         = std::max(m_stream_head_va, deferred);
+			m_stream_live_continues++;
+		}
+		return true;
+#else
+		(void)pre_head;
+		return false;
+#endif
+	}
+	// Every 10 s while chains run, into live.log whatever KYTYPS5_LOG says ([stream]): gfx jobs (CSs on the gfx ring),
+	// chain heads and chunks, the chains that ended early by why, those that went on as new heads, the live VM flushes
+	// (calls, of which waited for updates in flight / credited by the kernel / timed out / failed, time in the ioctl, the
+	// VMIDs), and the slots given back early.
+	void ReportStreamLocked() {
+#if KYTY_GEM_BACKING_SUPPORTED
+		const double now = NowSecShadow();
+		if (m_stream_report_t == 0.0) {
+			m_stream_report_t = now;
+			return;
+		}
+		if (now - m_stream_report_t < 10.0 || m_gem == nullptr) {
+			return;
+		}
+		const double secs  = now - m_stream_report_t;
+		m_stream_report_t  = now;
+		const uint64_t cur[] = {m_gfx_jobs,          m_stream_heads,        m_stream_chunks,     m_va_stream_breaks,
+		                        m_stream_age_breaks, m_stream_fallbacks,    m_stream_block_breaks, m_stream_handle_ends,
+		                        m_stream_idle_breaks, m_stream_reheads,     m_stream_live_continues, m_stream_live_fails,
+		                        m_stream_preheads,   m_stream_prehead_fails};
+		static_assert(sizeof(cur) / sizeof(cur[0]) == kStreamReportValues);
+		unsigned long long d[kStreamReportValues];
+		for (size_t i = 0; i < kStreamReportValues; i++) {
+			d[i]                  = static_cast<unsigned long long>(cur[i] - m_stream_report_mark[i]);
+			m_stream_report_mark[i] = cur[i];
+		}
+		const GemBacking::LiveFlushStats lf       = m_gem->TakeLiveFlushStats();
+		const uint64_t                   released = m_submitter != nullptr ? m_submitter->TakeStreamSlotReleases() : 0;
+		char                             line[768];
+		std::snprintf(line, sizeof(line),
+		              "[stream] window=%.1fs gfx_jobs=%llu heads=%llu chunks=%llu ended: va=%llu age=%llu slot=%llu block=%llu handles=%llu "
+		              "idle=%llu reheads=%llu live_flush=%d (%s) continued=%llu failed=%llu preheads=%llu failed=%llu; flushes=%llu waited=%llu "
+		              "credited=%llu timeouts=%llu failed=%llu avg=%.1fus max=%.1fus vmids=0x%llx; slots_released=%llu rehead=%d slot_release=%d",
+		              secs, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], StreamLiveFlush(),
+		              m_gem->LiveVmFlushState() < 0 ? "no kernel op" : m_gem->LiveVmFlushState() > 0 ? "kernel op" : "untried", d[10], d[11],
+		              d[12], d[13], static_cast<unsigned long long>(lf.calls), static_cast<unsigned long long>(lf.waited),
+		              static_cast<unsigned long long>(lf.credited), static_cast<unsigned long long>(lf.timeouts),
+		              static_cast<unsigned long long>(lf.failed), lf.calls != 0 ? static_cast<double>(lf.ns) / 1e3 / static_cast<double>(lf.calls) : 0.0,
+		              static_cast<double>(lf.max_ns) / 1e3, static_cast<unsigned long long>(lf.vmids), static_cast<unsigned long long>(released),
+		              StreamRehead(), StreamSlotRelease());
+		Common::Live::Stat(line);
+#endif
+	}
 	void StreamFlushLocked(std::vector<uint32_t>& batch) {
 		// FLIP_TRACE=gpu: what was translated is with the GPU once this returns (a CS, or a chunk published to the stream).
 		struct StampOnExit {
@@ -5807,6 +5937,9 @@ private:
 				AppendStreamWaitLocked(batch, n, hcs != nullptr && hcs->EndOn(false));
 			}
 			const uint64_t before = m_last_seq;
+			// KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH=2: the updates issued so far reach the VM's VMID now, so the kernel
+			// (amdgpu.bc250_vm_flush=2) need not flush it, nor drain the ring first, when this job starts.
+			(void)StreamLiveFlushLocked(true);
 			// KYTY_NATIVE_GPU_VA_DEFER: the kernel orders this CS after every page-table update issued so far, not the
 			// chunks the chain takes on later.
 			m_stream_head_va = VaDeferredNow();
@@ -5818,6 +5951,7 @@ private:
 				m_stream = StreamState::Off; // the CS never ran: no CP waits for the trampoline
 				return;
 			}
+			m_stream_heads++;
 			m_stream_head_seq = m_last_seq;
 			NoteStream('H', n, m_last_seq, 0);
 			VaJournal::StreamHead(n, m_last_seq, m_stream_head_generation);
@@ -5838,13 +5972,17 @@ private:
         }();
         const uint64_t generation=m_gem->VaChanges();
         const bool changed=renew_on_remap && generation!=m_stream_head_generation;
-		if (!m_stream_final && (changed || (m_acb_rings ? m_jobs_va_gfx : m_jobs_va_all).load(std::memory_order_acquire) > m_stream_head_va)) {
+		const bool deferred = (m_acb_rings ? m_jobs_va_gfx : m_jobs_va_all).load(std::memory_order_acquire) > m_stream_head_va;
+		ReportStreamLocked();
+		// KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH: the kernel makes those updates visible to the head's running job instead, and
+		// the chain goes on (a last chunk too, which used to ride on the head without them).
+		if ((changed || deferred) && !StreamLiveFlushLocked(false) && !m_stream_final) {
 			PublishStreamLocked(m_stream_pending, 0, 0);
 			m_stream       = StreamState::Off;
 			m_cp_stream_on = false;
 			m_stream_breaks++;
             VaJournal::StreamBreak(m_stream_pending,
-                (changed ? 1u : 0u) | ((m_acb_rings ? m_jobs_va_gfx : m_jobs_va_all).load(std::memory_order_acquire) > m_stream_head_va ? 2u : 0u),
+                (changed ? 1u : 0u) | (deferred ? 2u : 0u),
                 m_stream_head_generation, generation);
             if(changed) {
                 ++m_stream_generation_breaks;
@@ -5858,7 +5996,9 @@ private:
 				                     "for later (%llu so far)\n",
 				             m_stream_pending, static_cast<unsigned long long>(m_va_stream_breaks));
 			}
-			SubmitBufferLocked(batch, 0);
+			if (!ReheadLocked(batch)) {
+				SubmitBufferLocked(batch, 0);
+			}
 			return;
 		}
 		// KYTY_NATIVE_GPU_STREAM_MAX_MS: amdgpu times the head's CS, not the progress inside it, so a legal long stream
@@ -5875,11 +6015,14 @@ private:
 				                     "the rest goes as CSs\n",
 				             m_stream_max_s * 1e3, m_stream_pending);
 			}
-			SubmitBufferLocked(batch, 0);
+			if (!ReheadLocked(batch)) {
+				SubmitBufferLocked(batch, 0);
+			}
 			return;
 		}
 		// A buffer created since the head CS is not in its BO list: end the chain there.
-		const bool end = m_stream_final || m_disabled || m_gem->CreatedHandles().size() != m_stream_handles;
+		const bool handles_changed = m_gem->CreatedHandles().size() != m_stream_handles;
+		const bool end             = m_stream_final || m_disabled || handles_changed;
 		std::vector<uint32_t> ib;
 		AppendStreamDoneLocked(ib, m_stream_pending); // also in an empty chunk, or PublishStreamLocked would wait for it
 		const size_t done_dw = ib.size();
@@ -5908,7 +6051,10 @@ private:
 		while ((ib.size() & 7u) != 0) {
 			ib.push_back(0xffff1000u);
 		}
-		const uint64_t va = ib.empty() ? 0 : m_submitter->WriteStreamIb(ib, m_stream_head_seq, SlotTarget(0));
+		// The slot of chunk m_stream_pending (its first packet tells the CP's done counter so) comes back once the CP is in
+		// the next one (KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE).
+		m_submitter->SetStreamSlotRelease(StreamSlotRelease() != 0);
+		const uint64_t va = ib.empty() ? 0 : m_submitter->WriteStreamIb(ib, m_stream_head_seq, SlotTarget(0), m_stream_pending);
 		if (!ib.empty() && va == 0) {
 			// No free slot (or too long for one): end the chain and send this part as a CS of its own,
 			// which the ring runs after the head's. CP shadowing's front for a CS is SubmitBufferLocked's.
@@ -5917,6 +6063,9 @@ private:
 			batch.assign(ib.begin(), ib.begin() + static_cast<std::ptrdiff_t>(done_dw));
 			batch.insert(batch.end(), ib.begin() + static_cast<std::ptrdiff_t>(content_from), ib.begin() + static_cast<std::ptrdiff_t>(content));
 			m_stream_fallbacks++;
+			// KYTY_NATIVE_GPU_STREAM_REHEAD: as that CS's head, the DCB's next chunks stream again (otherwise the caller
+			// submits `batch` as it is).
+			(void)ReheadLocked(batch);
 			return;
 		}
 		// KYTY_NATIVE_GPU_INJECT_HANG=stream: the worker owes the CP this chunk for 3.5 s, once (a CPU-side stall the
@@ -5944,6 +6093,15 @@ private:
 			m_stream      = StreamState::Off;
 			m_cp_stream_on = false;
 			m_watch_stream_open.store(false, std::memory_order_release);
+			// A chain ended for a buffer its head did not list: the next chunk heads a new one, which lists it
+			// (KYTY_NATIVE_GPU_STREAM_REHEAD).
+			if (handles_changed && !m_stream_final && !m_disabled) {
+				m_stream_handle_ends++;
+				if (ReheadPossibleLocked()) {
+					m_stream = StreamState::Head;
+					m_stream_reheads++;
+				}
+			}
 		} else {
 			m_stream_counter = next;
 			m_stream_pending = next;
@@ -6035,6 +6193,7 @@ private:
 		}
 		m_cs_ms_total += r.cs_seconds * 1e3;
 		m_last_seq = r.seq;
+		m_gfx_jobs += target.ip_type == AMDGPU_HW_IP_GFX ? 1u : 0u;
 		if (slot < kTrackerSlots) {
 			m_slot_fence[slot] = SlotFence {r.seq, target.ip_type, target.ring};
 		}
@@ -6846,8 +7005,17 @@ private:
 				PublishStreamLocked(m_stream_pending, 0, 0);
 				m_stream = StreamState::Off;
 				m_stream_breaks++;
+				m_stream_block_breaks++;
+				// KYTY_NATIVE_GPU_STREAM_REHEAD: no CP waits for this chain any more; the DCB's next chunk heads a new one.
+				if (ReheadPossibleLocked()) {
+					m_stream = StreamState::Head;
+					m_stream_reheads++;
+				}
 			}
 		});
+		// The stream's done counter, for giving a streamed chunk's slot back once the CP is past it
+		// (KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE).
+		m_submitter->SetStreamDone(reinterpret_cast<const volatile uint32_t*>(m_submitter->ScratchCpu() + kStreamDoneOffset));
 		{
 			volatile uint8_t* sc = m_submitter->ScratchCpu();
 			*reinterpret_cast<volatile uint32_t*>(sc + kExitAbortOffset) = 0;
@@ -7514,7 +7682,18 @@ private:
 	uint64_t    m_stream_chunks     = 0;
 	uint64_t    m_stream_fallbacks  = 0;
 	double      m_stream_wait_s     = 0.0;    // spent waiting for the CP to free a trampoline
-	uint64_t    m_stream_breaks     = 0;      // chains ended because a submission had to wait for a slot
+	uint64_t    m_stream_breaks     = 0;      // chains ended early, every reason (the per-flip line's "ended for a slot wait")
+	// ReportStreamLocked's counts: chain heads, CSs on the gfx ring, chains ended by a submission that had to wait for a
+	// slot (SetBeforeBlockingWait), by a buffer the head did not list, for an idle GPU (WaitIdle, EndOpenStream); new heads
+	// after an early end (KYTY_NATIVE_GPU_STREAM_REHEAD); chains kept going by a live VM flush and the ones it could not
+	// (KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH), the flushes before a new head and their failures; GemBacking::VaIssued at the
+	// last good flush; and the report's own clock and marks.
+	uint64_t    m_stream_heads = 0, m_gfx_jobs = 0, m_stream_block_breaks = 0, m_stream_handle_ends = 0, m_stream_idle_breaks = 0;
+	uint64_t    m_stream_reheads = 0, m_stream_live_continues = 0, m_stream_live_fails = 0, m_stream_preheads = 0;
+	uint64_t    m_stream_prehead_fails = 0, m_live_flush_issued = 0;
+	static constexpr size_t kStreamReportValues = 14;
+	uint64_t    m_stream_report_mark[kStreamReportValues] {};
+	double      m_stream_report_t = 0.0;
 	struct StreamEvent {
 		double   t    = 0.0;
 		char     what = 0;

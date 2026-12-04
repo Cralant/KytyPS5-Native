@@ -347,6 +347,13 @@ public:
 	// KYTY_NATIVE_GPU_VA_DEFER: the latest deferred page-table point among the guest buffers translated so far (the
 	// shadow's); a KFD submission waits for updates up to it only. nullptr: every deferred one.
 	void SetVaUpto(const std::atomic<uint64_t>* upto) { m_va_upto = upto; }
+	// The stream's done counter in scratch (the shadow's kStreamDoneOffset: the CP writes there the number of each
+	// streamed chunk it enters), for StreamSlotPassed; and whether those slots are given back early (StreamSlotPassed),
+	// which may change any time (KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE, live). With m_mutex of the shadow held, as every
+	// other submitter call.
+	void SetStreamDone(const volatile uint32_t* done) { m_stream_done = done; }
+	void SetStreamSlotRelease(bool on) { m_stream_release.store(on, std::memory_order_relaxed); }
+	uint64_t TakeStreamSlotReleases() { return m_stream_slot_releases.exchange(0, std::memory_order_relaxed); }
 
 	// KYTY_NATIVE_GPU_KFD_QUEUES: compute submissions to the ring indexes in `rings` (bits below
 	// kMaxKfdQueues) go to KFD user-mode queues, one per index, rung by doorbell instead of a CS
@@ -421,8 +428,8 @@ public:
 	// Streamed DCB (Shadow's stream mode): copies `ib` into a free slot (one whose submission has finished;
 	// none is waited for, since the submission still running may be the one whose CP waits for this very
 	// IB) and returns its VA, or 0 when no slot is free. The slot stays taken until `head_seq`, the CS
-	// whose IB chains into it, completes.
-	uint64_t WriteStreamIb(std::span<const uint32_t> ib, uint64_t head_seq, RingTarget target) {
+	// whose IB chains into it, completes, or (SetStreamSlotRelease) until the CP enters chunk `stream_n` + 1.
+	uint64_t WriteStreamIb(std::span<const uint32_t> ib, uint64_t head_seq, RingTarget target, uint32_t stream_n = 0) {
 		if (!m_async || ib.size() * 4 > kSlotSize) {
 			return 0;
 		}
@@ -435,7 +442,7 @@ public:
 		}
 		uint32_t slot = kSlots;
 		for (uint32_t i = 0; i < kSlots && slot == kSlots; i++) {
-			if (m_slot[i].seq == 0) {
+			if (SlotIdle(i)) {
 				slot = i;
 			}
 		}
@@ -452,9 +459,10 @@ public:
 			return 0;
 		}
 		std::memcpy(static_cast<uint8_t*>(m_ib_cpu) + slot * kSlotSize, ib.data(), ib.size() * 4);
-		m_slot[slot].seq    = head_seq;
-		m_slot[slot].target = target;
-		m_slot[slot].order  = ++m_slot_order;
+		m_slot[slot].seq      = head_seq;
+		m_slot[slot].target   = target;
+		m_slot[slot].order    = ++m_slot_order;
+		m_slot[slot].stream_n = stream_n;
 		return m_ib_va + slot * kSlotSize;
 	}
 
@@ -696,9 +704,10 @@ public:
 				             ibs.size(), static_cast<unsigned long long>(seq));
 			}
 			for (const uint32_t s: slots) {
-				m_slot[s].seq    = seq;
-				m_slot[s].target = target;
-				m_slot[s].order  = ++m_slot_order;
+				m_slot[s].seq      = seq;
+				m_slot[s].target   = target;
+				m_slot[s].order    = ++m_slot_order;
+				m_slot[s].stream_n = 0;
 			}
 			res.submitted       = true;
 			res.completed       = true;
@@ -791,9 +800,10 @@ public:
 		const uint64_t seq = cs.out.handle;
 		if (m_async) {
 			for (const uint32_t used: slots) {
-				m_slot[used].seq    = seq;
-				m_slot[used].target = target;
-				m_slot[used].order  = ++m_slot_order;
+				m_slot[used].seq      = seq;
+				m_slot[used].target   = target;
+				m_slot[used].order    = ++m_slot_order;
+				m_slot[used].stream_n = 0;
 			}
 			res.completed    = true;
 			res.seq          = seq;
@@ -1255,6 +1265,9 @@ private:
 	uint32_t m_kfd_calibration = 0; // SetKfdCalibration
 	std::function<bool()>         m_kfd_tlb_flush;  // SetKfdTlbFlush
 	const std::atomic<uint64_t>*  m_va_upto = nullptr; // SetVaUpto
+	const volatile uint32_t*      m_stream_done = nullptr;   // SetStreamDone: the last streamed chunk the CP entered
+	std::atomic<bool>             m_stream_release {false};  // SetStreamSlotRelease
+	std::atomic<uint64_t>         m_stream_slot_releases {0}; // slots freed by StreamSlotPassed (TakeStreamSlotReleases)
 	uint32_t    m_trace_submits = 0; // KYTY_NATIVE_GPU_KFD_TRACE
 	uint32_t    m_tail_refused  = 0; // gfx IBs refused by the CpShadowTailOk check
 	uint32_t    m_kfd_multi_ib  = 0; // KFD submissions of more than one IB, logged
@@ -1262,7 +1275,34 @@ private:
 		uint64_t   seq   = 0;
 		uint64_t   order = 0; // when it was last submitted
 		RingTarget target;
+		uint32_t   stream_n = 0; // a streamed chunk's number (WriteStreamIb), 0 for a CS's own IB
 	};
+
+	// SetStreamSlotRelease (KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE): a streamed chunk's slot is free again once the CP has
+	// entered the chunk after it (the stream's done counter, SetStreamDone, reached n + 1): it has parsed this one up to
+	// its chain by then, and nothing reads a chunk's slot later (CP shadowing loads from S; waits, IB2s and indirect
+	// arguments point elsewhere; a chunk is copied into whichever slot is free, so it never refers to its own). Without
+	// it the slot waits for the head's whole job, and a long chain runs out of slots ("ended early for want of a slot").
+	[[nodiscard]] bool StreamSlotPassed(const SlotUse& s) const {
+		if (s.stream_n == 0 || m_stream_done == nullptr || !m_stream_release.load(std::memory_order_relaxed)) {
+			return false;
+		}
+		const uint32_t done = *m_stream_done;
+		return static_cast<int32_t>(done - (s.stream_n + 1u)) >= 0;
+	}
+	// Slot `i` holds nothing still needed: free, or a streamed chunk the CP has left behind (then marked free).
+	bool SlotIdle(uint32_t i) {
+		if (m_slot[i].seq == 0) {
+			return true;
+		}
+		if (StreamSlotPassed(m_slot[i])) {
+			m_slot[i].seq      = 0;
+			m_slot[i].stream_n = 0;
+			m_stream_slot_releases.fetch_add(1, std::memory_order_relaxed);
+			return true;
+		}
+		return false;
+	}
 
 	// A free slot, or one whose submission has finished; failing that the oldest slot of `target`'s
 	// own ring, so a compute ring parked on a WAIT_REG_MEM never holds up the submission that would
@@ -1270,7 +1310,7 @@ private:
 	// Slots in the `taken` mask are skipped (the other IBs of the same CS).
 	uint32_t PickSlot(RingTarget target, const std::bitset<kSlots>& taken = {}) {
 		for (uint32_t i = 0; i < kSlots; i++) {
-			if (!taken[i] && m_slot[i].seq == 0) {
+			if (!taken[i] && SlotIdle(i)) {
 				return i;
 			}
 		}
@@ -1301,7 +1341,7 @@ private:
 		const double deadline = NowSec() + timeout_sec;
 		for (;;) {
 			for (uint32_t i = 0; i < kSlots; i++) {
-				if (!taken[i] && (m_slot[i].seq == 0 || WaitSeq(m_slot[i].seq, 0.0, m_slot[i].target))) {
+				if (!taken[i] && (SlotIdle(i) || WaitSeq(m_slot[i].seq, 0.0, m_slot[i].target))) {
 					return i;
 				}
 			}

@@ -1691,6 +1691,87 @@ public:
 	// counting every GEM_VA flushed (and with it preempted every KFD queue) all the time.
 	[[nodiscard]] uint64_t VaChanges() const { return m_va_changes.load(std::memory_order_acquire); }
     void MarkVaStale() const { m_va_changes.fetch_add(1, std::memory_order_release); }
+	// How many GEM_VAs the kernel has taken: moves with every page-table update this process asks for, a new mapping of
+	// an empty address included, once its ioctl returned (an update counted here is one a live VM flush covers).
+	[[nodiscard]] uint64_t VaIssued() const { return m_va_issued.load(std::memory_order_acquire); }
+
+	// (bc250) AMDGPU_VM_OP_BC250_FLUSH (linux-cachyos-bc250 0036): every page-table update of this VM issued so far
+	// lands (the kernel waits up to `timeout_ms` for those still in flight; never for a job of the VM) and the TLBs of
+	// the VMIDs the VM holds are invalidated through MMIO, so GPU work that is running now (a stream's head job, whose
+	// chain grows while the ring runs it) translates through the new page tables from then on: no job of its own, and
+	// none of the drain, VM flush and resume a new job brings. `kfd`: KFD's VMIDs of this process as well. 0 or -errno
+	// (-EOPNOTSUPP: a kernel without it or amdgpu.bc250_vm_flush=0; -ETIMEDOUT; -EBUSY during a reset); `out` the
+	// kernel's report: bits 15:0 the gfx-hub VMIDs, 31:16 the KFD ones, bit 62 credited, bit 63 waited.
+	static constexpr uint32_t kVmOpBc250Flush        = 0xbc25;
+	static constexpr uint64_t kVmFlushOutCredited    = 1ull << 62u;
+	static constexpr uint64_t kVmFlushOutWaited      = 1ull << 63u;
+	int LiveVmFlush(uint32_t timeout_ms, bool kfd = false, uint64_t* out = nullptr) const {
+		if (out != nullptr) {
+			*out = 0;
+		}
+		if (m_live_flush.load(std::memory_order_relaxed) < 0) {
+			return -EOPNOTSUPP;
+		}
+		union drm_amdgpu_vm vm;
+		std::memset(&vm, 0, sizeof(vm));
+		vm.in.op    = kVmOpBc250Flush;
+		vm.in.flags = (std::clamp<uint32_t>(timeout_ms, 1u, 0xffffu) << 16u) | (kfd ? 1u : 0u);
+		struct timespec t0 {}, t1 {};
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		const int r = Ioctl(DRM_IOCTL_AMDGPU_VM, &vm);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		const auto ns = static_cast<uint64_t>(std::max<int64_t>(0, (t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)));
+		if (r == -EINVAL && m_live_flush.load(std::memory_order_relaxed) == 0) {
+			// An amdgpu without the op refuses its number.
+			m_live_flush.store(-1, std::memory_order_relaxed);
+			std::fprintf(stderr, "GemBacking: the kernel has no AMDGPU_VM_OP_BC250_FLUSH (live VM flush): streams end at page-table updates\n");
+			return -EOPNOTSUPP;
+		}
+		const uint64_t flags = r == 0 ? vm.out.flags : 0;
+		m_lf_calls.fetch_add(1, std::memory_order_relaxed);
+		m_lf_ns.fetch_add(ns, std::memory_order_relaxed);
+		uint64_t cur = m_lf_max_ns.load(std::memory_order_relaxed);
+		while (cur < ns && !m_lf_max_ns.compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {
+		}
+		if (r == 0) {
+			m_lf_waited.fetch_add((flags & kVmFlushOutWaited) != 0 ? 1u : 0u, std::memory_order_relaxed);
+			m_lf_credited.fetch_add((flags & kVmFlushOutCredited) != 0 ? 1u : 0u, std::memory_order_relaxed);
+			m_lf_vmids.fetch_or(flags & 0xffffffffull, std::memory_order_relaxed);
+			if (m_live_flush.exchange(1, std::memory_order_relaxed) == 0) {
+				std::fprintf(stderr, "GemBacking: live VM flush on (AMDGPU_VM_OP_BC250_FLUSH): gfx VMIDs 0x%04llx, KFD VMIDs 0x%04llx, %s, %.1f us\n",
+				             static_cast<unsigned long long>(flags & 0xffffu), static_cast<unsigned long long>((flags >> 16u) & 0xffffu),
+				             (flags & kVmFlushOutCredited) != 0 ? "credited" : "not credited", static_cast<double>(ns) / 1e3);
+			}
+		} else {
+			(r == -ETIMEDOUT ? m_lf_timeouts : m_lf_failed).fetch_add(1, std::memory_order_relaxed);
+			if (m_lf_errors_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+				std::fprintf(stderr, "GemBacking: live VM flush failed: %s after %.1f ms\n", std::strerror(-r), static_cast<double>(ns) / 1e6);
+			}
+		}
+		if (out != nullptr) {
+			*out = flags;
+		}
+		return r;
+	}
+	// Since the last call: live VM flushes, those that waited for updates in flight, those the kernel credited,
+	// timeouts, other failures, time in the ioctl (sum and longest, ns), and the VMIDs they invalidated (bits as above).
+	struct LiveFlushStats {
+		uint64_t calls = 0, waited = 0, credited = 0, timeouts = 0, failed = 0, ns = 0, max_ns = 0, vmids = 0;
+	};
+	LiveFlushStats TakeLiveFlushStats() const {
+		LiveFlushStats s;
+		s.calls    = m_lf_calls.exchange(0, std::memory_order_relaxed);
+		s.waited   = m_lf_waited.exchange(0, std::memory_order_relaxed);
+		s.credited = m_lf_credited.exchange(0, std::memory_order_relaxed);
+		s.timeouts = m_lf_timeouts.exchange(0, std::memory_order_relaxed);
+		s.failed   = m_lf_failed.exchange(0, std::memory_order_relaxed);
+		s.ns       = m_lf_ns.exchange(0, std::memory_order_relaxed);
+		s.max_ns   = m_lf_max_ns.exchange(0, std::memory_order_relaxed);
+		s.vmids    = m_lf_vmids.exchange(0, std::memory_order_relaxed);
+		return s;
+	}
+	// -1: the kernel has no live VM flush; 0: not tried yet; 1: it answered.
+	[[nodiscard]] int LiveVmFlushState() const { return m_live_flush.load(std::memory_order_relaxed); }
     static bool VmCompletionWanted() {
         static const bool enabled=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_VM_COMPLETION");return v && v[0]=='1';}();
         return enabled;
@@ -2741,6 +2822,9 @@ private:
 		}
         if (r == 0) {
             TrackPrtPiecesUnlocked(op, handle, vaddr, size, page_flags);
+        }
+        if (r == 0) {
+            m_va_issued.fetch_add(1, std::memory_order_release); // VaIssued: one more update the kernel took
         }
         if(r==0 && v.vm_timeline_point) {
             m_va_point=v.vm_timeline_point;
@@ -4091,6 +4175,11 @@ private:
 				RegisterExternalUnlocked(end, ext.end - end, ext.writable, pending);
 			}
 		}
+		// Again once the GEM_VAs above went in: whoever took the first mark for these updates (a stream's live VM flush
+		// samples VaChanges before it asks the kernel) sees one more change after them, not one it already covered.
+		if (!overlapping.empty()) {
+			MarkVaStale();
+		}
 	}
 
 	struct External {
@@ -4143,6 +4232,11 @@ private:
 	uint32_t                      m_va_syncobj = 0;       // GEM_VA update fences (InitVaTimeline), 0 without
     mutable uint64_t m_va_point=0; // latest accepted VaOp, under backing lock
     mutable uint64_t m_va_next_point=0; // unique request sequence (including failures)
+	mutable std::atomic<uint64_t> m_va_issued {0}; // VaIssued: m_va_point for readers without the backing lock
+	// (bc250) Live VM flush (LiveVmFlush): -1 the kernel has none, 0 not tried, 1 it answered; and its statistics.
+	mutable std::atomic<int>      m_live_flush {0};
+	mutable std::atomic<uint64_t> m_lf_calls {0}, m_lf_waited {0}, m_lf_credited {0}, m_lf_timeouts {0}, m_lf_failed {0};
+	mutable std::atomic<uint64_t> m_lf_ns {0}, m_lf_max_ns {0}, m_lf_vmids {0}, m_lf_errors_logged {0};
 	// (bc250) Deferred TLB flushes (VaOp, EndVaBatch): 0 unknown, 1 the kernel takes the flag, -1 it does not.
 	mutable std::atomic<int> m_defer_support {0};
 	struct DeferredOp {
