@@ -71,7 +71,7 @@ struct TitleProfile {
 	std::vector<uint64_t> taa_consumer_hashes; // explicitly verified alternative consumers
 	bool     taa      = false;
 	uint64_t taa_hash = 0;
-	Path     taa_color, taa_depth, taa_motion, taa_output, taa_jitter; // taa_jitter: last offset = two floats
+	Path     taa_color, taa_depth, taa_motion, taa_output, taa_keep_flag, taa_jitter; // taa_jitter: last offset = two floats
 	// A resolve that writes two images (static routes: taa.outputs): the displayed one and the next frame's history,
 	// told apart at run time (which one the next invocation reads back); taa.history: the history read's path(s).
 	std::vector<Path> taa_outputs, taa_history;
@@ -219,6 +219,7 @@ inline TitleProfile LoadTaaBlock(TitleProfile p, const Json* r, bool static_rout
 	bool        ok         = p.taa_hash != 0 && JPath(JGet(t, "color"), &p.taa_color) && (p.taa_depth_target || JPath(dj, &p.taa_depth)) &&
 	          JPath(JGet(t, "motion"), &p.taa_motion) && JPath(JGet(t, "output"), &p.taa_output) &&
 	          (JPath(JGet(j, "path"), &p.taa_jitter) || static_route);
+	(void)JPath(JGet(t, "keep_taa_flag"), &p.taa_keep_flag);
 	if (static_route) {
 		p.taa_calibrate = true;
 		for (const char* key: {"outputs", "history"}) {
