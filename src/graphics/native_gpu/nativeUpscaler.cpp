@@ -111,6 +111,7 @@ struct Snapshot {
 	int                        use_hlx = -1;   // decided once, at the first translated job: 1 HLX replaces FSR3
 	int                        fg_set  = -1;   // frame generation guide set written at this boundary
 	bool                       gated   = true; // false: a guide copy only (no CPU-held gate, nothing to release)
+	bool                       keep_taa = false; // title constant flag requires keeping TAA this frame (e.g. auxiliary masks)
 	std::array<Resource, kResCount> res {};
 	std::array<std::array<uint32_t, 2>, kResCount> dims {}; // this frame's packed extent per resource
 	std::array<uint8_t, 0x730> p {};
@@ -3417,6 +3418,7 @@ bool EarlyGuidesWanted() {
 	return v;
 }
 uint64_t                  g_composite_armed = 0; // the TAA invocation the composite route replaced (its composite takes it), under g_mutex
+std::atomic<bool>         g_composite_kept_taa {false}; // true when the armed TAA invocation kept the title's TAA running
 uint64_t                  g_deferred_taa_sequence = 0;
 // KYTY_UPSCALER_COMPOSITE_KEEP_TAA=1 (table_bicubic_v1): the title's TAA keeps running and cleans its own noise (dithered
 // transparency, screen-space effects); HLX upscales its resolved, post-processed image at the composite with no jitter.
@@ -4141,6 +4143,9 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		s.raster_history.present = true;
 	}
 	ObserveOutputs(P, ud, ud_have);
+	if (uint32_t flag = 0; ReadPath(ud, ud_have, P.taa_keep_flag, &flag, sizeof(flag)) && flag != 0) {
+		s.keep_taa = true;
+	}
 	const TitleProfile::Path*  paths[4] = {&P.taa_color, &P.taa_depth, &P.taa_motion, &OutputPath(P)};
 	const unsigned             slot[4]  = {kColor, kDepth, kMotion, kOutput};
 	for (unsigned k = 0; k < 4; k++) {
@@ -4598,7 +4603,9 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 				LogJson("{\"event\":\"early_guides\",\"invocation\":%llu,\"render\":[%u,%u]}", static_cast<unsigned long long>(s->id), w, h);
 			}
 		}
-		if (CompositeKeepsTaa()) { // the title's TAA runs; the composite upscales its result
+		const bool keep_taa = CompositeKeepsTaa() || s->keep_taa;
+		g_composite_kept_taa.store(keep_taa, std::memory_order_relaxed);
+		if (keep_taa) { // the title's TAA runs; the composite upscales its result
 			if (early.empty()) return false;
 			out->id            = 0;
 			out->gate          = 0;
@@ -4732,7 +4739,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 				continue;
 			}
 			WriteCopyTable(t, s->res[i].t, g_dev.hlx[i]);
-			if (i == kColor && s->stage == 5 && Prof().taa_composite_table && !CompositeKeepsTaa() && DespeckleWanted() &&
+			if (i == kColor && s->stage == 5 && Prof().taa_composite_table && !CompositeKeepsTaa() && !g_composite_kept_taa.load(std::memory_order_relaxed) && DespeckleWanted() &&
 			    CopyCode(g_dev.region[i].format) == kCodeCopy4) { // despeckle4 stores four channels, as copy4
 				static std::atomic<bool> noted {false};
 				if (!noted.exchange(true)) LogJson("{\"event\":\"despeckle\",\"size\":[%u,%u]}", s->dims[i][0], s->dims[i][1]);
@@ -4965,7 +4972,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		SetField<uint32_t>(frame, 0x700, g_dev.region[kOutput].w);
 		SetField<uint32_t>(frame, 0x704, g_dev.region[kOutput].h);
 		SetField<float>(frame, 0x72c, 1.0f); // scene has already passed through exposure/post-processing
-		if (CompositeKeepsTaa()) { // the title's TAA resolved the jitter already
+		if (CompositeKeepsTaa() || g_composite_kept_taa.load(std::memory_order_relaxed)) { // the title's TAA resolved the jitter already
 			SetField<float>(frame, 0x6e8, 0.0f);
 			SetField<float>(frame, 0x6ec, 0.0f);
 		}
