@@ -6,11 +6,12 @@ on:
     # main and master publish the stable release, dev the nightly prerelease; in MastaG/KytyPS5-Native, bc250
     # publishes the BC-250 AppImage (jobs appimage and release-bc250).
     branches: [ main, master, dev, bc250 ]
-  pull_request:
+  # No pull_request trigger: pull requests come from forks, which cannot run this workflow here (every run failed
+  # before its first job). A merge into bc250 builds and publishes; a PR can still be built by hand.
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   SCCACHE_GHA_ENABLED: "true"
