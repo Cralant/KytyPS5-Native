@@ -2,6 +2,7 @@
 #include "common/archive.h"
 #include "common/common.h"
 #include "common/file.h"
+#include "common/processLimits.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/trophies.h"
@@ -578,6 +579,8 @@ int wmain(int argc, wchar_t* argv[]) {
 int main(int argc, char* argv[]) {
 	// Line by line: a run that stops by a signal or a fault must not lose what is still in the buffer.
 	std::setvbuf(stdout, nullptr, _IOLBF, 0);
+	// Before any thread: a CPU-time limit from whatever started us would otherwise end the run with SIGXCPU.
+	Common::Process::LiftCpuLimits();
 
     return Main(argc, argv);
 }

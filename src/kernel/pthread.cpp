@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/deviceThread.h"
+#include "common/processLimits.h"
 #include "common/emulatorConfig.h"
 #include "common/fpEnv.h"
 #include "common/hostException.h"
@@ -1481,11 +1482,13 @@ static bool GuestRtOn() {
 			return false;
 		}
 
-		if (rt) {
-			// A worker that spins on a CPU of its own must not get SIGXCPU.
-			rlimit rttime {RLIM_INFINITY, RLIM_INFINITY};
-			setrlimit(RLIMIT_RTTIME, &rttime);
-
+		// A worker that spins on a CPU of its own must not get SIGXCPU: with a real-time limit that cannot be lifted
+		// (logged there), no real-time priorities.
+		if (rt && !Common::Process::LiftCpuLimits()) {
+			if (GuestLayoutMode() == 0) {
+				return false;
+			}
+		} else if (rt) {
 			sched_param probe {};
 			probe.sched_priority = GUEST_RT_HOST_LEVELS;
 			if (sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &probe) != 0) {

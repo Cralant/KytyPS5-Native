@@ -2,6 +2,7 @@
 #define COMMON_DEVICETHREAD_H_
 
 #include "common/common.h"
+#include "common/processLimits.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -28,10 +29,10 @@ inline const char* GuestCpuThreadNames() {
 // The calling thread stands in for a device that works beside the title on the console (the audio DSP): unless `env`
 // is set to 0 it runs SCHED_FIFO at a low real-time level, so Kyty's bulk work on the same CPUs cannot keep it waiting
 // while the title waits for it (`priority`: the GPU's front end, which nothing on the console holds up, sits above the
-// audio devices). Needs RLIMIT_RTPRIO or CAP_SYS_NICE; false when refused or turned off.
+// audio devices). Needs RLIMIT_RTPRIO or CAP_SYS_NICE and no fixed RLIMIT_RTTIME; false when refused or turned off.
 inline bool RunAsDevice(const char* env, int priority = 10) {
 	const char* v = std::getenv(env);
-	if (v != nullptr && std::strcmp(v, "0") == 0) {
+	if ((v != nullptr && std::strcmp(v, "0") == 0) || !Common::Process::LiftCpuLimits()) {
 		return false;
 	}
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
