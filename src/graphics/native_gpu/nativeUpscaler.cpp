@@ -5,6 +5,7 @@
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/upscaler/frameGenGuard.h"
 #include "graphics/native_gpu/upscaler/taaCalibration.h"
+#include "loader/systemContent.h"
 #include "graphics/native_gpu/upscaler/titleProfile.h"
 #include "graphics/native_gpu/upscaler/upscalerShaders.h"
 #include "graphics/shader/shaderBindings.h"
@@ -200,9 +201,18 @@ using Profiles::Json;
 using Profiles::JGet;
 using Profiles::JStr;
 using Profiles::TitleProfile;
+// Without KYTY_UPSCALER_PROFILE only the title the built-in profile was made for gets it; any other title runs with
+// no profile (no upscaler), instead of checking another title's addresses and logging its name.
 TitleProfile LoadProfile() {
 	const char* path = std::getenv("KYTY_UPSCALER_PROFILE");
-	return path == nullptr || path[0] == 0 ? Profiles::BuiltinYotei() : Profiles::LoadProfileFile(path);
+	if (path != nullptr && path[0] != 0) return Profiles::LoadProfileFile(path);
+	std::string title_id;
+	Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id);
+	if (title_id.empty() || title_id == "PPSA26344") return Profiles::BuiltinYotei();
+	TitleProfile none;
+	none.title = title_id + " (no profile)";
+	none.why   = "no upscaler profile for this title";
+	return none;
 }
 
 const TitleProfile& Prof() {
