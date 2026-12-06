@@ -353,6 +353,11 @@ uint32_t Audio::BytesPerSample(Format format) {
 }
 
 uint32_t Audio::OutputChannels(const PortOut& port) {
+	// A stereo device takes the port as stereo, folded down here (see PrepareOutputBuffer). The device's channel count
+	// does not change while a stream is open.
+	if (port.channels_num > 2 && DetectedOutputChannels() == 2) {
+		return 2;
+	}
 	// SDL only takes up to 8 channels. Keep the guest buffer's channel count separate.
 	return std::min(port.channels_num, 8);
 }
@@ -438,11 +443,44 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 		volume_changed |= scales[ch] != 1.0;
 	}
 
-	if (!volume_changed && !reorder) {
+	if (!volume_changed && !reorder && output_channels == channels) {
 		return data;
 	}
 
 	buffer->resize(frames * output_channels * bytes_per_sample);
+
+	// A 6, 8 or 12 channel port on a stereo device. SDL's own fold-down divides by the sum of its coefficients so that
+	// eight full-scale channels cannot clip: the fronts come out at 0.21, 13 dB down, and a title that was told the
+	// output is stereo and plays through the fronts alone is that much too quiet. The fronts are kept whole here, the
+	// centre, the surrounds and the heights added 3 dB down, the LFE left out (ITU-R BS.775), and the sum is clamped.
+	if (output_channels == 2 && channels > 2) {
+		constexpr double k    = 0.70710678118654752;
+		auto             fold = [&](auto sample, uint32_t frame, int side) {
+			double v = sample(frame, side) + k * sample(frame, 2);
+			for (uint32_t ch = 4 + side; ch < channels; ch += 2) {
+				v += k * sample(frame, ch);
+			}
+			return v;
+		};
+		if (FormatIsFloat(port.format)) {
+			auto*       dst    = reinterpret_cast<float*>(buffer->data());
+			const auto* src    = static_cast<const float*>(data);
+			auto        sample = [&](uint32_t frame, uint32_t ch) { return src[frame * channels + ch] * scales[ch]; };
+			for (uint32_t frame = 0; frame < frames; frame++) {
+				dst[frame * 2]     = static_cast<float>(std::clamp(fold(sample, frame, 0), -1.0, 1.0));
+				dst[frame * 2 + 1] = static_cast<float>(std::clamp(fold(sample, frame, 1), -1.0, 1.0));
+			}
+		} else {
+			auto*       dst    = reinterpret_cast<int16_t*>(buffer->data());
+			const auto* src    = static_cast<const int16_t*>(data);
+			auto        sample = [&](uint32_t frame, uint32_t ch) { return src[frame * channels + ch] * scales[ch]; };
+			for (uint32_t frame = 0; frame < frames; frame++) {
+				dst[frame * 2]     = static_cast<int16_t>(std::clamp(fold(sample, frame, 0), -32768.0, 32767.0));
+				dst[frame * 2 + 1] = static_cast<int16_t>(std::clamp(fold(sample, frame, 1), -32768.0, 32767.0));
+			}
+		}
+		return buffer->data();
+	}
 
 	// SDL wants back speakers before side speakers; non-STD PCM has them reversed.
 	static constexpr uint32_t SDL_8CH_MAP[8] = {0, 1, 2, 3, 6, 7, 4, 5};
