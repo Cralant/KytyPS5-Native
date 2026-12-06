@@ -1664,6 +1664,48 @@ public:
 		return any;
 	}
 
+	// A buffer of its own at [vaddr, vaddr + size), for the CPU (read-write, over whatever is mapped there) and for
+	// the GPU: an always-valid buffer, so it is resident from this call on without a submission listing it, and the
+	// page-table update has landed when the call returns. For memory a KFD queue must reach at once (the patched
+	// shaders' arena): a userptr range's pages are bound only by the next CS job that lists it, and a KFD queue's
+	// dispatch may come first (Ghost of Yotei: VM fault on the arena's first page, VMID 8). False when blocks are not
+	// always-valid buffers (KFD memory, or KYTY_NATIVE_GPU_ALWAYS_VALID off); the buffer stays for the process's life.
+	bool BindOwnBuffer(uint64_t vaddr, uint64_t size) {
+		constexpr uint64_t k2M = 2ull << 20u;
+		if (vaddr == 0 || size == 0 || (vaddr & (k2M - 1)) != 0 || (size & (k2M - 1)) != 0) {
+			return false;
+		}
+		GemLockSite gem_lock_site(__func__);
+		std::unique_lock<TimedMutex> lock(m_lock);
+		if (!AlwaysValidWanted() || m_kfd_memory) {
+			return false;
+		}
+		VaSync va_sync(*this);
+		Bo     bo;
+		if (!CreateBlockBo(size, &bo)) {
+			return false;
+		}
+		bool over_prt = false;
+		if (!bo.always_valid || !PreSplitNetUnlocked(vaddr, size, over_prt) ||
+		    ReplaceBufferPieceUnlocked(bo.handle, vaddr, 0, size, kRwxPageFlags, true) != 0) {
+			CloseBo(bo);
+			return false;
+		}
+		if (!MapBoPiece(bo, size, 0, size, PROT_READ | PROT_WRITE, reinterpret_cast<void*>(vaddr))) {
+			std::fprintf(stderr, "GemBacking: own buffer at 0x%llx: CPU mapping failed: %s\n", static_cast<unsigned long long>(vaddr), std::strerror(errno));
+			MapNetHolesUnlocked(vaddr, size, false);
+			CloseBo(bo);
+			return false;
+		}
+		if (over_prt) {
+			MarkVaStale(); // a KFD queue may hold the PRT translations (zeros) of the hole
+		}
+		va_sync.Finish();
+		m_mapping_index.Replace(GpuMappingIndex::Kind::External, {vaddr, vaddr + size, false});
+		m_own.push_back(bo);
+		return true;
+	}
+
 	// Removes the external GPU binding(s) in [vaddr, vaddr + size) and closes the buffers they wholly
 	// freed. A VA with no external binding (direct or pooled memory, or an already-unmapped range) is
 	// left untouched, so this is a safe no-op on the chunk-backed ranges that flow through the same
@@ -4365,6 +4407,7 @@ private:
 	std::map<uint64_t, uint64_t>  m_garlic;    // backing ranges of GPU-only types (KYTY_NATIVE_GPU_GARLIC): start -> end
 	std::atomic<uint64_t>         m_garlic_blocks {0};
 	mutable GpuMappingIndex       m_mapping_index; // read-only queries never acquire m_lock
+	std::vector<Bo>               m_own;       // BindOwnBuffer's buffers, kept for the process's life
 	Bo                            m_dummy;     // GPU target of every non-resident block
 	uint8_t*                      m_dummy_cpu = nullptr;
 	static inline std::atomic<uint32_t> s_promoting {0}; // blocks being moved right now
