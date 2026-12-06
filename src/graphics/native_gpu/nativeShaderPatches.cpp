@@ -23,9 +23,10 @@
 namespace Libs::Graphics::NativeGpu {
 #if KYTY_GEM_BACKING_SUPPORTED
 namespace {
-// Patched shaders go into one arena mapped for the GPU at the title's first shader, before its GPU work: a mapping made
-// when a shader is created is not there yet for a KFD queue's dispatch (a userptr's pages are bound by the next CS
-// job that lists it, and the KFD queue has none: VM fault on the first instruction fetch, VMID 8).
+// Patched shaders go into one arena that the GPU reaches from the title's first shader on: a userptr mapping made
+// when a shader is created is not there yet for a KFD queue's dispatch (its pages are bound by the next CS job that
+// lists it, and the KFD queue has none: VM fault on the first instruction fetch, VMID 8). The arena is an always-valid
+// buffer (GemBacking::BindOwnBuffer), resident without being listed.
 // KYTY_NATIVE_GPU_SHADER_ARENA_MIB sizes it (default 32, 0 = a mapping per shader as before).
 struct ShaderArena {
 	uint64_t base = 0, size = 0, used = 0;
@@ -45,8 +46,11 @@ void ArenaInit(GemBacking* gem) {
 			refused++;
 			continue;
 		}
+		// A buffer of its own, resident at once; a userptr range (bound by the next CS job that lists it) only where
+		// blocks are not always-valid buffers.
+		const bool own = gem->BindOwnBuffer(candidate, size);
 		std::memset(reinterpret_cast<void*>(candidate), 0, size);
-		if (!gem->BindExternal(candidate, size, false)) {
+		if (!own && !gem->BindExternal(candidate, size, false)) {
 			gem->UnbindExternal(candidate, size);
 			Common::VirtualMemory::Free(candidate, size);
 			refused = 1000;
@@ -54,8 +58,8 @@ void ArenaInit(GemBacking* gem) {
 		}
 		Arena().base = candidate;
 		Arena().size = size;
-		std::fprintf(stderr, "native shader: patched shaders go to an arena at %p, %llu MiB (KYTY_NATIVE_GPU_SHADER_ARENA_MIB)\n",
-		             reinterpret_cast<void*>(candidate), static_cast<unsigned long long>(mib));
+		std::fprintf(stderr, "native shader: patched shaders go to an arena at %p, %llu MiB, %s (KYTY_NATIVE_GPU_SHADER_ARENA_MIB)\n",
+		             reinterpret_cast<void*>(candidate), static_cast<unsigned long long>(mib), own ? "a buffer of its own" : "a userptr range");
 		return;
 	}
 	std::fprintf(stderr, "native shader: no arena for patched shaders, each gets its own mapping (%u)\n", refused);
