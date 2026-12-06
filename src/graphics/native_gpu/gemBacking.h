@@ -1087,10 +1087,12 @@ public:
 	// covers the whole window: amdgpu may then hold its mapping as one 2 MiB entry. On a kernel that clears the whole old
 	// mapping on a partial unmap (upstream 8b899b15, 7.4-rc5, Cc stable) the kept part waits for its buffer's next update,
 	// and a job still running on it faults; RemapKeptUnlocked maps the kept part again by itself first, so the split
-	// writes it in the same ioctl. Our 0033 (amdgpu.bc250_prt_remainder=Y) was meant to keep the remainders' entries,
-	// but a block mapping whose tail is unbound to PRT still leaves the kept head unmapped there (2026-12-06, board1:
-	// GPU page fault on the kept head 2.7 ms after the split, exit 70; none with the remap), so it is on there too; it
-	// costs one GEM_VA per such split. KYTY_NATIVE_GPU_KEPT_REMAP (live): 0 off, otherwise on.
+	// writes it in the same ioctl. Our 0033 (amdgpu.bc250_prt_remainder=Y) keeps the remainders' PTEs, but not where
+	// the window was one huge PDE: the split gives it a fresh page table block and the kept head stays unmapped
+	// (2026-12-06, board1: GPU page fault on the kept head ms after the split, exit 70). Our 0040
+	// (amdgpu.bc250_prt_remainder_huge=Y) writes that part again in the same GEM_VA, so there the remap is not needed;
+	// on every other kernel it costs one GEM_VA per such split. KYTY_NATIVE_GPU_KEPT_REMAP (live): 1 on, 0 off,
+	// unset: on unless the kernel has bc250_prt_remainder_huge=Y (read once at startup).
 	struct KeptWindows {
 		bool head = false; // the window holding vaddr, when vaddr is not 2 MiB aligned
 		bool tail = false; // the window holding vaddr + size, when that is not 2 MiB aligned
@@ -1099,7 +1101,7 @@ public:
 	static bool KeptRemap() {
 		static const Common::Live::Int want("KYTY_NATIVE_GPU_KEPT_REMAP", -1);
 		const int v = want.Get();
-		return v != 0;
+		return v == 1 || (v != 0 && !KernelKeepsHugeRemainder());
 	}
 	KeptWindows KeptWindowsUnlocked(uint64_t vaddr, uint64_t size) const {
 		KeptWindows k;
@@ -4057,6 +4059,23 @@ private:
 	// amdgpu V3 (replace-v3, amdgpu.bc250_prt_remainder=Y): a GEM_VA that clips a PRT mapping writes the clipped
 	// remainder in the same ioctl, before the PDEs switch to new page tables, so no pre-split is needed.
 	// KYTY_NATIVE_GPU_KERNEL_PRT_REMAINDER: 1 assume it (tests), 0 never; unset: read the module parameter.
+	// amdgpu.bc250_prt_remainder_huge=Y (our kernel patch 0040): a GEM_VA that splits a huge PDE writes the kept part of
+	// the window again itself, see KeptRemap().
+	static bool KernelKeepsHugeRemainder() {
+		static const bool on = [] {
+			bool yes = false;
+			if (FILE* f = std::fopen("/sys/module/amdgpu/parameters/bc250_prt_remainder_huge", "re"); f != nullptr) {
+				char c = 0;
+				yes    = std::fread(&c, 1, 1, f) == 1 && (c == 'Y' || c == '1');
+				std::fclose(f);
+			}
+			std::fprintf(stderr, "GemBacking: kept part of a split 2 MiB entry: %s\n",
+			             yes ? "amdgpu writes it again (bc250_prt_remainder_huge), no remap"
+			                 : "remapped by Kyty (KYTY_NATIVE_GPU_KEPT_REMAP=0 turns that off)");
+			return yes;
+		}();
+		return on;
+	}
 	static bool KernelPrtRemainder() {
 		static const bool on = [] {
 			bool        yes = false;
