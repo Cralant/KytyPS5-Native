@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Audio {
@@ -474,6 +475,107 @@ static const AcmTailOut& acm_tail_output(uintptr_t ring, uintptr_t taps, const A
 	return o;
 }
 
+// The output slots sceAcm_FFT filled: they hold samples (see above). A filter whose first block is not one of them was
+// made by the title itself and holds what the console's DSP takes, spectra (acm_title_filter).
+static std::mutex                    g_acm_fft_slots_mutex;
+static std::unordered_set<uintptr_t> g_acm_fft_slots;
+static bool acm_fft_made(const void* slot) {
+	std::lock_guard lock(g_acm_fft_slots_mutex);
+	return g_acm_fft_slots.count(reinterpret_cast<uintptr_t>(slot)) != 0;
+}
+
+static float acm_half(uint16_t h) {
+	const uint32_t e = (h >> 10u) & 31u, m = h & 1023u;
+	if (e == 31) {
+		return 0.0f; // (infinity, NaN: not a sample)
+	}
+	const float v = e == 0 ? std::ldexp(static_cast<float>(m), -24) : std::ldexp(static_cast<float>(m | 1024u), static_cast<int>(e) - 25);
+	return (h & 0x8000u) != 0 ? -v : v;
+}
+
+// A filter a title prepared without sceAcm_FFT, as its sound engine ships them: each block is the spectrum of
+// [the block's samples | zeros] (2 x blockSize points, forward, not scaled), bins 0 .. blockSize - 1 as (re, im) pairs
+// of half floats (format 1) or of floats (format 0, by analogy: not seen yet). The blocks are packed one after the other;
+// the buffer's metadata gives each block's length in bytes as two equal 16-bit words (the late blocks of an impulse
+// response keep their low bins only; no metadata: every block is whole). Read as samples, such a filter is noise a
+// million times too loud. Here its blocks are turned back into samples, in a buffer of ours the convolution then takes;
+// a block the title changes is seen as acm_block_tag sees it for the others: at once when new, within 8 jobs otherwise.
+struct AcmTitleFilter {
+	uint32_t              b = 0, blocks = 0, check = 0;
+	std::vector<float>    samples;
+	std::vector<uint64_t> tag;
+};
+static std::unordered_map<uintptr_t, AcmTitleFilter> g_acm_title_filters; // (under g_acm_conv_mutex)
+
+static const unsigned char* acm_title_filter(const unsigned char* base, const uint16_t* meta, uint32_t b, uint32_t blocks, uint32_t format,
+                                             const AcmFftPlan& plan) {
+	static std::vector<float> re, im, time;
+	AcmTitleFilter&           f = g_acm_title_filters[reinterpret_cast<uintptr_t>(base)];
+	if (f.b != b || f.blocks != blocks) {
+		f.b      = b;
+		f.blocks = blocks;
+		f.samples.assign(static_cast<size_t>(blocks) * b, 0.0f);
+		f.tag.assign(blocks, 0);
+	}
+	const uint32_t bin_bytes = format == 0 ? 8 : 4, whole = b * bin_bytes;
+	const uint32_t check = f.check++ & 7u;
+	size_t         offset = 0;
+	for (uint32_t k = 0; k < blocks; k++) {
+		uint32_t bytes = whole;
+		if (meta != nullptr) {
+			uint16_t m = 0;
+			std::memcpy(&m, meta + static_cast<size_t>(k) * 2, sizeof(m));
+			bytes = std::min<uint32_t>(m, whole) & ~(bin_bytes - 1);
+		}
+		const unsigned char* src = base + offset;
+		offset += bytes;
+		if (f.tag[k] != 0 && (k & 7u) != check) {
+			continue;
+		}
+		uint64_t       h    = 0x9e3779b97f4a7c15ull ^ bytes;
+		const uint32_t step = std::max<uint32_t>(4, (bytes / 24) & ~3u);
+		for (uint32_t i = 0; i + 4 <= bytes; i += step) {
+			uint32_t w = 0;
+			std::memcpy(&w, src + i, sizeof(w));
+			h = (h ^ w) * 0x100000001b3ull;
+		}
+		h |= 1u;
+		if (f.tag[k] == h) {
+			continue;
+		}
+		f.tag[k]   = h;
+		float* out = f.samples.data() + static_cast<size_t>(k) * b;
+		const uint32_t bins = bytes / bin_bytes;
+		if (bins == 0) {
+			std::memset(out, 0, static_cast<size_t>(b) * sizeof(float));
+			continue;
+		}
+		re.assign(b + 1, 0.0f);
+		im.assign(b + 1, 0.0f);
+		for (uint32_t bin = 0; bin < bins; bin++) {
+			if (format == 0) {
+				float pair[2];
+				std::memcpy(pair, src + static_cast<size_t>(bin) * 8, sizeof(pair));
+				re[bin] = std::isfinite(pair[0]) ? pair[0] : 0.0f;
+				im[bin] = std::isfinite(pair[1]) ? pair[1] : 0.0f;
+			} else {
+				uint16_t pair[2];
+				std::memcpy(pair, src + static_cast<size_t>(bin) * 4, sizeof(pair));
+				re[bin] = acm_half(pair[0]);
+				im[bin] = acm_half(pair[1]);
+			}
+		}
+		im[0] = 0.0f;
+		time.resize(2 * static_cast<size_t>(b));
+		plan.Inverse(re.data(), im.data(), time.data());
+		const float scale = 1.0f / static_cast<float>(2 * b);
+		for (uint32_t i = 0; i < b; i++) {
+			out[i] = time[i] * scale;
+		}
+	}
+	return reinterpret_cast<const unsigned char*>(f.samples.data());
+}
+
 // sceAcm_FFT, real and forward: each input block's samples are kept in its output slot (see above).
 static void acm_fft_execute(int size, int count, int input_format, const void* const input[], int output_format, void* const output[],
                             uint32_t flags) {
@@ -482,35 +584,44 @@ static void acm_fft_execute(int size, int count, int input_format, const void* c
 		return;
 	}
 	(void)output_format; // (a slot is size x 2 or size x 4 bytes: size / 2 samples fit both)
+	std::lock_guard lock(g_acm_fft_slots_mutex);
 	for (int i = 0; i < count; i++) {
 		if (acm_pointer(input[i]) && acm_pointer(output[i])) {
 			std::memmove(output[i], input[i], static_cast<size_t>(size / 2) * sizeof(float));
+			g_acm_fft_slots.insert(reinterpret_cast<uintptr_t>(output[i]));
 		}
 	}
 }
 
 // A recorded job. The console's DSP runs it once its batch is started, so a title may fill the input or clear the
-// output between the two calls: the ring moves and the argument arrays are read when the job is recorded (as the
-// library does), the samples when a batch starts.
+// output between the two calls, and may reuse or clear the descriptors themselves: the ring moves and the descriptors
+// (sizes, channel counts, the buffers they point at) are read when the job is recorded, as the library does; the
+// samples when a batch starts. The batch runs on the ACM thread, so nothing of the title's but the samples is read
+// there.
+struct AcmConvFilterJob {
+	uint32_t             block_count = 0, channel_count = 0, format = 0; // channel_count 0: the pair is left out
+	const unsigned char* taps[16] {};                                    // nullptr: the channel is left out
+	const uint16_t*      meta[16] {};                                    // each block's bytes (nullptr: whole blocks)
+};
+struct AcmConvOutputJob {
+	uint32_t channel_count = 0;
+	float*   samples[16] {}; // nullptr: the channel is left out
+};
 struct AcmConvJob {
-	AcmReverbInput* input = nullptr;
-	uint32_t        current = 0, available = 0, count = 0;
-	const void*     ir[16] {};
-	void*           out[16] {};
-	float           gain[16] {};
+	uint32_t         b = 0, blocks = 0, channels = 0, format = 0, current = 0, available = 0, count = 0; // b 0: left out
+	unsigned char*   history[16] {}; // each input channel's ring (nullptr: the channel is left out)
+	const float*     fresh[16] {};
+	AcmConvFilterJob filter[16];
+	AcmConvOutputJob output[16];
+	float            gain[16] {};
 };
 static std::mutex               g_acm_pending_mutex;
 static std::vector<AcmConvJob>  g_acm_pending;
 
 static void acm_conv_run(const AcmConvJob& job) {
-	AcmReverbInput*    input = job.input;
-	const uint32_t     count = job.count;
-	const void* const* ir    = job.ir;
-	void* const*       out   = job.out;
-	const float*       gain  = job.gain;
-	const uint32_t b = input->block_size, blocks = input->block_count, channels = input->channel_count;
-	if ((b != 128 && b != 256 && b != 512 && b != 1024) || blocks == 0 || blocks > 4096 || channels == 0 || channels > 16 ||
-	    input->sample_format > 1 || !acm_pointer(input->history) || !acm_pointer(input->input_channels)) {
+	const uint32_t count = job.count;
+	const uint32_t b = job.b, blocks = job.blocks, channels = job.channels;
+	if (b == 0) {
 		return;
 	}
 	const auto started = std::chrono::steady_clock::now();
@@ -519,7 +630,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 	if (current >= blocks || available == 0) {
 		return;
 	}
-	const size_t slot_bytes  = static_cast<size_t>(b) * (input->sample_format == 0 ? 8 : 4);
+	const size_t slot_bytes  = static_cast<size_t>(b) * (job.format == 0 ? 8 : 4);
 
 	std::lock_guard    lock(g_acm_conv_mutex);
 	const AcmFftPlan*  plan = acm_plan(2 * b);
@@ -532,12 +643,11 @@ static void acm_conv_run(const AcmConvJob& job) {
 	bool                      any_loud    = false;
 
 	for (uint32_t channel = 0; channel < channels; channel++) {
-		const AcmReverbBuffer* history = input->history[channel];
-		const auto*            fresh   = static_cast<const float*>(input->input_channels[channel]);
-		if (!acm_pointer(history) || !acm_pointer(history->samples) || !acm_pointer(fresh)) {
+		unsigned char* ring  = job.history[channel];
+		const float*   fresh = job.fresh[channel];
+		if (ring == nullptr || fresh == nullptr) {
 			continue;
 		}
-		auto* ring = static_cast<unsigned char*>(history->samples);
 		auto  slot = [&](uint32_t age) { return reinterpret_cast<float*>(ring + static_cast<size_t>((current + age) % blocks) * slot_bytes); };
 		std::memmove(slot(0), fresh, static_cast<size_t>(b) * sizeof(float));
 		// KYTY_ACM_BYPASS=1 (test): the history ring is kept as the library keeps it, but no convolution runs and every
@@ -548,13 +658,10 @@ static void acm_conv_run(const AcmConvJob& job) {
 		}();
 		if (bypass) {
 			for (uint32_t o = 0; o < count; o++) {
-				const auto* output = static_cast<const AcmReverbOutput*>(out[o]);
-				if (!acm_pointer(output) || output->block_size != b || !acm_pointer(output->samples)) {
-					continue;
-				}
-				for (uint32_t oc = 0; oc < output->channel_count && oc < 16; oc++) {
-					if (acm_pointer(output->samples[oc])) {
-						std::memset(output->samples[oc], 0, static_cast<size_t>(b) * sizeof(float));
+				const AcmConvOutputJob& output = job.output[o];
+				for (uint32_t oc = 0; oc < output.channel_count; oc++) {
+					if (output.samples[oc] != nullptr) {
+						std::memset(output.samples[oc], 0, static_cast<size_t>(b) * sizeof(float));
 					}
 				}
 			}
@@ -579,31 +686,30 @@ static void acm_conv_run(const AcmConvJob& job) {
 		acm_block_spectrum(&past, current % blocks, available > 1 ? slot(1) : nullptr, slot(0), *plan, &work_re, &work_im);
 
 		for (uint32_t o = 0; o < count; o++) {
-			const auto* filter = static_cast<const AcmReverbFilter*>(ir[o]);
-			const auto* output = static_cast<const AcmReverbOutput*>(out[o]);
-			if (!acm_pointer(filter) || !acm_pointer(output) || filter->block_size != b || output->block_size != b || filter->block_count == 0 ||
-			    filter->block_count > 4096 || filter->channel_count == 0 || filter->channel_count > 16 || !acm_pointer(filter->channels) ||
-			    !acm_pointer(output->samples)) {
-				continue;
-			}
-			const uint32_t filter_channels = filter->channel_count;
-			if (filter_channels != channels && channels != 1 && filter_channels != 1) {
+			const AcmConvFilterJob& filter          = job.filter[o];
+			const AcmConvOutputJob& output          = job.output[o];
+			const uint32_t          filter_channels = filter.channel_count;
+			if (filter_channels == 0 || (filter_channels != channels && channels != 1 && filter_channels != 1)) {
 				continue;
 			}
 			const uint32_t first  = filter_channels == channels ? channel : 0;
 			const uint32_t last   = filter_channels == channels ? channel + 1 : channels == 1 ? filter_channels : 1;
-			const uint32_t length = std::min(available, filter->block_count);
-			const float    scale  = (gain != nullptr ? gain[o] : 1.0f) / static_cast<float>(2 * b);
+			const uint32_t length = std::min(available, filter.block_count);
+			const float    scale  = job.gain[o] / static_cast<float>(2 * b);
 			for (uint32_t fc = first; fc < last; fc++) {
-				const uint32_t         oc    = channel - first + fc;
-				const AcmReverbBuffer* taps  = filter->channels[fc];
-				if (oc >= output->channel_count || !acm_pointer(taps) || !acm_pointer(taps->samples) || !acm_pointer(output->samples[oc])) {
+				const uint32_t       oc       = channel - first + fc;
+				const unsigned char* tap_base = filter.taps[fc];
+				float*               target   = oc < output.channel_count ? output.samples[oc] : nullptr;
+				if (tap_base == nullptr || target == nullptr) {
 					continue;
 				}
-				const size_t filter_slot = static_cast<size_t>(b) * (filter->sample_format == 0 ? 8 : 4);
-				const auto*  tap_base    = static_cast<const unsigned char*>(taps->samples);
+				size_t filter_slot = static_cast<size_t>(b) * (filter.format == 0 ? 8 : 4);
+				if (!acm_fft_made(tap_base)) {
+					tap_base    = acm_title_filter(tap_base, filter.meta[fc], b, filter.block_count, filter.format, *plan);
+					filter_slot = static_cast<size_t>(b) * sizeof(float);
+				}
 				AcmSpectra&  response    = g_acm_filters[reinterpret_cast<uintptr_t>(tap_base)];
-				response.Shape(b, filter->block_count);
+				response.Shape(b, filter.block_count);
 				sum_re.assign(b + 1, 0.0f);
 				sum_im.assign(b + 1, 0.0f);
 				bool loud = false;
@@ -612,7 +718,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 				// block the title fills later is seen within 8 of this filter's jobs.
 				const uint32_t check = response.check++ & 7u;
 				// Two-level: blocks 0..F-1 here, the rest as the tail's partitions (acm_tail_*).
-				const uint32_t tail_blocks = std::min(filter->block_count, blocks);
+				const uint32_t tail_blocks = std::min(filter.block_count, blocks);
 				const bool     two         = big != nullptr && tail_blocks >= kAcmTailMinBlocks && tail() != nullptr;
 				const uint32_t head        = two ? std::min(length, kAcmTailFactor) : length;
 				const AcmTailOut* tail_out = nullptr;
@@ -665,7 +771,6 @@ static void acm_conv_run(const AcmConvJob& job) {
 					loud = true;
 					used_blocks++;
 				}
-				auto*      target    = static_cast<float*>(output->samples[oc]);
 				const bool tail_loud = tail_out != nullptr && tail_out->loud;
 				if (!loud && !tail_loud) {
 					std::memset(target, 0, static_cast<size_t>(b) * sizeof(float));
@@ -681,14 +786,11 @@ static void acm_conv_run(const AcmConvJob& job) {
 					std::memset(target, 0, static_cast<size_t>(b) * sizeof(float));
 				}
 				if (tail_loud) {
-					const float  g = gain != nullptr ? gain[o] : 1.0f;
+					const float  g = job.gain[o];
 					const float* y = tail_out->y.data() + static_cast<size_t>((tail_in->jobs - 1) % kAcmTailFactor) * b;
 					for (uint32_t i = 0; i < b; i++) {
 						target[i] += g * y[i];
 					}
-				}
-				for (uint32_t i = 0; i < b; i++) {
-					target[i] = std::isfinite(target[i]) ? target[i] : 0.0f;
 				}
 				any_loud = true;
 			}
@@ -723,7 +825,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 }
 
 // The job as the title records it: the ring moves now, as in the library (one block down, wrapping to the last; the
-// count of blocks held grows to the ring's), and the job waits for its batch to start.
+// count of blocks held grows to the ring's), the descriptors are read, and the job waits for its batch to start.
 static void acm_conv_record(void* in, uint32_t count, const void* const ir[], const float* gain, void* const out[]) {
 	auto* input = static_cast<AcmReverbInput*>(in);
 	if (!acm_pointer(input) || ir == nullptr || out == nullptr || count == 0 || count > 16) {
@@ -734,17 +836,60 @@ static void acm_conv_record(void* in, uint32_t count, const void* const ir[], co
 		return;
 	}
 	AcmConvJob job;
-	job.input = input;
 	job.current =
 	    (input->available_blocks == 0 || input->current_block == 0 || input->current_block > blocks ? blocks : input->current_block) - 1;
 	job.available           = std::min(input->available_blocks + 1, blocks);
 	input->current_block    = job.current;
 	input->available_blocks = job.available;
-	job.count               = count;
-	for (uint32_t i = 0; i < count; i++) {
-		job.ir[i]   = ir[i];
-		job.out[i]  = out[i];
-		job.gain[i] = gain != nullptr ? gain[i] : 1.0f;
+
+	const uint32_t                b = input->block_size, channels = input->channel_count, format = input->sample_format;
+	const AcmReverbBuffer* const* history = input->history;
+	const void* const*            fresh   = input->input_channels;
+	if ((b != 128 && b != 256 && b != 512 && b != 1024) || channels == 0 || channels > 16 || format > 1 || !acm_pointer(history) ||
+	    !acm_pointer(fresh)) {
+		return;
+	}
+	job.b = b, job.blocks = blocks, job.channels = channels, job.format = format, job.count = count;
+	for (uint32_t c = 0; c < channels; c++) {
+		const AcmReverbBuffer* ring = history[c];
+		void*                  data = acm_pointer(ring) ? ring->samples : nullptr;
+		const void*            in_c = fresh[c];
+		if (acm_pointer(data) && acm_pointer(in_c)) {
+			job.history[c] = static_cast<unsigned char*>(data);
+			job.fresh[c]   = static_cast<const float*>(in_c);
+		}
+	}
+	for (uint32_t o = 0; o < count; o++) {
+		job.gain[o]        = gain != nullptr ? gain[o] : 1.0f;
+		const auto* filter = static_cast<const AcmReverbFilter*>(ir[o]);
+		const auto* output = static_cast<const AcmReverbOutput*>(out[o]);
+		if (!acm_pointer(filter) || !acm_pointer(output)) {
+			continue;
+		}
+		const uint32_t                filter_blocks = filter->block_count, filter_channels = filter->channel_count;
+		const AcmReverbBuffer* const* taps          = filter->channels;
+		void* const*                  samples       = output->samples;
+		if (filter->block_size != b || output->block_size != b || filter_blocks == 0 || filter_blocks > 4096 || filter_channels == 0 ||
+		    filter_channels > 16 || !acm_pointer(taps) || !acm_pointer(samples)) {
+			continue;
+		}
+		AcmConvFilterJob& f = job.filter[o];
+		AcmConvOutputJob& w = job.output[o];
+		f.block_count       = filter_blocks;
+		f.channel_count     = filter_channels;
+		f.format            = filter->sample_format;
+		w.channel_count     = std::min<uint32_t>(output->channel_count, 16);
+		for (uint32_t fc = 0; fc < filter_channels; fc++) {
+			const AcmReverbBuffer* t = taps[fc];
+			const void*            d = acm_pointer(t) ? t->samples : nullptr;
+			f.taps[fc]               = acm_pointer(d) ? static_cast<const unsigned char*>(d) : nullptr;
+			const auto md            = reinterpret_cast<uintptr_t>(acm_pointer(t) ? t->block_metadata : nullptr);
+			f.meta[fc]               = md >= 0x10000 && md < 0x800000000000ull && (md & 1u) == 0 ? reinterpret_cast<const uint16_t*>(md) : nullptr;
+		}
+		for (uint32_t oc = 0; oc < w.channel_count; oc++) {
+			void* d       = samples[oc];
+			w.samples[oc] = acm_pointer(d) ? static_cast<float*>(d) : nullptr;
+		}
 	}
 	std::lock_guard lock(g_acm_pending_mutex);
 	g_acm_pending.push_back(job);
