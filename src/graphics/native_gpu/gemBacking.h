@@ -1087,9 +1087,10 @@ public:
 	// covers the whole window: amdgpu may then hold its mapping as one 2 MiB entry. On a kernel that clears the whole old
 	// mapping on a partial unmap (upstream 8b899b15, 7.4-rc5, Cc stable) the kept part waits for its buffer's next update,
 	// and a job still running on it faults; RemapKeptUnlocked maps the kept part again by itself first, so the split
-	// writes it in the same ioctl. A kernel with our 0033 (amdgpu.bc250_prt_remainder=Y) keeps the remainders' entries,
-	// so there it is not needed and costs a GEM_VA. KYTY_NATIVE_GPU_KEPT_REMAP (live): 1 on, 0 off, unset: on only when
-	// the kernel lacks bc250_prt_remainder (SteamOS and stock kernels, the AppImage's users).
+	// writes it in the same ioctl. Our 0033 (amdgpu.bc250_prt_remainder=Y) was meant to keep the remainders' entries,
+	// but a block mapping whose tail is unbound to PRT still leaves the kept head unmapped there (2026-12-06, board1:
+	// GPU page fault on the kept head 2.7 ms after the split, exit 70; none with the remap), so it is on there too; it
+	// costs one GEM_VA per such split. KYTY_NATIVE_GPU_KEPT_REMAP (live): 0 off, otherwise on.
 	struct KeptWindows {
 		bool head = false; // the window holding vaddr, when vaddr is not 2 MiB aligned
 		bool tail = false; // the window holding vaddr + size, when that is not 2 MiB aligned
@@ -1098,7 +1099,7 @@ public:
 	static bool KeptRemap() {
 		static const Common::Live::Int want("KYTY_NATIVE_GPU_KEPT_REMAP", -1);
 		const int v = want.Get();
-		return v == 1 || (v != 0 && !KernelPrtRemainder());
+		return v != 0;
 	}
 	KeptWindows KeptWindowsUnlocked(uint64_t vaddr, uint64_t size) const {
 		KeptWindows k;
