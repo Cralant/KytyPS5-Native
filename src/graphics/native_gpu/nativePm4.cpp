@@ -2345,7 +2345,7 @@ int FlattenInto(std::span<const uint32_t> in, std::vector<uint32_t>* out, int de
 			// The CP takes the branch but does not come back from it (probe --danger condib), and the PS5's does
 			// the same (its PFP COND_INDIRECT_BUFFER path is the stock one, microcode): inlining it as a call is
 			// the translator's choice, which KYTY_NATIVE_GPU_LOG_BRANCHES=1 logs for each branch (LogBranch). A
-			// branch on memory still refuses the buffer.
+			// branch on memory still refuses the buffer. One that ends its buffer is followed as a jump (below).
 			const bool always_branch = len == 14 && ((in[dw + 1] >> 8u) & 0x7u) == 0u && (in[dw + 1] & 0x3u) != 0u;
 			if (len != 4 && !always_branch) {
 				return stop("INDIRECT_BUFFER of another form", dw);
@@ -2379,7 +2379,21 @@ int FlattenInto(std::span<const uint32_t> in, std::vector<uint32_t>* out, int de
 			if (target == nullptr || out->size() + size > kMaxDwords) {
 				return stop("IB target null or too large", dw);
 			}
-			if (chain) {
+			// An always-taken branch with nothing after it in its buffer is a jump, as on the PS5, whose CP does not come
+			// back from a branch: followed like a chain (the target replaces the buffer, nothing nests). A title that
+			// links its buffers end to end with such branches was refused as "calls nested too deep" at the 17th, and
+			// the frame, sent without that branch, never finished on the GPU (SAROS, opening its upgrade screen: a gfx
+			// stall every time). Type 2 fillers after the branch count as nothing; inside a COND_EXEC it stays a call.
+			bool jump = always_branch && conds.empty();
+			for (size_t at = dw + len; jump && at < in.size(); at++) {
+				jump = (in[at] >> 30u) == 2u;
+			}
+			if (jump) {
+				if (std::FILE* f = BranchLog(); f != nullptr) {
+					LogBranch(f, in, dw, len, target, size, depth);
+				}
+			}
+			if (chain || jump) {
 				if (++hops > 65536u) {
 					return stop("chain too long", dw);
 				}
