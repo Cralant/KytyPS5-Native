@@ -892,6 +892,11 @@ public:
 				ok = CompletePrtFence("bind", vaddr, size);
 			}
 		}
+		// KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP: a view inside a PRT aperture too (va_sync is off for those): queued KFD work may
+		// write the committed pages at once (SAROS: atomics, which fault on a sparse page where a plain write is dropped).
+		if (KfdFlushOnMap() && !va_sync.on && m_va_point != va_sync.start) {
+			FlushAfterMap();
+		}
 		auto it = m_views.find(vaddr);
 		if (it != m_views.end() && it->second.size == size && it->second.offset == offset) {
 			it->second.gpu = ok;
@@ -1752,6 +1757,40 @@ public:
 	static constexpr uint32_t kVmOpBc250Flush        = 0xbc25;
 	static constexpr uint64_t kVmFlushOutCredited    = 1ull << 62u;
 	static constexpr uint64_t kVmFlushOutWaited      = 1ull << 63u;
+	// KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP=1 (opt-in): after every mapping change the kernel lets the update land and invalidates
+	// the TLBs of the VM's gfx and KFD VMIDs (LiveVmFlush), so KFD work that is already queued translates through the new
+	// page tables, as on the PS5. Without it the KFD VMIDs are invalidated only at a KFD submission.
+	static bool KfdFlushOnMap() {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP");
+			return v != nullptr && v[0] == '1';
+		}();
+		return on;
+	}
+	void FlushAfterMap() const {
+		static std::atomic<uint64_t> calls {0}, fails {0};
+		uint64_t                     out = 0;
+		static std::atomic<uint64_t> retries {0};
+		int                          r = LiveVmFlush(8, true, &out);
+		if (r == -ETIMEDOUT) {
+			// The updates in flight took longer than 8 ms: once more with room, so no mapping change goes without.
+			r = LiveVmFlush(100, true, &out);
+			const uint64_t k = retries.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (k <= 8 || (k & (k - 1)) == 0) {
+				std::fprintf(stderr, "GemBacking: flush after a mapping change timed out, retry %llu %s (%d)\n", static_cast<unsigned long long>(k),
+				             r == 0 ? "done" : "FAILED", r);
+			}
+		}
+		const uint64_t               n   = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (r != 0 && fails.fetch_add(1, std::memory_order_relaxed) < 8) {
+			std::fprintf(stderr, "GemBacking: flush after a mapping change FAILED (%d), call %llu\n", r, static_cast<unsigned long long>(n));
+		}
+		if (n == 1 || (n >= 4096 && (n & (n - 1)) == 0)) {
+			std::fprintf(stderr, "GemBacking: flush after every mapping change (KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP=1): %llu calls, %llu failed, gfx VMIDs 0x%04llx, KFD VMIDs 0x%04llx\n",
+			             static_cast<unsigned long long>(n), static_cast<unsigned long long>(fails.load(std::memory_order_relaxed)),
+			             static_cast<unsigned long long>(out & 0xffffu), static_cast<unsigned long long>((out >> 16u) & 0xffffu));
+		}
+	}
 	int LiveVmFlush(uint32_t timeout_ms, bool kfd = false, uint64_t* out = nullptr) const {
 		if (out != nullptr) {
 			*out = 0;
@@ -2786,6 +2825,9 @@ private:
                     g.WaitVaUpdates();
                 }
             }
+			if (on && g.m_va_point != start && KfdFlushOnMap()) {
+				g.FlushAfterMap();
+			}
 			on = false;
 		}
 		VaSync(const VaSync&)            = delete;
