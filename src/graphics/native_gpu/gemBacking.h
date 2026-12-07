@@ -330,6 +330,57 @@ private:
 	int                                         m_fd      = -1;
 };
 
+// Whether KFD queues hold unfinished work, for GemBacking's flush after a mapping change
+// (KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP=1): with nothing queued there is no running work to reach, and the next KFD
+// submission pays the flush (GemBacking::PayOwedFlush). `submitting` covers a submission under way, so a mapping
+// change sees either that or the sequence it left (a mapping thread sets the owed flag before it looks here; the
+// submitter raises `submitting` before it looks at the flag).
+struct KfdBusySlot {
+	std::atomic<const volatile uint32_t*> fence {nullptr}; // the queue's fence dword (the last sequence it finished)
+	std::atomic<uint64_t>                 seq {0};         // the last sequence queued
+};
+struct KfdBusy {
+	static constexpr int kMax = 16;
+	static inline KfdBusySlot       slot[kMax];
+	static inline std::atomic<int>  submitting {0};
+	static inline std::atomic<bool> untracked {false}; // a queue without a slot: always busy
+	static int Add(const volatile uint32_t* fence, uint64_t seq) {
+		for (int i = 0; i < kMax; i++) {
+			const volatile uint32_t* none = nullptr;
+			if (slot[i].fence.load() == nullptr) {
+				slot[i].seq.store(seq);
+				if (slot[i].fence.compare_exchange_strong(none, fence)) {
+					return i;
+				}
+			}
+		}
+		untracked.store(true);
+		return -1;
+	}
+	static void Remove(int i) {
+		if (i >= 0) {
+			slot[i].fence.store(nullptr);
+		}
+	}
+	static void Note(int i, uint64_t seq) {
+		if (i >= 0) {
+			slot[i].seq.store(seq);
+		}
+	}
+	static bool Busy() {
+		if (submitting.load() > 0 || untracked.load(std::memory_order_relaxed)) {
+			return true;
+		}
+		for (const KfdBusySlot& q: slot) {
+			const volatile uint32_t* f = q.fence.load();
+			if (f != nullptr && static_cast<int32_t>(*f - static_cast<uint32_t>(q.seq.load())) < 0) {
+				return true;
+			}
+		}
+		return false;
+	}
+};
+
 class GemBacking {
 public:
 	// Residency granularity. Listed in every submission, small blocks once cost CS time (16 MiB was
@@ -895,7 +946,7 @@ public:
 		// KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP: a view inside a PRT aperture too (va_sync is off for those): queued KFD work may
 		// write the committed pages at once (SAROS: atomics, which fault on a sparse page where a plain write is dropped).
 		if (KfdFlushOnMap() && !va_sync.on && m_va_point != va_sync.start) {
-			FlushAfterMap();
+			AfterMap(m_va_point);
 		}
 		auto it = m_views.find(vaddr);
 		if (it != m_views.end() && it->second.size == size && it->second.offset == offset) {
@@ -1757,39 +1808,109 @@ public:
 	static constexpr uint32_t kVmOpBc250Flush        = 0xbc25;
 	static constexpr uint64_t kVmFlushOutCredited    = 1ull << 62u;
 	static constexpr uint64_t kVmFlushOutWaited      = 1ull << 63u;
-	// KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP=1 (opt-in): after every mapping change the kernel lets the update land and invalidates
+	// KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP (on by default, =0 turns it off): after a mapping change the kernel lets the update land and invalidates
 	// the TLBs of the VM's gfx and KFD VMIDs (LiveVmFlush), so KFD work that is already queued translates through the new
 	// page tables, as on the PS5. Without it the KFD VMIDs are invalidated only at a KFD submission.
-	static bool KfdFlushOnMap() {
-		static const bool on = [] {
+	// =1: the KFD VMIDs only while KFD work is queued or being submitted; otherwise the next KFD submission pays theirs
+	// (PayOwedFlush) and the call invalidates the gfx VMIDs alone.
+	// =2: after every mapping change, whatever the queues hold.
+	static int KfdFlushOnMapMode() {
+		static const int mode = [] {
 			const char* v = std::getenv("KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP");
-			return v != nullptr && v[0] == '1';
+			return v == nullptr || v[0] == '\0' ? 1 : (v[0] == '0' ? 0 : (v[0] == '2' ? 2 : 1));
 		}();
-		return on;
+		return mode;
 	}
-	void FlushAfterMap() const {
-		static std::atomic<uint64_t> calls {0}, fails {0};
-		uint64_t                     out = 0;
-		static std::atomic<uint64_t> retries {0};
-		int                          r = LiveVmFlush(8, true, &out);
+	static bool KfdFlushOnMap() { return KfdFlushOnMapMode() != 0; }
+	// VaChanges() a flush after a mapping change has covered on the KFD VMIDs: a KFD submission needs no flush of its
+	// own up to it.
+	[[nodiscard]] uint64_t KfdFlushedChanges() const { return m_kfd_flushed_changes.load(std::memory_order_acquire); }
+	struct FlushMapStats {
+		std::atomic<uint64_t> calls {0}, fails {0}, retries {0}, skipped {0}, paid {0}, ns {0}, max_ns {0}, last_report {0};
+	};
+	static FlushMapStats& FlushStats() {
+		static FlushMapStats st;
+		return st;
+	}
+	// After a mapping change whose last update is timeline point `point`. True: the kernel let every update submitted
+	// so far land and invalidated the VMIDs (the caller need not wait for `point` itself). False: nothing is queued on
+	// the KFD queues, so the flush is owed to the next KFD submission, or it failed.
+	bool AfterMap(uint64_t point, uint32_t first_ms = 8) const {
+		if (m_live_flush.load(std::memory_order_relaxed) < 0) {
+			return false; // a kernel without the op: as with the switch off
+		}
+		m_flush_owed.store(true);
+		if (KfdFlushOnMapMode() == 1 && !KfdBusy::Busy()) {
+			// Nothing queued on the KFD queues: their VMIDs wait for the next KFD submission (the flag stays). The gfx
+			// VMIDs do not: the streamed gfx chain runs on, and a label it writes through a stale translation is lost
+			// (SAROS: the KFD queue then waits for that label for good, and draws flash).
+			FlushStats().skipped.fetch_add(1, std::memory_order_relaxed);
+			return FlushAfterMap(point, first_ms, true, false);
+		}
+		m_flush_owed.store(false);
+		return FlushAfterMap(point, first_ms, true);
+	}
+	// Before a KFD submission (KfdBusy::submitting raised): the flush mapping changes left while nothing was queued.
+	void PayOwedFlush() const {
+		if (m_live_flush.load(std::memory_order_relaxed) >= 0 && m_flush_owed.load() && m_flush_owed.exchange(false)) {
+			FlushStats().paid.fetch_add(1, std::memory_order_relaxed);
+			FlushAfterMap(m_va_deferred.load(std::memory_order_acquire), 8, false);
+		}
+	}
+	bool FlushAfterMap(uint64_t point, uint32_t first_ms, bool observe, bool kfd = true) const {
+		FlushMapStats& st      = FlushStats();
+		uint64_t       out     = 0;
+		const uint64_t changes = VaChanges();
+		struct timespec t0 {}, t1 {};
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		int r = LiveVmFlush(first_ms, kfd, &out);
 		if (r == -ETIMEDOUT) {
-			// The updates in flight took longer than 8 ms: once more with room, so no mapping change goes without.
-			r = LiveVmFlush(100, true, &out);
-			const uint64_t k = retries.fetch_add(1, std::memory_order_relaxed) + 1;
+			// The updates in flight took longer: once more with room, so no mapping change goes without.
+			r = LiveVmFlush(100, kfd, &out);
+			const uint64_t k = st.retries.fetch_add(1, std::memory_order_relaxed) + 1;
 			if (k <= 8 || (k & (k - 1)) == 0) {
 				std::fprintf(stderr, "GemBacking: flush after a mapping change timed out, retry %llu %s (%d)\n", static_cast<unsigned long long>(k),
 				             r == 0 ? "done" : "FAILED", r);
 			}
 		}
-		const uint64_t               n   = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-		if (r != 0 && fails.fetch_add(1, std::memory_order_relaxed) < 8) {
-			std::fprintf(stderr, "GemBacking: flush after a mapping change FAILED (%d), call %llu\n", r, static_cast<unsigned long long>(n));
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		const auto     ns = static_cast<uint64_t>(std::max<int64_t>(0, (t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)));
+		const uint64_t n  = st.calls.fetch_add(1, std::memory_order_relaxed) + 1;
+		st.ns.fetch_add(ns, std::memory_order_relaxed);
+		for (uint64_t cur = st.max_ns.load(std::memory_order_relaxed); cur < ns && !st.max_ns.compare_exchange_weak(cur, ns, std::memory_order_relaxed);) {
 		}
-		if (n == 1 || (n >= 4096 && (n & (n - 1)) == 0)) {
-			std::fprintf(stderr, "GemBacking: flush after every mapping change (KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP=1): %llu calls, %llu failed, gfx VMIDs 0x%04llx, KFD VMIDs 0x%04llx\n",
-			             static_cast<unsigned long long>(n), static_cast<unsigned long long>(fails.load(std::memory_order_relaxed)),
-			             static_cast<unsigned long long>(out & 0xffffu), static_cast<unsigned long long>((out >> 16u) & 0xffffu));
+		if (r == 0) {
+			if (((out >> 16u) & 0xffffu) != 0) {
+				for (uint64_t cur = m_kfd_flushed_changes.load(std::memory_order_relaxed);
+				     cur < changes && !m_kfd_flushed_changes.compare_exchange_weak(cur, changes, std::memory_order_release, std::memory_order_relaxed);) {
+				}
+			}
+			if (point != 0) {
+				NoteVaLanded(point);
+				if (observe) {
+					ObserveVaCompletion(point);
+				}
+			}
+		} else {
+			m_flush_owed.store(true);
+			if (st.fails.fetch_add(1, std::memory_order_relaxed) < 8) {
+				std::fprintf(stderr, "GemBacking: flush after a mapping change FAILED (%d), call %llu\n", r, static_cast<unsigned long long>(n));
+			}
 		}
+		const uint64_t now  = static_cast<uint64_t>(t1.tv_sec) * 1000000000ull + static_cast<uint64_t>(t1.tv_nsec);
+		uint64_t       last = st.last_report.load(std::memory_order_relaxed);
+		if (now - last > 10000000000ull && st.last_report.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+			const uint64_t total = st.ns.load(std::memory_order_relaxed);
+			std::fprintf(stderr,
+			             "GemBacking: flush after mapping changes (KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP=%d): %llu calls, %.1f ms in all (%.1f us each, longest %.0f us), "
+			             "%llu of them for the gfx VMIDs only (no KFD work queued), %llu paid at a KFD submission, %llu retries, %llu failed, gfx VMIDs 0x%04llx, KFD VMIDs 0x%04llx\n",
+			             KfdFlushOnMapMode(), static_cast<unsigned long long>(n), static_cast<double>(total) / 1e6, static_cast<double>(total) / 1e3 / static_cast<double>(n),
+			             static_cast<double>(st.max_ns.load(std::memory_order_relaxed)) / 1e3, static_cast<unsigned long long>(st.skipped.load(std::memory_order_relaxed)),
+			             static_cast<unsigned long long>(st.paid.load(std::memory_order_relaxed)), static_cast<unsigned long long>(st.retries.load(std::memory_order_relaxed)),
+			             static_cast<unsigned long long>(st.fails.load(std::memory_order_relaxed)), static_cast<unsigned long long>(out & 0xffffu),
+			             static_cast<unsigned long long>((out >> 16u) & 0xffffu));
+		}
+		return r == 0;
 	}
 	int LiveVmFlush(uint32_t timeout_ms, bool kfd = false, uint64_t* out = nullptr) const {
 		if (out != nullptr) {
@@ -2818,15 +2939,17 @@ private:
 		explicit VaSync(const GemBacking& b, bool wait = true): g(b), start(b.m_va_point), on(wait) {}
 		~VaSync() { Finish(); }
 		void Finish() {
-            if (on && g.m_va_point != start) {
-                if (defer && g.VaDeferWanted()) {
-                    g.DeferVaPoint(g.m_va_point);
-                } else {
-                    g.WaitVaUpdates();
-                }
-            }
-			if (on && g.m_va_point != start && KfdFlushOnMap()) {
-				g.FlushAfterMap();
+			if (on && g.m_va_point != start) {
+				const uint64_t point  = g.m_va_point;
+				const bool     later  = defer && g.VaDeferWanted();
+				if (later) {
+					g.DeferVaPoint(point);
+				}
+				// The flush after a mapping change waits for the updates in the kernel: no wait of our own after it.
+				const bool flushed = KfdFlushOnMap() && g.AfterMap(point, later ? 8u : 50u);
+				if (!later && !flushed) {
+					g.WaitVaUpdates();
+				}
 			}
 			on = false;
 		}
@@ -4431,6 +4554,8 @@ private:
 	Bo                            m_tlb_bo;              // FlushKfdTlb's buffer
 	mutable std::mutex            m_handles_mutex;       // m_last_handles
 	mutable std::vector<uint32_t> m_last_handles;        // CreatedHandles' last list
+	mutable std::atomic<bool>     m_flush_owed {false};          // AfterMap left the flush to the next KFD submission
+	mutable std::atomic<uint64_t> m_kfd_flushed_changes {0};     // KfdFlushedChanges
 	mutable std::atomic<uint64_t> m_va_changes {0};      // VaOp calls (FlushKfdTlb)
 	std::vector<std::pair<uint64_t, Bo>> m_retired;         // (VaChanges when moved off, buffer): ReleaseRetired
 	std::atomic<bool>             m_kfd_queues_used {false}; // SetKfdQueuesUsed

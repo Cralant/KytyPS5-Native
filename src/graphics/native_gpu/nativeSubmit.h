@@ -674,16 +674,36 @@ public:
 			const bool flush = flush_env == 1 || (flush_env == -1 && m_kfd_tlb_flush);
 			// The page-table updates the title's mapping calls left (KYTY_NATIVE_GPU_VA_DEFER) land before the queue
 			// runs anything, and before the TLB flush below, which must not run ahead of them.
+			// KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP: mapping changes made while nothing was queued left their flush to this
+			// submission; while it is under way they flush themselves (KfdBusy).
+			struct Submitting {
+				const bool on;
+				explicit Submitting(bool o): on(o) {
+					if (on) {
+						KfdBusy::submitting.fetch_add(1);
+					}
+				}
+				~Submitting() {
+					if (on) {
+						KfdBusy::submitting.fetch_sub(1);
+					}
+				}
+			} submitting(GemBacking::KfdFlushOnMap());
+			if (submitting.on) {
+				m_gem->PayOwedFlush();
+			}
 			m_gem->WaitVaDeferred(m_va_upto != nullptr ? m_va_upto->load(std::memory_order_acquire) : ~0ull);
 			m_gem->RefreshVaCompletion();
             if (const uint64_t changes = m_gem->VaChanges(); flush && m_kfd_va_changes.Needs(changes)) {
 				const double tf = NowSec();
-				const bool   ok = m_kfd_tlb_flush ? m_kfd_tlb_flush() : m_gem->FlushKfdTlb();
+				// A flush after a mapping change has invalidated the KFD VMIDs for these changes already.
+				const bool   by_map = submitting.on && m_gem->KfdFlushedChanges() >= changes;
+				const bool   ok     = by_map || (m_kfd_tlb_flush ? m_kfd_tlb_flush() : m_gem->FlushKfdTlb());
                 m_kfd_va_changes.Acknowledge(changes,ok);
                 if (ok && !m_gem->HasDelayedVaCompletion()) {
                     m_gem->ReleaseRetired(changes);
                 }
-				if (m_kfd_tlb_flushes++ < 8 || !ok) {
+				if (!by_map && (m_kfd_tlb_flushes++ < 8 || !ok)) {
 					std::fprintf(stderr, "NativeSubmitter: KFD TLB flush after GEM_VA changes %s, %.1f ms\n", ok ? "done" : "FAILED",
 					             (NowSec() - tf) * 1e3);
 				}
@@ -977,6 +997,7 @@ private:
 		if (m_kfd_queue[target.ring] == nullptr) {
 			m_kfd_rings &= ~(1u << target.ring);
 		} else {
+			m_kfd_queue[target.ring]->TrackBusy();
 			if (m_kfd_calibration != 0) {
 				m_kfd_queue[target.ring]->RaiseCalibration(m_kfd_calibration | target.ring);
 			}
