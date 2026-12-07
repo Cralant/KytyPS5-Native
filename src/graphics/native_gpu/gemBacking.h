@@ -1559,6 +1559,7 @@ public:
 		RetireBoUnlocked(block.bo);
 		block.bo       = Bo {};
 		block.resident = false;
+		m_handles_gen.fetch_add(1, std::memory_order_release);
 		if (index < m_block_resident_count) {
 			m_block_resident[index].store(0, std::memory_order_release); // (#61's AMM placement reads it lock-free)
 		}
@@ -1785,6 +1786,7 @@ public:
 		MarkVaStale();
 		RetireBoUnlocked(block.bo);
 		block.resident = false;
+		m_handles_gen.fetch_add(1, std::memory_order_release);
 		if (index < m_block_resident_count) {
 			m_block_resident[index].store(0, std::memory_order_release);
 		}
@@ -2280,15 +2282,26 @@ public:
 	// Turismo deadlocked so), the last list is returned. A block promoted meanwhile is listed by the
 	// next submission; always-valid blocks are never listed.
 	[[nodiscard]] std::vector<uint32_t> CreatedHandles() const {
+		// (#67, txjc) Unchanged since the last list (no block, carve or external buffer came or went): that list, without
+		// m_lock. KYTY_NATIVE_GPU_HANDLES_CACHE=0 (live) scans every time, as before.
+		static const Common::Live::Int cache("KYTY_NATIVE_GPU_HANDLES_CACHE", 1);
+		const uint64_t gen = m_handles_gen.load(std::memory_order_acquire);
+		if (cache.Get() != 0) {
+			std::lock_guard<std::mutex> last(m_handles_mutex);
+			if (m_last_handles_gen == gen) {
+				return m_last_handles;
+			}
+		}
 		GemLockSite gem_lock_site(__func__);
 		std::unique_lock<TimedMutex> lock(m_lock, std::try_to_lock);
 		if (!lock.owns_lock()) {
 			std::lock_guard<std::mutex> last(m_handles_mutex);
-			if (!m_last_handles.empty()) {
+			if (m_last_handles_gen != 0) {
 				return m_last_handles;
 			}
 			lock.lock();
 		}
+		const uint64_t        cur_gen = m_handles_gen.load(std::memory_order_acquire);
 		std::vector<uint32_t> handles;
 		handles.reserve(m_blocks.size() + m_external.size() + m_carves.size() + 1);
 		for (const auto& block: m_blocks) {
@@ -2309,7 +2322,8 @@ public:
 		}
 		{
 			std::lock_guard<std::mutex> last(m_handles_mutex);
-			m_last_handles = handles;
+			m_last_handles     = handles;
+			m_last_handles_gen = cur_gen;
 		}
 		return handles;
 	}
@@ -2503,6 +2517,7 @@ public:
 		}
 		MarkVaStale(); // KFD queues may hold translations to the block buffers: flushed before the next KFD submission
 		m_carves[b] = Carve {bo, size, true};
+		m_handles_gen.fetch_add(1, std::memory_order_release);
 		m_carved_bytes += size;
 		uint64_t usable = 0;
 		uint64_t used   = 0;
@@ -4141,6 +4156,7 @@ private:
 			::munmap(from_cpu, block.size);
 			RetireBoUnlocked(block.bo);
 			block.bo = bo;
+			m_handles_gen.fetch_add(1, std::memory_order_release);
 			std::fprintf(stderr, "GemBacking: block %llu moved to an exportable buffer\n", static_cast<unsigned long long>(index));
 			return true;
 		}
@@ -4148,6 +4164,7 @@ private:
 		            static_cast<off_t>(block.size));
 		block.bo       = bo;
 		block.resident = true;
+		m_handles_gen.fetch_add(1, std::memory_order_release);
 		if (index < m_block_resident_count) {
 			m_block_resident[index].store(1, std::memory_order_release);
 		}
@@ -4261,6 +4278,7 @@ private:
 				return false;
 			}
 			m_external.emplace(vaddr, External {vaddr + size, 0, gpu_write, a.handle});
+			m_handles_gen.fetch_add(1, std::memory_order_release);
 			pending.push_back({vaddr, vaddr + size, gpu_write});
 			return true;
 		}
@@ -4291,6 +4309,7 @@ private:
 			MarkVaStale(); // a KFD queue may hold the PRT translations (zeros) of the hole
 		}
 		m_external.emplace(vaddr, External {vaddr + size, u.handle, gpu_write});
+		m_handles_gen.fetch_add(1, std::memory_order_release);
 		pending.push_back({vaddr, vaddr + size, gpu_write, VmCompletionWanted() && m_va_syncobj ? m_va_point : 0});
 		return true;
 	}
@@ -4646,6 +4665,7 @@ private:
 				m_mapping_index.Erase(GpuMappingIndex::Kind::External, it->first, it->second.end);
 				overlapping.emplace_back(it->first, it->second);
 				it = m_external.erase(it);
+				m_handles_gen.fetch_add(1, std::memory_order_release);
 			} else {
 				++it;
 			}
@@ -4764,6 +4784,8 @@ private:
 	mutable std::vector<uint32_t> m_last_handles;        // CreatedHandles' last list
 	mutable std::atomic<bool>     m_flush_owed {false};          // AfterMap left the flush to the next KFD submission
 	mutable std::atomic<uint64_t> m_kfd_flushed_changes {0};     // KfdFlushedChanges
+	mutable std::atomic<uint64_t> m_handles_gen {1};     // bumped on any resident/carve/external change (CreatedHandles)
+	mutable uint64_t              m_last_handles_gen = 0; // under m_handles_mutex: m_handles_gen of m_last_handles
 	mutable std::atomic<uint64_t> m_va_changes {0};      // VaOp calls (FlushKfdTlb)
 	std::vector<std::pair<uint64_t, Bo>> m_retired;         // (VaChanges when moved off, buffer): ReleaseRetired
 	std::atomic<bool>             m_has_retired {false};    // lock-free check for pending m_retired entries
