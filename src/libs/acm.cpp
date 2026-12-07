@@ -17,7 +17,9 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <new>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -212,10 +214,49 @@ static const AcmFftPlan* acm_plan(uint32_t n) { // (under g_acm_conv_mutex)
 	return &it->second;
 }
 
+// The large arrays of the tables below (acm_cache_sweep drops their entries) are pages of their own: freed through the
+// C library, the 0.1-0.4 MiB blocks of a dropped entry stayed in the arenas of the threads that made them (a title an
+// hour in: 890 MiB of arenas for 210 MiB in use). An array of 64 KiB or more is mapped, and unmapped when it goes.
+template <class T>
+struct AcmPages {
+	using value_type = T;
+	static constexpr size_t kMapped = 64u * 1024u;
+	AcmPages() noexcept = default;
+	template <class U>
+	AcmPages(const AcmPages<U>& /*other*/) noexcept {} // NOLINT(google-explicit-constructor)
+	T* allocate(size_t n) {
+		const size_t bytes = n * sizeof(T);
+		if (bytes < kMapped) {
+			return static_cast<T*>(::operator new(bytes));
+		}
+		void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		EXIT_IF(p == MAP_FAILED);
+		return static_cast<T*>(p);
+	}
+	void deallocate(T* p, size_t n) noexcept {
+		const size_t bytes = n * sizeof(T);
+		if (bytes < kMapped) {
+			::operator delete(p);
+		} else {
+			munmap(p, bytes);
+		}
+	}
+	template <class U>
+	bool operator==(const AcmPages<U>& /*other*/) const noexcept {
+		return true;
+	}
+	template <class U>
+	bool operator!=(const AcmPages<U>& /*other*/) const noexcept {
+		return false;
+	}
+};
+template <class T>
+using AcmArray = std::vector<T, AcmPages<T>>;
+
 // The spectra of a ring of blocks (a history, or a filter's blocks): bins 0..blockSize of the 2 x blockSize transform.
 struct AcmSpectra {
 	uint32_t              block_size = 0, block_count = 0;
-	std::vector<float>    re, im;
+	AcmArray<float>       re, im;
 	std::vector<uint64_t> tag;   // filters: what the block held when its spectrum was made
 	std::vector<uint8_t>  state; // 0 not made, 1 made, 2 made and all zero
 	uint32_t              check = 0; // filters: which eighth of the blocks this job re-reads (acm_conv_run)
@@ -300,15 +341,15 @@ struct AcmTailInput {
 	uint64_t             seed = 0;     // which seeding (outputs made before it are stale)
 	uint64_t             jobs = 0;     // blocks fed since the seeding
 	uint64_t             segments = 0; // full segments since the seeding
-	std::vector<float>   seg, prev;    // the segment being filled, the last full one
-	std::vector<float>   re, im;       // [S(q-1) | S(q)] of the last `depth` full segments, P + 1 bins each
+	AcmArray<float>      seg, prev;    // the segment being filled, the last full one
+	AcmArray<float>      re, im;       // [S(q-1) | S(q)] of the last `depth` full segments, P + 1 bins each
 	std::vector<uint8_t> loud;
 	int64_t              used_ms = 0;
 };
 struct AcmTailFilter {
 	uint32_t             b = 0, blocks = 0, chunks = 0; // blocks: the filter's, capped at the ring's
 	uint64_t             epoch = 1;                     // grows when a partition is made again
-	std::vector<float>   re, im;
+	AcmArray<float>      re, im;
 	std::vector<uint8_t> state; // per partition: 0 to make, 1 made, 2 made and all zero
 	std::vector<uint64_t> tag;  // per block: what it held when its partition was made (blocks 0..F-1 unused)
 	int64_t              used_ms = 0;
@@ -316,7 +357,7 @@ struct AcmTailFilter {
 struct AcmTailOut {
 	uint64_t           group = ~0ull, seed = 0, epoch = 0;
 	bool               loud = false;
-	std::vector<float> y; // the group's P samples, normalized, before the gain
+	AcmArray<float>    y; // the group's P samples, normalized, before the gain
 	int64_t            used_ms = 0;
 };
 static uint64_t                                                           g_acm_tail_seeds = 0;
@@ -511,7 +552,7 @@ static float acm_half(uint16_t h) {
 // a block the title changes is seen as acm_block_tag sees it for the others: at once when new, within 8 jobs otherwise.
 struct AcmTitleFilter {
 	uint32_t              b = 0, blocks = 0, check = 0;
-	std::vector<float>    samples;
+	AcmArray<float>       samples;
 	std::vector<uint64_t> tag;
 	int64_t               used_ms = 0;
 };
@@ -637,8 +678,8 @@ static std::vector<AcmConvJob>  g_acm_pending;
 // KYTY_ACM_CACHE_IDLE_S seconds (30: a reverb that plays is named by a job every block) and, while the tables hold more
 // than KYTY_ACM_CACHE_MIB (256), the ones idle the longest, down to 2 s. A title filter's samples are the key of its
 // spectra and of its tail: those go with it. Once a second, after a job (under g_acm_conv_mutex).
-template <class T>
-static uint64_t acm_bytes(const std::vector<T>& v) {
+template <class T, class A>
+static uint64_t acm_bytes(const std::vector<T, A>& v) {
 	return static_cast<uint64_t>(v.capacity()) * sizeof(T);
 }
 static uint64_t acm_entry_bytes(const AcmSpectra& e) {
