@@ -41,6 +41,7 @@ struct AcmBatchError {
 
 static std::atomic_uint32_t g_acm_next_context {1};
 static std::atomic_uint32_t g_acm_next_batch {1};
+static std::atomic_int32_t  g_acm_contexts {0}; // contexts made and not destroyed
 
 static void acm_advance_batch(AcmBatchInfo* info, size_t bytes) {
 	if (info == nullptr || info->buffer == nullptr || info->buffer_size == 0) {
@@ -218,6 +219,7 @@ struct AcmSpectra {
 	std::vector<uint64_t> tag;   // filters: what the block held when its spectrum was made
 	std::vector<uint8_t>  state; // 0 not made, 1 made, 2 made and all zero
 	uint32_t              check = 0; // filters: which eighth of the blocks this job re-reads (acm_conv_run)
+	int64_t               used_ms = 0; // the last job that named it (acm_cache_sweep)
 	void Shape(uint32_t size, uint32_t count) {
 		if (size == block_size && count == block_count) {
 			return;
@@ -234,6 +236,7 @@ static std::mutex                                g_acm_conv_mutex;
 static std::unordered_map<uintptr_t, AcmSpectra> g_acm_histories, g_acm_filters;
 static uint64_t g_acm_conv_jobs = 0, g_acm_conv_ns = 0, g_acm_conv_max_ns = 0, g_acm_conv_blocks = 0, g_acm_conv_loud = 0;
 static int64_t  g_acm_conv_report_ms = 0;
+static int64_t  g_acm_job_ms = 0; // when the job that runs now started: the stamp of every table entry it names
 
 // A filter block's fingerprint: 24 of its words, spread over the block. Enough to see a block the title filled later.
 static uint64_t acm_block_tag(const float* block, uint32_t block_size) {
@@ -300,6 +303,7 @@ struct AcmTailInput {
 	std::vector<float>   seg, prev;    // the segment being filled, the last full one
 	std::vector<float>   re, im;       // [S(q-1) | S(q)] of the last `depth` full segments, P + 1 bins each
 	std::vector<uint8_t> loud;
+	int64_t              used_ms = 0;
 };
 struct AcmTailFilter {
 	uint32_t             b = 0, blocks = 0, chunks = 0; // blocks: the filter's, capped at the ring's
@@ -307,11 +311,13 @@ struct AcmTailFilter {
 	std::vector<float>   re, im;
 	std::vector<uint8_t> state; // per partition: 0 to make, 1 made, 2 made and all zero
 	std::vector<uint64_t> tag;  // per block: what it held when its partition was made (blocks 0..F-1 unused)
+	int64_t              used_ms = 0;
 };
 struct AcmTailOut {
 	uint64_t           group = ~0ull, seed = 0, epoch = 0;
 	bool               loud = false;
 	std::vector<float> y; // the group's P samples, normalized, before the gain
+	int64_t            used_ms = 0;
 };
 static uint64_t                                                           g_acm_tail_seeds = 0;
 static std::unordered_map<uintptr_t, AcmTailInput>                        g_acm_tail_inputs;
@@ -351,6 +357,7 @@ static void acm_tail_push(AcmTailInput& t, const float* x, const AcmFftPlan& big
 static AcmTailInput& acm_tail_input(uintptr_t ring, uint32_t b, uint32_t ring_blocks, uint32_t current, uint32_t available,
                                     const std::function<const float*(uint32_t)>& age, const AcmFftPlan& big, std::vector<float>* work) {
 	AcmTailInput& t        = g_acm_tail_inputs[ring];
+	t.used_ms              = g_acm_job_ms;
 	const bool    in_step  = t.seeded && t.b == b && t.ring_blocks == ring_blocks &&
 	                         current == (t.last_current + ring_blocks - 1) % ring_blocks &&
 	                         available == std::min(t.last_available + 1, ring_blocks);
@@ -380,6 +387,7 @@ static AcmTailInput& acm_tail_input(uintptr_t ring, uint32_t b, uint32_t ring_bl
 // The tail partitions of a filter (its blocks kAcmTailFactor..blocks-1), made again where `dirty` says a block changed.
 static AcmTailFilter& acm_tail_filter(uintptr_t taps, uint32_t b, uint32_t blocks) {
 	AcmTailFilter& f = g_acm_tail_filters[{taps, blocks}];
+	f.used_ms        = g_acm_job_ms;
 	if (f.b != b || f.blocks != blocks) {
 		const uint32_t p = kAcmTailFactor * b;
 		f.b              = b;
@@ -428,6 +436,7 @@ static const AcmTailOut& acm_tail_output(uintptr_t ring, uintptr_t taps, const A
                                          const AcmFftPlan& big, std::vector<float>* work, std::vector<float>* sum_re,
                                          std::vector<float>* sum_im, uint64_t* products) {
 	AcmTailOut&    o     = g_acm_tail_outs[{ring, taps}];
+	o.used_ms            = g_acm_job_ms;
 	const uint64_t group = (t.jobs - 1) / kAcmTailFactor;
 	if (o.group == group && o.seed == t.seed && o.epoch == f.epoch) {
 		return o;
@@ -504,6 +513,7 @@ struct AcmTitleFilter {
 	uint32_t              b = 0, blocks = 0, check = 0;
 	std::vector<float>    samples;
 	std::vector<uint64_t> tag;
+	int64_t               used_ms = 0;
 };
 static std::unordered_map<uintptr_t, AcmTitleFilter> g_acm_title_filters; // (under g_acm_conv_mutex)
 
@@ -511,6 +521,7 @@ static const unsigned char* acm_title_filter(const unsigned char* base, const ui
                                              const AcmFftPlan& plan) {
 	static std::vector<float> re, im, time;
 	AcmTitleFilter&           f = g_acm_title_filters[reinterpret_cast<uintptr_t>(base)];
+	f.used_ms                   = g_acm_job_ms;
 	if (f.b != b || f.blocks != blocks) {
 		f.b      = b;
 		f.blocks = blocks;
@@ -618,6 +629,111 @@ struct AcmConvJob {
 static std::mutex               g_acm_pending_mutex;
 static std::vector<AcmConvJob>  g_acm_pending;
 
+// The tables above are keyed by the title's buffers, and the library has no call that says a buffer is gone: a title
+// that goes through many reverbs (an impulse response a room, each at an address of its own) left an entry behind for
+// every one, 0.3-0.8 MiB of spectra each, for as long as it ran (one held 490 MiB of them after 20 minutes of play, and
+// the host ran out of RAM). An entry is only a copy of what the title's memory holds, checked against it on every use
+// (acm_block_tag), so dropping one costs its making again and nothing else. Dropped: an entry no job named for
+// KYTY_ACM_CACHE_IDLE_S seconds (30: a reverb that plays is named by a job every block) and, while the tables hold more
+// than KYTY_ACM_CACHE_MIB (256), the ones idle the longest, down to 2 s. A title filter's samples are the key of its
+// spectra and of its tail: those go with it. Once a second, after a job (under g_acm_conv_mutex).
+template <class T>
+static uint64_t acm_bytes(const std::vector<T>& v) {
+	return static_cast<uint64_t>(v.capacity()) * sizeof(T);
+}
+static uint64_t acm_entry_bytes(const AcmSpectra& e) {
+	return acm_bytes(e.re) + acm_bytes(e.im) + acm_bytes(e.tag) + acm_bytes(e.state);
+}
+static uint64_t acm_entry_bytes(const AcmTailInput& e) {
+	return acm_bytes(e.seg) + acm_bytes(e.prev) + acm_bytes(e.re) + acm_bytes(e.im) + acm_bytes(e.loud);
+}
+static uint64_t acm_entry_bytes(const AcmTailFilter& e) {
+	return acm_bytes(e.re) + acm_bytes(e.im) + acm_bytes(e.state) + acm_bytes(e.tag);
+}
+static uint64_t acm_entry_bytes(const AcmTailOut& e) {
+	return acm_bytes(e.y);
+}
+static uint64_t acm_entry_bytes(const AcmTitleFilter& e) {
+	return acm_bytes(e.samples) + acm_bytes(e.tag);
+}
+static uint64_t g_acm_cache_bytes = 0, g_acm_cache_entries = 0, g_acm_cache_dropped = 0, g_acm_cache_reported = 0;
+static int64_t  g_acm_cache_sweep_ms = 0, g_acm_cache_report_ms = 0;
+
+static int64_t acm_cache_setting(const char* name, int64_t value, int64_t least) {
+	if (const char* v = std::getenv(name); v != nullptr && v[0] != '\0') {
+		value = std::strtoll(v, nullptr, 10);
+	}
+	return std::max(value, least);
+}
+
+static void acm_cache_sweep(int64_t now_ms) {
+	if (now_ms - g_acm_cache_sweep_ms < 1000) {
+		return;
+	}
+	g_acm_cache_sweep_ms = now_ms;
+	constexpr int64_t     least_ms = 2000;
+	static const int64_t  limit_ms = acm_cache_setting("KYTY_ACM_CACHE_IDLE_S", 30, 2) * 1000;
+	static const uint64_t cap      = static_cast<uint64_t>(acm_cache_setting("KYTY_ACM_CACHE_MIB", 256, 1)) << 20u;
+	for (int64_t idle_ms = limit_ms;; idle_ms /= 2) {
+		uint64_t                      bytes = 0, entries = 0;
+		std::unordered_set<uintptr_t> gone; // the samples of the title filters this pass dropped
+		for (auto it = g_acm_title_filters.begin(); it != g_acm_title_filters.end();) {
+			if (now_ms - it->second.used_ms > idle_ms) {
+				gone.insert(reinterpret_cast<uintptr_t>(it->second.samples.data()));
+				it = g_acm_title_filters.erase(it);
+				g_acm_cache_dropped++;
+			} else {
+				bytes += acm_entry_bytes(it->second);
+				entries++;
+				++it;
+			}
+		}
+		const auto pass = [&](auto& table, const auto& orphan) {
+			for (auto it = table.begin(); it != table.end();) {
+				if (now_ms - it->second.used_ms > idle_ms || orphan(it->first)) {
+					it = table.erase(it);
+					g_acm_cache_dropped++;
+				} else {
+					bytes += acm_entry_bytes(it->second);
+					entries++;
+					++it;
+				}
+			}
+		};
+		pass(g_acm_histories, [](uintptr_t) { return false; });
+		pass(g_acm_filters, [&](uintptr_t taps) { return gone.count(taps) != 0; });
+		pass(g_acm_tail_inputs, [](uintptr_t) { return false; });
+		pass(g_acm_tail_filters, [&](const std::pair<uintptr_t, uint32_t>& key) { return gone.count(key.first) != 0; });
+		pass(g_acm_tail_outs, [&](const std::pair<uintptr_t, uintptr_t>& key) { return gone.count(key.second) != 0; });
+		g_acm_cache_bytes   = bytes;
+		g_acm_cache_entries = entries;
+		if (bytes <= cap || idle_ms / 2 < least_ms) {
+			break;
+		}
+	}
+	// What the tables hold, when entries were dropped since the last line (at most a line a minute).
+	if (g_acm_cache_dropped != g_acm_cache_reported && now_ms - g_acm_cache_report_ms >= 60000) {
+		std::fprintf(stderr, "[acm] cache: %llu entries, %.1f MiB, %llu dropped so far\n", static_cast<unsigned long long>(g_acm_cache_entries),
+		             static_cast<double>(g_acm_cache_bytes) / 1048576.0, static_cast<unsigned long long>(g_acm_cache_dropped));
+		g_acm_cache_reported  = g_acm_cache_dropped;
+		g_acm_cache_report_ms = now_ms;
+	}
+}
+
+// Every table emptied (the last context is gone: nothing of the title's is left to convolve).
+static void acm_cache_clear() {
+	std::lock_guard lock(g_acm_conv_mutex);
+	g_acm_cache_dropped += g_acm_histories.size() + g_acm_filters.size() + g_acm_tail_inputs.size() + g_acm_tail_filters.size() +
+	                       g_acm_tail_outs.size() + g_acm_title_filters.size();
+	g_acm_histories.clear();
+	g_acm_filters.clear();
+	g_acm_tail_inputs.clear();
+	g_acm_tail_filters.clear();
+	g_acm_tail_outs.clear();
+	g_acm_title_filters.clear();
+	g_acm_cache_bytes = g_acm_cache_entries = 0;
+}
+
 static void acm_conv_run(const AcmConvJob& job) {
 	const uint32_t count = job.count;
 	const uint32_t b = job.b, blocks = job.blocks, channels = job.channels;
@@ -633,6 +749,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 	const size_t slot_bytes  = static_cast<size_t>(b) * (job.format == 0 ? 8 : 4);
 
 	std::lock_guard    lock(g_acm_conv_mutex);
+	g_acm_job_ms = std::chrono::duration_cast<std::chrono::milliseconds>(started.time_since_epoch()).count();
 	const AcmFftPlan*  plan = acm_plan(2 * b);
 	if (plan == nullptr) {
 		return;
@@ -680,6 +797,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 			return tail_in;
 		};
 		AcmSpectra& past = g_acm_histories[reinterpret_cast<uintptr_t>(ring)];
+		past.used_ms = g_acm_job_ms;
 		past.Shape(b, blocks);
 		// The newest block's spectrum, over [the block before it | it]. Older ones were made when they were the newest;
 		// one this table never saw (the table is younger than the ring) is made from the ring now.
@@ -709,6 +827,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 					filter_slot = static_cast<size_t>(b) * sizeof(float);
 				}
 				AcmSpectra&  response    = g_acm_filters[reinterpret_cast<uintptr_t>(tap_base)];
+				response.used_ms = g_acm_job_ms;
 				response.Shape(b, filter.block_count);
 				sum_re.assign(b + 1, 0.0f);
 				sum_im.assign(b + 1, 0.0f);
@@ -813,12 +932,15 @@ static void acm_conv_run(const AcmConvJob& job) {
 	if (g_acm_conv_report_ms == 0) {
 		g_acm_conv_report_ms = now_ms;
 	}
+	acm_cache_sweep(g_acm_job_ms); // (no entry of this job is named after this line)
 	if (stats && now_ms - g_acm_conv_report_ms >= 10000) {
-		std::fprintf(stderr, "[acm] conv in %.1f s: %llu jobs (%llu with sound), %.1f us each (max %.1f), %.1f blocks a job, %.1f%% of a core\n",
+		std::fprintf(stderr, "[acm] conv in %.1f s: %llu jobs (%llu with sound), %.1f us each (max %.1f), %.1f blocks a job, %.1f%% of a core; cache %llu entries, %.1f MiB, %llu dropped\n",
 		             static_cast<double>(now_ms - g_acm_conv_report_ms) / 1000.0, static_cast<unsigned long long>(g_acm_conv_jobs),
 		             static_cast<unsigned long long>(g_acm_conv_loud), static_cast<double>(g_acm_conv_ns) / 1000.0 / g_acm_conv_jobs,
 		             static_cast<double>(g_acm_conv_max_ns) / 1000.0, static_cast<double>(g_acm_conv_blocks) / g_acm_conv_jobs,
-		             static_cast<double>(g_acm_conv_ns) / 1e4 / static_cast<double>(now_ms - g_acm_conv_report_ms));
+		             static_cast<double>(g_acm_conv_ns) / 1e4 / static_cast<double>(now_ms - g_acm_conv_report_ms),
+		             static_cast<unsigned long long>(g_acm_cache_entries), static_cast<double>(g_acm_cache_bytes) / 1048576.0,
+		             static_cast<unsigned long long>(g_acm_cache_dropped));
 		g_acm_conv_jobs = g_acm_conv_ns = g_acm_conv_max_ns = g_acm_conv_blocks = g_acm_conv_loud = 0;
 		g_acm_conv_report_ms = now_ms;
 	}
@@ -983,6 +1105,7 @@ int KYTY_SYSV_ABI AcmContextCreate(AcmContextId* context) {
 	EXIT_NOT_IMPLEMENTED(context == nullptr);
 
 	*context = g_acm_next_context.fetch_add(1, std::memory_order_relaxed);
+	g_acm_contexts.fetch_add(1, std::memory_order_relaxed);
 
 	LOGF("\t context = %" PRIu32 "\n", *context);
 
@@ -992,6 +1115,10 @@ int KYTY_SYSV_ABI AcmContextCreate(AcmContextId* context) {
 int KYTY_SYSV_ABI AcmContextDestroy(AcmContextId context) {
 	PRINT_NAME();
 	LOGF("\t context = %" PRIu32 "\n", context);
+	if (g_acm_contexts.fetch_sub(1, std::memory_order_relaxed) <= 1) {
+		g_acm_contexts.store(0, std::memory_order_relaxed);
+		acm_cache_clear();
+	}
 	return OK;
 }
 
