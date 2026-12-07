@@ -1805,6 +1805,7 @@ public:
 			}
 		}
 		m_cv.notify_all();
+		m_poll_cv.notify_all();
 		s_engines[m_engine == Engine::Amm ? 1 : 0] = nullptr;
 	}
 
@@ -1814,6 +1815,14 @@ public:
 	void Wake() {
 		m_events.fetch_add(1, std::memory_order_release);
 		m_cv.notify_all();
+		m_poll_cv.notify_all();
+	}
+	// Under m_mutex, before a worker leaves for work or sleeps without polling: a waiting worker that slept while it
+	// polled takes the polling over, so a met wait is still seen within 100 us.
+	void HandPoll() {
+		if (m_poll_sleepers != 0 && !m_polling) {
+			m_poll_cv.notify_one();
+		}
 	}
 	void PokeOther() const {
 		if (CommandEngine* other = s_engines[m_engine == Engine::Amm ? 0 : 1]; other != nullptr) {
@@ -2415,6 +2424,7 @@ private:
 				const bool va_batch_more =
 				    va_batch && barrier->cursor + 1 < barrier->commands.size() &&
 				    std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[barrier->cursor + 1].data);
+				HandPoll();
 				lock.unlock();
 				const double started = profile_map ? NowSeconds() : 0.0;
 				if (va_batch) {
@@ -2475,11 +2485,23 @@ private:
 			}
 			auto queue = std::find_if(m_pieces.begin(), m_pieces.end(), [](const auto& pieces) { return !pieces.empty(); });
 			if (queue == m_pieces.end()) {
-				if (waiting) {
-					m_cv.wait_for(lock, std::chrono::microseconds(100), [&] {
-						return stop.stop_requested() || m_events.load(std::memory_order_acquire) != seen;
-					});
+				const auto moved = [&] { return stop.stop_requested() || m_events.load(std::memory_order_acquire) != seen; };
+				// One waiting worker polls (100 us) for a wait to be met (superkeka #68, txjc); the other waiting workers sleep
+				// until an event, or until the poller leaves for work or stops waiting and hands the polling on (HandPoll).
+				// KYTY_APR_ONE_POLLER=0 (live): every waiting worker polls, as before.
+				static const Common::Live::Int one_poller("KYTY_APR_ONE_POLLER", 1);
+				if (waiting && one_poller.Get() == 0) {
+					m_cv.wait_for(lock, std::chrono::microseconds(100), moved);
+				} else if (waiting && !m_polling) {
+					m_polling = true;
+					m_cv.wait_for(lock, std::chrono::microseconds(100), moved);
+					m_polling = false;
+				} else if (waiting) {
+					m_poll_sleepers++;
+					m_poll_cv.wait(lock, [&] { return moved() || !m_polling; });
+					m_poll_sleepers--;
 				} else {
+					HandPoll();
 					m_cv.wait(lock);
 				}
 				continue;
@@ -2489,6 +2511,7 @@ private:
 			const auto& r = Read(*piece.s, piece.read);
 			const auto* host_file = piece.s->reads[piece.read].host_file;
 			const bool profile_read = LogStreamingTiming();
+			HandPoll();
 			lock.unlock();
 			const double started = profile_read ? NowSeconds() : 0.0;
 			uint64_t  bytes_read = 0;
@@ -2583,6 +2606,9 @@ private:
 	std::condition_variable             m_cv;
 	std::atomic<uint64_t>               m_events {0};                // Wake()s, for a waiting worker's sleep
 	inline static CommandEngine*        s_engines[2] = {};           // APR, AMM (PokeOther)
+	std::condition_variable             m_poll_cv;                   // waiting workers while another one polls
+	bool                                m_polling       = false;     // under m_mutex: a worker polls for a wait
+	uint32_t                            m_poll_sleepers = 0;         // under m_mutex: waiting workers on m_poll_cv
 	std::vector<std::deque<Submission>> m_queues;
 	std::vector<std::deque<Piece>>      m_pieces; // the pieces of each priority's reads, in order
 	std::vector<PriorityTiming>         m_timing;
