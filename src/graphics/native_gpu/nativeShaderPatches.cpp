@@ -72,9 +72,11 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	static const bool log_success = [] { const char* v = std::getenv("KYTY_LOG_NATIVE_SHADER_PATCH"); return v && v[0] == '1'; }();
 	const char* primary = std::getenv("KYTY_NATIVE_GPU_PRIMARY");
 	const char* control = std::getenv("KYTY_NATIVE_GPU_INTEGER_PATCH");
-	// KYTY_NATIVE_GPU_ATOMIC_ALIGN=0: leave buffer atomics with an unaligned offset as the title wrote them (they halt
-	// their wave on the BC-250); default on, with or without KYTY_NATIVE_GPU_INTEGER_PATCH.
-	static const bool align_on = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v == nullptr || v[0] != '0'; }();
+	// KYTY_NATIVE_GPU_ATOMIC_ALIGN=1: buffer atomics with an unaligned offset (they halt their wave on the BC-250) get an
+	// aligned one, with or without KYTY_NATIVE_GPU_INTEGER_PATCH. Off by default: each patched atomic branches to a stub
+	// and back, and the open-world title (52 shaders patched, up to 64 atomics each) fell to ~9 fps in its intro with it.
+	// SAROS needs it (title-defaults/PPSA07631.json).
+	static const bool align_on = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v != nullptr && v[0] == '1'; }();
 	const bool integer_on = control && control[0] == '1';
 	if (!primary || primary[0] != '1' || (!integer_on && !align_on)) return true;
 	auto* gem = Libs::LibKernel::Memory::GetGemBacking();
