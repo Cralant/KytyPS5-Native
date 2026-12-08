@@ -526,12 +526,27 @@ static const AcmTailOut& acm_tail_output(uintptr_t ring, uintptr_t taps, const A
 }
 
 // The output slots sceAcm_FFT filled: they hold samples (see above). A filter whose first block is not one of them was
-// made by the title itself and holds what the console's DSP takes, spectra (acm_title_filter).
-static std::mutex                    g_acm_fft_slots_mutex;
-static std::unordered_set<uintptr_t> g_acm_fft_slots;
+// made by the title itself and holds what the console's DSP takes, spectra (acm_title_filter). A slot is known by its
+// address and by the fingerprint of the samples written there (acm_block_tag): memory the title freed and filled again
+// (its own spectra at an address an FFT once wrote to) no longer matches and is the title's again. By address alone such
+// a filter was read as samples for good.
+struct AcmFftSlot {
+	uint32_t samples = 0;
+	uint64_t tag     = 0;
+};
+static std::mutex                                g_acm_fft_slots_mutex;
+static std::unordered_map<uintptr_t, AcmFftSlot> g_acm_fft_slots;
 static bool acm_fft_made(const void* slot) {
 	std::lock_guard lock(g_acm_fft_slots_mutex);
-	return g_acm_fft_slots.count(reinterpret_cast<uintptr_t>(slot)) != 0;
+	const auto      it = g_acm_fft_slots.find(reinterpret_cast<uintptr_t>(slot));
+	if (it == g_acm_fft_slots.end()) {
+		return false;
+	}
+	if (acm_block_tag(static_cast<const float*>(slot), it->second.samples) != it->second.tag) {
+		g_acm_fft_slots.erase(it);
+		return false;
+	}
+	return true;
 }
 
 static float acm_half(uint16_t h) {
@@ -639,8 +654,9 @@ static void acm_fft_execute(int size, int count, int input_format, const void* c
 	std::lock_guard lock(g_acm_fft_slots_mutex);
 	for (int i = 0; i < count; i++) {
 		if (acm_pointer(input[i]) && acm_pointer(output[i])) {
-			std::memmove(output[i], input[i], static_cast<size_t>(size / 2) * sizeof(float));
-			g_acm_fft_slots.insert(reinterpret_cast<uintptr_t>(output[i]));
+			const uint32_t samples = static_cast<uint32_t>(size / 2);
+			std::memmove(output[i], input[i], static_cast<size_t>(samples) * sizeof(float));
+			g_acm_fft_slots[reinterpret_cast<uintptr_t>(output[i])] = {samples, acm_block_tag(static_cast<const float*>(output[i]), samples)};
 		}
 	}
 }
