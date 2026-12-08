@@ -17,10 +17,41 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace Libs::Graphics::NativeGpu {
+namespace {
+// A patched copy's address -> the hash of the title's code it was made from (FNV-1a 64 over the first 64 dwords, as the
+// upscaler and the pass capture identify a shader). The copy is not guest memory and its code differs from the title's,
+// so who identifies a shader by its code asks here. One entry per patched copy: bounded by the patched shaders' budget.
+struct TitleHashes {
+	std::shared_mutex                      mutex;
+	std::unordered_map<uint64_t, uint64_t> by_address;
+};
+TitleHashes& Hashes() {
+	static TitleHashes hashes;
+	return hashes;
+}
+[[maybe_unused]] void NoteTitleHash(uint64_t address, const std::vector<uint32_t>& title_code) {
+	uint64_t h = 0; // (shorter than the 64 dwords: no identity)
+	if (title_code.size() >= 64) {
+		h = 0xcbf29ce484222325ull;
+		for (size_t i = 0; i < 64; ++i) h = (h ^ title_code[i]) * 0x100000001b3ull;
+	}
+	std::unique_lock lock(Hashes().mutex);
+	Hashes().by_address[address] = h;
+}
+} // namespace
+bool PatchedShaderTitleHash(uint64_t address, uint64_t* hash) {
+	if (!PatchedShaderAddress(address)) return false;
+	std::shared_lock lock(Hashes().mutex);
+	const auto       it = Hashes().by_address.find(address);
+	*hash               = it != Hashes().by_address.end() ? it->second : 0;
+	return true;
+}
 #if KYTY_GEM_BACKING_SUPPORTED
 namespace {
 // Patched shaders go into one arena that the GPU reaches from the title's first shader on: a userptr mapping made
@@ -315,6 +346,7 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 			return refuse("GPU shader mapping failed");
 		}
 		const bool inlined = patched.inlined;
+		NoteTitleHash(address, original);
 		auto it=cache.emplace(key,Allocation{address,static_cast<uint32_t>(payload),patched.patched_sites,patched.scratch_vgprs});
         retained += bytes;
         if(log_success && cache.size()%1000==0) std::fprintf(stderr,"NATIVE_SHADER_CACHE entries=%zu retained_MiB=%.2f\n",cache.size(),double(retained)/1048576.0);

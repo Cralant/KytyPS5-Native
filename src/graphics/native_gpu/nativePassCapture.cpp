@@ -1,6 +1,7 @@
 #include "graphics/native_gpu/nativePassCapture.h"
 
 #include "graphics/native_gpu/gemBacking.h"
+#include "graphics/native_gpu/nativeShaderPatches.h"
 #include "kernel/memory.h"
 
 #include <sys/stat.h>
@@ -126,6 +127,7 @@ bool IsVsharp(const uint32_t* v) {
 }
 
 uint64_t CodeHash(uint64_t shader) {
+	if (uint64_t h = 0; Libs::Graphics::NativeGpu::PatchedShaderTitleHash(shader, &h)) return h; // (a patched copy: the title's hash)
 	uint32_t code[64] {};
 	const size_t n = ReadGuest(shader, code, 64);
 	if (n == 0) return 0;

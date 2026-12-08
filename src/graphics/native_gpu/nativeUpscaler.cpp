@@ -2,6 +2,7 @@
 
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 #include "graphics/native_gpu/gemBacking.h"
+#include "graphics/native_gpu/nativeShaderPatches.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/upscaler/frameGenGuard.h"
 #include "graphics/native_gpu/upscaler/taaCalibration.h"
@@ -3389,6 +3390,10 @@ bool ReadPath(const uint32_t* ud, uint32_t have, const TitleProfile::Path& path,
 }
 // The same hash as the pass capture (nativePassCapture.cpp CodeHash): FNV-1a 64 over the first 64 code dwords.
 uint64_t CodeHash64(uint64_t code) {
+	// A patched copy (nativeShaderPatches): the title's code hash as recorded when the copy was made. Its memory is not
+	// guest memory, so the read below would fail after its retries, at every dispatch (1.5 ms each: 150 ms a frame in
+	// the open-world title with its sixteen patched shaders), and its code is not what a profile's hash was taken from.
+	if (uint64_t h = 0; Libs::Graphics::NativeGpu::PatchedShaderTitleHash(code, &h)) return h;
 	uint32_t w[64] {};
 	if (TryRead(code, w, sizeof(w)) != sizeof(w)) return 0;
 	uint64_t h = 0xcbf29ce484222325ull;
@@ -3518,8 +3523,8 @@ bool TaaShaderMatch(uint64_t shader) {
 	auto                it = g_taa_shaders.find(shader);
 	if (it == g_taa_shaders.end()) {
 		const uint64_t h = CodeHash64(shader);
-		if (h == 0) return false; // (unreadable now: asked again at its next dispatch)
-		it = g_taa_shaders.emplace(shader, h == P.taa_hash).first;
+		if (h == 0 && !Libs::Graphics::NativeGpu::PatchedShaderAddress(shader)) return false; // (unreadable now: asked again at its next dispatch)
+		it = g_taa_shaders.emplace(shader, h != 0 && h == P.taa_hash).first;
 		// KYTY_NATIVE_UPSCALER_LOG_SHADERS=1: every distinct compute shader the TAA match sees, with its code hash (to
 		// compare a profile's taa.shader_hash with what the title runs).
 		if (static const bool log_shaders = std::getenv("KYTY_NATIVE_UPSCALER_LOG_SHADERS") != nullptr; log_shaders) {
