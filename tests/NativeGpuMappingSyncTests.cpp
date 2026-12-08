@@ -15,6 +15,7 @@ static std::promise<void> fence_entered, release_fence;
 static auto fence_release = release_fence.get_future();
 static std::atomic<bool> block_fence{false};
 static std::atomic<unsigned> fence_calls{0};
+static std::atomic<uint64_t> fence_point{0}; // the point the last wait asked for
 
 extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
   va_list args;
@@ -23,6 +24,8 @@ extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
   va_end(args);
   if (request == DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT) {
     ++fence_calls;
+    fence_point = *reinterpret_cast<const uint64_t *>(
+        static_cast<drm_syncobj_timeline_wait *>(argument)->points);
     if (block_fence.exchange(false)) {
       fence_entered.set_value();
       fence_release.wait();
@@ -43,6 +46,7 @@ static void Check(bool ok, const char *message) {
 
 namespace Libs::Graphics::NativeGpu {
 struct GemBackingMappingTest {
+  static uint64_t VaPoint(const GemBacking &g) { return g.m_va_point; }
   static std::unique_ptr<GemBacking> Make() {
     std::unique_ptr<GemBacking> g(new GemBacking);
     g->m_size = GemBacking::BlockSize();
@@ -118,6 +122,35 @@ int main() {
         "external protection replacement");
   Check(gem->IsGpuMapped(base + 0x2000) && !gem->IsGpuWritable(base + 0x2000),
         "external read-only protection");
+
+  // (#61's KYTY_AMM_VA_BATCH) Mapping calls inside a DeferVaSync scope leave
+  // their waits to its end: one wait, for the last update, once the calls have
+  // released the backing lock; a call after the scope waits on its own again.
+  {
+    unsigned before = fence_calls;
+    Check(gem->BindExternal(base + 0x6000, 0x1000, true), "external bind (alone)");
+    Check(fence_calls == before + 1, "a mapping call waits on its own");
+    before = fence_calls;
+    uint64_t last = 0;
+    {
+      GemBacking::DeferVaSync batch(gem.get());
+      Check(gem->BindExternal(base + 0x7000, 0x1000, true), "batched bind 1");
+      Check(gem->BindExternal(base + 0x6000, 0x1000, false), "batched bind 2");
+      Check(fence_calls == before, "no wait inside the scope");
+      last = Libs::Graphics::NativeGpu::GemBackingMappingTest::VaPoint(*gem);
+      {
+        GemBacking::DeferVaSync nested(gem.get());
+        Check(gem->BindExternal(base + 0x7000, 0x1000, false), "nested bind");
+        last = Libs::Graphics::NativeGpu::GemBackingMappingTest::VaPoint(*gem);
+      }
+      Check(fence_calls == before, "a nested scope does not settle");
+    }
+    Check(fence_calls == before + 1 && fence_point == last,
+          "one wait at the scope's end, for its last update");
+    before = fence_calls;
+    Check(gem->BindExternal(base + 0x6000, 0x1000, true), "bind after the scope");
+    Check(fence_calls == before + 1, "the scope's state is reset after it");
+  }
   gem.reset();
   ::munmap(reservation, 0x8000);
   std::puts("NativeGpuMappingSyncTests: passed (mock DRM; no GPU used)");

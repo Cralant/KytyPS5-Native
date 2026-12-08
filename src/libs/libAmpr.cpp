@@ -14,6 +14,10 @@
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+#include "graphics/native_gpu/gemBacking.h"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -24,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <optional>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -60,6 +65,7 @@ struct ResultBuffer {
 struct HostFile {
 	std::filesystem::path path;
 	uint64_t              size;
+	bool                  is_dlc_pak = false;
 };
 
 struct ResolvedPathInfo {
@@ -73,9 +79,10 @@ struct ResolvedPathInfo {
 static std::mutex                                        g_mutex;
 static uint32_t                                          g_next_submission_id = 1;
 static std::unordered_map<uint32_t, bool>                g_submissions;
+static std::deque<uint32_t>                              g_completed_submissions;
 static std::condition_variable                           g_submission_cv;
-// Resolved files by ID - 1; IDs are never released.
-static std::vector<HostFile>                             g_files;
+// Resolved files by ID - 1; IDs are never released. A deque: the reads keep pointers to them (TryGetHostFile).
+static std::deque<HostFile>                              g_files;
 static std::unordered_map<std::string, ResolvedPathInfo> g_resolved_paths;
 
 static bool IsValidGuestRange(uint64_t addr, uint64_t size, bool write = false) {
@@ -140,6 +147,15 @@ static bool TryGetHostPath(uint32_t file_id, std::filesystem::path* out) {
 	return true;
 }
 
+// (#61) The file itself, valid for good (IDs are never released): a read keeps the pointer, not a copy of the path.
+static const HostFile* TryGetHostFile(uint32_t file_id) {
+	std::scoped_lock lock(g_mutex);
+	if (file_id == 0 || file_id > g_files.size()) {
+		return nullptr;
+	}
+	return &g_files[file_id - 1];
+}
+
 static bool TryGetHostFileSize(uint32_t file_id, uint64_t* out) {
 	std::scoped_lock lock(g_mutex);
 	if (file_id == 0 || file_id > g_files.size()) {
@@ -194,7 +210,8 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 			if (!inserted) {
 				info = it->second;
 			} else if (info.result == OK) {
-				g_files.push_back({info.host_path, info.is_dir ? 0 : info.file_size});
+				const bool is_dlc_pak = info.host_path.filename() == "re_dlc_000.pak";
+				g_files.push_back({info.host_path, info.is_dir ? 0 : info.file_size, is_dlc_pak});
 				info.file_id = it->second.file_id = static_cast<uint32_t>(g_files.size());
 			} else if (info.result == LibKernel::KERNEL_ERROR_ENOENT) {
 				log_missing = true;
@@ -330,7 +347,20 @@ static void SetSubmissionComplete(uint32_t submission_id) {
 		return;
 	}
 	std::scoped_lock lock(g_mutex);
-	g_submissions.at(submission_id) = true;
+	if (const auto it = g_submissions.find(submission_id); it != g_submissions.end()) {
+		it->second = true;
+		// (#61) Submissions a title synchronizes through counters, never WaitCommandBuffer, are never erased:
+		// the oldest completed ones go past 16384.
+		g_completed_submissions.push_back(submission_id);
+		constexpr size_t kMaxCompletedSubmissions = 16384;
+		while (g_completed_submissions.size() > kMaxCompletedSubmissions) {
+			const uint32_t old_id = g_completed_submissions.front();
+			g_completed_submissions.pop_front();
+			if (const auto old_it = g_submissions.find(old_id); old_it != g_submissions.end() && old_it->second) {
+				g_submissions.erase(old_it);
+			}
+		}
+	}
 	g_submission_cv.notify_all();
 }
 
@@ -1139,7 +1169,13 @@ static bool ValidateAmmMapArgs(uint64_t va, uint64_t size) {
 static int KYTY_SYSV_ABI AmmCommandBufferConstructor(void* command_buffer) {
 	PRINT_NAME();
 
-	(void)command_buffer;
+	if (command_buffer == nullptr) {
+		return OK;
+	}
+	// (#61) A buffer constructed where an earlier one lived starts without the earlier one's commands.
+	const auto       command_buffer_addr = reinterpret_cast<uint64_t>(command_buffer);
+	std::scoped_lock lock(g_command_buffer_mutex);
+	EraseCommandBufferStateLocked(command_buffer_addr);
 	return OK;
 }
 
@@ -1551,10 +1587,10 @@ struct Submission {
 
 	// Reads issued ahead of the cursor's position and not yet done, by command index.
 	struct ReadState {
-		std::filesystem::path path;
-		uint32_t              pieces_left = 0;
-		int                   result      = OK;
-		uint64_t              bytes_read  = 0;
+		const AprShared::HostFile* host_file   = nullptr;
+		uint32_t                   pieces_left = 0;
+		int                        result      = OK;
+		uint64_t                   bytes_read  = 0;
 	};
 	std::vector<ReadState> reads;         // sized to commands on the first read
 	std::vector<size_t>    in_flight;     // indices of the reads not done
@@ -1664,6 +1700,14 @@ public:
 	static constexpr uint64_t kMaxPendingBytes = 64ull * 1024 * 1024;
 
 	const Submission* m_va_batch_sub = nullptr; // (bc250) the submission whose VA batch is open on this worker
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+	// (#61, KYTY_AMM_VA_BATCH) A submission's consecutive map commands wait once for their page-table updates, at the
+	// end of the run (at most kMaxAmmDefer of them), instead of once each: opened and closed like the VA batch above.
+	static constexpr uint32_t                                         kMaxAmmDefer = 64;
+	std::optional<Libs::Graphics::NativeGpu::GemBacking::DeferVaSync> m_va_defer;
+	const Submission*                                                 m_va_defer_sub = nullptr;
+	uint32_t                                                          m_va_defer_n   = 0;
+#endif
 	CommandEngine(Engine engine, size_t priorities, uint32_t workers):
 	    m_engine(engine), m_queues(priorities), m_pieces(priorities), m_timing(priorities) {
 		for (uint32_t i = 0; i < workers; i++) {
@@ -1899,7 +1943,8 @@ private:
 			}
 			auto& state = s.reads[s.cursor];
 			int   bad   = OK;
-			if (!AprShared::TryGetHostPath(r.file_id, &state.path)) {
+			state.host_file = AprShared::TryGetHostFile(r.file_id);
+			if (state.host_file == nullptr) {
 				LOGF("\tAPR submit failed for unknown file id: 0x%08" PRIx32 "\n", r.file_id);
 				bad = LibKernel::KERNEL_ERROR_ENOENT;
 			} else if (r.size != 0 && !AprShared::IsValidGuestRange(r.destination, r.size, true)) {
@@ -2081,7 +2126,8 @@ private:
 			}
 			auto& state = s.reads[i];
 			int   bad   = OK;
-			if (!AprShared::TryGetHostPath(r.file_id, &state.path)) {
+			state.host_file = AprShared::TryGetHostFile(r.file_id);
+			if (state.host_file == nullptr) {
 				LOGF("\tAPR submit failed for unknown file id: 0x%08" PRIx32 "\n", r.file_id);
 				bad = LibKernel::KERNEL_ERROR_ENOENT;
 			} else if (r.size != 0 && !AprShared::IsValidGuestRange(r.destination, r.size, true)) {
@@ -2214,17 +2260,18 @@ private:
 		s.pending_bytes -= r.size;
 		LogCommand(s.commands[piece.read], state.result, s.priority);
 		static std::atomic<uint32_t> s_logged_dlc_reads {0};
-		if (state.path.filename() == "re_dlc_000.pak" && s_logged_dlc_reads.fetch_add(1) < 32) {
+		if (state.host_file != nullptr && state.host_file->is_dlc_pak && s_logged_dlc_reads.fetch_add(1) < 32) {
 			LOGF("\tAPR read dlc: id=0x%08" PRIx32 ", offset=0x%016" PRIx64 ", size=0x%016" PRIx64 ", read=0x%016" PRIx64
 			     ", result=0x%08" PRIx32 "\n",
 			     r.file_id, r.file_offset, r.size, state.bytes_read, static_cast<uint32_t>(state.result));
 		}
 		if (state.result != OK) {
 			LOGF("\tAPR submit read failed: id=0x%08" PRIx32 ", result=0x%08" PRIx32 ", path=%s\n", r.file_id,
-			     static_cast<uint32_t>(state.result), Common::PathToString(state.path).c_str());
+			     static_cast<uint32_t>(state.result),
+			     state.host_file != nullptr ? Common::PathToString(state.host_file->path).c_str() : "");
 			Fail(s, piece.read, state.result);
 		}
-		state.path.clear();
+		state.host_file = nullptr;
 	}
 
 	void Run(const std::stop_token& stop) {
@@ -2252,6 +2299,16 @@ private:
 				LibKernel::Memory::GpuVaBatchEnd();
 				lock.lock();
 			}
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+			if (m_va_defer_sub != nullptr &&
+			    (barrier != m_va_defer_sub ||
+			     !std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[barrier->cursor].data))) {
+				m_va_defer_sub = nullptr;
+				lock.unlock();
+				m_va_defer.reset();
+				lock.lock();
+			}
+#endif
 			if (barrier != nullptr) {
 				const auto& command = barrier->commands[barrier->cursor];
 				const bool profile_map = LogStreamingTiming() && std::holds_alternative<CommandBufferState::AmmMapCommand>(command.data);
@@ -2266,10 +2323,23 @@ private:
 				if (va_batch) {
 					LibKernel::Memory::GpuVaBatchBegin();
 				}
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+				if (va_batch && !m_va_defer) {
+					m_va_defer.emplace(LibKernel::Memory::GetGemBacking());
+					m_va_defer_n = 0;
+				}
+#endif
 				const int result = ExecuteCommand(command);
 				if (va_batch && (!va_batch_more || result != OK)) {
 					LibKernel::Memory::GpuVaBatchEnd();
 				}
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+				// The run's updates are in the page tables before the submission can complete or anything else runs.
+				const bool va_defer_open = va_batch && va_batch_more && result == OK && ++m_va_defer_n < kMaxAmmDefer;
+				if (m_va_defer && !va_defer_open) {
+					m_va_defer.reset();
+				}
+#endif
 				const bool va_batch_open = va_batch && va_batch_more && result == OK && LibKernel::Memory::GpuVaBatchOpen();
 				const double ended = profile_map ? NowSeconds() : 0.0;
 				LogCommand(command, result, barrier->priority);
@@ -2287,6 +2357,9 @@ private:
 				}
                 DiagStage(*barrier,0);
 				m_va_batch_sub = va_batch_open ? barrier : nullptr;
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+				m_va_defer_sub = m_va_defer ? barrier : nullptr;
+#endif
 				barrier->busy = false;
 				if (result != OK) {
 					Fail(*barrier, barrier->cursor, result);
@@ -2310,13 +2383,15 @@ private:
 			const Piece piece = queue->front();
 			queue->pop_front();
 			const auto& r = Read(*piece.s, piece.read);
-			const auto  path = piece.s->reads[piece.read].path;
+			const auto* host_file = piece.s->reads[piece.read].host_file;
 			const bool profile_read = LogStreamingTiming();
 			lock.unlock();
 			const double started = profile_read ? NowSeconds() : 0.0;
 			uint64_t  bytes_read = 0;
-			const int result     = ReadHostFileToGuest(r.file_id, path, r.file_offset + piece.offset, r.destination + piece.offset,
-			                                           piece.size, &bytes_read);
+			const int result     = host_file != nullptr
+			                           ? ReadHostFileToGuest(r.file_id, host_file->path, r.file_offset + piece.offset,
+			                                                 r.destination + piece.offset, piece.size, &bytes_read)
+			                           : LibKernel::KERNEL_ERROR_ENOENT;
 			const double ended = profile_read ? NowSeconds() : 0.0;
 			lock.lock();
 			if (profile_read) {
