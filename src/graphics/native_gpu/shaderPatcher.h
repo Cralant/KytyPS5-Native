@@ -33,6 +33,7 @@ struct ShaderPatchResult {
 	uint32_t              unsupported_sites = 0; // left untouched: SDWA and some aliasing combos
 	uint32_t              scratch_vgprs     = 0; // extra VGPRs the stubs use past num_vgprs (0 or 1)
 	bool                  decode_error      = false;
+	bool                  inlined           = false; // instructions were put in and the code after them moved
 	uint32_t              decode_error_dw   = 0; // dword offset of the undecodable instruction
 };
 

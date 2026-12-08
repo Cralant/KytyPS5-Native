@@ -17,6 +17,10 @@ sources=(src/graphics/native_gpu/shaderIntegerPatcher.cpp
          src/graphics/native_gpu/shaderScan.cpp)
 "$cxx" -std=c++20 -O2 -Isrc tests/NativeGpuAtomicPatcherTests.cpp "${sources[@]}" -o "$out/atomic-patcher-tests"
 "$out/atomic-patcher-tests"
+"$cxx" -std=c++20 -O2 -Isrc tests/NativeGpuAtomicInlineTests.cpp "${sources[@]}" -o "$out/atomic-inline-tests"
+"$out/atomic-inline-tests"
+# Shader blobs taken from a title, when there are any: patch-atomic-blob <vgprs> <blob>...
+"$cxx" -std=c++20 -O2 -Isrc tools/bc250-native-probe/patch_atomic_blob.cpp "${sources[@]}" -o "$out/patch-atomic-blob"
 python3 tools/bc250-native-probe/test_atomic_patches.py
 "$cxx" -std=c++20 -O2 -Isrc tools/bc250-native-probe/patch_float_blob.cpp src/graphics/native_gpu/shaderFloatPatcher.cpp src/graphics/native_gpu/shaderPatcher.cpp src/graphics/native_gpu/shaderScan.cpp -o "$out/patch-float-blob"
 python3 tools/bc250-native-probe/test_float_model.py

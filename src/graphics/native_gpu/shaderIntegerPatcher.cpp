@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <optional>
 #include <string_view>
 
 namespace Libs::Graphics::NativeGpu {
@@ -63,6 +64,87 @@ bool LocalPcReference(std::span<const uint32_t> code, uint32_t dw) {
 		return false;
 	const int64_t target = (int64_t(dw) + 1) * 4 + displacement;
 	return target >= 0 && target < int64_t(code.size()) * 4;
+}
+// kNativePatchAtomicInline: the alignment as instructions of its own before each alignable atomic, the code after them
+// moved down, where a stub costs the wave two taken branches per atomic (a title's binning loops hold dozens). Branches
+// (also s_call_b64 and the subvector loops) and the s_getpc_b64 addresses are rewritten for the new positions; data
+// after the code moves with it. nullopt when the shader has something this cannot follow, and the caller goes on with
+// stubs: what the stubs refuse on as well, a branch that no longer reaches, a site whose registers do not fit.
+// `regs`: the private VGPRs used (1, or 2 with an index register); `count`: the atomics.
+std::optional<std::vector<uint32_t>> InlineAtomicAlign(std::span<const uint32_t> code, uint32_t num_vgprs, uint32_t* regs,
+                                                       uint32_t* count) {
+	ShaderScanOptions opt;
+	opt.known_dwords = opt.max_dwords = static_cast<uint32_t>(code.size());
+	const auto scan                   = ScanShader(code, opt);
+	if (scan.decode_error || scan.truncated || scan.Count(ScanKind::BranchOutOfRange) || scan.Count(ScanKind::OverlapDecode) ||
+	    scan.Count(ScanKind::IndirectBranch) || scan.Count(ScanKind::PcRelOutside) || scan.Count(ScanKind::InvalidDpp) ||
+	    num_vgprs == 0 || num_vgprs > 254u)
+		return std::nullopt;
+	const auto            n = static_cast<uint32_t>(code.size());
+	std::vector<uint8_t>  ins(n, 0);        // dwords put in before the instruction at this dword
+	std::vector<uint32_t> before(n + 1, 0); // dwords put in before this dword, its own not counted
+	*regs = *count = 0;
+	for (uint32_t dw = 0; dw < n; ++dw) {
+		if (!scan.IsStart(dw)) continue;
+		// v_movrel* does not stop this as it stops the stubs: the private VGPR holds the offset only from the v_and to the
+		// atomic right after it.
+		if (dw + 1 >= n || !IsAlignableBufferAtomic(code[dw], code[dw + 1])) continue;
+		const uint32_t words = 1 + ((code[dw] >> 13) & 1), addr = code[dw + 1] & 255u;
+		if (InstructionDwords(code.subspan(dw)) != 2 || addr + words > num_vgprs) return std::nullopt;
+		ins[dw] = static_cast<uint8_t>(words);
+		*regs   = std::max(*regs, words);
+		++*count;
+	}
+	if (*count == 0) return std::nullopt;
+	for (uint32_t dw = 0; dw < n; ++dw)
+		before[dw + 1] = before[dw] + ins[dw];
+	std::vector<uint32_t> out;
+	out.reserve(n + before[n] + 16);
+	const uint32_t acc    = num_vgprs;
+	uint32_t       fix_at = UINT32_MAX, fix = 0;
+	for (uint32_t dw = 0; dw < n; ++dw) {
+		uint32_t w = code[dw];
+		if (scan.IsStart(dw)) {
+			if (ins[dw] != 0) {
+				// The address VGPRs: the index first when idxen is set, then the offset.
+				const uint32_t addr = code[dw + 1] & 255u;
+				if (ins[dw] == 2) { // v[acc] = index, v[acc + 1] = offset & -4
+					Mov(out, acc, Vgpr | addr, 0);
+					out.push_back(0x36000000u | ((acc + 1) << 17) | ((addr + 1) << 9) | 196u);
+				} else {
+					out.push_back(0x36000000u | (acc << 17) | (addr << 9) | 196u); // v_and_b32 acc, -4, offset
+				}
+				out.push_back(w);
+				out.push_back((code[dw + 1] & ~0xffu) | acc);
+				++dw;
+				continue;
+			}
+			uint16_t   op  = 0;
+			const auto enc = ScanDecodeOpcode(code.subspan(dw), &op);
+			// As ScanShader follows them: the target is the next dword plus the signed low half.
+			const bool branch = (enc == ScanEnc::SOPP && (op == 0x02u || (op >= 0x04u && op <= 0x09u) || (op >= 0x17u && op <= 0x1au))) ||
+			                    (enc == ScanEnc::SOPK && (op == 0x16u || op == 0x1bu || op == 0x1cu));
+			if (branch) {
+				const int64_t target = int64_t(dw) + 1 + static_cast<int16_t>(w & 0xffffu);
+				if (target < 0 || target > int64_t(n)) return std::nullopt;
+				const int64_t delta = target + before[static_cast<size_t>(target)] - int64_t(out.size()) - 1;
+				if (delta < INT16_MIN || delta > INT16_MAX) return std::nullopt;
+				w = (w & 0xffff0000u) | (static_cast<uint32_t>(delta) & 0xffffu);
+			} else if ((w >> 23) == 0x17d && ((w >> 8) & 255u) == 0x1f) { // s_getpc_b64: the literal of the add after it
+				if (!LocalPcReference(code, dw)) return std::nullopt;
+				const auto    old    = static_cast<int32_t>(code[dw + 2]);
+				const int64_t target = (int64_t(dw) + 1) * 4 + old;
+				const int64_t moved  = (target / 4 + before[static_cast<size_t>(target / 4)]) * 4 + target % 4;
+				const int64_t now    = moved - (int64_t(out.size()) + 1) * 4;
+				if (now < INT32_MIN || now > INT32_MAX || (now < 0) != (old < 0)) return std::nullopt; // the carry's operand
+				fix_at = dw + 2;
+				fix    = static_cast<uint32_t>(static_cast<int32_t>(now));
+			}
+		}
+		if (dw == fix_at) w = fix;
+		out.push_back(w);
+	}
+	return out;
 }
 bool Decode(std::span<const uint32_t> code, uint32_t dw, uint32_t len, Site& s) {
 	const uint32_t w = code[dw];
@@ -148,6 +230,26 @@ bool IsAlignableBufferAtomic(uint32_t w0, uint32_t w1) {
 ShaderPatchResult PatchNativeIntegerInstructions(std::span<const uint32_t> code,
                                                  uint32_t                  num_vgprs,
                                                  uint32_t                  kinds) {
+	if ((kinds & kNativePatchAtomicAlign) != 0 && (kinds & kNativePatchAtomicInline) != 0) {
+		uint32_t regs = 0, count = 0;
+		if (const auto moved = InlineAtomicAlign(code, num_vgprs, &regs, &count)) {
+			// The lowerings' stubs go after the moved code; their temporaries start at the same private VGPR, which an
+			// aligned offset occupies only from its v_and to the atomic right after it.
+			ShaderPatchResult moved_r = PatchNativeIntegerInstructions(*moved, num_vgprs, kinds & kNativePatchLowerings);
+			if (moved_r.unsupported_sites || moved_r.decode_error) {
+				moved_r.code.assign(code.begin(), code.end());
+				moved_r.patched_sites = 0;
+				moved_r.scratch_vgprs = 0;
+				return moved_r;
+			}
+			moved_r.patched_sites += count;
+			moved_r.scratch_vgprs = std::max(moved_r.scratch_vgprs, regs);
+			moved_r.inlined       = true;
+			while ((moved_r.code.size() & 15) != 0)
+				moved_r.code.push_back(0xbf9f0000u);
+			return moved_r;
+		}
+	}
 	ShaderPatchResult r;
 	r.code.assign(code.begin(), code.end());
 	ShaderScanOptions opt;

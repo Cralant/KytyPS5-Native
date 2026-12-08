@@ -75,6 +75,8 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	// KYTY_NATIVE_GPU_ATOMIC_ALIGN=0: leave buffer atomics with an unaligned offset as the title wrote them (they halt
 	// their wave on the BC-250); default on, with or without KYTY_NATIVE_GPU_INTEGER_PATCH.
 	static const bool align_on = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v == nullptr || v[0] != '0'; }();
+	// =2: through stubs only, as before the alignment went in front of the atomic (two taken branches per atomic).
+	static const bool align_inline = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v == nullptr || v[0] != '2'; }();
 	const bool integer_on = control && control[0] == '1';
 	if (!primary || primary[0] != '1' || (!integer_on && !align_on)) return true;
 	auto* gem = Libs::LibKernel::Memory::GetGemBacking();
@@ -117,7 +119,11 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	for (uint32_t dw = 0; align_on && dw + 1 < original.size(); ++dw)
 		align_sites += scan.IsStart(dw) && IsAlignableBufferAtomic(original[dw], original[dw + 1]) ? 1u : 0u;
 	needs_scratch |= align_sites != 0;
-	const uint32_t kinds = (other_patch ? kNativePatchLowerings : 0u) | (align_sites != 0 ? kNativePatchAtomicAlign : 0u);
+	// The sampling experiment below edits words by their original position: no moved code with it.
+	const char*    sample_env = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_EXPERIMENT");
+	const bool     move_ok    = align_inline && !(sample_env != nullptr && sample_env[0] == '1');
+	const uint32_t kinds      = (other_patch ? kNativePatchLowerings : 0u) |
+	                            (align_sites != 0 ? kNativePatchAtomicAlign | (move_ok ? kNativePatchAtomicInline : 0u) : 0u);
 	{
 		static std::atomic<uint32_t> calls {0}, with_sites {0};
 		const uint32_t n = calls.fetch_add(1) + 1, m = with_sites.fetch_add(align_sites != 0 ? 1u : 0u) + (align_sites != 0 ? 1u : 0u);
@@ -308,14 +314,16 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 			Common::VirtualMemory::Free(address, bytes);
 			return refuse("GPU shader mapping failed");
 		}
+		const bool inlined = patched.inlined;
 		auto it=cache.emplace(key,Allocation{address,static_cast<uint32_t>(payload),patched.patched_sites,patched.scratch_vgprs});
         retained += bytes;
         if(log_success && cache.size()%1000==0) std::fprintf(stderr,"NATIVE_SHADER_CACHE entries=%zu retained_MiB=%.2f\n",cache.size(),double(retained)/1048576.0);
 		if (align_sites != 0) {
 			static std::atomic<uint32_t> logged {0};
 			if (logged.fetch_add(1) < 64)
-				std::fprintf(stderr, "native shader: %u buffer atomic(s) get an aligned offset, type %u, wave%u, %p -> %p\n", align_sites,
-				             static_cast<unsigned>(shader->type), wave, const_cast<const void*>(shader->code), reinterpret_cast<void*>(address));
+				std::fprintf(stderr, "native shader: %u buffer atomic(s) get an aligned offset %s, type %u, wave%u, %p -> %p\n", align_sites,
+				             inlined ? "in place" : "through stubs", static_cast<unsigned>(shader->type), wave,
+				             const_cast<const void*>(shader->code), reinterpret_cast<void*>(address));
 		}
 		if (log_success) std::fprintf(stderr,
 		             "native shader: lowered %u instruction site(s), wave%u, VGPRs %u -> "

@@ -16,7 +16,10 @@ namespace Libs::Graphics::NativeGpu {
 // stub clears the offset's low two bits in a private VGPR first. The BC-250 halts a wave on a buffer atomic whose
 // address is not a multiple of four (tools/bc250-native-probe --danger atomic-align-1: no VM fault, the ring hangs),
 // and PS5 titles issue them on byte buffers with the bit placed inside the dword by the same low bits.
-inline constexpr uint32_t kNativePatchLowerings = 1, kNativePatchAtomicAlign = 2;
+// Bit 2 (kNativePatchAtomicInline, with bit 1): the v_and goes in front of the atomic and the code after it moves down,
+// with branches and PC-relative addresses rewritten, so the wave takes no branch for it; a shader this cannot follow
+// gets the stubs. The result then no longer keeps the original instruction positions.
+inline constexpr uint32_t kNativePatchLowerings = 1, kNativePatchAtomicAlign = 2, kNativePatchAtomicInline = 4;
 ShaderPatchResult PatchNativeIntegerInstructions(std::span<const uint32_t> code,
                                                  uint32_t                  num_vgprs,
                                                  uint32_t                  kinds = kNativePatchLowerings);
