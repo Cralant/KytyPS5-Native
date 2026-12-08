@@ -130,8 +130,8 @@ inline bool KfdQueuesWanted() {
 // own VMID (SET_MEMORY_POLICY, KFD_PROC_FLAG_BC250_ALIGN_DWORD), where the kernel has it
 // (/sys/module/amdgpu/parameters/bc250_kfd_align_dword). KFD then loads it at every VMID assignment, so the
 // helper writes only the gfx VMID's. Older kernels: the helper writes KFD's VMIDs after each queue is created.
-// The gfx VMID stays the helper's: amdgpu writes its SH_MEM_CONFIG at init and after a GPU reset, so a reset
-// that does not end the title (one another process caused) leaves it UNALIGNED until the next start.
+// The gfx VMID: AMDGPU_VM_OP_BC250_ALIGN on the reserved VMID where the kernel has it (amdgpu keeps it across
+// resets); otherwise the helper's write, which a GPU reset undoes until the next start.
 inline constexpr uint32_t kKfdProcFlagAlignDword = 1u << 31u;
 inline bool KfdAlignDwordWanted() {
 	static const bool on = [] {
