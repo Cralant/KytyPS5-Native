@@ -5622,8 +5622,9 @@ private:
 			// PRIVATE_BASE 0x7000, SHARED_BASE 0x8000; amdgpu has 0x1000/0x2000 for gfx VMIDs, KFD 0x2/0x1.
 			Ps5Reg("SH_MEM_BASES", where, kPs5ShMemBases, LodStatsHw::SelVmid(vmid), 0x80007000u, 0xffffffffu);
 		}
-		if ((m_ps5_regs & kPs5Align) != 0) {
-			// ALIGNMENT_MODE [3:2]: 0 DWORD, 3 UNALIGNED (what amdgpu and KFD write).
+		if ((m_ps5_regs & kPs5Align) != 0 && (vmid < 8 || !KfdAlignDwordByKernel().load(std::memory_order_acquire))) {
+			// ALIGNMENT_MODE [3:2]: 0 DWORD, 3 UNALIGNED (what amdgpu and KFD write). KFD's VMIDs (8-15) only on a
+			// kernel without the per-process flag (KfdAlignDwordWanted): there KFD keeps it for this process alone.
 			Ps5Reg("SH_MEM_CONFIG", where, kPs5ShMemConfig, LodStatsHw::SelVmid(vmid), 0u, 0xcu);
 		}
 	}

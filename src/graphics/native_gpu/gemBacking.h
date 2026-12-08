@@ -126,6 +126,30 @@ inline bool KfdQueuesWanted() {
 	}();
 	return on;
 }
+// KYTY_NATIVE_GPU_PS5_REGS with "align": the KFD process asks the kernel for SH_MEM_CONFIG DWORD alignment on its
+// own VMID (SET_MEMORY_POLICY, KFD_PROC_FLAG_BC250_ALIGN_DWORD), where the kernel has it
+// (/sys/module/amdgpu/parameters/bc250_kfd_align_dword). KFD then loads it at every VMID assignment, so the
+// helper writes only the gfx VMID's. Older kernels: the helper writes KFD's VMIDs after each queue is created.
+// The gfx VMID stays the helper's: amdgpu writes its SH_MEM_CONFIG at init and after a GPU reset, so a reset
+// that does not end the title (one another process caused) leaves it UNALIGNED until the next start.
+inline constexpr uint32_t kKfdProcFlagAlignDword = 1u << 31u;
+inline bool KfdAlignDwordWanted() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_NATIVE_GPU_PS5_REGS");
+		if (v == nullptr) {
+			return false;
+		}
+		const std::string list = std::string(",") + v + ",";
+		return list.find(",align,") != std::string::npos &&
+		       ::access("/sys/module/amdgpu/parameters/bc250_kfd_align_dword", F_OK) == 0;
+	}();
+	return on;
+}
+// Set once SET_MEMORY_POLICY took the flag: the KFD VMID needs no SH_MEM_CONFIG write from the helper.
+inline std::atomic<bool>& KfdAlignDwordByKernel() {
+	static std::atomic<bool> on {false};
+	return on;
+}
 
 // Build L diagnostic: GemBacking's m_lock with per-call-site wait and hold accounting ("[gem-lock]" every 5 s).
 // The site is the function that takes the lock (GemLockSite, set just before the lock is taken).
@@ -3125,8 +3149,12 @@ private:
 		policy.gpu_id           = m_kfd_gpu;
 		policy.default_policy   = KFD_IOC_CACHE_POLICY_COHERENT;
 		policy.alternate_policy = KFD_IOC_CACHE_POLICY_COHERENT;
+		policy.misc_process_flag = KfdAlignDwordWanted() ? kKfdProcFlagAlignDword : 0u;
 		if (::ioctl(m_kfd_fd, AMDKFD_IOC_SET_MEMORY_POLICY, &policy) != 0) {
 			std::fprintf(stderr, "GemBacking: KFD SET_MEMORY_POLICY failed: %s\n", std::strerror(errno));
+		} else if (policy.misc_process_flag != 0) {
+			KfdAlignDwordByKernel().store(true, std::memory_order_release);
+			std::fprintf(stderr, "GemBacking: KFD VMID alignment mode DWORD, kept by the kernel (bc250_kfd_align_dword)\n");
 		}
 		struct kfd_process_device_apertures ap[4] {};
 		struct kfd_ioctl_get_process_apertures_new_args apn {};
