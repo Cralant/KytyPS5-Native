@@ -110,8 +110,10 @@ Leave out `amdgpu.bc250_cc_write_mode=3` on a kernel without the BC-250 patch, o
   turns it on when gamescope outputs HDR (Steam: Settings → Display).
 - **Per-game settings** go in `~/.config/KytyPS5-Native/env/<title id>`, one `NAME=value` per line (see
   [docs/BC250-CHANGES.md](docs/BC250-CHANGES.md) for the switches). Tested games also get defaults of their own
-  (`title-defaults`). The in-game menu (PS / HOME button) chooses the upscaler, frame generation and the flip rate cap
-  (30 fps at 60 Hz, or every vblank) per game, live.
+  (`title-defaults`). Every game starts with its own upscaler (TAA) and without frame generation. The in-game menu
+  (PS / HOME button) chooses the upscaler (HLX FSR 4 / DLSS only for the tested games, which have a profile), frame
+  generation and the flip rate cap (30 fps at 60 Hz, or every vblank) per game, live; the choice sticks for the next
+  start. A new upscaler's render resolution needs a restart of the game.
 - **Patches**: PS Patch System `.xml` files go in `~/.config/KytyPS5-Native/patches/<title id>.xml`; turn them on in
   the in-game menu.
 - **A USB DualSense** gets speaker 50% and haptics 90% at every start (`KYTYPS5_DS_SPEAKER=…`,
@@ -442,10 +444,10 @@ version-specific fixes only to the exact versions listed.
 
 | Game | Title ID | Version | Starts with | Notes |
 | --- | --- | --- | --- | --- |
-| **Ghost of Yōtei** (Complete Edition) | PPSA26344 | 02.002.000 | HLX FSR 4, Quality, 4K output | Plays on SteamOS and CachyOS. Complete Edition add-on licences registered automatically (fixes the endless loading screen); VideoDec2 frame-size fix for its videos; ray tracing mode uses the reserved graphics VMID fix (verified in a bounded test, not long sessions). Cheats available. |
+| **Ghost of Yōtei** (Complete Edition) | PPSA26344 | 02.002.000 | the game's own TAA; HLX FSR 4 (Quality, 4K output) in the menu | Plays on SteamOS and CachyOS. Complete Edition add-on licences registered automatically (fixes the endless loading screen); VideoDec2 frame-size fix for its videos; ray tracing mode uses the reserved graphics VMID fix (verified in a bounded test, not long sessions). Cheats available. |
 | **Demon's Souls** (Deluxe Edition) | PPSA01341 | 01.007.000 | Scream assertion recovery on | Tested on CachyOS. Recovery skips the in-game "Scream" assertion that otherwise stops the game; turn it off in the game's settings if you do not need it. The optional HDR-pass skip only applies to 01.004.000 / 01.007.000. Cheats available. |
-| **ASTRO BOT** (EU) | PPSA21567 | 01.018.000 | HLX FSR 4, Performance preset | Tested on CachyOS. Its manual upscaling presets are applied only to the exact 01.018.000 EU executable; other regions keep the automatic route. |
-| **Marvel's Wolverine** | PPSA03671 | 01.001.005 | HLX FSR 4, Balanced preset | Tested on CachyOS. Runs at its PS5 frame rates (Fidelity 30, Performance ~60) after fixing the emulator's TSC rate and leaving out the game's GPU frame pacer; the shader scanner handles split shaders, and the emulator restores each compute queue’s active shader when the next command buffer starts. A player confirmed that this build passed the previous opening-area crash. HLX and frame generation use a profile tested with this exact executable; every render preset works in both graphics modes (Fidelity upscales to 4K, Performance to 1440p, which the game stretches to 4K). With frame generation on, Fidelity renders at most 1920x1080: larger sizes leave its 30 fps no room for frame generation and drop to 20-28. For the sharpest Fidelity image, turn frame generation off and use Quality (a steady 30). |
+| **ASTRO BOT** (EU) | PPSA21567 | 01.018.000 | the game's own TAA; HLX FSR 4 (Performance preset) in the menu | Tested on CachyOS. Its manual upscaling presets are applied only to the exact 01.018.000 EU executable; other regions keep the automatic route. |
+| **Marvel's Wolverine** | PPSA03671 | 01.001.005 | the game's own TAA; HLX FSR 4 (Balanced preset) in the menu | Tested on CachyOS. Runs at its PS5 frame rates (Fidelity 30, Performance ~60) after fixing the emulator's TSC rate and leaving out the game's GPU frame pacer; the shader scanner handles split shaders, and the emulator restores each compute queue’s active shader when the next command buffer starts. A player confirmed that this build passed the previous opening-area crash. HLX and frame generation use a profile tested with this exact executable; every render preset works in both graphics modes (Fidelity upscales to 4K, Performance to 1440p, which the game stretches to 4K). With frame generation on, Fidelity renders at most 1920x1080: larger sizes leave its 30 fps no room for frame generation and drop to 20-28. For the sharpest Fidelity image, turn frame generation off and use Quality (a steady 30). |
 
 **Cheats:** *game → Settings → Cheats* lists the included cheats for Ghost of Yōtei 02.002.000 (infinite health,
 one-hit kill, max resources, uncapped FPS) and Demon's Souls 01.007.000 (infinite health, infinite stamina, 9,999,999
