@@ -127,6 +127,7 @@ static const struct {
 } kBanked[] = {
     {0x1260 + 0x100d, kGfxPipe, "GFX_PIPE_CONTROL"},
     {0x1260 + 0x10aa, kVmid, "SH_MEM_BASES"},
+    {0x1260 + 0x10ad, kVmid, "SH_MEM_CONFIG"},
     {0x1260 + 0x11df, kVmid, "SPI_USER_ACCUM_VMID_CNTL"},
     {0x1260 + 0x11ef, kGlobal, "SPI_CONFIG_CNTL_1"},
     {0x1260 + 0x1fad, kHqd, "CP_HQD_PERSISTENT_STATE"},

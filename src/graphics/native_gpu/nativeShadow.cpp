@@ -3971,7 +3971,7 @@ public:
 	// it holds now and the one it left gets the Linux values back.
 	void Ps5RegsOnFlip() {
 #if KYTY_GEM_BACKING_SUPPORTED
-		if ((m_ps5_regs & (kPs5Accum | kPs5ShMem)) == 0) {
+		if ((m_ps5_regs & (kPs5Accum | kPs5ShMem | kPs5Align)) == 0) {
 			return;
 		}
 		std::lock_guard<std::mutex> lock(m_ps5_mutex);
@@ -3993,7 +3993,7 @@ public:
 			return;
 		}
 		if (m_ps5_gfx_vmid != 0) {
-			for (uint32_t reg: {kPs5ShMemBases, kPs5UserAccumVmid}) {
+			for (uint32_t reg: {kPs5ShMemBases, kPs5ShMemConfig, kPs5UserAccumVmid}) {
 				m_ps5_hw.RestoreRegs(reg, LodStatsHw::SelVmid(m_ps5_gfx_vmid));
 			}
 		}
@@ -5457,6 +5457,11 @@ private:
 	//   kfd_gds   GWS 0-31 and OA 0-7 for KFD's VMIDs 8-15 (the PS5 title VMID's; GDS itself is
 	//             EnableKfdQueues'; the gfx VMID's comes from KYTY_NATIVE_GPU_GDS)
 	//   shmem     SH_MEM_BASES = 0x80007000 (the PS5 aperture bases) on the game's VMIDs
+	//   align     SH_MEM_CONFIG.ALIGNMENT_MODE = DWORD on the game's VMIDs (amdgpu and KFD set UNALIGNED): the hardware then
+	//             rounds a memory access's address down to its element or a dword, whichever is smaller. A buffer
+	//             atomic at an address that is not a multiple of four halts its wave in UNALIGNED mode on the BC-250,
+	//             and here lands on the dword below, as KYTY_NATIVE_GPU_ATOMIC_ALIGN's instructions make it. Not in
+	//             the default: it applies to every access of the VMID, and which mode the PS5 runs is not known.
 	//   hqd       on each active KFD compute queue: TUNNEL_DISPATCH, the PS5 PERSISTENT_STATE bits and
 	//             the GDS resource state (OA and 48 GWS); written while it runs, and KFD's scheduler
 	//             may reload the queue from its MQD on any remap
@@ -5466,9 +5471,9 @@ private:
 	// queues as the PS5 kernel sets them up (with the OA and GWS their GDS resource state asks for) and its
 	// aperture bases, which FLAT accesses with the PS5's aperture addresses in literals need (BC5 F249); 0
 	// writes nothing. The helper puts every register back when the connection closes (exit or crash).
-	static constexpr uint32_t kPs5GfxPipe = 1u, kPs5Accum = 2u, kPs5KfdGds = 4u, kPs5ShMem = 8u, kPs5Hqd = 16u, kPs5Golden = 32u;
+	static constexpr uint32_t kPs5GfxPipe = 1u, kPs5Accum = 2u, kPs5KfdGds = 4u, kPs5ShMem = 8u, kPs5Hqd = 16u, kPs5Golden = 32u, kPs5Align = 64u;
 	// Absolute dword offsets (GC segment 0 is 0x1260).
-	static constexpr uint32_t kPs5GfxPipeControl = 0x1260 + 0x100d, kPs5ShMemBases = 0x1260 + 0x10aa,
+	static constexpr uint32_t kPs5GfxPipeControl = 0x1260 + 0x100d, kPs5ShMemBases = 0x1260 + 0x10aa, kPs5ShMemConfig = 0x1260 + 0x10ad,
 	                          kPs5UserAccumVmid = 0x1260 + 0x11df, kPs5SpiConfigCntl1 = 0x1260 + 0x11ef,
 	                          kPs5HqdActive = 0x1260 + 0x1fab, kPs5HqdVmid = 0x1260 + 0x1fac,
 	                          kPs5HqdPersistentState = 0x1260 + 0x1fad, kPs5HqdPqControl = 0x1260 + 0x1fba,
@@ -5496,7 +5501,7 @@ private:
 			static const std::pair<const char*, uint32_t> kNames[] = {
 			    {"all", kPs5GfxPipe | kPs5Accum | kPs5KfdGds}, {"1", kPs5GfxPipe | kPs5Accum | kPs5KfdGds},
 			    {"gfx_pipe", kPs5GfxPipe}, {"accum", kPs5Accum}, {"kfd_gds", kPs5KfdGds}, {"shmem", kPs5ShMem},
-			    {"hqd", kPs5Hqd}, {"golden", kPs5Golden}};
+			    {"hqd", kPs5Hqd}, {"golden", kPs5Golden}, {"align", kPs5Align}};
 			const auto* it = std::find_if(std::begin(kNames), std::end(kNames), [&](const auto& n) { return name == n.first; });
 			if (it != std::end(kNames)) {
 				regs |= it->second;
@@ -5531,13 +5536,13 @@ private:
 		if ((regs & kPs5Golden) != 0) {
 			std::fprintf(stderr, "native shadow: PS5 golden table: %d registers changed (kyty-lodhw logs each)\n", m_ps5_hw.ApplyGolden());
 		}
-		if ((regs & (kPs5Accum | kPs5ShMem)) != 0 && m_ps5_pasid == 0) {
+		if ((regs & (kPs5Accum | kPs5ShMem | kPs5Align)) != 0 && m_ps5_pasid == 0) {
 			std::fprintf(stderr, "native shadow: no PASID in the DRM fdinfo; the gfx VMID gets no per-VMID PS5 registers\n");
 		}
-		if ((regs & (kPs5Accum | kPs5ShMem)) != 0 && m_ps5_pasid != 0) {
+		if ((regs & (kPs5Accum | kPs5ShMem | kPs5Align)) != 0 && m_ps5_pasid != 0) {
 			ReserveGfxVmidLocked();
 		}
-		if ((regs & (kPs5Accum | kPs5KfdGds | kPs5ShMem | kPs5Hqd)) != 0) {
+		if ((regs & (kPs5Accum | kPs5KfdGds | kPs5ShMem | kPs5Hqd | kPs5Align)) != 0) {
 			// KFD queues are created on their first submission; each gets its settings then.
 			m_submitter->SetKfdQueueHook([this](uint32_t ring) {
 				std::lock_guard<std::mutex> lock(m_ps5_mutex);
@@ -5616,6 +5621,10 @@ private:
 		if ((m_ps5_regs & kPs5ShMem) != 0) {
 			// PRIVATE_BASE 0x7000, SHARED_BASE 0x8000; amdgpu has 0x1000/0x2000 for gfx VMIDs, KFD 0x2/0x1.
 			Ps5Reg("SH_MEM_BASES", where, kPs5ShMemBases, LodStatsHw::SelVmid(vmid), 0x80007000u, 0xffffffffu);
+		}
+		if ((m_ps5_regs & kPs5Align) != 0) {
+			// ALIGNMENT_MODE [3:2]: 0 DWORD, 3 UNALIGNED (what amdgpu and KFD write).
+			Ps5Reg("SH_MEM_CONFIG", where, kPs5ShMemConfig, LodStatsHw::SelVmid(vmid), 0u, 0xcu);
 		}
 	}
 
