@@ -9,6 +9,7 @@
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
+#include <fcntl.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -90,6 +91,50 @@ void NoteOriginal(uint64_t copy, uint64_t code, const std::vector<uint32_t>& ori
 	std::lock_guard lock(g_original_mutex);
 	if (!g_original_hash.contains(copy)) g_original_hash.emplace(copy, OriginalHash(code, original));
 }
+
+// KYTY_NATIVE_GPU_POPS_SLEEP=<n> (off by default): the wait loop of a primitive-ordered pixel shader sleeps n instead
+// of 0 between two looks at the exiting wave ID.
+//   s_setreg_b32 hwreg(POPS_PACKER, 0, 3), ..     b9xx1019
+//   s_add_i32 .., exiting_wave_id               (first look)
+//   ..
+//   s_sleep 0                                    bf8e0000   <- the word changed
+//   s_add_i32 .., exiting_wave_id, ..            SOP2 with source 0xef
+// A title's loop sleeps 0, so the waiting waves never leave their SIMD's queue; on the BC-250 a frame was seen to stop
+// with 185 waves in that loop and the older waves they wait for standing on ordinary instructions (Mesa's own loop
+// sleeps 0xffff on this generation "to let overlapped waves run"). The word is changed where the title put the shader
+// (same size, nothing moves), through /proc/self/mem so a read-only page is an error and not a fault. Pixel shaders
+// only. Returns the number of loops changed.
+[[maybe_unused]] uint32_t LengthenPopsSleep(Shader* shader) {
+	static const uint32_t sleep = [] {
+		const char* v = std::getenv("KYTY_NATIVE_GPU_POPS_SLEEP");
+		const unsigned long n = v != nullptr ? std::strtoul(v, nullptr, 0) : 0;
+		return static_cast<uint32_t>(n > 0xffffu ? 0xffffu : n);
+	}();
+	if (sleep == 0 || shader == nullptr || shader->code == nullptr || (shader->shader_size & 3u) != 0 ||
+	    static_cast<Prospero::ShaderBinaryType>(shader->type) != Prospero::ShaderBinaryType::kPs)
+		return 0;
+	const uint64_t dwords = shader->shader_size / 4;
+	if (dwords < 16 || dwords > 1024 * 1024) return 0;
+	const auto*       src   = reinterpret_cast<const volatile uint32_t*>(shader->code);
+	const auto        uses  = [](uint32_t w) { return (w >> 30u) == 2u && ((w & 0xffu) == 0xefu || ((w >> 8u) & 0xffu) == 0xefu); };
+	static const int  memfd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+	uint32_t          done  = 0;
+	for (uint64_t i = 8; i + 1 < dwords; ++i) {
+		if (src[i] != 0xbf8e0000u || !uses(src[i + 1])) continue;
+		bool packer = false;
+		for (uint64_t k = i - 8; k < i; ++k) packer |= (src[k] & 0xff80ffffu) == 0xb9801019u;
+		if (!packer) continue;
+		const uint32_t word = 0xbf8e0000u | sleep;
+		const uint64_t at   = reinterpret_cast<uint64_t>(shader->code) + i * 4;
+		const bool     ok   = memfd >= 0 && pwrite(memfd, &word, 4, static_cast<off_t>(at)) == 4 && src[i] == word;
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1) < 16)
+			std::fprintf(stderr, "native shader: POPS wait loop at %p +%llu: s_sleep 0 -> %u%s (KYTY_NATIVE_GPU_POPS_SLEEP)\n",
+			             const_cast<const void*>(shader->code), static_cast<unsigned long long>(i), sleep, ok ? "" : " FAILED, left as it is");
+		done += ok ? 1u : 0u;
+	}
+	return done;
+}
 } // namespace
 #endif
 bool NativePatchedShaderHash(uint64_t address, uint64_t* hash) {
@@ -120,6 +165,7 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	static const bool align_on = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v != nullptr && (v[0] == '1' || v[0] == '2'); }();
 	static const bool align_inline = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v == nullptr || v[0] != '2'; }();
 	const bool integer_on = control && control[0] == '1';
+	if (primary != nullptr && primary[0] == '1') LengthenPopsSleep(shader);
 	if (!primary || primary[0] != '1' || (!integer_on && !align_on)) return true;
 	auto* gem = Libs::LibKernel::Memory::GetGemBacking();
 	if (!gem || !shader || !shader->code || !shader->shader_size || (shader->shader_size & 3))
