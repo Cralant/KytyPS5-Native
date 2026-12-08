@@ -103,10 +103,11 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	static const bool log_success = [] { const char* v = std::getenv("KYTY_LOG_NATIVE_SHADER_PATCH"); return v && v[0] == '1'; }();
 	const char* primary = std::getenv("KYTY_NATIVE_GPU_PRIMARY");
 	const char* control = std::getenv("KYTY_NATIVE_GPU_INTEGER_PATCH");
-	// KYTY_NATIVE_GPU_ATOMIC_ALIGN=0: leave buffer atomics with an unaligned offset as the title wrote them (they halt
-	// their wave on the BC-250); default on, with or without KYTY_NATIVE_GPU_INTEGER_PATCH.
-	static const bool align_on = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v == nullptr || v[0] != '0'; }();
+	// KYTY_NATIVE_GPU_ATOMIC_ALIGN=1: buffer atomics with an offset register get the offset rounded down to a dword (an
+	// unaligned one halts its wave on the BC-250), with or without KYTY_NATIVE_GPU_INTEGER_PATCH. Off by default: the
+	// hardware does the same with SH_MEM_CONFIG's DWORD mode (KYTY_NATIVE_GPU_PS5_REGS=...,align) and no shader change.
 	// =2: through stubs only, as before the alignment went in front of the atomic (two taken branches per atomic).
+	static const bool align_on = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v != nullptr && v[0] != '\0' && v[0] != '0'; }();
 	static const bool align_inline = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v == nullptr || v[0] != '2'; }();
 	const bool integer_on = control && control[0] == '1';
 	if (!primary || primary[0] != '1' || (!integer_on && !align_on)) return true;
