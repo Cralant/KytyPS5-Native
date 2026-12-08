@@ -1808,7 +1808,7 @@ public:
 	static constexpr uint32_t kVmOpBc250Flush        = 0xbc25;
 	static constexpr uint64_t kVmFlushOutCredited    = 1ull << 62u;
 	static constexpr uint64_t kVmFlushOutWaited      = 1ull << 63u;
-	// KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP (on by default, =0 turns it off): after a mapping change the kernel lets the update land and invalidates
+	// KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP (off by default; SAROS turns it on in title-defaults/PPSA07631.json): after a mapping change the kernel lets the update land and invalidates
 	// the TLBs of the VM's gfx and KFD VMIDs (LiveVmFlush), so KFD work that is already queued translates through the new
 	// page tables, as on the PS5. Without it the KFD VMIDs are invalidated only at a KFD submission.
 	// =1: the KFD VMIDs only while KFD work is queued or being submitted; otherwise the next KFD submission pays theirs
@@ -1817,7 +1817,7 @@ public:
 	static int KfdFlushOnMapMode() {
 		static const int mode = [] {
 			const char* v = std::getenv("KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP");
-			return v == nullptr || v[0] == '\0' ? 1 : (v[0] == '0' ? 0 : (v[0] == '2' ? 2 : 1));
+			return v == nullptr || v[0] == '\0' || v[0] == '0' ? 0 : (v[0] == '2' ? 2 : 1);
 		}();
 		return mode;
 	}

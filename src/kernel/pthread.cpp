@@ -1381,6 +1381,7 @@ struct GuestRtState {
 	std::mutex           m;
 	std::set<int>        levels; // every priority the title has used, kept so that ranks stay consistent
 	std::vector<Pthread> threads;
+	uint64_t             guest_cpus = 0;
 	uint64_t             guest_mask = 0;
 	cpu_set_t            host_cpus {};
 	bool                 priorities = false; // KYTY_THREAD_RT: the PS5's priorities as real-time levels
@@ -1505,6 +1506,7 @@ static bool GuestRtOn() {
 		}
 
 		const auto guest_cpus = std::min<uint64_t>(GUEST_RT_TITLE_CPUS, static_cast<uint64_t>(cpus) - 3);
+		g_guest_rt.guest_cpus = guest_cpus;
 		g_guest_rt.guest_mask = (uint64_t {1} << guest_cpus) - 1;
 		CPU_ZERO(&g_guest_rt.host_cpus);
 		for (long cpu = static_cast<long>(guest_cpus); cpu < cpus; cpu++) {
@@ -1630,8 +1632,21 @@ static void ApplyGuestAffinity(pthread_t p, KernelCpumask mask) {
 	}();
 	static const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
 	if (GuestRtOn()) {
-		const auto usable = mask & g_guest_rt.guest_mask;
-		mask              = usable != 0 && GuestLayoutMode() != 2 ? usable : g_guest_rt.guest_mask;
+		// On hosts with fewer than 13 guest CPUs (e.g. 6-core/12T or 7-core/14T),
+		// clipping with (mask & guest_mask) crushes high-CPU pools like 8-12 onto
+		// 1-3 CPUs. Scale PS5 CPUs 0..12 proportionally into [0, guest_cpus - 1];
+		// on 16+ thread hosts (guest_cpus == 13) this is the identity map.
+		uint64_t usable = mask & ((uint64_t {1} << GUEST_RT_TITLE_CPUS) - 1);
+		if (g_guest_rt.guest_cpus < GUEST_RT_TITLE_CPUS) {
+			uint64_t mapped = 0;
+			for (uint64_t i = 0; i < GUEST_RT_TITLE_CPUS; i++) {
+				if (((usable >> i) & 1u) != 0) {
+					mapped |= uint64_t {1} << (i * g_guest_rt.guest_cpus / GUEST_RT_TITLE_CPUS);
+				}
+			}
+			usable = mapped;
+		}
+		mask = usable != 0 && GuestLayoutMode() != 2 ? usable : g_guest_rt.guest_mask;
 	} else if (!on || mask == 0) {
 		return;
 	}

@@ -127,7 +127,8 @@ bool IsVsharp(const uint32_t* v) {
 }
 
 uint64_t CodeHash(uint64_t shader) {
-	if (uint64_t h = 0; Libs::Graphics::NativeGpu::PatchedShaderTitleHash(shader, &h)) return h; // (a patched copy: the title's hash)
+	// A shader Kyty patched: the title's own code's hash (nativeShaderPatches.h), as the upscaler's profiles match it.
+	if (uint64_t h = 0; Libs::Graphics::NativeGpu::NativePatchedShaderHash(shader, &h)) return h;
 	uint32_t code[64] {};
 	const size_t n = ReadGuest(shader, code, 64);
 	if (n == 0) return 0;

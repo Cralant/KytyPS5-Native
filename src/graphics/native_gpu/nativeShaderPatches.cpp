@@ -9,6 +9,9 @@
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
+#include <sys/uio.h>
+#include <unistd.h>
+
 #include <bit>
 #include <algorithm>
 #include <atomic>
@@ -17,41 +20,11 @@
 #include <cstring>
 #include <map>
 #include <mutex>
-#include <shared_mutex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace Libs::Graphics::NativeGpu {
-namespace {
-// A patched copy's address -> the hash of the title's code it was made from (FNV-1a 64 over the first 64 dwords, as the
-// upscaler and the pass capture identify a shader). The copy is not guest memory and its code differs from the title's,
-// so who identifies a shader by its code asks here. One entry per patched copy: bounded by the patched shaders' budget.
-struct TitleHashes {
-	std::shared_mutex                      mutex;
-	std::unordered_map<uint64_t, uint64_t> by_address;
-};
-TitleHashes& Hashes() {
-	static TitleHashes hashes;
-	return hashes;
-}
-[[maybe_unused]] void NoteTitleHash(uint64_t address, const std::vector<uint32_t>& title_code) {
-	uint64_t h = 0; // (shorter than the 64 dwords: no identity)
-	if (title_code.size() >= 64) {
-		h = 0xcbf29ce484222325ull;
-		for (size_t i = 0; i < 64; ++i) h = (h ^ title_code[i]) * 0x100000001b3ull;
-	}
-	std::unique_lock lock(Hashes().mutex);
-	Hashes().by_address[address] = h;
-}
-} // namespace
-bool PatchedShaderTitleHash(uint64_t address, uint64_t* hash) {
-	if (!PatchedShaderAddress(address)) return false;
-	std::shared_lock lock(Hashes().mutex);
-	const auto       it = Hashes().by_address.find(address);
-	*hash               = it != Hashes().by_address.end() ? it->second : 0;
-	return true;
-}
 #if KYTY_GEM_BACKING_SUPPORTED
 namespace {
 // Patched shaders go into one arena that the GPU reaches from the title's first shader on: a userptr mapping made
@@ -95,19 +68,56 @@ void ArenaInit(GemBacking* gem) {
 	}
 	std::fprintf(stderr, "native shader: no arena for patched shaders, each gets its own mapping (%u)\n", refused);
 }
+// Patched copy -> the code hash of the title's shader it was made from (NativePatchedShaderHash). One original per
+// copy is enough: copies are shared only by originals with the same code.
+std::mutex                             g_original_mutex;
+std::unordered_map<uint64_t, uint64_t> g_original_hash;
+// FNV-1a 64 over the first 64 dwords at `code` (nativeUpscaler.cpp CodeHash64, nativePassCapture.cpp CodeHash): from
+// the copy already made of the shader where it is that long, else read past its end as those do; 0 when unreadable.
+uint64_t OriginalHash(uint64_t code, const std::vector<uint32_t>& original) {
+	uint32_t w[64] {};
+	if (original.size() >= 64) {
+		std::memcpy(w, original.data(), sizeof(w));
+	} else {
+		iovec local {w, sizeof(w)}, remote {reinterpret_cast<void*>(code), sizeof(w)};
+		if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != static_cast<ssize_t>(sizeof(w))) return 0;
+	}
+	uint64_t h = 0xcbf29ce484222325ull;
+	for (uint32_t x: w) h = (h ^ x) * 0x100000001b3ull;
+	return h;
+}
+void NoteOriginal(uint64_t copy, uint64_t code, const std::vector<uint32_t>& original) {
+	std::lock_guard lock(g_original_mutex);
+	if (!g_original_hash.contains(copy)) g_original_hash.emplace(copy, OriginalHash(code, original));
+}
 } // namespace
 #endif
+bool NativePatchedShaderHash(uint64_t address, uint64_t* hash) {
+#if KYTY_GEM_BACKING_SUPPORTED
+	if (address < 0x000000FC00000000ULL || address >= 0x0000010000000000ULL) return false; // (none outside: cheap per dispatch)
+	std::lock_guard lock(g_original_mutex);
+	if (auto it = g_original_hash.find(address); it != g_original_hash.end()) {
+		*hash = it->second;
+		return true;
+	}
+#else
+	(void)address;
+	(void)hash;
+#endif
+	return false;
+}
 bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	if (patched_size) *patched_size = 0;
 #if KYTY_GEM_BACKING_SUPPORTED
 	static const bool log_success = [] { const char* v = std::getenv("KYTY_LOG_NATIVE_SHADER_PATCH"); return v && v[0] == '1'; }();
 	const char* primary = std::getenv("KYTY_NATIVE_GPU_PRIMARY");
 	const char* control = std::getenv("KYTY_NATIVE_GPU_INTEGER_PATCH");
-	// KYTY_NATIVE_GPU_ATOMIC_ALIGN=1: buffer atomics with an offset register get the offset rounded down to a dword (an
-	// unaligned one halts its wave on the BC-250), with or without KYTY_NATIVE_GPU_INTEGER_PATCH. Off by default: the
-	// hardware does the same with SH_MEM_CONFIG's DWORD mode (KYTY_NATIVE_GPU_PS5_REGS=...,align) and no shader change.
+	// KYTY_NATIVE_GPU_ATOMIC_ALIGN=1: buffer atomics with an unaligned offset (they halt their wave on the BC-250) get an
+	// aligned one, with or without KYTY_NATIVE_GPU_INTEGER_PATCH. Off by default; SAROS needs it
+	// (title-defaults/PPSA07631.json). (The open-world title fell to ~5 fps with it: not the patched code, but the
+	// upscaler's TAA match reading each patched copy's code at every dispatch, fixed by NativePatchedShaderHash.)
 	// =2: through stubs only, as before the alignment went in front of the atomic (two taken branches per atomic).
-	static const bool align_on = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v != nullptr && v[0] != '\0' && v[0] != '0'; }();
+	static const bool align_on = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v != nullptr && (v[0] == '1' || v[0] == '2'); }();
 	static const bool align_inline = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v == nullptr || v[0] != '2'; }();
 	const bool integer_on = control && control[0] == '1';
 	if (!primary || primary[0] != '1' || (!integer_on && !align_on)) return true;
@@ -293,6 +303,7 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
         for(auto it=first;it!=last;++it) {
             const auto& entry=it->second;
             if(entry.size==payload && std::memcmp(reinterpret_cast<const void*>(entry.address),patched.code.data(),payload)==0) {
+                NoteOriginal(entry.address, reinterpret_cast<uint64_t>(shader->code), original);
                 shader->code=reinterpret_cast<const void*>(entry.address);
                 if(patched_size) *patched_size=entry.size;
                 resource->value=PlanNativeVgprs(resource->value,wave,entry.scratch)->resource1;
@@ -347,7 +358,6 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 			return refuse("GPU shader mapping failed");
 		}
 		const bool inlined = patched.inlined;
-		NoteTitleHash(address, original);
 		auto it=cache.emplace(key,Allocation{address,static_cast<uint32_t>(payload),patched.patched_sites,patched.scratch_vgprs});
         retained += bytes;
         if(log_success && cache.size()%1000==0) std::fprintf(stderr,"NATIVE_SHADER_CACHE entries=%zu retained_MiB=%.2f\n",cache.size(),double(retained)/1048576.0);
@@ -364,6 +374,7 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 		             patched.patched_sites, wave, plan->original_count,
 		             plan->original_count + patched.scratch_vgprs,
 		             const_cast<const void*>(shader->code), reinterpret_cast<void*>(address));
+    NoteOriginal(it->second.address, reinterpret_cast<uint64_t>(shader->code), original);
     shader->code=reinterpret_cast<const void*>(it->second.address);
     if(patched_size) *patched_size=it->second.size;
     resource->value=PlanNativeVgprs(resource->value,wave,it->second.scratch)->resource1;

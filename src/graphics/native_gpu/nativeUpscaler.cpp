@@ -3389,11 +3389,11 @@ bool ReadPath(const uint32_t* ud, uint32_t have, const TitleProfile::Path& path,
 	return true;
 }
 // The same hash as the pass capture (nativePassCapture.cpp CodeHash): FNV-1a 64 over the first 64 code dwords.
+// A shader Kyty patched runs from its copy, which is not the title's memory: its hash is the title's own code's, kept
+// when the copy was made, so a profile's hash still matches and no guest read is tried (one that fails retries for
+// 1.5 ms, and at every dispatch of a patched shader that cost the open-world title ~150 ms a frame).
 uint64_t CodeHash64(uint64_t code) {
-	// A patched copy (nativeShaderPatches): the title's code hash as recorded when the copy was made. Its memory is not
-	// guest memory, so the read below would fail after its retries, at every dispatch (1.5 ms each: 150 ms a frame in
-	// the open-world title with its sixteen patched shaders), and its code is not what a profile's hash was taken from.
-	if (uint64_t h = 0; Libs::Graphics::NativeGpu::PatchedShaderTitleHash(code, &h)) return h;
+	if (uint64_t h = 0; Libs::Graphics::NativeGpu::NativePatchedShaderHash(code, &h)) return h;
 	uint32_t w[64] {};
 	if (TryRead(code, w, sizeof(w)) != sizeof(w)) return 0;
 	uint64_t h = 0xcbf29ce484222325ull;
@@ -3505,6 +3505,11 @@ bool JitterRecordOrPredict(uint64_t index, bool have, float* j) {
 	}
 	return false;
 }
+// A patched copy whose original could not be hashed: never a profile's shader, and nothing to read again.
+bool PatchedUnhashed(uint64_t shader) {
+	uint64_t h = 0;
+	return Libs::Graphics::NativeGpu::NativePatchedShaderHash(shader, &h) && h == 0;
+}
 // Is the shader at `shader` the profile's TAA pass (its code hash, cached per address)?
 std::atomic<uint32_t> g_taa_shaders_gen {1}; // bumped when g_taa_shaders is cleared
 bool TaaShaderMatch(uint64_t shader) {
@@ -3523,7 +3528,7 @@ bool TaaShaderMatch(uint64_t shader) {
 	auto                it = g_taa_shaders.find(shader);
 	if (it == g_taa_shaders.end()) {
 		const uint64_t h = CodeHash64(shader);
-		if (h == 0 && !Libs::Graphics::NativeGpu::PatchedShaderAddress(shader)) return false; // (unreadable now: asked again at its next dispatch)
+		if (h == 0 && !PatchedUnhashed(shader)) return false; // (unreadable now: asked again at its next dispatch)
 		it = g_taa_shaders.emplace(shader, h != 0 && h == P.taa_hash).first;
 		// KYTY_NATIVE_UPSCALER_LOG_SHADERS=1: every distinct compute shader the TAA match sees, with its code hash (to
 		// compare a profile's taa.shader_hash with what the title runs).
@@ -3586,8 +3591,8 @@ bool FgHudlessShaderMatch(uint64_t ps) {
  auto it = g_hl_shaders.find(ps);
  if (it == g_hl_shaders.end()) {
   const auto hash = CodeHash64(ps);
-  if (hash == 0) return false;
-  const bool composite = HudlessDisplay::IsComposite(hash, P.taa_hl_hash, P.taa_hl_hashes.data(), P.taa_hl_hashes.size());
+  if (hash == 0 && !PatchedUnhashed(ps)) return false;
+  const bool composite = hash != 0 && HudlessDisplay::IsComposite(hash, P.taa_hl_hash, P.taa_hl_hashes.data(), P.taa_hl_hashes.size());
   it = g_hl_shaders.emplace(ps, composite).first;
   if (composite) {
    LogJson("{\"event\":\"hudless_composite\",\"address\":\"0x%llx\",\"hash\":\"0x%016llx\",\"main\":%u}",
@@ -3620,8 +3625,8 @@ bool FgHudlessDraw(uint64_t ps, const uint32_t* ud, uint32_t ud_have, std::vecto
 		auto it = g_hl_shaders.find(ps);
 		if (it == g_hl_shaders.end()) {
 			const uint64_t h = CodeHash64(ps);
-			if (h == 0) return false; // (unreadable now: asked again at its next draw)
-			it = g_hl_shaders.emplace(ps, h == P.taa_hl_hash).first;
+			if (h == 0 && !PatchedUnhashed(ps)) return false; // (unreadable now: asked again at its next draw)
+			it = g_hl_shaders.emplace(ps, h != 0 && h == P.taa_hl_hash).first;
 			if (g_hl_shaders.size() > 4096) g_hl_shaders.clear();
 			if (it->second) {
 				LogJson("{\"event\":\"hudless_composite\",\"address\":\"0x%llx\",\"hash\":\"0x%016llx\"}",
@@ -3949,9 +3954,9 @@ bool TaaRasterConsumerMatch(uint64_t shader) {
  std::lock_guard lock(mutex);
  auto it = shaders.find(shader);
  if (it == shaders.end()) {
-  const auto h=CodeHash64(shader); if (h == 0) return false;
+  const auto h=CodeHash64(shader); if (h == 0 && !PatchedUnhashed(shader)) return false;
   const auto& alternatives=Prof().taa_consumer_hashes;
-  it=shaders.emplace(shader,h == Prof().taa_consumer_hash || std::find(alternatives.begin(),alternatives.end(),h)!=alternatives.end()).first;
+  it=shaders.emplace(shader,h != 0 && (h == Prof().taa_consumer_hash || std::find(alternatives.begin(),alternatives.end(),h)!=alternatives.end())).first;
  }
  return it->second;
 }
@@ -3995,8 +4000,8 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 				auto it = g_consumer_shaders.find(shader);
 				if (it == g_consumer_shaders.end()) {
 					const uint64_t h = CodeHash64(shader);
-					if (h != 0) {
-						it = g_consumer_shaders.emplace(shader, h == P.taa_out_consumer_hash).first;
+					if (h != 0 || PatchedUnhashed(shader)) {
+						it = g_consumer_shaders.emplace(shader, h != 0 && h == P.taa_out_consumer_hash).first;
 						if (it->second) LogJson("{\"event\":\"taa_output_consumer\",\"address\":\"0x%llx\"}", static_cast<unsigned long long>(shader));
 					}
 				}
