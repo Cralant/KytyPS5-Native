@@ -1681,6 +1681,7 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 				(void)m_presenter.Renderer().InvalidateMemory(source_info.data.address, source_info.data.size,
 				                                              Graphics::NativeGpu::PrimaryRendering());
 			}
+			Graphics::NativeGpu::ShadowYieldGfxRing();
 			frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
 			m_presenter.SetFrameGuides(*frame, NativeUpscaler::FgFlipGuides(source_info.data.address, index));
 		}
@@ -1765,6 +1766,7 @@ bool FlipQueue::PrepareAhead(uint32_t ctx, Graphics::CommandBuffer& buffer) {
 	}
 	(void)m_presenter.Renderer().InvalidateMemory(source_info.data.address, source_info.data.size,
 	                                              Graphics::NativeGpu::PrimaryRendering());
+	Graphics::NativeGpu::ShadowYieldGfxRing();
 	auto* frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, false);
 	// (bc250) Frame generation's guides for this frame, as Prepare sets them for a frame it copies.
 	m_presenter.SetFrameGuides(*frame, NativeUpscaler::FgFlipGuides(source_info.data.address, index));
