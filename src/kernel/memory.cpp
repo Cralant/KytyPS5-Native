@@ -1643,10 +1643,9 @@ bool PhysicalMemory::ReserveAutomatic(uint64_t size, PhysicalRanges* ranges) {
 		}
 		return v != nullptr && v[0] == '1';
 	}();
-	static const bool resident_pack = [] {
-		const char* v = std::getenv("KYTY_AMM_RESIDENT_PACK");
-		return v == nullptr || v[0] != '0';
-	}();
+	// Live (common/liveFlags.h): KYTY_AMM_RESIDENT_PACK=0 brings back best fit inside one block for the next placements.
+	static const Common::Live::Int resident_pack_flag("KYTY_AMM_RESIDENT_PACK", 1);
+	const bool                     resident_pack = resident_pack_flag.Get() != 0;
 	static const size_t max_resident_pieces_cfg = [] {
 		const char* v = std::getenv("KYTY_AMM_MAX_RESIDENT_PIECES");
 		if (v != nullptr && v[0] != '\0') {
@@ -2704,11 +2703,9 @@ static void UnmapGpuRanges(const std::vector<VirtualRanges::Range>& ranges) {
 // Caller holds g_memory_operation_mutex (and must NOT hold g_memory_state_mutex).
 static void MaybeDemoteUnusedAutomaticBlocks(bool urgent = false) {
 #if KYTY_GEM_BACKING_SUPPORTED
-	static const bool enabled = [] {
-		const char* v = std::getenv("KYTY_AMM_DEMOTE");
-		return v == nullptr || v[0] != '0';
-	}();
-	if (!enabled || g_physical_memory == nullptr) {
+	// Live (common/liveFlags.h): KYTY_AMM_DEMOTE=0 stops demoting free blocks from now on (demoted ones stay demoted).
+	static const Common::Live::Int enabled("KYTY_AMM_DEMOTE", 1);
+	if (enabled.Get() == 0 || g_physical_memory == nullptr) {
 		return;
 	}
 	auto* gem = GetGemBacking();
