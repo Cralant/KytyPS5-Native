@@ -1838,7 +1838,14 @@ public:
 			m_poll_cv.notify_one();
 		}
 	}
+	// KYTY_AMPR_CROSS_WAKE=1 (live; off by default, as erewego has it, until measured): a map, a counter write or a
+	// finished read piece wakes the other engine's waiting workers at once. Off: they see it at their next 100 us poll,
+	// as before ecdcf1e4.
 	void PokeOther() const {
+		static const Common::Live::Int cross_wake("KYTY_AMPR_CROSS_WAKE", 0);
+		if (cross_wake.Get() == 0) {
+			return;
+		}
 		const size_t slot = Slot(m_engine == Engine::Amm ? Engine::Apr : Engine::Amm);
 		s_pokes[slot].fetch_add(1, std::memory_order_seq_cst); // before the load: see ~CommandEngine
 		if (CommandEngine* other = s_engines[slot].load(std::memory_order_seq_cst); other != nullptr) {
