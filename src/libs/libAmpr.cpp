@@ -2505,8 +2505,9 @@ private:
 				const auto moved = [&] { return stop.stop_requested() || m_events.load(std::memory_order_acquire) != seen; };
 				// One waiting worker polls (100 us) for a wait to be met (superkeka #68, txjc); the other waiting workers sleep
 				// until an event, or until the poller leaves for work or stops waiting and hands the polling on (HandPoll).
-				// KYTY_APR_ONE_POLLER=0 (live): every waiting worker polls, as before.
-				static const Common::Live::Int one_poller("KYTY_APR_ONE_POLLER", 1);
+				// Off by default (erewego: opt-in until it has more game tests); KYTY_APR_ONE_POLLER=1 (live) turns it on.
+				// Off: every waiting worker polls, as before.
+				static const Common::Live::Int one_poller("KYTY_APR_ONE_POLLER", 0);
 				if (waiting && one_poller.Get() == 0) {
 					m_cv.wait_for(lock, std::chrono::microseconds(100), moved);
 				} else if (waiting && !m_polling) {
