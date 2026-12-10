@@ -2274,10 +2274,12 @@ public:
 	// next submission; always-valid blocks are never listed.
 	[[nodiscard]] std::vector<uint32_t> CreatedHandles() const {
 		// (#67, txjc) Unchanged since the last list (no block, carve or external buffer came or went): that list, without
-		// m_lock. KYTY_NATIVE_GPU_HANDLES_CACHE=0 (live) scans every time, as before.
-		static const Common::Live::Int cache("KYTY_NATIVE_GPU_HANDLES_CACHE", 1);
+		// m_lock. Off by default (erewego: opt-in until it has more game tests): KYTY_NATIVE_GPU_HANDLES_CACHE=1 (live)
+		// turns it on; unset or 0, every call scans as before #67 and the contended path returns only a non-empty list.
+		static const Common::Live::Int cache("KYTY_NATIVE_GPU_HANDLES_CACHE", 0);
 		const uint64_t gen = m_handles_gen.load(std::memory_order_acquire);
-		if (cache.Get() != 0) {
+		const bool     use_cache = cache.Get() != 0;
+		if (use_cache) {
 			std::lock_guard<std::mutex> last(m_handles_mutex);
 			if (m_last_handles_gen == gen) {
 				return m_last_handles;
@@ -2287,7 +2289,7 @@ public:
 		std::unique_lock<TimedMutex> lock(m_lock, std::try_to_lock);
 		if (!lock.owns_lock()) {
 			std::lock_guard<std::mutex> last(m_handles_mutex);
-			if (m_last_handles_gen != 0) {
+			if (use_cache ? m_last_handles_gen != 0 : !m_last_handles.empty()) {
 				return m_last_handles;
 			}
 			lock.lock();
