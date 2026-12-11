@@ -257,8 +257,8 @@ void TestFastPathsMatch() {
 } // namespace
 
 int main() {
-	setenv("KYTY_AUDIO_PROPAGATION", "1", 1);
-	Check(Ap::Enabled(), "switch on");
+	unsetenv("KYTY_AUDIO_PROPAGATION");
+	Check(Ap::Enabled(), "on by default");
 	TestEncoder();
 	TestOneReflection();
 	TestFadeAndAdd();

@@ -22,8 +22,9 @@ namespace Libs::Audio::Propagation {
 
 namespace {
 
-Common::Live::Int g_enabled("KYTY_AUDIO_PROPAGATION", 0);
-Common::Live::Int g_gain_percent("KYTY_AUDIO_PROPAGATION_GAIN", 100);
+// On for every game that uses the library, as on the PS5, where it is part of the system software. 0 turns it off
+// (diagnosis only: no menu row).
+Common::Live::Int g_enabled("KYTY_AUDIO_PROPAGATION", 1);
 Common::Live::Int g_reflect_percent("KYTY_AUDIO_PROPAGATION_REFLECT", 60);
 Common::Live::Int g_log("KYTY_AUDIO_PROPAGATION_LOG", 0);
 
@@ -132,8 +133,7 @@ bool PathTarget(const Source& s, const PathState& p, float* delay, std::array<fl
 	const float  direct       = Distance(points[0], listener);
 
 	// Relative to the direct path: the input is taken to carry the direct path's own distance attenuation already.
-	float gain = static_cast<float>(g_gain_percent.Get()) / 100.0f * p.latest_gain *
-	             std::min(1.0f, std::max(direct, 1.0f) / std::max(length, 1.0f));
+	float gain = p.latest_gain * std::min(1.0f, std::max(direct, 1.0f) / std::max(length, 1.0f));
 	const float reflect = static_cast<float>(g_reflect_percent.Get()) / 100.0f;
 	for (uint32_t k = 1; k + 1 < n; k++) {
 		gain *= reflect * path.points[k].gain;

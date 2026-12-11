@@ -17,9 +17,9 @@
 // planar and contiguous from RenderInfo::output; the library adds into the bus (Saros' own direct-path encoder writes
 // into the same bus just before); materials are not decoded, so every reflection has the same loss.
 //
-// Off unless KYTY_AUDIO_PROPAGATION=1 (environment or the live file, so it can be switched while a game runs).
-// KYTY_AUDIO_PROPAGATION_GAIN (percent, 100) scales the whole bus, KYTY_AUDIO_PROPAGATION_REFLECT (percent, 60) is
-// the gain per reflection, KYTY_AUDIO_PROPAGATION_LOG=1 writes the first layouts seen and a line every ~10 s to
+// On for every game that uses the library, as on the PS5, where it is part of the system software; there is no menu
+// row or level. KYTY_AUDIO_PROPAGATION=0 (environment or the live file) turns it off, for diagnosis only.
+// KYTY_AUDIO_PROPAGATION_REFLECT (percent, 60) is the gain per reflection, KYTY_AUDIO_PROPAGATION_LOG=1 writes the first layouts seen and a line every ~10 s to
 // live.log.
 
 namespace Libs::Audio::Propagation {
