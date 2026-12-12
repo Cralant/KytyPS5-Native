@@ -177,6 +177,14 @@ export const FLAG_TABS: FlagTab[] = [
         title: "Host memory",
         flags: [
           f("KYTY_MALLOC_MMAP_THRESHOLD", "Allocator mmap threshold", "glibc's", "Fixes glibc's threshold. SAROS kept 20-70 MiB freed memory instead of 433 MiB", nums("1M", "4M", "16M", "32M")),
+          {
+            ...f("KYTYPS5_OOM_ADJ", "Out of memory: keep the game", "Off", "When RAM runs out, Linux's OOM killer ends one process. On: Kyty and what it starts get a lower oom_score_adj than the session's 200 (system services have 0), so another process is ended first; gamescope and its Xwayland (the screen the game runs on) get the same value and keep it after the game; HLX's helper stays first in line. Needs passwordless sudo for choom (the game's log says when it is refused). It does not add memory: a game that needs more than there is still runs out", [
+              ["-500", "On (-500)"],
+              ["-250", "Mild (-250)"],
+              ["-900", "Strong (-900)"],
+            ]),
+            needs: "oom_adj",
+          },
         ],
       },
       {
