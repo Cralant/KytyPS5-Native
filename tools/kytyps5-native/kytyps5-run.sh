@@ -517,23 +517,82 @@ def hlx_setup():
 # vkd3d-proton since replaced, which builds everything anew) are dropped, the file kept first as
 # HLX_FSR_skip.txt.bak-<date> (the last 3 kept); lines for the current one stay (HelixSR wrote them after a real failure),
 # as do lines of another form. Either way, a skip list left afterwards is named in the log. HLX FSR 4 Full has none.
+# KYTY_HLX_SKIP_RETRY=1 (default off; hlx_skip_retry) gives a line for the current d3d12core.dll one more try.
+#
+# HelixSR cannot tell a tier that fails to build from a game ended from outside while it was building (stopped from Steam
+# or the Home menu, a test run's time limit, the kernel's out-of-memory killer, a Kyty crash): either leaves the tier out
+# for good. On 2026-12-12 the BC-250 got "tier 0, tier 8" for its current d3d12core.dll twice in a day, and tier 0 built
+# and ran each time the file was moved aside. With the switch, a line for the current d3d12core.dll seen for the
+# first time is dropped (the file kept first as HLX_FSR_skip.txt.bak-<date>, as above) and noted in HLX_FSR_skip.kyty
+# next to it; if HelixSR writes the same line again, it stays. A note goes when HLX_FSR.log (the last load's) names that
+# tier active, or when the d3d12core.dll changes; at most 32 notes. A tier that really fails is thus built, and fails,
+# once more before it is left out.
+def hlx_skip_retry(home, skip, note, current, read, entry):
+    try: tried = {e for e in map(entry, read(note)) if e and e[1] == current}
+    except OSError: tried = set()
+    ran = None  # the tier the last load ran, from HelixSR's log ("own runtime active: <set> (tier <n>)")
+    try:
+        with open(os.path.join(home, 'dlls/hlx/HLX_FSR.log'), 'rb') as f:
+            f.seek(0, 2); f.seek(max(0, f.tell() - (1 << 16)))
+            log = f.read().decode('utf-8', 'replace')
+        log = log[log.rfind('HLX-FSR-4 loaded'):]  # the last load's part (rfind -1: the whole tail)
+        at = log.rfind('own runtime active: ')
+        if at >= 0:
+            t = log[at:].split('\n', 1)[0].partition('(tier ')[2].partition(')')[0]
+            if t.isdigit(): ran = int(t)
+    except OSError: pass
+    if ran is not None: tried.discard((ran, current))
+    lines = read() if os.path.isfile(skip) else []
+    mine = [l for l in lines if entry(l) and entry(l)[1] == current]
+    fresh = [l for l in mine if entry(l) not in tried]
+    kept = sorted({entry(l)[0] for l in mine if entry(l) in tried})
+    if fresh:
+        bak = skip + time.strftime('.bak-%Y%m%d-%H%M%S')
+        if not os.path.exists(bak): shutil.copy2(skip, bak)
+        for old in sorted(glob.glob(glob.escape(skip) + '.bak-' + '[0-9]' * 8 + '-' + '[0-9]' * 6))[:-3]: os.remove(old)
+        rest = [l for l in lines if l not in fresh]
+        if any(l.strip() for l in rest):
+            with open(skip + '.new', 'w', encoding='utf-8') as f: f.write(''.join(l + '\n' for l in rest))
+            os.replace(skip + '.new', skip)
+        else:
+            os.remove(skip)
+        tried |= {entry(l) for l in fresh}
+        print('kytyps5-run: HLX FSR 4 skip list: tier %s given one more try (d3d12core %d; KYTY_HLX_SKIP_RETRY), '
+              'the file was kept as %s' % (', '.join(str(t) for t in sorted({entry(l)[0] for l in fresh})), current,
+                                           os.path.basename(bak)), file=sys.stderr)
+    if kept:
+        print('kytyps5-run: HLX FSR 4 skip list: tier %s written again after one more try, left out (KYTY_HLX_SKIP_RETRY)'
+              % ', '.join(map(str, kept)), file=sys.stderr)
+    if tried:
+        with open(note + '.new', 'w', encoding='utf-8') as f:
+            f.write(''.join('tier %d d3d12core %d\n' % e for e in sorted(tried)[:32]))
+        os.replace(note + '.new', note)
+    elif os.path.isfile(note):
+        os.remove(note)
+
 def hlx_skip_guard(home):
     skip = os.path.join(home, 'dlls/hlx/HLX_FSR_skip.txt')
-    if not os.path.isfile(skip): return
+    note = os.path.join(home, 'dlls/hlx/HLX_FSR_skip.kyty')
+    retry = E.get('KYTY_HLX_SKIP_RETRY') == '1'
+    if not os.path.isfile(skip) and not (retry and os.path.isfile(note)): return
     try: current = os.path.getsize(os.path.join(home, 'wine-prefix/drive_c/windows/system32/d3d12core.dll'))
     except OSError: current = None
-    def read():
-        with open(skip, encoding='utf-8', errors='replace') as f: return f.read(1 << 16).splitlines()
+    def read(path=skip):
+        with open(path, encoding='utf-8', errors='replace') as f: return f.read(1 << 16).splitlines()
     def entry(line):  # (tier, d3d12core bytes), or None for a line of another form
         p = line.split()
         return (int(p[1]), int(p[3])) if len(p) == 4 and p[0] == 'tier' and p[2] == 'd3d12core' and p[1].isdigit() and p[3].isdigit() else None
+    if retry and current is not None:
+        try: hlx_skip_retry(home, skip, note, current, read, entry)
+        except OSError as e: print('kytyps5-run: HLX FSR 4 skip list not retried (%s)' % e, file=sys.stderr)
+    if not os.path.isfile(skip): return
     try:
         lines = read()
         if E.get('KYTY_HLX_SKIP_GUARD') == '1' and current is not None:
             keep = [l for l in lines if (entry(l) or (0, current))[1] == current]
             if len(keep) != len(lines):
                 bak = skip + time.strftime('.bak-%Y%m%d-%H%M%S')
-                shutil.copy2(skip, bak)
+                if not os.path.exists(bak): shutil.copy2(skip, bak)  # one made this second (hlx_skip_retry) holds the original
                 for old in sorted(glob.glob(glob.escape(skip) + '.bak-' + '[0-9]' * 8 + '-' + '[0-9]' * 6))[:-3]: os.remove(old)
                 gone = sorted({entry(l)[0] for l in lines if l not in keep})
                 if any(l.strip() for l in keep):

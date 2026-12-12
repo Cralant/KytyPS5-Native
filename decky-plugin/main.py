@@ -354,6 +354,8 @@ HLX_FULL_DLL = os.path.join(SHARE, "hlx/dlls/hlx-full/amd_fidelityfx_upscaler_dx
 HLX_SKIP_FILE = os.path.join(SHARE, "hlx/dlls/hlx/HLX_FSR_skip.txt")
 HLX_D3D12CORE = os.path.join(SHARE, "hlx/wine-prefix/drive_c/windows/system32/d3d12core.dll")
 HLX_SKIP_WRAPPER_MARK = "def hlx_skip_guard("
+# A wrapper with hlx_skip_retry reads KYTY_HLX_SKIP_RETRY: a line for the current d3d12core.dll gets one more try.
+HLX_SKIP_RETRY_MARK = "def hlx_skip_retry("
 HLX_SKIP_BACKUPS = 3
 HLX_SKIP_BACKUP = re.compile(r"HLX_FSR_skip\.txt\.bak-\d{8}-\d{6}")
 # KYTY_UPSCALER_SHARPNESS (FSR 3.1 (Kyty) only): "off" or RCAS sharpness 0.0..1.0 in tenths, as Kyty's menu writes it;
@@ -1752,13 +1754,14 @@ def _flags(tid):
         # Switches only a newer helper or Kyty reads: KYTY_HLX_BACKEND=vulkan (hlx_server's hlx_vulkan.cpp),
         # KYTY_LIVE_RENDER_SCALE=menu (runtimeLinker.cpp), KYTY_AMM_WINMAP (gemBacking.h),
         # KYTY_STATUS_SHM (performanceOverlay.cpp), KYTY_UPSCALER_FIT (nativeUpscaler.cpp); KYTY_HLX_SKIP_GUARD
-        # (kytyps5-run.sh hlx_skip_guard).
+        # (kytyps5-run.sh hlx_skip_guard), KYTY_HLX_SKIP_RETRY (hlx_skip_retry).
         "supports": {"hlx_vulkan": _binary_has(HLX_HELPER, HLX_VULKAN_MARK),
                      "live_render_scale": _binary_has(_emulator(), LIVE_SCALE_MARK),
                      "amm_winmap": _binary_has(_emulator(), AMM_WINMAP_MARK),
                      "status_shm": _binary_has(_emulator(), STATUS_SHM_MARK),
                      "upscaler_fit": _binary_has(_emulator(), UPSCALER_FIT_MARK),
-                     "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK)},
+                     "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK),
+                     "hlx_skip_retry": _wrapper_has(HLX_SKIP_RETRY_MARK)},
         # HLX FSR 4's skip list (the Upscaler tab's row while there is one).
         "hlx_skip": _hlx_skip(),
     }
