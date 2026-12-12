@@ -624,13 +624,13 @@ class Launch(unittest.TestCase):
             self.assertFalse(f["global_supported"])  # no wrapper script in the test's Kyty folder
             self.assertEqual(f["game"], {"KYTY_SYNC_FASTPATH": "1"})
             self.assertEqual(f["title_defaults"], {"KYTY_AMM_APR_ORDER": "0"})
-            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "amm_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_skip_guard": False})  # no helper or Kyty in the test's folder
+            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "amm_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_skip_guard": False, "oom_adj": False})  # no helper or Kyty in the test's folder
             helper = os.path.join(self.root, "hlx-helper.so")
             with open(helper, "wb") as fh:
                 fh.write(b"\0" * 100 + main.HLX_VULKAN_MARK + b" (HelixSR)\0")
             saved_helper, main.HLX_HELPER = main.HLX_HELPER, helper
             try:
-                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "amm_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_skip_guard": False})
+                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "amm_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_skip_guard": False, "oom_adj": False})
             finally:
                 main.HLX_HELPER = saved_helper
             emu = os.path.join(self.root, "kyty_emulator")
@@ -679,9 +679,22 @@ class Launch(unittest.TestCase):
             for args in (("", "KYTY_UPSCALER", "game"), ("", "LD_PRELOAD", "x"), ("", "KYTY_A", "1\nKYTY_B=2"),
                          ("", "KYTY_A", "$(x)"), ("../x", "KYTY_A", "1"), ("", "KYTY_A", "")):
                 self.assertFalse(run(p.set_flag(*args))["ok"], args)
+            # KYTYPS5_OOM_ADJ: the one wrapper switch offered, per game and for every game; other KYTYPS5_ names are not.
+            self.assertTrue(run(p.set_flag("PPSA00001", "KYTYPS5_OOM_ADJ", "-500"))["ok"])
+            self.assertEqual(main._flags("PPSA00001")["game"], {"KYTYPS5_OOM_ADJ": "-500"})
+            self.assertTrue(run(p.set_flag("", "KYTYPS5_OOM_ADJ", "-250"))["ok"])
+            self.assertEqual(main._flags("")["global"]["KYTYPS5_OOM_ADJ"], "-250")
+            self.assertTrue(run(p.set_flag("PPSA00001", "KYTYPS5_OOM_ADJ", None))["ok"])
+            with open(os.path.join(self.root, "env/PPSA00001")) as fh:
+                self.assertEqual(fh.read(), "DXVK_HUD=1\n")
+            for args in (("", "KYTYPS5_SWAP", "1"), ("PPSA00001", "KYTYPS5_LOG", "0"), ("", "KYTYPS5_OOM_ADJX", "1")):
+                self.assertFalse(run(p.set_flag(*args))["ok"], args)
             os.makedirs(os.path.join(self.root, "kyty"), exist_ok=True)
             self.put("kyty/kytyps5-run.sh", "open(os.path.join(config, 'env-default'))\n")
             self.assertTrue(main._flags("")["global_supported"])
+            self.assertFalse(main._flags("")["supports"]["oom_adj"])
+            self.put("kyty/kytyps5-run.sh", "oom_adj() {\n\tlocal want=${KYTYPS5_OOM_ADJ:-}\n}\n")
+            self.assertTrue(main._flags("")["supports"]["oom_adj"])
         finally:
             main.ENV_DEFAULT, main._ids = saved
 

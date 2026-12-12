@@ -829,8 +829,54 @@ printf '%s-%s\n' "$TITLE" "$(date +%Y%m%d-%H%M%S)" > "$SHARE/data/flips.owner"
 MARKER=$SHARE/data/.exit-$TITLE
 rm -f "$MARKER" "$VIDEO_FLAG"
 front "$GAME_APPID"
+# KYTYPS5_OOM_ADJ=<n> (the env file, or env-default for every game; unset: off): Kyty and everything it starts get
+# oom_score_adj <n> (-999 to 1000) instead of the session's 200, so that when RAM runs out the kernel's OOM killer picks
+# another process first (a lower value is picked later; system services have 0). Called in the block below that runs
+# Kyty: $BASHPID is that subshell, and the processes it starts inherit the value; this script, the videos and Steam's
+# helpers keep theirs. HLX's helper still sets 1000 for itself (nativeUpscaler.cpp), so it stays first in line. A value
+# below the current one needs root: choom then runs through sudo -n (never asks for a password; refused, the log says so
+# and the game starts as before). -1000 (never killed) is refused: the kernel would kill everything else first.
+# gamescope and its Xwayland servers (this user's) get the same value when it is lower than theirs (never raised): the
+# game ends with them, and at the session's 200 they were next in line after HLX's helper. At the same value the kernel
+# picks the process with more memory first (Kyty, several GB, before gamescope's ~50 MB), so a game that has to go goes
+# before the display it runs on. They keep the value after the game: they are the session (Steam's UI runs on them), and
+# the next start sets the same; a restarted gamescope session starts at 200 again.
+oom_adj_display() { # <value>
+	local p cur now
+	for p in $(pgrep -u "$(id -u)" -x 'gamescope|gamescope-wl|Xwayland'); do
+		cur=$(cat "/proc/$p/oom_score_adj" 2>/dev/null) || continue
+		if [ "$cur" -le "$1" ]; then
+			echo "oom_score_adj: $(cat "/proc/$p/comm" 2>/dev/null) $p left at $cur (not above $1)"
+			continue
+		fi
+		"$choom" -n "$1" -p "$p" >/dev/null 2>&1 || sudo -n "$choom" -n "$1" -p "$p" >/dev/null 2>&1
+		now=$(cat "/proc/$p/oom_score_adj" 2>/dev/null)
+		echo "oom_score_adj: $(cat "/proc/$p/comm" 2>/dev/null) $p $([ "$now" = "$1" ] && echo "$now (was $cur)" || echo "not set, left at $now")"
+	done
+}
+oom_adj() {
+	local want=${KYTYPS5_OOM_ADJ:-} cur now choom
+	[ -n "$want" ] || return 0
+	cur=$(cat "/proc/$BASHPID/oom_score_adj" 2>/dev/null)
+	case ${want#-} in '' | *[!0-9]*) want=x ;; *) [ ${#want} -gt 5 ] && want=x ;; esac
+	[ "$want" = x ] || want=$(( ${want%%[0-9]*}10#${want#-} ))   # (10#: 0500 is 500, not octal)
+	if [ "$want" = x ] || [ "$want" -lt -999 ] || [ "$want" -gt 1000 ]; then
+		echo "oom_score_adj: KYTYPS5_OOM_ADJ='$KYTYPS5_OOM_ADJ' is not -999 to 1000: left at $cur"
+		return 0
+	fi
+	choom=$(command -v choom || echo /usr/bin/choom)
+	"$choom" -n "$want" -p "$BASHPID" >/dev/null 2>&1 || sudo -n "$choom" -n "$want" -p "$BASHPID" >/dev/null 2>&1
+	now=$(cat "/proc/$BASHPID/oom_score_adj" 2>/dev/null)
+	if [ "$now" = "$want" ]; then
+		echo "oom_score_adj $now for Kyty and what it starts (KYTYPS5_OOM_ADJ; was $cur)"
+	else
+		echo "oom_score_adj: $want not set (KYTYPS5_OOM_ADJ; below $cur it needs sudo -n $choom): left at $now"
+	fi
+	oom_adj_display "$want"
+}
 {
 	echo "== $(date) $GAME"
+	oom_adj
 	[ ${#ADDCONT_ARGS[@]} -gt 0 ] && echo "add-ons: ${ADDCONT_ARGS[*]}"
 	if [ ${#PATCH_ARGS[@]} -gt 0 ]; then
 		echo "patches from $PATCH"
