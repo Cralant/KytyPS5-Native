@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <functional>
@@ -247,10 +248,17 @@ struct Stats {
 	std::array<std::atomic<uint64_t>, kReasonCount> reasons {};
 };
 
-// The windows of one DRM file over one guest range: up to Uapi::kMaxWindows of at most max_size each, adjacent.
+// The windows of one DRM file: up to Uapi::kMaxWindows (the kernel's max_windows: the budget of the file) of at most
+// max_size each, over any number of separate guest ranges: the AMM range at startup (KYTY_AMM_WINMAP), then the explicit
+// ranges and PRT apertures of KYTY_DMEM_WINMAP. An entry is written once, before the count that publishes it (store
+// with release); the lock-free readers (Find, Split, CpuTouches from the fault handler) load the count with acquire.
+// Entries never move and stay until Close (the backing's destructor): no window is closed during a run.
 class Windows {
 public:
 	using IoctlFn = std::function<int(unsigned long request, void* arg)>; // 0 or -errno
+	// AddRange's question for each window it opens: may [va, va + size) take the CPU side (the range must be one empty
+	// host placeholder: mmap MAP_FIXED of the window replaces whatever is there)? `why` gets the reason for a no.
+	using CpuCheck = std::function<bool(uint64_t va, uint64_t size, char* why, size_t why_size)>;
 
 	struct Window {
 		uint64_t              va   = 0;
@@ -278,9 +286,11 @@ public:
 		return r;
 	}
 
-	// CREATE windows over [base, base + size) and, with `cpu`, mmap each over the placeholder already there (MAP_FIXED
-	// replaces it in one step: no gap another mapping could take). False with `why` filled when nothing was set up.
-	bool Open(uint64_t base, uint64_t size, bool cpu, int drm_fd, char* why, size_t why_size) {
+	// QUERY, once: true when the kernel has the ioctl with windows on; false with `why` filled otherwise.
+	bool Init(char* why, size_t why_size) {
+		if (m_ready) {
+			return true;
+		}
 		Uapi::Query q {};
 		const int   pr = Probe(m_ioctl, &q);
 		if (pr != 0) {
@@ -291,58 +301,143 @@ public:
 			std::snprintf(why, why_size, "QUERY: version %u, enabled %u (amdgpu.bc250_winmap=0?)", q.version, q.enabled);
 			return false;
 		}
-		m_max_ops       = q.max_ops != 0 ? std::min(q.max_ops, Uapi::kMaxOps) : Uapi::kMaxOps;
-		const uint64_t chunk = q.max_size != 0 ? std::min(q.max_size, Uapi::kMaxSize) : Uapi::kMaxSize;
-		const uint32_t limit = std::min<uint32_t>(q.max_windows != 0 ? q.max_windows : Uapi::kMaxWindows, Uapi::kMaxWindows);
-		m_query              = q;
-		for (uint64_t at = base; at < base + size; at += chunk) {
-			if (m_count == limit) {
-				std::snprintf(why, why_size, "range 0x%llx +0x%llx needs more than %u windows of 0x%llx", static_cast<unsigned long long>(base),
-				              static_cast<unsigned long long>(size), limit, static_cast<unsigned long long>(chunk));
-				Close();
-				return false;
+		m_max_ops = q.max_ops != 0 ? std::min(q.max_ops, Uapi::kMaxOps) : Uapi::kMaxOps;
+		m_chunk   = q.max_size != 0 ? std::min(q.max_size, Uapi::kMaxSize) : Uapi::kMaxSize;
+		m_limit   = std::min<uint32_t>(q.max_windows != 0 ? q.max_windows : Uapi::kMaxWindows, Uapi::kMaxWindows);
+		m_query   = q;
+		m_ready   = true;
+		return true;
+	}
+
+	// What one AddRange did: each window it opened, and the part of the range it left without windows.
+	struct Added {
+		struct One {
+			uint64_t va   = 0;
+			uint64_t size = 0;
+			uint32_t id   = 0;
+			bool     cpu  = false;
+			bool     exec = false;
+			char     why[112] {}; // why the CPU side is off
+		};
+		std::array<One, Uapi::kMaxWindows> windows {}; // bounded by the budget: one call opens at most all of it
+		uint32_t                           count     = 0;
+		uint64_t                           already   = 0; // bytes of the range in windows opened before
+		uint64_t                           left_va   = 0; // first byte left without a window
+		uint64_t                           left_size = 0; // bytes left without windows (they map as before)
+		bool                               budget    = false; // stopped because the budget was used up
+		int                                error     = 0;     // CREATE failed (-errno): stopped there
+	};
+
+	// CREATE windows over the parts of [base, base + size) that no window holds yet, in pieces of at most max_size
+	// counted from `base` (or from the end of a window already there), until the budget is used up or a CREATE fails.
+	// A window cpu_ok says yes to (with drm_fd >= 0) is mmapped over the placeholder already there (MAP_FIXED replaces it
+	// in one step: no gap another mapping could take); the others have the GPU side only. Init must have succeeded. Not
+	// thread-safe against another AddRange (the caller serialises them) or a mapping call into the range (the caller
+	// holds the memory operation lock, or runs before the title).
+	void AddRange(uint64_t base, uint64_t size, const CpuCheck& cpu_ok, int drm_fd, Added* out) {
+		*out             = Added {};
+		const uint64_t end = base + size < base ? ~0ull : base + size;
+		uint64_t       at  = base;
+		while (at < end) {
+			const int found = Find(at);
+			if (found >= 0) {
+				const uint64_t e = std::min(end, m_w[found].va + m_w[found].size);
+				out->already += e - at;
+				at = e;
+				continue;
+			}
+			const uint64_t len = std::min({m_chunk, end - at, NextStart(at) - at});
+			const uint32_t n   = m_count.load(std::memory_order_relaxed);
+			if (n >= m_limit) {
+				out->budget = true;
+				break;
 			}
 			Uapi::Args a {};
 			a.op            = Uapi::kOpCreate;
 			a.u.create.va   = at;
-			a.u.create.size = std::min(chunk, base + size - at);
+			a.u.create.size = len;
 			const int r     = m_ioctl(Uapi::Request(), &a);
 			if (r != 0) {
-				std::snprintf(why, why_size, "CREATE 0x%llx +0x%llx failed: %s", static_cast<unsigned long long>(at),
-				              static_cast<unsigned long long>(a.u.create.size), std::strerror(-r));
-				Close();
-				return false;
+				out->error = r;
+				break;
 			}
-			Window& w = m_w[m_count++];
+			Window& w = m_w[n];
 			w.va      = at;
-			w.size    = a.u.create.size;
+			w.size    = len;
 			w.id      = a.u.create.window;
-			if (cpu && drm_fd >= 0) {
+			w.exec    = false;
+			w.ejected.store(0, std::memory_order_relaxed);
+			w.cpu_queued.store(0, std::memory_order_relaxed);
+			auto& one = out->windows[out->count++];
+			one.va    = at;
+			one.size  = len;
+			one.id    = w.id;
+			if (!cpu_ok) {
+				std::snprintf(one.why, sizeof(one.why), "GPU side only asked for");
+			} else if (drm_fd < 0) {
+				std::snprintf(one.why, sizeof(one.why), "no DRM file to mmap");
+			} else if (cpu_ok(at, len, one.why, sizeof(one.why))) {
 				void* const want = reinterpret_cast<void*>(at);
-				void*       p    = ::mmap(want, w.size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED | MAP_FIXED, drm_fd,
+				void*       p    = ::mmap(want, len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED | MAP_FIXED, drm_fd,
 				                          static_cast<off_t>(a.u.create.mmap_offset));
 				w.exec = p == want;
 				if (p != want) { // /dev mounted noexec: executable pieces then leave the window (kEjectExec)
-					p = ::mmap(want, w.size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, drm_fd, static_cast<off_t>(a.u.create.mmap_offset));
+					p = ::mmap(want, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, drm_fd, static_cast<off_t>(a.u.create.mmap_offset));
 				}
 				if (p != want) {
 					// MAP_FIXED failed before unmapping anything: the placeholder is still there. GPU-only window.
-					std::fprintf(stderr, "[amm-winmap] window %u at 0x%llx: mmap failed (%s), GPU side only\n", w.id,
-					             static_cast<unsigned long long>(at), std::strerror(errno));
+					std::snprintf(one.why, sizeof(one.why), "mmap failed (%s)", std::strerror(errno));
 				} else {
 					w.cpu.store(true, std::memory_order_release);
 				}
 			}
+			one.cpu  = w.cpu.load(std::memory_order_relaxed);
+			one.exec = w.exec;
+			m_count.store(n + 1, std::memory_order_release); // publishes the entry
+			at += len;
 		}
-		m_base = base;
-		m_end  = base + size;
-		m_chunk = chunk;
-		return m_count != 0;
+		if (at < end) {
+			out->left_va = at;
+			Split(at, end - at, [&](int i, uint64_t, uint64_t len, uint64_t) { out->left_size += i < 0 ? len : 0; });
+		}
+	}
+
+	// CREATE windows over all of [base, base + size) and, with `cpu`, mmap each over the placeholder already there. All
+	// or nothing (the AMM range): false with `why` filled, and the windows of this call destroyed, when the range does not
+	// fit in the budget left or a CREATE fails.
+	bool Open(uint64_t base, uint64_t size, bool cpu, int drm_fd, char* why, size_t why_size) {
+		if (!Init(why, why_size)) {
+			return false;
+		}
+		const uint32_t first = Count();
+		Added          added;
+		AddRange(base, size, cpu ? CpuCheck([](uint64_t, uint64_t, char*, size_t) { return true; }) : CpuCheck(), drm_fd, &added);
+		if (added.error != 0) {
+			std::snprintf(why, why_size, "CREATE 0x%llx failed: %s", static_cast<unsigned long long>(added.left_va), std::strerror(-added.error));
+			CloseFrom(first);
+			return false;
+		}
+		if (added.left_size != 0) {
+			std::snprintf(why, why_size, "range 0x%llx +0x%llx needs more than the %u windows of 0x%llx left", static_cast<unsigned long long>(base),
+			              static_cast<unsigned long long>(size), m_limit - first, static_cast<unsigned long long>(m_chunk));
+			CloseFrom(first);
+			return false;
+		}
+		for (uint32_t k = 0; k < added.count; k++) {
+			if (cpu && !added.windows[k].cpu) {
+				std::fprintf(stderr, "[amm-winmap] window %u at 0x%llx: %s, GPU side only\n", added.windows[k].id,
+				             static_cast<unsigned long long>(added.windows[k].va), added.windows[k].why);
+			}
+		}
+		return Count() != first;
 	}
 
 	// Gives the CPU sides back to PROT_NONE placeholders and destroys the windows (GPU mappings stay, as after GEM_VA).
-	void Close() {
-		for (uint32_t i = 0; i < m_count; i++) {
+	void Close() { CloseFrom(0); }
+	// The same for the windows from index `first` on (Open's failure path, before anything used them).
+	void CloseFrom(uint32_t first) {
+		const uint32_t n = Count();
+		for (uint32_t i = first; i < n; i++) {
 			Window& w = m_w[i];
 			if (w.cpu.exchange(false)) {
 				::mmap(reinterpret_cast<void*>(w.va), w.size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
@@ -355,30 +450,70 @@ public:
 			w.gpu_ops.clear();
 			w.pieces.Clear();
 		}
-		m_count = 0;
+		if (first < n) {
+			m_count.store(first, std::memory_order_release);
+		}
 	}
 
-	[[nodiscard]] uint32_t Count() const { return m_count; }
+	[[nodiscard]] uint32_t Count() const { return m_count.load(std::memory_order_acquire); }
+	[[nodiscard]] uint32_t Limit() const { return m_limit; } // the budget: windows one DRM file may have
+	[[nodiscard]] uint64_t Chunk() const { return m_chunk; } // the largest window
 	[[nodiscard]] uint32_t MaxOps() const { return m_max_ops; }
 	[[nodiscard]] const Uapi::Query& Query() const { return m_query; }
 	Window&                          At(uint32_t i) { return m_w[i]; }
 	[[nodiscard]] const Window&      At(uint32_t i) const { return m_w[i]; }
 
-	// The window holding `va`, -1 if none. Lock-free (the windows do not move once open).
+	// The window holding `va`, -1 if none. Lock-free: a scan of the published entries (at most kMaxWindows), which do
+	// not move once open.
 	[[nodiscard]] int Find(uint64_t va) const {
-		if (m_count == 0 || va < m_base || va >= m_end) {
-			return -1;
+		const uint32_t n = Count();
+		for (uint32_t i = 0; i < n; i++) {
+			if (va >= m_w[i].va && va - m_w[i].va < m_w[i].size) {
+				return static_cast<int>(i);
+			}
 		}
-		const uint64_t i = (va - m_base) / m_chunk;
-		return i < m_count ? static_cast<int>(i) : -1;
+		return -1;
+	}
+	// The start of the first window above `va`, ~0 if none.
+	[[nodiscard]] uint64_t NextStart(uint64_t va) const {
+		const uint32_t n    = Count();
+		uint64_t       next = ~0ull;
+		for (uint32_t i = 0; i < n; i++) {
+			if (m_w[i].va > va && m_w[i].va < next) {
+				next = m_w[i].va;
+			}
+		}
+		return next;
 	}
 	[[nodiscard]] bool Overlaps(uint64_t va, uint64_t size) const {
-		return m_count != 0 && size != 0 && va < m_end && va + size > m_base;
+		if (size == 0) {
+			return false;
+		}
+		const uint32_t n = Count();
+		for (uint32_t i = 0; i < n; i++) {
+			if (va < m_w[i].va + m_w[i].size && va + size > m_w[i].va) {
+				return true;
+			}
+		}
+		return false;
 	}
+	// True when every byte of [va, va + size) lies in some window (adjacent windows count; a gap between ranges does not).
 	[[nodiscard]] bool Covers(uint64_t va, uint64_t size) const {
-		return size != 0 && Find(va) >= 0 && Find(va + size - 1) >= 0;
+		if (size == 0) {
+			return false;
+		}
+		const uint64_t end = va + size;
+		for (uint64_t at = va; at < end;) {
+			const int i = Find(at);
+			if (i < 0) {
+				return false;
+			}
+			at = m_w[i].va + m_w[i].size;
+		}
+		return true;
 	}
-	// cb(window index or -1, va, len, delta from `va`) for [va, va + size) split at window edges.
+	// cb(window index or -1, va, len, delta from `va`) for [va, va + size) split at window edges; a gap between windows
+	// (or before or after them) is one part with index -1.
 	template <typename Cb>
 	void Split(uint64_t va, uint64_t size, Cb&& cb) const {
 		uint64_t done = 0;
@@ -388,10 +523,8 @@ public:
 			uint64_t       len;
 			if (i >= 0) {
 				len = std::min(size - done, m_w[i].va + m_w[i].size - at);
-			} else if (at < m_base) {
-				len = std::min(size - done, m_base - at);
 			} else {
-				len = size - done;
+				len = std::min(size - done, NextStart(at) - at);
 			}
 			cb(i, at, len, done);
 			done += len;
@@ -457,13 +590,95 @@ public:
 private:
 	IoctlFn                                     m_ioctl;
 	std::array<Window, Uapi::kMaxWindows>       m_w;
-	uint32_t                                    m_count   = 0;
+	std::atomic<uint32_t>                       m_count {0};
 	uint32_t                                    m_max_ops = Uapi::kMaxOps;
-	uint64_t                                    m_base    = 0;
-	uint64_t                                    m_end     = 0;
+	uint32_t                                    m_limit   = Uapi::kMaxWindows;
 	uint64_t                                    m_chunk   = Uapi::kMaxSize;
+	bool                                        m_ready   = false;
 	Uapi::Query                                 m_query {};
 };
+
+// KYTY_DMEM_WINMAP_RANGES: "<base>+<size>[,<base>+<size>...]", each number in C syntax (0x hex, or decimal) with an
+// optional binary unit K, M, G or T (an "iB" or "B" after it is allowed), e.g. "0x1000000000+192G". Each base and size
+// is a multiple of 64 KiB, the size is not 0, base + size does not overflow, at most kMaxRanges ranges. The number of
+// ranges, or -1 with `why` filled (then none is used).
+struct Range {
+	uint64_t base = 0;
+	uint64_t size = 0;
+};
+constexpr uint32_t kMaxRanges = 8;
+inline int ParseRanges(const char* s, std::array<Range, kMaxRanges>* out, char* why, size_t why_size) {
+	constexpr uint64_t kAlign = 64ull << 10u;
+	const auto         number = [](const char*& p, uint64_t* v) {
+		while (*p == ' ') {
+			p++;
+		}
+		if (*p < '0' || *p > '9') {
+			return false;
+		}
+		char*                    e = nullptr;
+		const unsigned long long n = std::strtoull(p, &e, 0);
+		if (e == p) {
+			return false;
+		}
+		p                = e;
+		uint32_t shift   = 0;
+		switch (*p) {
+			case 'k': case 'K': shift = 10; break;
+			case 'm': case 'M': shift = 20; break;
+			case 'g': case 'G': shift = 30; break;
+			case 't': case 'T': shift = 40; break;
+			default: break;
+		}
+		if (shift != 0) {
+			p++;
+			if (*p == 'i' && p[1] == 'B') {
+				p += 2;
+			} else if (*p == 'B') {
+				p++;
+			}
+			if (n > (~0ull >> shift)) {
+				return false;
+			}
+		}
+		*v = static_cast<uint64_t>(n) << shift;
+		while (*p == ' ') {
+			p++;
+		}
+		return true;
+	};
+	int         count = 0;
+	const char* p     = s;
+	if (p == nullptr || *p == '\0') {
+		return 0;
+	}
+	while (*p != '\0') {
+		Range r;
+		if (!number(p, &r.base) || *p != '+') {
+			std::snprintf(why, why_size, "range %d: expected <base>+<size> at \"%.24s\"", count + 1, p);
+			return -1;
+		}
+		p++;
+		if (!number(p, &r.size) || (*p != ',' && *p != '\0')) {
+			std::snprintf(why, why_size, "range %d: expected a size, then ',' or the end, at \"%.24s\"", count + 1, p);
+			return -1;
+		}
+		if (r.size == 0 || (r.base % kAlign) != 0 || (r.size % kAlign) != 0 || r.base + r.size < r.base) {
+			std::snprintf(why, why_size, "range %d (0x%llx +0x%llx): base and size must be non-zero multiples of 64 KiB", count + 1,
+			              static_cast<unsigned long long>(r.base), static_cast<unsigned long long>(r.size));
+			return -1;
+		}
+		if (count == static_cast<int>(kMaxRanges)) {
+			std::snprintf(why, why_size, "more than %u ranges", kMaxRanges);
+			return -1;
+		}
+		(*out)[count++] = r;
+		if (*p == ',') {
+			p++;
+		}
+	}
+	return count;
+}
 
 } // namespace Libs::Graphics::NativeGpu::WinMap
 

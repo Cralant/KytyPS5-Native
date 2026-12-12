@@ -89,6 +89,9 @@ RENDER_RES_TIER_MARK = b"render fixed tier: Astro Bot 01.019.000"
 RENDER_RES_TIER_HEIGHTS = (2160, 1872, 1368)
 # A kyty_emulator that reads KYTY_AMM_WINMAP (the BC-250 window map) has this log line.
 AMM_WINMAP_MARK = b"[amm-winmap] on: "
+# A kyty_emulator that reads KYTY_DMEM_WINMAP / KYTY_DMEM_WINMAP_RANGES (windows over direct memory below the AMM
+# range) has this log line.
+DMEM_WINMAP_MARK = b"[dmem-winmap] on (mode "
 # A kyty_emulator that writes KYTY_STATUS_SHM (flip intervals for the USB status panel) has this log line.
 STATUS_SHM_MARK = b"status shm: flip intervals in "
 # A kyty_emulator that reads KYTY_UPSCALER_FIT (upscaler textures and contexts sized to the job) has this event name.
@@ -1756,11 +1759,13 @@ def _flags(tid):
         "global_supported": _wrapper_has("'env-default'"),
         # Switches only a newer helper or Kyty reads: KYTY_HLX_BACKEND=vulkan (hlx_server's hlx_vulkan.cpp),
         # KYTY_LIVE_RENDER_SCALE=menu (runtimeLinker.cpp), KYTY_AMM_WINMAP (gemBacking.h),
-        # KYTY_STATUS_SHM (performanceOverlay.cpp), KYTY_UPSCALER_FIT (nativeUpscaler.cpp); KYTY_HLX_SKIP_GUARD
-        # (kytyps5-run.sh hlx_skip_guard), KYTY_HLX_SKIP_RETRY (hlx_skip_retry); KYTYPS5_OOM_ADJ (kytyps5-run.sh oom_adj).
+        # KYTY_STATUS_SHM (performanceOverlay.cpp), KYTY_UPSCALER_FIT (nativeUpscaler.cpp), KYTY_DMEM_WINMAP and
+        # KYTY_DMEM_WINMAP_RANGES (memoryAddressSpace.inc); KYTY_HLX_SKIP_GUARD (kytyps5-run.sh hlx_skip_guard),
+        # KYTY_HLX_SKIP_RETRY (hlx_skip_retry); KYTYPS5_OOM_ADJ (kytyps5-run.sh oom_adj).
         "supports": {"hlx_vulkan": _binary_has(HLX_HELPER, HLX_VULKAN_MARK),
                      "live_render_scale": _binary_has(_emulator(), LIVE_SCALE_MARK),
                      "amm_winmap": _binary_has(_emulator(), AMM_WINMAP_MARK),
+                     "dmem_winmap": _binary_has(_emulator(), DMEM_WINMAP_MARK),
                      "status_shm": _binary_has(_emulator(), STATUS_SHM_MARK),
                      "upscaler_fit": _binary_has(_emulator(), UPSCALER_FIT_MARK),
                      "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK),
