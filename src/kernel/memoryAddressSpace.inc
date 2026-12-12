@@ -760,6 +760,26 @@ public:
 				std::fprintf(stderr, "[amm-winmap] off: the extended guest range is not one reserved placeholder\n");
 			}
 		}
+		// KYTY_DMEM_WINMAP: windows over the explicit direct-memory ranges now, before the title runs, after the AMM ones
+		// (they share the budget). PRT apertures get theirs when the title sets them (OpenDmemWindows).
+		if (auto* gem = m_backing->Gem(); gem != nullptr && Libs::Graphics::NativeGpu::GemBacking::DmemWinMapMode() != 0) {
+			namespace WM = Libs::Graphics::NativeGpu::WinMap;
+			std::array<WM::Range, WM::kMaxRanges> ranges {};
+			char                                  why[160] = {};
+			const char*                           env      = std::getenv("KYTY_DMEM_WINMAP_RANGES");
+			const int                             n        = WM::ParseRanges(env, &ranges, why, sizeof(why));
+			if (n < 0) {
+				std::fprintf(stderr, "[dmem-winmap] KYTY_DMEM_WINMAP_RANGES=\"%s\" not used: %s\n", env, why);
+			}
+			std::fprintf(stderr, "[dmem-winmap] on (mode %d): %d explicit range(s) from KYTY_DMEM_WINMAP_RANGES; PRT apertures get windows when "
+			                     "the title sets them\n",
+			             Libs::Graphics::NativeGpu::GemBacking::DmemWinMapMode(), n > 0 ? n : 0);
+			for (int i = 0; i < n; i++) {
+				char label[32];
+				std::snprintf(label, sizeof(label), "range %d", i + 1);
+				OpenDmemWindows(ranges[i].base, ranges[i].size, label);
+			}
+		}
 #endif
 	}
 
@@ -807,6 +827,50 @@ public:
 
 #if KYTY_GEM_BACKING_SUPPORTED
 	[[nodiscard]] Libs::Graphics::NativeGpu::GemBacking* Gem() const { return m_backing->Gem(); }
+
+	// KYTY_DMEM_WINMAP: windows over direct-memory range [base, base + size) while the budget lasts; each takes the CPU
+	// side only where its range is one empty placeholder now (WindowRangeEmpty). Before the title runs, or under the
+	// memory operation lock (sceKernelSetPrtAperture), so no mapping call changes the range meanwhile. Windows opened.
+	uint32_t OpenDmemWindows(uint64_t base, uint64_t size, const char* label) {
+		auto* gem = m_backing->Gem();
+		if (gem == nullptr || Libs::Graphics::NativeGpu::GemBacking::DmemWinMapMode() == 0) {
+			return 0;
+		}
+		return gem->AddDmemWindows(base, size, label, [this](uint64_t va, uint64_t len, char* why, size_t why_size) {
+			return WindowRangeEmpty(va, len, why, why_size);
+		});
+	}
+
+	// True when [vaddr, vaddr + size) lies in one reserved guest placeholder and holds no guest mapping (direct view or
+	// private commit), so a window's mmap MAP_FIXED over it destroys nothing. `why` gets the reason for false. Under the
+	// operation lock or the state lock (m_mapped).
+	bool WindowRangeEmpty(uint64_t vaddr, uint64_t size, char* why, size_t why_size) const {
+		const bool owned = std::any_of(m_owned.begin(), m_owned.end(), [vaddr, size](const auto& range) {
+			return vaddr >= range.first && vaddr + size <= range.first + range.second;
+		});
+		if (!owned) {
+			std::snprintf(why, why_size, "not inside one reserved guest placeholder");
+			return false;
+		}
+		auto it = m_mapped.upper_bound(vaddr);
+		if (it != m_mapped.begin()) {
+			--it;
+		}
+		uint64_t first = 0;
+		uint64_t count = 0;
+		for (; it != m_mapped.end() && it->second.vaddr < vaddr + size; ++it) {
+			if (it->second.vaddr + it->second.size > vaddr) {
+				first = count == 0 ? it->second.vaddr : first;
+				count++;
+			}
+		}
+		if (count != 0) {
+			std::snprintf(why, why_size, "range not empty: %llu guest mapping(s), the first at 0x%llx", static_cast<unsigned long long>(count),
+			              static_cast<unsigned long long>(first));
+			return false;
+		}
+		return true;
+	}
 #endif
 
 	bool ZeroBacking(uint64_t backing_offset, uint64_t size) {

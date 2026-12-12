@@ -628,13 +628,13 @@ class Launch(unittest.TestCase):
             self.assertFalse(f["global_supported"])  # no wrapper script in the test's Kyty folder
             self.assertEqual(f["game"], {"KYTY_SYNC_FASTPATH": "1"})
             self.assertEqual(f["title_defaults"], {"KYTY_AMM_APR_ORDER": "0"})
-            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "amm_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False})  # no helper or Kyty in the test's folder
+            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False})  # no helper or Kyty in the test's folder
             helper = os.path.join(self.root, "hlx-helper.so")
             with open(helper, "wb") as fh:
                 fh.write(b"\0" * 100 + main.HLX_VULKAN_MARK + b" (HelixSR)\0")
             saved_helper, main.HLX_HELPER = main.HLX_HELPER, helper
             try:
-                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "amm_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False})
+                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False})
             finally:
                 main.HLX_HELPER = saved_helper
             emu = os.path.join(self.root, "kyty_emulator")
@@ -654,6 +654,16 @@ class Launch(unittest.TestCase):
                 self.assertTrue(main._flags("")["supports"]["amm_winmap"])
             finally:
                 main._emulator = saved_emu
+            emu_dw = os.path.join(self.root, "kyty_emulator_dmem_winmap")
+            with open(emu_dw, "wb") as fh:
+                fh.write(b"\0" * 100 + main.DMEM_WINMAP_MARK + b"%d): %d explicit range(s)\0")
+            main._emulator = lambda: emu_dw
+            try:
+                self.assertTrue(main._flags("")["supports"]["dmem_winmap"])
+                self.assertFalse(main._flags("")["supports"]["amm_winmap"])
+            finally:
+                main._emulator = saved_emu
+            self.assertFalse(main._flags("")["supports"]["dmem_winmap"])  # no Kyty with the mark in the test's folder
             emu_ss = os.path.join(self.root, "kyty_emulator_status_shm")
             with open(emu_ss, "wb") as fh:
                 fh.write(b"\0" * 100 + main.STATUS_SHM_MARK + b"%s\n\0")
