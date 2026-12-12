@@ -6108,7 +6108,13 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		        CompositeSceneFormat(), g_layout_hdr.load());
 	}
 	// (Matched before HLX runs: its start waits for the first one, DeviceReady, so its colour flags fit the pass.)
-	if (!RuntimeVerified() || Calibrating() || g_dev.state.load() != 2 || cu + 1u >= 16u || ((ud_have >> cu) & 3u) != 3u) return false;
+	// Only while the helper is up: after a failed frame (g_hlx_healthy), a retire, or the teardown that unmaps its
+	// textures, the composite keeps the title's scene. Demon's Souls 2026-12-12 13:46 (FSR 3.1 (Kyty) failed for memory
+	// at fixed:1080): the composite kept sampling HLX's unmapped output (GPU page faults at its address), then the gfx
+	// ring timed out. (After the variant is recorded above: GTA VI's helper start waits for it.)
+	if (!RuntimeVerified() || Calibrating() || g_dev.state.load() != 2 || !g_hlx_healthy.load() || g_hlx_retire.load() || cu + 1u >= 16u ||
+	    ((ud_have >> cu) & 3u) != 3u)
+		return false;
 	if (g_layout_hdr.load() >= 0 && g_layout_hdr.load() != variant) {
 		static std::atomic<unsigned> noted {0};
 		if (noted.fetch_add(1) < 2) LogJson("{\"event\":\"composite_variant_changed\",\"pass\":\"%s\"}", variant == 1 ? "hdr" : "sdr");
@@ -6192,7 +6198,8 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		if (!g_composite_taa) return false;
 		// Only the composite of a frame whose TAA the route replaced: a frame that kept the title's TAA (its capture
 		// failed, or the route was not ready) shows the title's own image, never HLX over another frame's inputs.
-		if (P.taa_composite_table && (g_composite_armed == 0 || g_composite_taa->id != g_composite_armed)) return false;
+		// (Every composite kind: scene_ui_bicubic_v1 (Demon's Souls) took this check's way too only for table titles before.)
+		if (g_composite_armed == 0 || g_composite_taa->id != g_composite_armed) return false;
 		g_composite_armed = 0;
 		frame = *g_composite_taa;
 		if (g_early_guides != 0 && g_early_guides == g_composite_taa->id) { // the TAA pass's copies, not the reused memory
