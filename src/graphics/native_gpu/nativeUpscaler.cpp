@@ -14,6 +14,7 @@
 #include "graphics/native_gpu/upscaler/upscalerShaders.h"
 #include "graphics/shader/shaderBindings.h"
 #include "kernel/memory.h"
+#include "loader/renderModeTable.h"
 #include "loader/renderResolution.h"
 
 #include <dirent.h>
@@ -240,6 +241,46 @@ const TitleProfile& Prof() {
 		return q;
 	}();
 	return p;
+}
+
+// KYTY_UPSCALER_RR_COMPOSITE=1 (the title's env file; off by default): a Render resolution choice that the start-only
+// backend wrote (renderModeTable.cpp, Demon's Souls 01.007.000: Fixed, every display mode) counts as a startup render
+// preset for the profile's composite route. That title's TAA writes at its render size (render = output, 1920x1080 at
+// fixed:1080, measured 2026-12-12), so HLX / FSR 3.1 (Kyty) placed at the TAA would upscale nothing; on the composite
+// route they take the post-processed render-size scene at the final composite (upscale_composite) and write the
+// composite's scene at the output size, as GTA VI's startup presets do. Before this, only a KYTY_RENDER_PRESET_PATCH
+// plan (taa_startup_presets) opened the route. The grid level of the written size (> 0), or -1; decided once, after the
+// executable was patched (LoadSettings), and logged with the reason when it does not apply.
+int RrCompositeLevel() {
+	static const int level = [] {
+		const char* v = std::getenv("KYTY_UPSCALER_RR_COMPOSITE");
+		if (v == nullptr || std::strcmp(v, "1") != 0) return -1;
+		const TitleProfile& P = Prof();
+		const auto          i = Loader::RenderModeTable::State();
+		const char*         why = "";
+		int                 l   = -1;
+		if (!P.usable || !P.taa || P.taa_composite_hash == 0) {
+			why = "the profile has no final composite";
+		} else if (P.taa_startup_presets) {
+			why = "a startup render preset plan decides the render size";
+		} else if (i.status != 1 || i.height <= 0 || i.width <= 0) {
+			why = "the render mode table wrote no render size at this start";
+		} else if (!i.every_mode) {
+			why = "the written size applies to one display mode only (a Fixed choice applies to every mode)";
+		} else if (i.height >= 2160 || (2160 - i.height) % 72 != 0 ||
+		           LevelSize((2160 - i.height) / 72).first != static_cast<uint32_t>(i.width)) {
+			why = "the written size is not a level below 4K";
+		} else {
+			l = (2160 - i.height) / 72;
+		}
+		LogJson("{\"event\":\"rr_composite\",\"level\":%d,\"render\":[%d,%d],\"why\":\"%s\"}", l, i.width, i.height, why);
+		return l;
+	}();
+	return level;
+}
+// The render size is fixed for this start: a startup render preset plan, or the render mode table's (above).
+bool StartupSized() {
+	return Prof().taa_startup_presets || RrCompositeLevel() > 0;
 }
 
 // The title's final composite pass: the SDR one (upscale_composite) or its HDR one (upscale_composite.hdr). Which one
@@ -864,7 +905,7 @@ bool InitDevice(const Snapshot& s) {
 	// Performance. RAM is this machine's tightest resource (Yotei leaves ~1 GB of 16 GB). The title's own
 	// dynamic resolution renders up to the output size.
 	const auto level = LevelSize(g_level.load());
-	const bool fixed = level.first != 0 && ((out_w == 3840 && out_h == 2160) || Prof().taa_startup_presets);
+	const bool fixed = level.first != 0 && ((out_w == 3840 && out_h == 2160) || StartupSized());
 	// HLX's output at the chosen output resolution (a fixed preset only: the title's own dynamic resolution renders
 	// up to 4K): its network and its output texture at that size, scaled into the title's 4K output (scale4_a0).
 	const auto target = TargetSize();
@@ -2950,7 +2991,11 @@ void LoadSettings() {
 	if (Prof().taa_dynamic_framegen_only && g_framegen.load() == static_cast<int>(FrameGenMode::Fsr3)) {
 		g_framegen = static_cast<int>(FrameGenMode::Fsr3Dynamic);
 	}
-	if (!Prof().drs && !Prof().taa_startup_presets) { // otherwise the title keeps its own dynamic resolution
+	if (const int l = RrCompositeLevel(); l > 0) { // the render mode table's size, whatever a preset line asked
+		g_level  = l;
+		g_preset = PresetOfLevel(l);
+	}
+	if (!Prof().drs && !StartupSized()) { // otherwise the title keeps its own dynamic resolution
 		if (g_level.load() >= 0 || g_preset.load() != static_cast<int>(Preset::Dynamic)) {
 			LogJson("{\"event\":\"settings\",\"preset_ignored\":\"%s\",\"why\":\"render-resolution controller not mapped for this executable\"}",
 			        PresetName(static_cast<Preset>(g_preset.load())));
@@ -3108,14 +3153,14 @@ int TargetHeight(UpscalerKind u, int output_h) {
 // Ultra Quality 7 (2944x1656, 1.30x), Quality 10 (2560x1440, 1.5x), Balanced 12 (2304x1296, 1.67x), Performance
 // 15 (1920x1080, 2.0x), Ultra Performance 20 (1280x720, 3.0x). At 1440p: 10, 15, 17 (1664x936), 18, 20, 23.
 int PresetLevelFor(Preset p, int target_h) {
-	if (!Prof().drs && !Prof().taa_startup_presets) return -1;
+	if (!Prof().drs && !StartupSized()) return -1;
 	// A startup render patch fixes the render size against the title's 4K output (the profile's levels: quality 10,
 	// balanced 12, performance 15), whatever HLX's output: measured from KYTY_UPSCALE_OUTPUT's height instead, the
 	// level is not the patched render size and the composite route never runs (performance at 1440 = 1280x720).
 	// KYTY_RENDER_PRESET_SCALED=1: a plan made for HLX's output height (gta-render-preset.py) says which output its render
 	// size is relative to (taa_preset_reference_height, StartupPresetReferenceHeight; 2160 for the shipped plans), and the
 	// level is measured against that: the same grid the generator picked the render size from (dmorazasanchez, 7cd7f8f1e).
-	if (Prof().taa_startup_presets) target_h = Prof().taa_preset_reference_height;
+	if (StartupSized()) target_h = Prof().taa_preset_reference_height; // (2160 without a scaled plan)
 	double ratio = 0;
 	switch (p) {
 		case Preset::Dlaa: ratio = 1.0; break;
@@ -3400,7 +3445,8 @@ void ApplySettings(const Settings& in) {
 		g_up_note.clear();
 	}
 	const int output_h = in.output_h == 1800 || in.output_h == 1440 ? in.output_h : 0;
-	const int level    = in.preset == Preset::Custom ? in.level : PresetLevelFor(in.preset, TargetHeight(in.upscaler, output_h));
+	int       level    = in.preset == Preset::Custom ? in.level : PresetLevelFor(in.preset, TargetHeight(in.upscaler, output_h));
+	if (const int l = RrCompositeLevel(); l > 0) level = l; // (the render mode table's size holds until the next start)
 	if (static_cast<int>(in.upscaler) != g_upscaler.load() && g_dev.state.load(std::memory_order_acquire) == 2 && g_hlx >= 0) {
 		g_hlx_retire.store(true); // the running helper goes: another network gets a fresh one, the title's FSR3 none
 	}
@@ -4244,7 +4290,7 @@ bool DespeckleWanted() {
 	return DespeckleMode() != 0;
 }
 bool CompositeRouteWanted() {
-	return Prof().taa_startup_presets && Prof().taa_composite_hash != 0 && g_level.load() > 0 && GetMode() == Mode::Hlx;
+	return StartupSized() && Prof().taa_composite_hash != 0 && g_level.load() > 0 && GetMode() == Mode::Hlx;
 }
 template <class T>
 void SetField(Snapshot& s, unsigned o, T v) {
