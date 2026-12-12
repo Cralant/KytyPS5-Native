@@ -370,6 +370,10 @@ class Launch(unittest.TestCase):
         # A wrapper with the guard.
         self.put("kyty/kytyps5-run.sh", "def hlx_skip_guard(home):\n    if E.get('KYTY_HLX_SKIP_GUARD') == '1': pass\n")
         self.assertTrue(main._flags("")["supports"]["hlx_skip_guard"])
+        self.assertFalse(main._flags("")["supports"]["hlx_skip_retry"])
+        self.put("kyty/kytyps5-run.sh", "def hlx_skip_retry(home, skip, note, current, read, entry):\n    pass\n"
+                 "def hlx_skip_guard(home):\n    if E.get('KYTY_HLX_SKIP_GUARD') == '1': pass\n")
+        self.assertTrue(main._flags("")["supports"]["hlx_skip_retry"])
         with open(main.HLX_D3D12CORE, "wb") as f:
             f.write(b"\0" * 4321)
         with open(main.HLX_SKIP_FILE, "w") as f:
@@ -624,13 +628,13 @@ class Launch(unittest.TestCase):
             self.assertFalse(f["global_supported"])  # no wrapper script in the test's Kyty folder
             self.assertEqual(f["game"], {"KYTY_SYNC_FASTPATH": "1"})
             self.assertEqual(f["title_defaults"], {"KYTY_AMM_APR_ORDER": "0"})
-            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "amm_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_skip_guard": False})  # no helper or Kyty in the test's folder
+            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "amm_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_skip_guard": False, "hlx_skip_retry": False})  # no helper or Kyty in the test's folder
             helper = os.path.join(self.root, "hlx-helper.so")
             with open(helper, "wb") as fh:
                 fh.write(b"\0" * 100 + main.HLX_VULKAN_MARK + b" (HelixSR)\0")
             saved_helper, main.HLX_HELPER = main.HLX_HELPER, helper
             try:
-                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "amm_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_skip_guard": False})
+                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "amm_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_skip_guard": False, "hlx_skip_retry": False})
             finally:
                 main.HLX_HELPER = saved_helper
             emu = os.path.join(self.root, "kyty_emulator")
