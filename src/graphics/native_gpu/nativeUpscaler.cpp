@@ -2671,15 +2671,24 @@ void Worker() {
 			prepared_id = started_id = 0;
 			ssize_t sent;
 			bool    ok = false;
+			// (hlx_failed says which way a frame failed: the send, a timeout, another receive error, a closed socket, a
+			// malformed reply, a reply for another frame, or the server's status.)
+			bool    send_ok = true;
+			int     io_errno = 0;
+			ssize_t last_got = 1;
 			if (started) {
 				ok = true; // its note and Done come on the socket as usual
 			} else if (use_go) {
-				ok = send_go(Wire::kGoMagic, 0u, s->id);
+				ok      = send_go(Wire::kGoMagic, 0u, s->id);
+				send_ok = ok;
+				if (!ok) io_errno = errno;
 			} else {
 				do {
 					sent = g_hlx >= 0 ? send(g_hlx, &f, sizeof(f), MSG_NOSIGNAL) : -1;
 				} while (sent < 0 && errno == EINTR);
-				ok = sent == sizeof(f);
+				ok      = sent == sizeof(f);
+				send_ok = ok;
+				if (!ok) io_errno = errno;
 			}
 			// The first frame of a network (start, or a switch: the history reset) builds its pipelines and, for
 			// HLX DLSS, its NGX feature: seconds once. Every other frame keeps the 0.5 s limit.
@@ -2693,6 +2702,8 @@ void Worker() {
 				do {
 					got = io(recv(g_hlx, &d, sizeof(d), 0));
 				} while (got < 0 && errno == EINTR);
+				last_got = got;
+				if (got < 0) io_errno = errno;
 				// A WireSubmitted note (requested by any of the pipelining switches): the helper submitted a job. It takes
 				// kPrepMagic and WireGo (g_prep_ok); status bit 1, kGoFenceMagic too. KYTY_HLX_EARLY_RELEASE: this frame's
 				// rest goes now and waits on the GPU.
@@ -2739,8 +2750,17 @@ void Worker() {
 				}
 			}
 			if (!ok) {
-				const long avail = MemAvailableMiB();
-				LogJson("{\"event\":\"hlx_failed\",\"invocation\":%llu,\"available_mib\":%ld}", static_cast<unsigned long long>(s->id), avail);
+				const long  avail = MemAvailableMiB();
+				const char* why   = !send_ok        ? "send"
+				                    : last_got < 0  ? (io_errno == EAGAIN || io_errno == EWOULDBLOCK ? "timeout" : "recv_error")
+				                    : last_got == 0 ? "closed"
+				                    : last_got != static_cast<ssize_t>(sizeof(d)) || d.magic != kDoneMagic ? "bad_reply"
+				                    : d.id != s->id ? "other_frame"
+				                                    : "status";
+				LogJson("{\"event\":\"hlx_failed\",\"invocation\":%llu,\"available_mib\":%ld,\"why\":\"%s\",\"errno\":%d,\"status\":%d,"
+				        "\"reply_id\":%llu,\"waited_ms\":%.1f,\"limit_ms\":%d}",
+				        static_cast<unsigned long long>(s->id), avail, why, send_ok && last_got >= 0 ? 0 : io_errno, static_cast<int>(d.status),
+				        static_cast<unsigned long long>(d.id), rt, first ? 15000 : 500);
 				if (avail >= 0 && avail < 200) {
 					std::lock_guard lock(g_up_note_mutex);
 					g_up_note = std::string(UpscalerName(static_cast<UpscalerKind>(g_upscaler.load()))) +
