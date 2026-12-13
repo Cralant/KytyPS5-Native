@@ -38,7 +38,8 @@ namespace Libs::Graphics {
 
 namespace {
 
-enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, Picture, Controllers, Pad, PadMapping, ConfirmExit, ConfirmRestart };
+enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, Picture, Controllers, Pad, PadMapping, ConfirmExit, ConfirmRestart,
+                            ConfirmKeep, ConfirmLeave }; // (the last two: KYTY_MENU_V2's keep / revert and leave-page prompts)
 
 enum MainItem : int {
 	ItemResume,
@@ -73,6 +74,9 @@ PadRows ReadPadRows() {
 enum UpscalingItem : int { UpItemUpscaler, UpItemSharpness, UpItemFrameGen, UpItemFlipRate, UpItemRenderMode, UpItemRenderValue, UpItemRender, UpItemOutput, UpItemHlxBackend, UpItemBack };
 // The Exit and Restart confirm pages: the action, Cancel.
 enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel, ConfirmItemCount };
+// KYTY_MENU_V2: the keep / revert dialog after an Apply, and the prompt on leaving a page with staged rows.
+enum KeepItem : int { KeepKeep, KeepRevert, KeepItemCount };
+enum LeaveItem : int { LeaveApply, LeaveDiscard, LeaveCancel, LeaveItemCount };
 // Picture page (post-processing, presentation/postFx.h), a submenu of the Upscaling page under this name: the values in
 // PostFx::Value's order, then Reset and Back.
 constexpr const char* kPictureName = "Post-processing";
@@ -106,7 +110,8 @@ bool MenuV2() {
 		const bool  b = v != nullptr && std::strcmp(v, "1") == 0;
 		if (b) {
 			std::fprintf(stderr, "game menu: KYTY_MENU_V2=1: Cancel first on Restart / Exit, Cross never steps a value, held "
-			                     "D-pad repeats, pads at rest for the game while open, menu file written on close\n");
+			                     "D-pad repeats, pads at rest for the game while open, menu file written on close; upscaler, "
+			                     "frame generation and live render resolution staged until Apply, kept or reverted in 15 s\n");
 		}
 		return b;
 	}();
@@ -163,6 +168,7 @@ struct NextStart {
 };
 std::mutex g_next_mutex;
 NextStart  g_next;
+NextStart  g_next0; // the menu file's choices as this start read them (KYTY_MENU_V2's restart count)
 
 // Window thread; the menu file's player choices, read once.
 NextStart NextStartChoice() {
@@ -183,6 +189,7 @@ NextStart NextStartChoice() {
 			std::fclose(f);
 		}
 		if (g_next.output == "2160" || g_next.output == "2160p") g_next.output.clear();
+		g_next0 = g_next;
 	}
 	return g_next;
 }
@@ -283,6 +290,43 @@ std::string OutputChoiceName(const std::string& h) {
 namespace RR = RenderResolution;
 enum class RrBackend : uint8_t { None, Gta, Table, Step, Mode, Bounds, Tier };
 void SaveMenuChoice();
+
+// ---- KYTY_MENU_V2: Apply rows (menu-design.md, section 3) ----
+// The Upscaler, Frame generation and a live Render resolution are staged: Left / Right change the staged value only,
+// nothing in the running game. Apply (Square / Space, or Apply on the leave prompt) applies them together, one upscaler
+// restart instead of one per press, then asks to keep them: Keep, or Revert, which also comes after 15 s without an
+// answer (a broken picture fixes itself). Written by the window thread, read by the draw: g_stage_mutex.
+struct Staged {
+	bool                         up = false, fg = false, rr = false;
+	NativeUpscaler::UpscalerKind upscaler {};
+	NativeUpscaler::FrameGenMode framegen {};
+	RR::Choice                   render {};
+	[[nodiscard]] int Count() const { return static_cast<int>(up) + static_cast<int>(fg) + static_cast<int>(rr); }
+};
+struct KeepState { // what Revert puts back
+	bool                         active = false;
+	bool                         up = false, fg = false, rr = false;
+	NativeUpscaler::UpscalerKind upscaler {};
+	NativeUpscaler::FrameGenMode framegen {};
+	std::string                  render_line; // g_next.render before the Apply
+	RR::Choice                   render {};   // the choice the rows showed before it
+	unsigned                     user_set = 0; // g_user_set before it
+	uint64_t                     deadline_ns = 0;
+	MenuState                    after {}; // where Keep or Revert goes
+};
+std::mutex g_stage_mutex;
+Staged     g_staged;
+KeepState  g_keep;
+MenuState  g_leave_back {}, g_leave_to {}; // the leave prompt's Cancel and Apply / Discard (window thread)
+// KYTY_MENU_V2: the upscaler and frame generation lines are written only once the player changed them here (or the
+// menu file had them already), so a value from the env file or the title defaults is not pinned in the menu file.
+enum : unsigned { kUserUpscaler = 1u, kUserFrameGen = 2u };
+std::atomic<unsigned> g_user_set {0};
+
+Staged StagedNow() {
+	std::scoped_lock lock(g_stage_mutex);
+	return g_staged;
+}
 
 // GTA VI's live render scale with every upscaler (it was the game's own TAA only, as not yet checked with HLX). The
 // scale goes through the game's own setter and graphics reset, so whatever runs after the TAA pass gets the new size
@@ -419,6 +463,18 @@ RrShown RrShownChoice(const RrView& v) {
 	return s;
 }
 
+// What the rows show: KYTY_MENU_V2's staged choice while there is one, else RrShownChoice.
+RrShown RrDisplayChoice(const RrView& v) {
+	if (MenuV2()) {
+		if (const Staged st = StagedNow(); st.rr) {
+			RrShown s;
+			s.c = st.render;
+			return s;
+		}
+	}
+	return RrShownChoice(v);
+}
+
 // The render height a choice comes to (0: not known yet: Scale before the mode's best size was seen).
 int RrHeight(const RrView& v, const RR::Choice& c) {
 	if (v.backend == RrBackend::Gta) return RR::HeightOf(RR::ScaleFor(c, v.game, v.max, v.output_h), v.output_h);
@@ -521,7 +577,7 @@ void StepRenderResolution(UpscalingItem item, int step) {
 	namespace Live   = Loader::LiveRenderScale;
 	const RrView  v  = RrViewNow();
 	if (v.backend == RrBackend::None || v.unavailable) return;
-	const RrShown s  = RrShownChoice(v);
+	const RrShown s  = RrDisplayChoice(v);
 	RR::Choice    to = s.c;
 	if (item == UpItemRenderMode) {
 		to.kind = RR::StepKind(s.c.kind, step);
@@ -546,6 +602,13 @@ void StepRenderResolution(UpscalingItem item, int step) {
 		to.value = RR::StepValue(v.heights, s.c.value, step);
 	}
 	if (to == s.c) return;
+	if (MenuV2() && v.live) { // staged until Apply (a choice back at the one in use is no change)
+		const RR::Choice in_use = RrShownChoice(v).c;
+		std::scoped_lock lock(g_stage_mutex);
+		g_staged.rr     = to != in_use;
+		g_staged.render = to;
+		return;
+	}
 	{
 		NextStartChoice(); // loaded before the change
 		std::scoped_lock lock(g_next_mutex);
@@ -660,7 +723,7 @@ std::vector<UpscalingItem> UpscalingItems() {
 	if (NativeUpscaler::TitleSupported()) v = {UpItemUpscaler, UpItemSharpness, UpItemFrameGen, UpItemFlipRate};
 	if (const RrView rv = RrViewNow(); rv.backend != RrBackend::None) {
 		v.push_back(UpItemRenderMode);
-		if (!rv.unavailable && RrShownChoice(rv).c.kind != RR::Kind::Game) v.push_back(UpItemRenderValue);
+		if (!rv.unavailable && RrDisplayChoice(rv).c.kind != RR::Kind::Game) v.push_back(UpItemRenderValue);
 	} else if (RenderChoices().size() > 1) {
 		v.push_back(UpItemRender);
 	}
@@ -706,6 +769,12 @@ int ItemCount(Page page) {
     }
     if (page == Page::Controllers) {
         return ReadPadRows().Count();
+    }
+    if (page == Page::ConfirmKeep) {
+        return static_cast<int>(KeepItemCount);
+    }
+    if (page == Page::ConfirmLeave) {
+        return static_cast<int>(LeaveItemCount);
     }
     return page == Page::ConfirmExit || page == Page::ConfirmRestart ? static_cast<int>(ConfirmItemCount) :
                                                                       static_cast<int>(MainItemCount);
@@ -972,6 +1041,7 @@ void SaveMenuChoiceNow() {
 	const bool             supported = TitleSupported();
 	const NextStart        next      = NextStartChoice();
 	std::vector<std::string> kept;
+	bool had_upscaler = false, had_framegen = false; // (KYTY_MENU_V2: such a line is kept up to date, not dropped)
 	if (FILE* old = std::fopen(path, "r")) {
 		char line[256];
 		while (std::fgets(line, sizeof(line), old) != nullptr) {
@@ -979,6 +1049,8 @@ void SaveMenuChoiceNow() {
 			if (l.empty() || l == "\n") continue;
 			if (l.back() != '\n') l += '\n';
 			const std::string key = l.substr(0, l.find('='));
+			had_upscaler = had_upscaler || key == "KYTY_UPSCALER";
+			had_framegen = had_framegen || key == "KYTY_FRAMEGEN";
 			if (key == "KYTY_UPSCALE_PRESET" || key == "KYTY_UPSCALE_OUTPUT" || key == "KYTY_HLX_BACKEND" || key == "KYTY_RENDER_RESOLUTION") continue;
 			if (supported && (key == "KYTY_UPSCALER" || key == "KYTY_FRAMEGEN" || key == "KYTY_FLIP_RATE" ||
 			                  key == "KYTY_UPSCALER_SHARPNESS")) continue;
@@ -994,7 +1066,13 @@ void SaveMenuChoiceNow() {
 	const std::string tmp = std::string(path) + ".new";
 	if (FILE* f = std::fopen(tmp.c_str(), "w")) {
 		if (supported) {
-			std::fprintf(f, "KYTY_UPSCALER=%s\nKYTY_FRAMEGEN=%s\n", kUpscaler[static_cast<int>(CurrentSettings().upscaler)], fgs);
+			const unsigned user = g_user_set.load();
+			if (!MenuV2() || had_upscaler || (user & kUserUpscaler) != 0) {
+				std::fprintf(f, "KYTY_UPSCALER=%s\n", kUpscaler[static_cast<int>(CurrentSettings().upscaler)]);
+			}
+			if (!MenuV2() || had_framegen || (user & kUserFrameGen) != 0) {
+				std::fprintf(f, "KYTY_FRAMEGEN=%s\n", fgs);
+			}
 			if (const auto s = CurrentSettings(); s.sharpness >= 0) { // (FSR 3.1 (Kyty)'s RCAS sharpness; without the line: what the game passes)
 				if (s.sharpness == 0) {
 					std::fprintf(f, "KYTY_UPSCALER_SHARPNESS=off\n");
@@ -1075,8 +1153,20 @@ void StepUpscaling(UpscalingItem item, int step) {
 	}
 	if (item == UpItemFrameGen) { // Off <-> FSR 3 (2x), live: the next flip
 		// (Dynamic uses the same memory as 2x and is not offered: development only, KYTY_FRAMEGEN=fsr3_dynamic.)
-		const int n = FrameGen() == FrameGenMode::Fsr3Dynamic ? static_cast<int>(FrameGenMode::Count) : static_cast<int>(FrameGenMode::Fsr3Dynamic);
-		SetFrameGen(static_cast<FrameGenMode>((static_cast<int>(FrameGen()) + (step < 0 ? n - 1 : 1)) % n));
+		const Staged       st   = StagedNow();
+		const FrameGenMode from = MenuV2() && st.fg ? st.framegen : FrameGen();
+		const int n = from == FrameGenMode::Fsr3Dynamic ? static_cast<int>(FrameGenMode::Count) : static_cast<int>(FrameGenMode::Fsr3Dynamic);
+		const auto to = static_cast<FrameGenMode>((static_cast<int>(from) + (step < 0 ? n - 1 : 1)) % n);
+		if (MenuV2()) { // staged until Apply
+			{
+				std::scoped_lock lock(g_stage_mutex);
+				g_staged.fg       = to != FrameGen();
+				g_staged.framegen = to;
+			}
+			g_revision.fetch_add(1, std::memory_order_acq_rel);
+			return;
+		}
+		SetFrameGen(to);
 		SaveMenuChoice();
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
 		return;
@@ -1113,10 +1203,21 @@ void StepUpscaling(UpscalingItem item, int step) {
 	static const UpscalerKind kOrder[] = {UpscalerKind::Game, UpscalerKind::Hlx, UpscalerKind::HlxFull, UpscalerKind::HlxDlss, UpscalerKind::Fsr3};
 	static_assert(std::size(kOrder) == static_cast<size_t>(UpscalerKind::Count));
 	const int n = static_cast<int>(std::size(kOrder));
-	int       i = static_cast<int>(std::find(std::begin(kOrder), std::end(kOrder), s.upscaler) - std::begin(kOrder)) % n;
+	const Staged       st   = StagedNow();
+	const UpscalerKind from = MenuV2() && st.up ? st.upscaler : s.upscaler;
+	int       i = static_cast<int>(std::find(std::begin(kOrder), std::end(kOrder), from) - std::begin(kOrder)) % n;
 	do {
 		i = (i + (step < 0 ? n - 1 : 1)) % n;
 	} while (!UpscalerAvailable(kOrder[i]));
+	if (MenuV2()) { // staged until Apply
+		{
+			std::scoped_lock lock(g_stage_mutex);
+			g_staged.up       = kOrder[i] != s.upscaler;
+			g_staged.upscaler = kOrder[i];
+		}
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+		return;
+	}
 	s.upscaler = kOrder[i];
 	ApplySettings(s);
 	SaveMenuChoice();
@@ -1171,6 +1272,9 @@ void LeaveGame() {
 }
 
 void Back(const MenuState& state);
+void ApplyStaged(MenuState after);
+void KeepResolve(bool keep);
+bool LeavePrompt(const MenuState& from, MenuState to);
 
 // Graphics settings row `row` (GraphicsRowAt): Cross or Left / Right on a setting stages the next value; Cross on an
 // action runs it.
@@ -1276,7 +1380,7 @@ void Activate(const MenuState& state) {
         } else if (state.selected == PictureEntryRow()) {
             SetState({Page::Picture, 0});
         } else if (const UpscalingItem item = UpscalingItemAt(state.selected); item == UpItemBack) {
-            SetState({Page::Main, ItemUpscaling});
+            if (!LeavePrompt(state, {Page::Main, ItemUpscaling})) SetState({Page::Main, ItemUpscaling});
         } else if (!MenuV2()) {
             StepUpscaling(item, 1);
         }
@@ -1292,6 +1396,24 @@ void Activate(const MenuState& state) {
         }
         return;
     }
+	if (state.page == Page::ConfirmKeep) {
+		KeepResolve(state.selected == KeepKeep);
+		return;
+	}
+	if (state.page == Page::ConfirmLeave) {
+		if (state.selected == LeaveApply) {
+			ApplyStaged(g_leave_to);
+		} else if (state.selected == LeaveDiscard) {
+			{
+				std::scoped_lock lock(g_stage_mutex);
+				g_staged = {};
+			}
+			SetState(g_leave_to);
+		} else {
+			SetState(g_leave_back);
+		}
+		return;
+	}
 	if (state.page == Page::ConfirmRestart) {
 		// The same way out as Exit game (the window loop ends, Kyty exits through its normal path), with the
 		// wrapper's restart status; no exit marker, so no exit video.
@@ -1319,7 +1441,15 @@ void Back(const MenuState& state) {
         return;
     }
     if (state.page == Page::Upscaling) {
-        SetState({Page::Main, ItemUpscaling});
+        if (!LeavePrompt(state, {Page::Main, ItemUpscaling})) SetState({Page::Main, ItemUpscaling});
+        return;
+    }
+    if (state.page == Page::ConfirmKeep) { // Circle: Revert
+        KeepResolve(false);
+        return;
+    }
+    if (state.page == Page::ConfirmLeave) { // Circle: Cancel
+        SetState(g_leave_back);
         return;
     }
     if (state.page == Page::Controllers) {
@@ -1394,6 +1524,181 @@ void HoldStop() {
 	}
 }
 
+// ---- KYTY_MENU_V2: Apply, keep / revert, the leave prompt ----
+constexpr int         kKeepTick         = -1; // user.code of the keep dialog's 1 s tick (a held button's is button + 1)
+constexpr uint64_t    kKeepSeconds      = 15;
+SDL_TimerID           g_keep_timer      = 0; // window thread
+
+Uint32 KeepTick(void* /*userdata*/, SDL_TimerID /*timer*/, Uint32 /*interval*/) {
+	SDL_Event e {};
+	e.type      = g_repeat_event;
+	e.user.code = kKeepTick;
+	SDL_PushEvent(&e);
+	return 1000;
+}
+
+void KeepTimerStop() {
+	if (g_keep_timer != 0) {
+		SDL_RemoveTimer(g_keep_timer);
+		g_keep_timer = 0;
+	}
+}
+
+// Applies the staged rows together and opens the keep / revert dialog; `after`: where Keep or Revert goes.
+void ApplyStaged(MenuState after) {
+	using namespace NativeUpscaler;
+	Staged st;
+	{
+		std::scoped_lock lock(g_stage_mutex);
+		st       = g_staged;
+		g_staged = {};
+	}
+	if (st.Count() == 0) {
+		SetState(after);
+		return;
+	}
+	KeepState k;
+	k.active   = true;
+	k.after    = after;
+	k.user_set = g_user_set.load();
+	if (st.up) {
+		auto s     = CurrentSettings();
+		k.up       = true;
+		k.upscaler = s.upscaler;
+		s.upscaler = st.upscaler;
+		ApplySettings(s);
+		g_user_set.fetch_or(kUserUpscaler);
+	}
+	if (st.fg) {
+		k.fg       = true;
+		k.framegen = FrameGen();
+		SetFrameGen(st.framegen);
+		g_user_set.fetch_or(kUserFrameGen);
+	}
+	if (st.rr) {
+		const RrView v = RrViewNow();
+		k.rr           = true;
+		k.render       = RrShownChoice(v).c;
+		{
+			NextStartChoice(); // loaded before the change
+			std::scoped_lock lock(g_next_mutex);
+			k.render_line = g_next.render;
+			g_next.render = RR::Key(st.render);
+		}
+		RrApply(v, st.render);
+	}
+	SaveMenuChoice(); // (written when the menu closes, the revert's values if it reverts)
+	k.deadline_ns = SDL_GetTicksNS() + kKeepSeconds * 1000000000ull;
+	{
+		std::scoped_lock lock(g_stage_mutex);
+		g_keep = k;
+	}
+	if (g_repeat_event == 0) {
+		g_repeat_event = SDL_RegisterEvents(1);
+	}
+	KeepTimerStop();
+	if (g_repeat_event != 0) {
+		g_keep_timer = SDL_AddTimer(1000, KeepTick, nullptr);
+	}
+	std::fprintf(stderr, "game menu: applied%s%s%s; keep or revert within %llu s\n", st.up ? " upscaler" : "",
+	             st.fg ? " frame-generation" : "", st.rr ? " render-resolution" : "", static_cast<unsigned long long>(kKeepSeconds));
+	SetState({Page::ConfirmKeep, KeepKeep});
+}
+
+// The keep dialog's answer (Keep, Revert, Circle / PS, or the timer: Revert).
+void KeepResolve(bool keep) {
+	using namespace NativeUpscaler;
+	KeepState k;
+	{
+		std::scoped_lock lock(g_stage_mutex);
+		k      = g_keep;
+		g_keep = {};
+	}
+	KeepTimerStop();
+	if (!k.active) {
+		return;
+	}
+	if (!keep) {
+		if (k.up) {
+			auto s     = CurrentSettings();
+			s.upscaler = k.upscaler;
+			ApplySettings(s);
+		}
+		if (k.fg) {
+			SetFrameGen(k.framegen);
+		}
+		if (k.rr) {
+			{
+				std::scoped_lock lock(g_next_mutex);
+				g_next.render = k.render_line;
+			}
+			RrApply(RrViewNow(), k.render);
+		}
+		g_user_set.store(k.user_set);
+		SaveMenuChoice();
+	}
+	std::fprintf(stderr, "game menu: %s\n", keep ? "kept" : "reverted");
+	SetState(k.after);
+}
+
+// Leaving a page with staged rows asks first: Apply / Discard / Cancel, on Cancel. True when the prompt took over.
+bool LeavePrompt(const MenuState& from, MenuState to) {
+	if (!MenuV2() || StagedNow().Count() == 0) {
+		return false;
+	}
+	g_leave_back = from;
+	g_leave_to   = to;
+	SetState({Page::ConfirmLeave, LeaveCancel});
+	return true;
+}
+
+// PS / Share + Options / F10 while the menu is open. KYTY_MENU_V2: on the keep dialog it reverts, then closes; with
+// staged rows the leave prompt comes first; on the leave prompt it discards (nothing staged ran in the game) and closes.
+void CloseMenu() {
+	const MenuState state = GetState();
+	if (MenuV2() && state.page == Page::ConfirmKeep) {
+		{
+			std::scoped_lock lock(g_stage_mutex);
+			g_keep.after = {};
+		}
+		KeepResolve(false);
+		return;
+	}
+	if (MenuV2() && state.page == Page::ConfirmLeave) {
+		{
+			std::scoped_lock lock(g_stage_mutex);
+			g_staged = {};
+		}
+		SetState({});
+		return;
+	}
+	if (LeavePrompt(state, {})) {
+		return;
+	}
+	SetState({});
+}
+
+// Restart game's count (KYTY_MENU_V2): choices made for the next start that this start did not begin with.
+int NextStartChanges() {
+	const NextStart n = NextStartChoice();
+	NextStart       z;
+	{
+		std::scoped_lock lock(g_next_mutex);
+		z = g_next0;
+	}
+	int c = static_cast<int>(n.preset != z.preset) + static_cast<int>(n.output != z.output) +
+	        static_cast<int>(n.hlx_backend != z.hlx_backend);
+	if (const RrBackend b = RrWhich(); n.render != z.render && b != RrBackend::None && !RrLive(b)) {
+		c++;
+	}
+	if (const auto gfx = Loader::GraphicsSettings::Snapshot(); gfx.active) {
+		for (const auto& s: gfx.settings) {
+			c += s.pending_restart ? 1 : 0;
+		}
+	}
+	return c;
+}
+
 bool LeftRightRepeats(const MenuState& state) {
 	return state.page == Page::Picture && state.selected >= PicSharpen && state.selected <= PicLut;
 }
@@ -1448,6 +1753,23 @@ bool Navigate(int up_down, int left_right, bool accept, bool back, bool repeat =
 } // namespace
 
 bool ProcessGameMenuInput(const SDL_Event& event) {
+	if (g_repeat_event != 0 && event.type == g_repeat_event && event.user.code == kKeepTick) { // the keep dialog's second
+		bool     active   = false;
+		uint64_t deadline = 0;
+		{
+			std::scoped_lock lock(g_stage_mutex);
+			active   = g_keep.active;
+			deadline = g_keep.deadline_ns;
+		}
+		if (!active) {
+			KeepTimerStop();
+		} else if (SDL_GetTicksNS() >= deadline) {
+			KeepResolve(false); // no answer: Revert
+		} else {
+			g_revision.fetch_add(1, std::memory_order_acq_rel); // the countdown on screen
+		}
+		return true;
+	}
 	if (g_repeat_event != 0 && event.type == g_repeat_event) { // KYTY_MENU_V2: a held D-pad direction's repeat
 		if (!GameMenuOpen() || g_held.load() != event.user.code) {
 			return true;
@@ -1484,7 +1806,17 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 		const bool combination = (button == SDL_GAMEPAD_BUTTON_BACK && g_start_down) ||
 		                         (button == SDL_GAMEPAD_BUTTON_START && g_back_down);
 		if (button == SDL_GAMEPAD_BUTTON_GUIDE || combination) {
-			SetState(GameMenuOpen() ? MenuState {} : MenuState {Page::Main, ItemResume});
+			if (GameMenuOpen()) {
+				CloseMenu();
+			} else {
+				SetState({Page::Main, ItemResume});
+			}
+			return true;
+		}
+		if (button == SDL_GAMEPAD_BUTTON_WEST && MenuV2() && GameMenuOpen()) { // Square: Apply the page's staged rows
+			if (const MenuState st = GetState(); (st.page == Page::Upscaling || st.page == Page::Picture) && StagedNow().Count() > 0) {
+				ApplyStaged(st);
+			}
 			return true;
 		}
 		if (MenuV2() && GameMenuOpen() &&
@@ -1518,7 +1850,11 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 	}
 	if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_F10) {
 		if (!event.key.repeat) {
-			SetState(GameMenuOpen() ? MenuState {} : MenuState {Page::Main, ItemResume});
+			if (GameMenuOpen()) {
+				CloseMenu();
+			} else {
+				SetState({Page::Main, ItemResume});
+			}
 		}
 		return true;
 	}
@@ -1539,6 +1875,12 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 			case SDLK_KP_ENTER: return Navigate(0, 0, true, false);
 			case SDLK_ESCAPE:
 			case SDLK_BACKSPACE: return Navigate(0, 0, false, true);
+			case SDLK_SPACE: // KYTY_MENU_V2: Apply, as Square
+				if (const MenuState st = GetState();
+				    MenuV2() && (st.page == Page::Upscaling || st.page == Page::Picture) && StagedNow().Count() > 0) {
+					ApplyStaged(st);
+				}
+				return true;
 			default: return true;
 		}
 	}
@@ -1567,7 +1909,10 @@ void DrawGameMenu(vk::Extent2D extent) {
 	const float  scale = std::max(std::min(display.x / 1280.0f, display.y / 720.0f), 0.5f);
 	ImGui::GetBackgroundDrawList()->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 170));
 	ImGui::SetNextWindowPos({display.x * 0.5f, display.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
-    constexpr const char* hint = "Cross / Enter: select    Circle / Esc: back    PS / F10: close";
+    const Staged staged   = MenuV2() ? StagedNow() : Staged {};
+    const bool   can_apply = staged.Count() > 0 && (state.page == Page::Upscaling || state.page == Page::Picture);
+    const char*  hint = can_apply ? "Cross / Enter: select    Square / Space: apply    Circle / Esc: back    PS / F10: close"
+                                  : "Cross / Enter: select    Circle / Esc: back    PS / F10: close";
     ImGui::PushFont(nullptr, 17.0f * scale);
     const float hint_width = ImGui::CalcTextSize(hint).x + 2.0f * 24.0f * scale;
     ImGui::PopFont();
@@ -1652,7 +1997,11 @@ void DrawGameMenu(vk::Extent2D extent) {
 			row(ItemControllers, "Controllers", pads);
 		}
 		if (RestartExitCode() != 0) {
-			row(ItemRestart, "Restart game", nullptr);
+			char waiting[32] = {};
+			if (const int n = MenuV2() ? NextStartChanges() : 0; n > 0) {
+				std::snprintf(waiting, sizeof(waiting), "applies %d %s", n, n == 1 ? "change" : "changes");
+			}
+			row(ItemRestart, "Restart game", waiting[0] != '\0' ? waiting : nullptr);
 		}
 		row(ItemExit, "Exit game", nullptr);
     } else if (state.page == Page::Picture) {
@@ -1697,6 +2046,12 @@ void DrawGameMenu(vk::Extent2D extent) {
         const int back_index = gfx_first + gfx_rows;
         const int gfx_sel    = state.selected >= gfx_first && state.selected < back_index ? state.selected - gfx_first : -1;
         ImGui::TextUnformatted("Graphics");
+        if (staged.Count() > 0) { // KYTY_MENU_V2: staged rows (marked *) wait for Apply
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.28f, 1.0f)); // amber
+            ImGui::Text("  %d %s not applied (Square)", staged.Count(), staged.Count() == 1 ? "change" : "changes");
+            ImGui::PopStyleColor();
+        }
         if (gfx.active) {
             const float region = std::max(display.y * 0.92f - 260.0f * scale, 200.0f * scale); // title, notes, padding
             ImGui::SetNextWindowSizeConstraints({0.0f, 0.0f}, {FLT_MAX, region});
@@ -1710,12 +2065,13 @@ void DrawGameMenu(vk::Extent2D extent) {
             const NextStart next = NextStartChoice();
             if (at(UpItemRenderMode) < static_cast<int>(items.size())) {
                 const RrView      rv   = RrViewNow();
-                const RrShown     rs   = RrShownChoice(rv);
+                const RrShown     rs   = RrDisplayChoice(rv);
+                const char*       mark = staged.rr ? " *" : "";
                 const std::string mode = rv.unavailable ? std::string("Not available for this version")
-                                                        : std::string("< ") + RR::KindName(rs.c.kind) + " >";
+                                                        : std::string("< ") + RR::KindName(rs.c.kind) + " >" + mark;
                 row(at(UpItemRenderMode), rv.live ? "Render resolution" : "Render resolution (next start)", mode.c_str());
                 if (at(UpItemRenderValue) < static_cast<int>(items.size())) {
-                    row(at(UpItemRenderValue), rs.c.kind == RR::Kind::Scale ? "Scale" : "Height", RrValueText(rv, rs).c_str());
+                    row(at(UpItemRenderValue), rs.c.kind == RR::Kind::Scale ? "Scale" : "Height", (RrValueText(rv, rs) + mark).c_str());
                 }
                 if (const std::string st = RrStatus(rv); !st.empty()) {
                     ImGui::PushFont(nullptr, 16.0f * scale);
@@ -1749,6 +2105,24 @@ void DrawGameMenu(vk::Extent2D extent) {
             if (next_start && RestartExitCode() != 0) { // (Restart game is a Main page row)
                 note += note.empty() || note.back() == ' ' ? "To apply it now: Main page, Restart game." : " To apply it now: Main page, Restart game.";
             }
+            // KYTY_MENU_V2: a staged row says what is in use now and how to apply (its note's "changes from the next frame"
+            // then means: after Apply).
+            if (MenuV2() && (selected_item == UpItemUpscaler || selected_item == UpItemFrameGen ||
+                             ((selected_item == UpItemRenderMode || selected_item == UpItemRenderValue) && RrViewNow().live))) {
+                std::string now;
+                if (selected_item == UpItemUpscaler && staged.up) {
+                    now = NativeUpscaler::UpscalerName(NativeUpscaler::CurrentSettings().upscaler);
+                } else if (selected_item == UpItemFrameGen && staged.fg) {
+                    now = NativeUpscaler::FrameGenName(NativeUpscaler::FrameGen());
+                } else if (selected_item != UpItemUpscaler && selected_item != UpItemFrameGen && staged.rr) {
+                    const RrView rv = RrViewNow();
+                    now             = RrValueText(rv, RrShownChoice(rv));
+                    if (now.size() > 4 && now.rfind("< ", 0) == 0) now = now.substr(2, now.size() - 4); // (without "< " " >")
+                }
+                note = (now.empty() ? std::string("Left / Right choose; Square (Space) applies the changes on this page together, then "
+                                                  "asks to keep them (15 s, else they are undone). ")
+                                    : "Now: " + now + ". Square (Space) applies; Circle asks to apply or discard. ") + note;
+            }
             if (!note.empty()) {
                 ImGui::PushFont(nullptr, 16.0f * scale);
                 ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
@@ -1777,7 +2151,8 @@ void DrawGameMenu(vk::Extent2D extent) {
             const auto output = OutputSize();
             const auto target = TargetSize();
             char       ratio[160];
-            const std::string up = std::string("< ") + UpscalerName(s.upscaler) + " >";
+            const std::string up = staged.up ? std::string("< ") + UpscalerName(staged.upscaler) + " > *"
+                                             : std::string("< ") + UpscalerName(s.upscaler) + " >";
             row(UpItemUpscaler, "Upscaler", up.c_str());
             char sharp[64];
             if (s.sharpness < 0) {
@@ -1788,7 +2163,8 @@ void DrawGameMenu(vk::Extent2D extent) {
                 std::snprintf(sharp, sizeof(sharp), "< %d.%d >", s.sharpness / 10, s.sharpness % 10);
             }
             row(UpItemSharpness, "FSR 3.1 sharpening", sharp);
-            const std::string fg = std::string("< ") + FrameGenName(FrameGen()) + " >";
+            const std::string fg = staged.fg ? std::string("< ") + FrameGenName(staged.framegen) + " > *"
+                                             : std::string("< ") + FrameGenName(FrameGen()) + " >";
             row(UpItemFrameGen, "Frame generation", fg.c_str());
             const int         flip  = VideoOut::VideoOutFlipRateOverride();
             const int         own   = VideoOut::VideoOutTitleFlipRate();
@@ -2172,6 +2548,24 @@ void DrawGameMenu(vk::Extent2D extent) {
 		ImGui::TextWrapped("Left / Right: change. Default: the input settings' mapping. L2 / R2 at a percentage: a "
 		                   "button gives that pull, a trigger is scaled to it. Saved at once.");
 		ImGui::PopFont();
+	} else if (state.page == Page::ConfirmKeep) {
+		uint64_t deadline = 0;
+		{
+			std::scoped_lock lock(g_stage_mutex);
+			deadline = g_keep.deadline_ns;
+		}
+		const uint64_t now  = SDL_GetTicksNS();
+		const int      left = deadline > now ? static_cast<int>((deadline - now + 999999999ull) / 1000000000ull) : 0;
+		ImGui::TextUnformatted("Keep these settings?");
+		ImGui::TextDisabled("Reverting in %d s", left);
+		row(KeepKeep, "Keep", nullptr);
+		row(KeepRevert, "Revert", nullptr);
+	} else if (state.page == Page::ConfirmLeave) {
+		ImGui::TextUnformatted("Apply the changes on this page?");
+		ImGui::TextDisabled("%d %s not applied yet.", staged.Count(), staged.Count() == 1 ? "change is" : "changes are");
+		row(LeaveApply, "Apply", nullptr);
+		row(LeaveDiscard, "Discard", nullptr);
+		row(LeaveCancel, "Cancel", nullptr);
 	} else if (state.page == Page::ConfirmRestart) {
 		ImGui::TextUnformatted("Restart the game?");
 		ImGui::TextDisabled("Unsaved progress is lost.");
@@ -2190,7 +2584,7 @@ void DrawGameMenu(vk::Extent2D extent) {
 	}
 	ImGui::Separator();
 	ImGui::PushFont(nullptr, 17.0f * scale);
-	ImGui::TextDisabled("Cross / Enter: select    Circle / Esc: back    PS / F10: close");
+	ImGui::TextDisabled("%s", hint);
 	ImGui::PopFont();
 	ImGui::End();
 	ImGui::PopFont();
