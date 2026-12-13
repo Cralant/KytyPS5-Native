@@ -35,6 +35,12 @@
 #include <string>
 #include <vector>
 
+// "v<version> · <commit> · built <time>" for the Main page (src/buildTime.cpp, linked into kyty_emulator only). This weak
+// default (empty: no line) is what the test programs, which do not link that file, get.
+__attribute__((weak)) const char* KytyBuildInfo() {
+	return "";
+}
+
 namespace Libs::Graphics {
 
 namespace {
@@ -2307,6 +2313,7 @@ V2Page V2Build(const MenuState& state) {
 	switch (state.page) {
 		case Page::Main:
 			p.title = "KytyPS5-Native";
+			if (const char* b = KytyBuildInfo(); b != nullptr && b[0] != '\0') p.header.emplace_back(b);
 			for (const V2Main m: V2MainRows()) {
 				if (m == V2Main::Overlay) { // Left / Right from the first page, as before the rework
 					V2OverlayRows(p);
