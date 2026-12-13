@@ -1755,6 +1755,9 @@ struct V2Page {
 	// Cross does (Circle: V2Back).
 	std::vector<V2Prompt>    prompts;
 	std::function<void()>    on_accept;
+	// A dialog whose rows are buttons side by side in the card (the leave prompt): Left / Right move the focus
+	// (MenuState::selected), Cross presses the focused one, Circle is V2Back.
+	bool                     card = false;
 };
 
 // Exit and Restart: Cross confirms only after the dialog has been open 0.4 s (a double press on the Main row must not
@@ -2419,6 +2422,7 @@ V2Page V2Build(const MenuState& state) {
 		}
 		case Page::ConfirmLeave: {
 			const int n = StagedNow().Count();
+			p.card      = true;
 			p.title     = "Apply the changes on this page?";
 			p.header.push_back(std::to_string(n) + (n == 1 ? " change is" : " changes are") + " not applied yet.");
 			static constexpr const char* kLabels[] = {"Apply", "Discard", "Cancel"};
@@ -2509,6 +2513,16 @@ bool V2Navigate(int up_down, int left_right, bool accept, bool back, bool repeat
 	}
 	if (n == 0) return true;
 	const int sel = std::clamp(state.selected, 0, n - 1);
+	if (p.card) { // buttons in a row: Left / Right move the focus (no wrap), Cross presses, Up / Down do nothing
+		if (left_right != 0 && sel + left_right >= 0 && sel + left_right < n) {
+			state.selected = sel + left_right;
+			SetState(state);
+		} else if (accept && p.rows[static_cast<size_t>(sel)].activate) {
+			p.rows[static_cast<size_t>(sel)].activate();
+			g_revision.fetch_add(1, std::memory_order_acq_rel);
+		}
+		return true;
+	}
 	if (up_down != 0) {
 		if (repeat && (sel + up_down < 0 || sel + up_down >= n)) return true; // a held direction stops at the ends
 		state.selected = (sel + up_down + n) % n;
@@ -2637,7 +2651,7 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 
 	// A dialog answered with buttons (Exit, Restart, Keep, Restart now): a card in the middle of the screen over a dim,
 	// the question, its lines, and the answers side by side as button shapes.
-	if (!p.prompts.empty()) {
+	if (!p.prompts.empty() || p.card) {
 		auto*       bg    = ImGui::GetBackgroundDrawList();
 		const float cw    = std::min(1500.0f * s, display.x * 0.9f);
 		const float cpad  = 64.0f * s;
@@ -2658,24 +2672,43 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 			cy += V2TextSize(font, f_desc, l.c_str(), tw).y + 10.0f * s;
 		}
 		cy += 40.0f * s;
-		// The buttons, right-aligned, the first (Cross) on the left of the pair.
+		// The buttons, right-aligned: a prompt dialog's answers with their button icons (the first, Cross, on the left), or
+		// a card's rows as focusable buttons with the controls' hint at the left.
 		const float bpad = 40.0f * s, bgap = 32.0f * s, isz = f_body;
+		const size_t       nb = p.card ? p.rows.size() : p.prompts.size();
 		std::vector<float> widths;
 		float              total = 0.0f;
-		for (const auto& pr: p.prompts) {
-			const float iw = pr.icon == V2Icon::L1 || pr.icon == V2Icon::R1 ? isz * 1.5f : isz * 0.85f;
-			widths.push_back(2.0f * bpad + iw + isz * 0.35f + V2TextSize(font, f_body, pr.label.c_str()).x);
+		for (size_t i = 0; i < nb; i++) {
+			float iw = 0.0f;
+			if (!p.card) {
+				const V2Icon ic = p.prompts[i].icon;
+				iw              = (ic == V2Icon::L1 || ic == V2Icon::R1 ? isz * 1.5f : isz * 0.85f) + isz * 0.35f;
+			}
+			const std::string& label = p.card ? p.rows[i].label : p.prompts[i].label;
+			widths.push_back(2.0f * bpad + iw + V2TextSize(font, f_body, label.c_str()).x);
 			total += widths.back();
 		}
-		total += bgap * static_cast<float>(p.prompts.size() - 1);
+		total += bgap * static_cast<float>(nb > 0 ? nb - 1 : 0);
 		float bx = c0.x + cw - cpad - total;
-		for (size_t i = 0; i < p.prompts.size(); i++) {
-			const auto& pr = p.prompts[i];
-			bg->AddRectFilled({bx, cy}, {bx + widths[i], cy + bh}, IM_COL32(255, 255, 255, i == 0 ? 30 : 16), bh * 0.5f);
+		for (size_t i = 0; i < nb; i++) {
+			const bool focus = p.card && static_cast<int>(i) == sel;
+			bg->AddRectFilled({bx, cy}, {bx + widths[i], cy + bh},
+			                  IM_COL32(255, 255, 255, focus ? 64 : (!p.card && i == 0) ? 30 : 16), bh * 0.5f);
+			if (focus) bg->AddRect({bx, cy}, {bx + widths[i], cy + bh}, c_text, bh * 0.5f, 0, 3.0f * s);
 			float tx = bx + bpad;
-			tx += V2DrawIcon(bg, font, pr.icon, {tx, cy + (bh - isz) * 0.5f}, isz, c_text) + isz * 0.35f;
-			bg->AddText(font, f_body, {tx, cy + (bh - f_body) * 0.5f}, c_text, pr.label.c_str());
+			if (!p.card) tx += V2DrawIcon(bg, font, p.prompts[i].icon, {tx, cy + (bh - isz) * 0.5f}, isz, c_text) + isz * 0.35f;
+			const std::string& label = p.card ? p.rows[i].label : p.prompts[i].label;
+			bg->AddText(font, f_body, {tx, cy + (bh - f_body) * 0.5f}, focus || !p.card ? c_text : c_grey, label.c_str());
 			bx += widths[i] + bgap;
+		}
+		if (p.card) { // the hint, small, at the left of the buttons
+			float hx = c0.x + cpad;
+			const float hy = cy + (bh - f_small) * 0.5f;
+			for (const V2Prompt& h: {V2Prompt {V2Icon::Cross, "Select"}, V2Prompt {V2Icon::Circle, "Cancel"}}) {
+				hx += V2DrawIcon(bg, font, h.icon, {hx, hy}, f_small, c_grey) + f_small * 0.3f;
+				bg->AddText(font, f_small, {hx, hy}, c_grey, h.label.c_str());
+				hx += V2TextSize(font, f_small, h.label.c_str()).x + 32.0f * s;
+			}
 		}
 		return;
 	}
