@@ -53,6 +53,9 @@ export const FLAG_TABS: FlagTab[] = [
         flags: [
           f("KYTY_SYNC_FASTPATH", "Lockless sync fast path", "Off", "Event flag waits and semaphores skip the lock while no thread is queued"),
           f("KYTY_EQUEUE_WAKE_ALL", "Wake every event-queue waiter", "Off", "Adding or triggering an event wakes all threads waiting on the queue"),
+          f("KYTY_EVENT_FLAG_WAKE_UNLOCKED", "Wake event-flag waiters after unlock", "Off", "Waiters an event-flag Set releases are woken after the flag's lock is left, not under it, so other threads wait less for that lock. A line in ~/.config/KytyPS5-Native/live also changes it while a game runs. Not measured in a game"),
+          f("KYTY_GUEST_MUTEX_SPIN", "Mutex spin tries", "256", "How often a contended game mutex is tried before the thread sleeps; 0 sleeps at once", nums("0", "64", "1024")),
+          f("KYTY_GUEST_MUTEX_STARVE_US", "Mutex starvation limit (us)", "1000", "A thread that has waited this long for a game mutex gets it handed over at the next unlock", nums("250", "4000")),
         ],
       },
       {
@@ -97,6 +100,12 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "amm_winmap",
           },
           {
+            ...f("KYTY_AMM_WINMAP_BATCH", "Batch window operations", "On", "With batched memory mapping on, window operations wait until the batching scope ends and go to the kernel together; Off sends one batch per mapping call. For diagnosis", [
+              ["0", "Off"],
+            ]),
+            needs: "amm_winmap",
+          },
+          {
             ...f("KYTY_DMEM_WINMAP", "Batched mapping of other direct memory (BC-250 kernel)", "Off", "Direct memory below the streamed-memory range is mapped in batches through the BC-250 kernel's window map: windows over the ranges in the next row (set at start) and over the game's PRT apertures (sparse memory, set when the game declares them). Shares the kernel's 16 windows with the row above; what does not fit maps as before. The CPU side opens only where the range is still empty. Needs the BC-250 window-map kernel; does nothing on other kernels. Being measured on Saros; not yet a default for any game", [
               ["1", "On"],
               ["0", "Off"],
@@ -129,9 +138,13 @@ export const FLAG_TABS: FlagTab[] = [
           f("KYTY_NATIVE_GPU_PACK_RESTORE", "Pack restored registers", "Off", "Adjacent restored registers go out in one packet: same values, fewer dwords. Not measured"),
           f("KYTY_NATIVE_GPU_TRANSLATE_FAST", "Faster command translation", "Off", "The translator keeps its register copies between calls instead of copying them each time: same output, about 4-10% less translation time in MastaG's bench. Not measured in a game here"),
           f("KYTY_NATIVE_GPU_TRANSLATE_SPLIT", "Translation helper thread", "Off", "A helper thread does the translator's memory-reference work alongside it: same output, about 5-8% less with the faster translation. Slower when the translating thread has under two CPUs of its own (two threads of one core included). Not measured in a game here"),
+          f("KYTY_NATIVE_GPU_REGISTER_ONCE", "Copy unpatched register runs at once", "Off", "Register packets that none of the active patches can change skip the per-register walk and are copied in runs: same output (dmorazasanchez's; on by default in his build). Not measured in a game here"),
           f("KYTY_NATIVE_GPU_FLATTEN_BOUND", "Free the idle flatten buffer", "Off", "Frees the kept command-flattening buffer (over 4 MiB) after 1024 command buffers in a row used under a quarter of it. The next large one grows it again. From a code review, not a title seen growing it"),
           f("KYTY_NATIVE_GPU_LABEL_AHEAD", "Run labels as written", "Off", "Labels a wait depends on run in the order written. Behind an earlier GT7 freeze"),
           f("KYTY_NATIVE_GPU_STREAM_SLICE", "Slice open streams", "Off", "Long graphics streams are cut at chunk boundaries"),
+          f("KYTY_NATIVE_GPU_STREAM_SLICE_DW", "Slice size (dwords)", "20480", "Bound of one slice; acts only with \"Slice open streams\" on; 0 removes this bound", nums("10240", "40960", "0")),
+          f("KYTY_NATIVE_GPU_STREAM_SLICE_WORK", "Slice work items", "240", "Draws and dispatches in one slice; acts only with \"Slice open streams\" on; 0 removes this bound", nums("120", "480", "0")),
+          f("KYTY_NATIVE_GPU_STREAM_SLICE_MS", "Slice time (ms)", "4", "Time one slice may span; acts only with \"Slice open streams\" on; 0 removes this bound", nums("2", "8", "0")),
           f("KYTY_NATIVE_GPU_REWIND_RELEASE", "End stream before rewind waits", "Off", "Ends the open stream before inlining sleeps on a rewind wait"),
           f("KYTY_NATIVE_GPU_PICK_CURSOR", "Rotating slot cursor", "Off", "Submission slots are searched from a rotating start"),
           f("KYTY_NATIVE_GPU_SPIN_PACER", "GPU spin pacer", "Keep", "Leaves out a game's GPU frame-pacer dispatch. Wolverine skips it", [
@@ -145,6 +158,14 @@ export const FLAG_TABS: FlagTab[] = [
           ]),
           f("KYTY_AGC_EVENT_DATA_PACKED", "Packed interrupt event data", "Off", "Interrupt event data carries the context id in its upper half"),
           f("KYTY_GPU_DRAIN_IN_SUBMIT_WAIT", "Work while waiting for a flip slot", "Off", "The GPU thread runs queued host commands while it waits"),
+          f("KYTY_NATIVE_GPU_ACB_CUS_PER_SH", "Async compute CU cap", "Off", "Experiment: the game's asynchronous compute runs on at most this many CUs of each shader array, graphics keeps all; 6 is a factory 24-CU BC-250's share. For the GTA VI async compute question, not a setting", nums("4", "6", "8")),
+          {
+            ...f("KYTY_NATIVE_GPU_STOP_SKIP_KFD", "Compute queue teardown at stop", "Skip after a stall", "When a game stops, Kyty destroys its compute queues; after a GPU stall that is left to process exit, because a teardown then frees a queue twice and takes the kernel down. Always skip / Never skip override that", [
+              ["1", "Always skip"],
+              ["0", "Never skip"],
+            ]),
+            needs: "stop_skip_kfd",
+          },
         ],
       },
       {
@@ -157,6 +178,19 @@ export const FLAG_TABS: FlagTab[] = [
           ]),
           f("KYTY_NATIVE_GPU_EXPORT_EXPLICIT_SYNC", "Explicit sync on display buffers", "Off", "Buffers the presenter imports skip the kernel's implicit fences. Ignored with flip ahead; risk of a torn or stale image. Not measured"),
           f("KYTY_VO_KEEP_DCC", "Keep compression on re-registered buffers", "Off", "A video-out buffer registered again keeps its DCC state"),
+          {
+            ...f("KYTY_PRESENT_DIRECT_DETILE", "Direct detile into the frame", "Off", "Native mode: the game's display buffer is detiled straight into the presented frame, 3 full-screen passes a frame instead of 5 (no mirror copy, no texture-cache image). Saros 17.24 -> 17.08 ms a frame (3+3 runs), same picture; checked on 7 titles. Titles with other layouts or a colour conversion keep the old path", [
+              ["1", "On"],
+            ]),
+            needs: "present_direct_detile",
+          },
+          {
+            ...f("KYTY_VRR_ANCHOR", "VRR: count vblanks from their due time", "Off", "With VRR in use the next vblank and flip are counted from when they were due, not from when Kyty's vblank thread woke (about 50 us late each time), so 60 Hz is 60 and not 59.8: Astro Bot 16.720 -> 16.667 ms a frame. Log only: the lateness every 600 vblanks, timing unchanged. No effect without VRR", [
+              ["1", "On"],
+              ["0", "Log only"],
+            ]),
+            needs: "vrr_anchor",
+          },
         ],
       },
     ],
@@ -332,6 +366,17 @@ export const FLAG_TABS: FlagTab[] = [
             ...f("KYTY_HLX_SKIP_RETRY", "Skip list: one more try", "Off", "HelixSR cannot tell a shader set that fails to build from a game stopped (from Steam, a time limit, out of memory) while it was building: either leaves the set out for good. On: at the game's start, a line for the vkd3d-proton in use seen for the first time is dropped (the file kept as a backup first) and noted; if HelixSR writes it again, it stays. A set that really fails is built, and fails, once more"),
             needs: "hlx_skip_retry",
           },
+          f("KYTY_HLX_PREWARM", "Prewarm the helper", "On", "HLX's Vulkan route loads its upscaler before the first frame; Off loads it at the first frame", [
+            ["0", "Off"],
+          ]),
+          f("KYTY_HLX_PRERECORD", "Prerecord the frame", "Off", "The helper records the frame's upscale commands while the GPU still renders up to the hand-off (dmorazasanchez's; on in his build). Not measured here"),
+          f("KYTY_HLX_EARLY_START", "Start at the boundary", "Off", "The prepared job is submitted at the hand-off and waits on the GPU instead of the CPU. Needs \"Prerecord the frame\". Not measured here"),
+          f("KYTY_HLX_END_AT_BOUNDARY", "End the stream at the boundary", "Off", "With \"Start at the boundary\": the game's command stream ends right after the hand-off piece. Not measured here"),
+          f("KYTY_HLX_EARLY_RELEASE", "Release the rest early", "Off", "The rest of the frame goes to the GPU as soon as the helper has its job, waiting there for it, instead of after the helper is done. Not measured here"),
+          f("KYTY_HLX_RT", "Real-time hand-off thread", "Off", "Kyty's HLX hand-off thread (and the helper's Vulkan frame loop) at real-time priority 15. Not measured here"),
+          f("KYTY_FSR3_QUEUE", "FSR 3.1 (Kyty) on the graphics queue", "Compute queue", "FSR 3.1 (Kyty) runs on the graphics queue instead of a compute queue (where it does not wait behind the game)", [
+            ["graphics", "Graphics"],
+          ]),
         ],
       },
     ],
