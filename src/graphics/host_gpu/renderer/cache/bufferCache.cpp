@@ -73,6 +73,14 @@ std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandSched
 
 } // namespace
 
+bool PresentDirectDetile() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PRESENT_DIRECT_DETILE");
+		return v != nullptr && v[0] == '1' && v[1] == '\0' && LeanCaches(); // native primary mode only
+	}();
+	return on;
+}
+
 void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source,
                                   uint64_t size) {
 	auto* bytes = static_cast<const uint8_t*>(source);
@@ -592,61 +600,13 @@ Buffer* BufferCache::ObtainNativeImageSource(uint64_t vaddr, uint64_t size) {
 	if (!m_graphics.dma_buf_import_enabled || !NativeGpu::ShadowDmabufPieces(vaddr, size, pieces)) {
 		return nullptr;
 	}
-	const auto& device = m_graphics.device;
 	std::vector<vk::Buffer> sources;
 	for (const auto& piece: pieces) {
-		struct stat st {};
-		if (::fstat(piece.fd, &st) != 0) {
+		const vk::Buffer buffer = ImportDmabuf(piece.fd, piece.bo_size);
+		if (!buffer) {
 			return nullptr;
 		}
-		auto found = m_imported_dmabufs.find(st.st_ino);
-		if (found == m_imported_dmabufs.end()) {
-			vk::ExternalMemoryBufferCreateInfo external {};
-			external.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
-			vk::BufferCreateInfo info {};
-			info.pNext       = &external;
-			info.size        = piece.bo_size;
-			info.usage       = vk::BufferUsageFlagBits::eTransferSrc;
-			info.sharingMode = vk::SharingMode::eExclusive;
-			const auto created = device.createBuffer(info);
-			if (created.result != vk::Result::eSuccess) {
-				return nullptr;
-			}
-			const vk::Buffer buffer       = created.value;
-			const auto       requirements = device.getBufferMemoryRequirements(buffer);
-			const auto       properties =
-			    device.getMemoryFdPropertiesKHR(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, piece.fd);
-			const uint32_t types = properties.result == vk::Result::eSuccess
-			                           ? properties.value.memoryTypeBits & requirements.memoryTypeBits
-			                           : 0u;
-			const int fd = types != 0 ? ::dup(piece.fd) : -1; // the import takes ownership
-			if (fd < 0) {
-				device.destroyBuffer(buffer);
-				LOGF("BufferCache: cannot import native dma-buf (memory types 0x%x)\n", types);
-				return nullptr;
-			}
-			vk::ImportMemoryFdInfoKHR import {};
-			import.handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
-			import.fd         = fd;
-			vk::MemoryAllocateInfo allocate {};
-			allocate.pNext           = &import;
-			allocate.allocationSize  = requirements.size;
-			allocate.memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(types));
-			const auto allocated     = device.allocateMemory(allocate);
-			if (allocated.result != vk::Result::eSuccess) {
-				::close(fd);
-				device.destroyBuffer(buffer);
-				return nullptr;
-			}
-			const vk::DeviceMemory memory = allocated.value;
-			if (device.bindBufferMemory(buffer, memory, 0) != vk::Result::eSuccess) {
-				device.freeMemory(memory);
-				device.destroyBuffer(buffer);
-				return nullptr;
-			}
-			found = m_imported_dmabufs.emplace(st.st_ino, ImportedDmabuf {buffer, memory}).first;
-		}
-		sources.push_back(found->second.buffer);
+		sources.push_back(buffer);
 	}
 	if (m_native_mirror == nullptr || m_native_mirror->Size() < size) {
 		if (m_native_mirror != nullptr) {
@@ -690,6 +650,89 @@ Buffer* BufferCache::ObtainNativeImageSource(uint64_t vaddr, uint64_t size) {
 	(void)size;
 	return nullptr;
 #endif
+}
+
+vk::Buffer BufferCache::ImportDmabuf(int piece_fd, uint64_t bo_size) {
+#if defined(__linux__)
+	const auto& device = m_graphics.device;
+	struct stat st {};
+	if (::fstat(piece_fd, &st) != 0) {
+		return nullptr;
+	}
+	if (const auto found = m_imported_dmabufs.find(st.st_ino); found != m_imported_dmabufs.end()) {
+		return found->second.buffer;
+	}
+	vk::ExternalMemoryBufferCreateInfo external {};
+	external.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+	vk::BufferCreateInfo info {};
+	info.pNext       = &external;
+	info.size        = bo_size;
+	info.usage       = vk::BufferUsageFlagBits::eTransferSrc;
+	if (PresentDirectDetile()) {
+		info.usage |= vk::BufferUsageFlagBits::eStorageBuffer; // read in place by the detile shader
+	}
+	info.sharingMode = vk::SharingMode::eExclusive;
+	const auto created = device.createBuffer(info);
+	if (created.result != vk::Result::eSuccess) {
+		return nullptr;
+	}
+	const vk::Buffer buffer       = created.value;
+	const auto       requirements = device.getBufferMemoryRequirements(buffer);
+	const auto       properties =
+	    device.getMemoryFdPropertiesKHR(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, piece_fd);
+	const uint32_t types = properties.result == vk::Result::eSuccess
+	                           ? properties.value.memoryTypeBits & requirements.memoryTypeBits
+	                           : 0u;
+	const int fd = types != 0 ? ::dup(piece_fd) : -1; // the import takes ownership
+	if (fd < 0) {
+		device.destroyBuffer(buffer);
+		LOGF("BufferCache: cannot import native dma-buf (memory types 0x%x)\n", types);
+		return nullptr;
+	}
+	vk::ImportMemoryFdInfoKHR import {};
+	import.handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+	import.fd         = fd;
+	vk::MemoryAllocateInfo allocate {};
+	allocate.pNext           = &import;
+	allocate.allocationSize  = requirements.size;
+	allocate.memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(types));
+	const auto allocated     = device.allocateMemory(allocate);
+	if (allocated.result != vk::Result::eSuccess) {
+		::close(fd);
+		device.destroyBuffer(buffer);
+		return nullptr;
+	}
+	const vk::DeviceMemory memory = allocated.value;
+	if (device.bindBufferMemory(buffer, memory, 0) != vk::Result::eSuccess) {
+		device.freeMemory(memory);
+		device.destroyBuffer(buffer);
+		return nullptr;
+	}
+	m_imported_dmabufs.emplace(st.st_ino, ImportedDmabuf {buffer, memory});
+	return buffer;
+#else
+	(void)piece_fd;
+	(void)bo_size;
+	return nullptr;
+#endif
+}
+
+std::pair<vk::Buffer, uint64_t> BufferCache::ObtainImageSourceInPlace(uint64_t vaddr, uint64_t size) {
+	if (!GuestRange {vaddr, size}.Valid()) {
+		EXIT("BufferCache: invalid image source\n");
+	}
+#if defined(__linux__)
+	if (LeanCaches() && m_graphics.dma_buf_import_enabled) {
+		std::vector<NativeGpu::NativeDmabufPiece> pieces;
+		if (NativeGpu::ShadowDmabufPieces(vaddr, size, pieces) && pieces.size() == 1 && pieces[0].len >= size) {
+			if (const vk::Buffer buffer = ImportDmabuf(pieces[0].fd, pieces[0].bo_size); buffer) {
+				return {buffer, pieces[0].bo_offset};
+			}
+		}
+	}
+#endif
+	const auto [buffer, offset] = ObtainBufferForImage(vaddr, size);
+	return {buffer != nullptr ? buffer->Handle() : vk::Buffer {}, offset};
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {

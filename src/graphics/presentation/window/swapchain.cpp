@@ -57,6 +57,8 @@ struct Presenter::Frame {
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
 	void CopyFrom(CommandBuffer& command, Image& source);
+	// KYTY_PRESENT_DIRECT_DETILE: the frame's pixels from a linear buffer (TextureCache::DetileVideoOut).
+	void UploadFrom(CommandBuffer& command, const TextureCache::VideoOutUpload& upload);
 	void Clear(CommandBuffer& command, const vk::ClearColorValue& color);
 };
 
@@ -327,6 +329,34 @@ void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source) {
 		command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, image.image,
 		                  vk::ImageLayout::eTransferDstOptimal, copy);
 	}
+}
+
+void Presenter::Frame::UploadFrom(CommandBuffer& command_buffer, const TextureCache::VideoOutUpload& upload) {
+	command_buffer.EndRendering();
+	auto                     command = command_buffer.Handle();
+	vk::BufferMemoryBarrier2 source {};
+	source.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
+	source.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
+	source.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+	source.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
+	source.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	source.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	source.buffer              = upload.buffer;
+	source.offset              = upload.offset;
+	source.size                = upload.size;
+	vk::DependencyInfo dependency {};
+	dependency.bufferMemoryBarrierCount = 1;
+	dependency.pBufferMemoryBarriers    = &source;
+	command.pipelineBarrier2(dependency);
+	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
+	command.copyBufferToImage(upload.buffer, image.image, vk::ImageLayout::eTransferDstOptimal,
+	                          static_cast<uint32_t>(upload.copies.size()), upload.copies.data());
+	// The scratch buffer is reused by the next detile: its read here ends before any later write to it.
+	source.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	source.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
+	source.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	source.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	command.pipelineBarrier2(dependency);
 }
 
 void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColorValue& color) {
@@ -1284,6 +1314,30 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	frame->blank        = false;
 	frame->fg_boundary  = 0;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
+	// KYTY_PRESENT_DIRECT_DETILE: the display buffer straight into the frame, when the frame keeps the buffer's bits
+	// (the sRGB views map to UNORM of the same layout; the frame generation's A2R10G10B10 swap needs the blit).
+	const bool same_bits = frame_format == info.pixel_format || info.pixel_format == vk::Format::eR8G8B8A8Srgb ||
+	                       info.pixel_format == vk::Format::eB8G8R8A8Srgb;
+	// Only frames the native GPU rendered: elsewhere the texture-cache image holds what Kyty drew, not guest memory.
+	if (!headset && same_bits && PresentDirectDetile() && NativeGpu::ShadowShowsNativeFrames()) {
+		TextureCache::VideoOutUpload upload;
+		static std::atomic<bool> told_on {false};
+		static std::atomic<bool> told_off {false};
+		if (m_impl->renderer.GetTextureCache().DetileVideoOut(info, &upload)) {
+			frame->Configure(m_impl->window.graphic_ctx, {info.extent.width, info.extent.height}, frame_format);
+			frame->UploadFrom(buffer, upload);
+			if (!told_on.exchange(true)) {
+				std::fprintf(stderr, "presenter: KYTY_PRESENT_DIRECT_DETILE: %ux%u display buffer (format %d, tile mode %d) "
+				             "detiled straight into the frame, %zu copies\n", info.extent.width, info.extent.height,
+				             static_cast<int>(info.pixel_format), static_cast<int>(info.tile_mode), upload.copies.size());
+			}
+			return *frame;
+		}
+		if (!told_off.exchange(true)) {
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_DIRECT_DETILE: %ux%u display buffer (format %d) takes the "
+			             "texture-cache path\n", info.extent.width, info.extent.height, static_cast<int>(info.pixel_format));
+		}
+	}
 	auto&             image = m_impl->ResolveSurface(info);
 	if (image.backing.format == vk::Format::eUndefined) {
 		EXIT("unsupported presentation source, image=%p\n", static_cast<const void*>(&image));
