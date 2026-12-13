@@ -953,6 +953,40 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 }
 
+bool TextureCache::DetileVideoOut(const ImageInfo& info, VideoOutUpload* out) {
+	std::scoped_lock lock {m_lock};
+	if (info.metadata.compression != VideoOutCompression::Uncompressed || info.HasMetadata() || info.samples > 1 ||
+	    info.resources.layers != 1 || info.GetColorTransform() != ColorTransform::None || info.LinearSize() == 0) {
+		return false;
+	}
+	auto copies = info.BufferCopies(0);
+	if (copies.empty()) {
+		return false;
+	}
+	for (const auto& copy: copies) {
+		if (copy.imageSubresource.mipLevel != 0 || copy.imageSubresource.baseArrayLayer != 0 ||
+		    copy.imageSubresource.layerCount != 1 || copy.imageOffset.x != 0 || copy.imageOffset.y != 0 ||
+		    copy.imageOffset.z != 0 || copy.imageExtent.width > info.extent.width ||
+		    copy.imageExtent.height > info.extent.height) {
+			return false;
+		}
+	}
+	const auto [source, source_offset] = m_buffer_cache.ObtainImageSourceInPlace(info.data.address, info.data.size);
+	if (!source) {
+		return false;
+	}
+	const auto linear = m_tiler.Detile(source, source_offset, info);
+	for (auto& copy: copies) {
+		copy.bufferOffset += linear.offset;
+	}
+	out->buffer = linear.buffer;
+	out->offset = linear.offset;
+	out->size   = linear.size;
+	out->copies = std::move(copies);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+	return true;
+}
+
 void TextureCache::InitializeImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	TrackImage(id);

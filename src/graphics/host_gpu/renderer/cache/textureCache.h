@@ -56,6 +56,20 @@ public:
 
 	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false);
 	void                        UpdateImage(ImageId id);
+	// KYTY_PRESENT_DIRECT_DETILE (PresentDirectDetile): a display buffer the native GPU rendered, detiled for a flip
+	// straight from guest memory (in place where BufferCache::ObtainImageSourceInPlace can) into a linear buffer the
+	// presenter copies into its frame image, with no texture-cache image and no mirror copy in between. The work is
+	// recorded into the renderer's current command buffer; `buffer` is tiler scratch (or the source itself when the
+	// layout is linear) and must be consumed by the next command of that buffer. False, with nothing recorded, for
+	// an image this does not handle (compressed, multisampled, layered, mipmapped, a format needing a colour
+	// transform): the caller then takes the texture-cache path.
+	struct VideoOutUpload {
+		vk::Buffer                       buffer = nullptr;
+		uint64_t                         offset = 0;
+		uint64_t                         size   = 0;
+		std::vector<vk::BufferImageCopy> copies;
+	};
+	[[nodiscard]] bool DetileVideoOut(const ImageInfo& info, VideoOutUpload* out);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
