@@ -1170,7 +1170,11 @@ struct SystemOverlay::Impl {
 		info.Device                       = static_cast<VkDevice>(graphics.device);
 		info.QueueFamily                  = graphics.queue_family;
 		info.Queue                        = static_cast<VkQueue>(graphics.queue);
-		info.DescriptorPoolSize           = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
+		// One sampled-image descriptor per live texture: the font atlas (two while it grows), the splash images, the
+		// trophy popup's icon and the menu's trophy icons (gameMenu.cpp: at most 16 held, plus those evicted or released
+		// that the backend has not destroyed yet, a few frames). The backend's minimum (8) ran out at the fifth icon and
+		// its error check ends the process; 64 leaves room. (A descriptor is a few dozen bytes.)
+		info.DescriptorPoolSize           = 64;
 		info.MinImageCount                = image_count;
 		info.ImageCount                   = image_count;
 		info.UseDynamicRendering          = true;
