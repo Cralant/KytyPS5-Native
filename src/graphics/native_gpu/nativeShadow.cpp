@@ -3103,6 +3103,9 @@ public:
 		auto take = [&](uint64_t offset, uint64_t& from, uint64_t next, uint32_t* n, int label_waits,
 		                std::vector<std::pair<uint64_t, Iv>>* out) {
 			double ms = 0;
+			if (next - from > kGpuTimesPairs) {
+				from = next - kGpuTimesPairs; // overwritten before they were read
+			}
 			for (; from < next; from++) {
 				auto* p = reinterpret_cast<volatile uint64_t*>(m_submitter->ScratchCpu() + offset + 16ull * (from % kGpuTimesPairs));
 				// The gfx waits: (right after the wait, past Kyty's packets behind it), same index.
@@ -3111,8 +3114,11 @@ public:
 				                           : nullptr;
 				const uint64_t b = p[0], e = p[1];
 				const uint64_t qb = q != nullptr ? q[0] : 0, qe = q != nullptr ? q[1] : 0;
-				if ((e == 0 || (q != nullptr && qe == 0)) && next - from < 64) {
-					break; // still on the GPU
+				// Still on the GPU: waited for while within half the ring of the newest index. With a margin of 64, a
+				// translator running a frame ahead (Saros: 78-96 gfx buffers) had the buffers still in flight read as
+				// done, fail the check below and be zeroed, so their clocks were lost.
+				if ((e == 0 || (q != nullptr && qe == 0)) && next - from < kGpuTimesPairs / 2) {
+					break;
 				}
 				if (q != nullptr) {
 					if (b != 0 && qb >= b && qe >= qb) {
