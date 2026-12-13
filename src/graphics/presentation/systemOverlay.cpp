@@ -1865,7 +1865,8 @@ struct SystemOverlay::Impl {
 		const auto now = Clock::now();
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
-		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() && !GameMenuOpen()) {
+		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() && !GameMenuOpen() &&
+		    !GameMenuWantsFrame()) {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
