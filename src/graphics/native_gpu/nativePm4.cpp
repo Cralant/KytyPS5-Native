@@ -8476,6 +8476,27 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 							const auto* v = sh.Find(off);
 							EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
 						}
+						// The blend once more, into the snapshot with an empty UI: its dither (every pixel) lands there too, so
+						// the HUD-less frame differs from the real one only by the UI. CB_COLOR0 keeps the title's layout (no
+						// fast clear, FMASK or DCC on this target: no metadata of the title's surface is touched).
+						uint32_t ud[16] {}, have = 0;
+						for (uint32_t i = 0; i < 16; ++i) {
+							if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { ud[i] = *v; have |= 1u << i; }
+						}
+						std::vector<uint32_t> blend;
+						uint64_t              snap_cb = 0;
+						if ((info & ((1u << 13u) | (1u << 14u) | kCbDccEnable)) == 0 &&
+						    NativeUpscaler::FgHdrUiBlendReplay(ud, have, blend, &snap_cb) && snap_cb != 0) {
+							const uint32_t base_reg = reg(cx, kCbColor0Base), ext_reg = reg(cx, kCbColor0BaseExt);
+							body.insert(body.end(), blend.begin(), blend.end());
+							EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0Base, PatchContext(kCbColor0Base, static_cast<uint32_t>(snap_cb >> 8u)), false);
+							EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0BaseExt,
+							        PatchContext(kCbColor0BaseExt, (ext_reg & ~0xffu) | (static_cast<uint32_t>(snap_cb >> 40u) & 0xffu)), false);
+							body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
+							EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0Base, PatchContext(kCbColor0Base, base_reg), false);
+							EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0BaseExt, PatchContext(kCbColor0BaseExt, ext_reg), false);
+							for (uint32_t i = 0; i < 2; ++i) EmitSet(body, IT_SET_SH_REG, 0x00Cu + i, PatchSh(0x00Cu + i, ud[i]), false);
+						}
 					} else if (NativeUpscaler::FgHudlessShaderMatch(raster_ps)) {
 						NativeUpscaler::HudlessDisplay::DisplayTarget target {};
 						target.base    = cb0;
@@ -8497,6 +8518,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 								std::fprintf(stderr, "[native upscaler] {\"event\":\"hdr_ui_skipped\",\"why\":\"HDR composite blends\"}\n");
 							}
 						} else if (NativeUpscaler::FgNoteDisplayWrite(target.base) && NativeUpscaler::FgHdrReplayDraw(raster_ps, ud, have, hdr_ins)) {
+							emit_barrier_raw(true); // the snapshot's colour writes (the blend replay) visible to the composite's reads
 							body.insert(body.end(), hdr_ins.begin(), hdr_ins.end());
 							body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 							for (uint32_t i = 0; i < 2; ++i) EmitSet(body, IT_SET_SH_REG, 0x00Cu + i, PatchSh(0x00Cu + i, ud[i]), false);

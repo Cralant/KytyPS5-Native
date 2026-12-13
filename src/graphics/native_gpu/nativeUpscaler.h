@@ -231,6 +231,12 @@ bool FgHudlessDisplayCopy(const HudlessDisplay::DisplayTarget& target, std::vect
 //   display again. The T# is learned at a composite and used from the next frame on.
 bool FgHdrUiSnapshot(uint64_t ps, uint64_t target, uint32_t w, uint32_t h, uint32_t format, bool dcc, std::vector<uint32_t>& ib);
 bool FgHdrReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib);
+// Right after FgHdrUiSnapshot emitted this frame's copy: user data 0-1 pointed at a copy of the UI blend's descriptor
+// table whose UI texture (T# +0x20) is an empty one, and in `cb_base` the snapshot's address for CB_COLOR0. The
+// translator draws the blend once into the snapshot with them (and puts CB_COLOR0 and user data 0-1 back): the blend
+// adds its full-screen dither without any UI (GTA VI's b5196ef7 dithers every pixel, so a snapshot without it differs
+// from the real frame by one float step in half the pixels, which frame generation takes for UI).
+bool FgHdrUiBlendReplay(const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib, uint64_t* cb_base);
 // Presenter thread: the guide buffer once allocated (a new DMA-BUF fd the caller owns), else -1.
 int  FgBufferFd(uint64_t* size, uint64_t* generation);
 // Presenter, at a flip: the set of boundary `want` (the boundary that flip follows, FgFlipBoundary), held until
