@@ -145,6 +145,7 @@ bool grip_busy = false;
 namespace Libs::Controller::SteamGrip {
 bool Busy(int) { return grip_busy; }
 void Forget(int) {}
+bool Supported(int) { return false; }
 bool Tick(int controller, int side, int gain_db) {
 	grip_ticks.push_back({controller, side, gain_db});
 	return true;

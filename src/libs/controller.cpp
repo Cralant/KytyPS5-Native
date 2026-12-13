@@ -1624,6 +1624,9 @@ static void PublishPadPorts() {
 		auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
 		dualsense = pad != nullptr && (SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5 || SteamGrip::Supported(id));
 		SDL_UnlockJoysticks();
+		// (bc250) A Steam Controller (2026) whose grips take the haptics plays both ports too (the vibration port
+		// always, the pad speaker with "Speaker on grips"): without the ports the title sends it neither.
+		dualsense = dualsense || SteamGrip::Supported(id);
 	}
 	SetActiveControllerHasDualSensePorts(dualsense);
 }
