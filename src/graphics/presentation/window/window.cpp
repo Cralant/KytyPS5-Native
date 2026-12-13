@@ -484,7 +484,7 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 	}
 }
 
-// KYTY_MENU_V2: the Home menu has just opened (`opened`) or closed. Opened: the game sees every pad at rest (buttons up,
+// Menu V2: the Home menu has just opened (`opened`) or closed. Opened: the game sees every pad at rest (buttons up,
 // sticks centred, triggers released, no touch: ResetInputState, as the system overlay does; no rotation) while the menu
 // holds the pads. Closed: the sticks and triggers as they are now, so a stick released while the menu was open does not
 // stay pushed in the game. Buttons held across the close are not pressed for the game; their releases reach it as before.

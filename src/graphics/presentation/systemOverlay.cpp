@@ -342,7 +342,7 @@ void AddSystemFontFallbacks(ImGuiIO& io) {
 	}
 }
 
-// KYTY_MENU_V2: the menu's proportional font (menu-design.md section 5), a font of its own after the default one, so
+// menu V2: the menu's proportional font (menu-design.md section 5), a font of its own after the default one, so
 // every other overlay keeps ImGui's built-in font. Not loaded without the switch. (The button icons are drawn, not
 // taken from a font: gameMenu.cpp V2DrawIcon.)
 void AddGameMenuFont(ImGuiIO& io) {

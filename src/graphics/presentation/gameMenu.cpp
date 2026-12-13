@@ -40,9 +40,9 @@ namespace Libs::Graphics {
 namespace {
 
 enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, Picture, Controllers, Pad, PadMapping, ConfirmExit, ConfirmRestart,
-                            ConfirmKeep, ConfirmLeave, // KYTY_MENU_V2's keep / revert and leave-page prompts
-                            Settings,                  // KYTY_MENU_V2: the tabbed settings (MenuState::tab)
-                            AskRestart };              // KYTY_MENU_V2: "Restart now to apply?" (V2AskRestart)
+                            ConfirmKeep, ConfirmLeave, // menu V2's keep / revert and leave-page prompts
+                            Settings,                  // menu V2: the tabbed settings (MenuState::tab)
+                            AskRestart };              // menu V2: "Restart now to apply?" (V2AskRestart)
 
 enum MainItem : int {
 	ItemResume,
@@ -77,7 +77,7 @@ PadRows ReadPadRows() {
 enum UpscalingItem : int { UpItemUpscaler, UpItemSharpness, UpItemFrameGen, UpItemFlipRate, UpItemRenderMode, UpItemRenderValue, UpItemRender, UpItemOutput, UpItemHlxBackend, UpItemBack };
 // The Exit and Restart confirm pages: the action, Cancel.
 enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel, ConfirmItemCount };
-// KYTY_MENU_V2: the keep / revert dialog after an Apply, and the prompt on leaving a page with staged rows.
+// menu V2: the keep / revert dialog after an Apply, and the prompt on leaving a page with staged rows.
 enum KeepItem : int { KeepKeep, KeepRevert, KeepItemCount };
 enum LeaveItem : int { LeaveApply, LeaveDiscard, LeaveCancel, LeaveItemCount };
 // Picture page (post-processing, presentation/postFx.h), a submenu of the Upscaling page under this name: the values in
@@ -91,7 +91,7 @@ struct MenuState {
 	int  selected  = 0;
 	int  pad       = -1;    // Pad and PadMapping pages: the pad's SDL joystick id
 	bool all_games = false; // Pad and PadMapping pages: the layer for every game instead of this game's
-	int  tab       = 0;     // KYTY_MENU_V2: the Settings page's tab (V2Tab), kept on its Pad and PadMapping pages
+	int  tab       = 0;     // menu V2: the Settings page's tab (V2Tab), kept on its Pad and PadMapping pages
 };
 
 std::mutex            g_mutex;
@@ -104,25 +104,21 @@ std::string g_cheat_message;
 bool g_back_down  = false;
 bool g_start_down = false;
 
-// KYTY_MENU_V2=1: the menu's step-1 behaviour (menu-design.md), off by default while it is checked on the titles:
-// Restart / Exit open on Cancel and Enter / Esc do not repeat; Cross never steps a value (Left / Right do); a held D-pad
-// direction repeats; the game sees every pad at rest while the menu is open and the sticks as they are when it closes;
-// the menu file is written once, when the menu closes.
+// The Home menu of menu-design.md (V2) is the default. KYTY_MENU_LEGACY=1 brings back the old menu while V2 is checked
+// on the titles; the old menu and this switch go once it is no longer needed.
 bool MenuV2() {
 	static const bool on = [] {
-		const char* v = std::getenv("KYTY_MENU_V2");
-		const bool  b = v != nullptr && std::strcmp(v, "1") == 0;
-		if (b) {
-			std::fprintf(stderr, "game menu: KYTY_MENU_V2=1: Cancel first on Restart / Exit, Cross never steps a value, held "
-			                     "D-pad repeats, pads at rest for the game while open, menu file written on close; upscaler, "
-			                     "frame generation and live render resolution staged until Apply, kept or reverted in 15 s\n");
+		const char* v      = std::getenv("KYTY_MENU_LEGACY");
+		const bool  legacy = v != nullptr && std::strcmp(v, "1") == 0;
+		if (legacy) {
+			std::fprintf(stderr, "game menu: KYTY_MENU_LEGACY=1: the old menu\n");
 		}
-		return b;
+		return !legacy;
 	}();
 	return on;
 }
-std::atomic<int>  g_pad_sync {0};         // KYTY_MENU_V2: 1 the menu opened, 2 it closed (TakeGameMenuPadSync)
-std::atomic<bool> g_save_pending {false}; // KYTY_MENU_V2: a menu-file change waits for the menu to close
+std::atomic<int>  g_pad_sync {0};         // menu V2: 1 the menu opened, 2 it closed (TakeGameMenuPadSync)
+std::atomic<bool> g_save_pending {false}; // menu V2: a menu-file change waits for the menu to close
 void SaveMenuChoiceNow();
 void HoldStop();
 
@@ -172,7 +168,7 @@ struct NextStart {
 };
 std::mutex g_next_mutex;
 NextStart  g_next;
-NextStart  g_next0; // the menu file's choices as this start read them (KYTY_MENU_V2's restart count)
+NextStart  g_next0; // the menu file's choices as this start read them (menu V2's restart count)
 
 // Window thread; the menu file's player choices, read once.
 NextStart NextStartChoice() {
@@ -295,7 +291,7 @@ namespace RR = RenderResolution;
 enum class RrBackend : uint8_t { None, Gta, Table, Step, Mode, Bounds, Tier };
 void SaveMenuChoice();
 
-// ---- KYTY_MENU_V2: Apply rows (menu-design.md, section 3) ----
+// ---- menu V2: Apply rows (menu-design.md, section 3) ----
 // The Upscaler, Frame generation and a live Render resolution are staged: Left / Right change the staged value only,
 // nothing in the running game. Apply (Square / Space, or Apply on the leave prompt) applies them together, one upscaler
 // restart instead of one per press, then asks to keep them: Keep, or Revert, which also comes after 15 s without an
@@ -322,7 +318,7 @@ std::mutex g_stage_mutex;
 Staged     g_staged;
 KeepState  g_keep;
 MenuState  g_leave_back {}, g_leave_to {}; // the leave prompt's Cancel and Apply / Discard (window thread)
-// KYTY_MENU_V2: the upscaler and frame generation lines are written only once the player changed them here (or the
+// menu V2: the upscaler and frame generation lines are written only once the player changed them here (or the
 // menu file had them already), so a value from the env file or the title defaults is not pinned in the menu file.
 enum : unsigned { kUserUpscaler = 1u, kUserFrameGen = 2u };
 std::atomic<unsigned> g_user_set {0};
@@ -467,7 +463,7 @@ RrShown RrShownChoice(const RrView& v) {
 	return s;
 }
 
-// What the rows show: KYTY_MENU_V2's staged choice while there is one, else RrShownChoice.
+// What the rows show: menu V2's staged choice while there is one, else RrShownChoice.
 RrShown RrDisplayChoice(const RrView& v) {
 	if (MenuV2()) {
 		if (const Staged st = StagedNow(); st.rr) {
@@ -1027,7 +1023,7 @@ bool g_flip_rate_title = [] {
 
 // The run script passes KYTY_MENU_SETTINGS (~/.config/KytyPS5-Native/menu/<title id>): the upscaler, frame
 // generation and flip rate cap chosen on the Upscaling page are written there, and the next start uses them.
-// Every change calls SaveMenuChoice (below); with KYTY_MENU_V2 the file is written once, when the menu closes.
+// Every change calls SaveMenuChoice (below); with menu V2 the file is written once, when the menu closes.
 void SaveMenuChoiceNow() {
 	const char* path = std::getenv("KYTY_MENU_SETTINGS");
 	if (path == nullptr || path[0] == '\0') {
@@ -1045,7 +1041,7 @@ void SaveMenuChoiceNow() {
 	const bool             supported = TitleSupported();
 	const NextStart        next      = NextStartChoice();
 	std::vector<std::string> kept;
-	bool had_upscaler = false, had_framegen = false; // (KYTY_MENU_V2: such a line is kept up to date, not dropped)
+	bool had_upscaler = false, had_framegen = false; // (menu V2: such a line is kept up to date, not dropped)
 	if (FILE* old = std::fopen(path, "r")) {
 		char line[256];
 		while (std::fgets(line, sizeof(line), old) != nullptr) {
@@ -1342,7 +1338,7 @@ void Activate(const MenuState& state) {
 		} else if (state.selected < rows.n) {
 			SetState({Page::Pad, 0, rows.pads[static_cast<size_t>(state.selected)].id, Profiles::Title().empty()});
 		} else if (!MenuV2()) {
-			ActivateControllers(state.selected, 0); // (the keyboard row: Left / Right with KYTY_MENU_V2)
+			ActivateControllers(state.selected, 0); // (the keyboard row: Left / Right with menu V2)
 		}
 		return;
 	}
@@ -1488,7 +1484,7 @@ void Back(const MenuState& state) {
     }
 }
 
-// KYTY_MENU_V2: a held D-pad direction repeats after 400 ms, 8 steps a second, 16 after 1.5 s. An SDL timer posts a
+// menu V2: a held D-pad direction repeats after 400 ms, 8 steps a second, 16 after 1.5 s. An SDL timer posts a
 // user event back to the window thread (ProcessGameMenuInput), which steps as for a press. Up / Down everywhere (a
 // held one stops at the first and last row); Left / Right only where a value clamps (Post-processing), never on a row
 // whose step restarts or resizes something.
@@ -1530,7 +1526,7 @@ void HoldStop() {
 	}
 }
 
-// ---- KYTY_MENU_V2: Apply, keep / revert, the leave prompt ----
+// ---- menu V2: Apply, keep / revert, the leave prompt ----
 constexpr int         kKeepTick         = -1; // user.code of the keep dialog's 1 s tick (a held button's is button + 1)
 constexpr uint64_t    kKeepSeconds      = 15;
 SDL_TimerID           g_keep_timer      = 0; // window thread
@@ -1658,7 +1654,7 @@ bool LeavePrompt(const MenuState& from, MenuState to) {
 	return true;
 }
 
-// PS / Share + Options / F10 while the menu is open. KYTY_MENU_V2: on the keep dialog it reverts, then closes; with
+// PS / Share + Options / F10 while the menu is open. menu V2: on the keep dialog it reverts, then closes; with
 // staged rows the leave prompt comes first; on the leave prompt it discards (nothing staged ran in the game) and closes.
 void CloseMenu() {
 	const MenuState state = GetState();
@@ -1691,7 +1687,7 @@ void CloseMenu() {
 	SetState({});
 }
 
-// Restart game's count (KYTY_MENU_V2): choices made for the next start that this start did not begin with.
+// Restart game's count (menu V2): choices made for the next start that this start did not begin with.
 int NextStartChanges() {
 	const NextStart n = NextStartChoice();
 	NextStart       z;
@@ -1712,7 +1708,7 @@ int NextStartChanges() {
 	return c;
 }
 
-// ==== KYTY_MENU_V2 step 3: one row table for every page, tabs, side panel (menu-design.md, sections 2, 4, 5) ====
+// ==== menu V2 step 3: one row table for every page, tabs, side panel (menu-design.md, sections 2, 4, 5) ====
 // Each page is built as a list of rows (V2Build); navigation, the value arrows, staging marks, the description area
 // and drawing all come from that list. What a row does is the existing code above (StepUpscaling, StepPicture,
 // StepPadRow, ...): only how the menu is laid out and walked through is new. Values do not wrap: a side whose step
@@ -2940,7 +2936,7 @@ bool LeftRightRepeats(const MenuState& state) {
 }
 
 // Navigation shared by the gamepad and the keyboard. True when the menu took the input. `repeat`: a held direction's
-// repeat (KYTY_MENU_V2 timer, or a keyboard repeat), which does not wrap around.
+// repeat (menu V2 timer, or a keyboard repeat), which does not wrap around.
 bool Navigate(int up_down, int left_right, bool accept, bool back, bool repeat = false) {
 	if (MenuV2()) {
 		return V2Navigate(up_down, left_right, accept, back, repeat);
@@ -3013,7 +3009,7 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 		V2ResetFire(event);
 		return true;
 	}
-	if (g_repeat_event != 0 && event.type == g_repeat_event) { // KYTY_MENU_V2: a held D-pad direction's repeat
+	if (g_repeat_event != 0 && event.type == g_repeat_event) { // menu V2: a held D-pad direction's repeat
 		if (!GameMenuOpen() || g_held.load() != event.user.code) {
 			return true;
 		}
@@ -3025,7 +3021,7 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 			default: return true;
 		}
 	}
-	// KYTY_MENU_V2: the touch pad and the motion sensors are the menu's too while it is open (the game had them at rest
+	// menu V2: the touch pad and the motion sensors are the menu's too while it is open (the game had them at rest
 	// from the moment it opened: TakeGameMenuPadSync).
 	if (MenuV2() && GameMenuOpen() &&
 	    (event.type == SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN || event.type == SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION ||
@@ -3136,12 +3132,12 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 			case SDLK_KP_ENTER: return Navigate(0, 0, true, false);
 			case SDLK_ESCAPE:
 			case SDLK_BACKSPACE: return Navigate(0, 0, false, true);
-			case SDLK_SPACE: // KYTY_MENU_V2: Apply, as Square
+			case SDLK_SPACE: // menu V2: Apply, as Square
 				if (const MenuState st = GetState(); MenuV2() && st.page == Page::Settings && StagedNow().Count() > 0) {
 					ApplyStaged(st);
 				}
 				return true;
-			case SDLK_Q: // KYTY_MENU_V2: tabs, as L1 / R1; R held: reset, as Triangle
+			case SDLK_Q: // menu V2: tabs, as L1 / R1; R held: reset, as Triangle
 			case SDLK_E:
 				if (MenuV2() && !repeat) V2TabStep(event.key.key == SDLK_Q ? -1 : 1);
 				return true;
@@ -3325,7 +3321,7 @@ void DrawGameMenu(vk::Extent2D extent) {
         const int back_index = gfx_first + gfx_rows;
         const int gfx_sel    = state.selected >= gfx_first && state.selected < back_index ? state.selected - gfx_first : -1;
         ImGui::TextUnformatted("Graphics");
-        if (staged.Count() > 0) { // KYTY_MENU_V2: staged rows (marked *) wait for Apply
+        if (staged.Count() > 0) { // menu V2: staged rows (marked *) wait for Apply
             ImGui::SameLine();
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.28f, 1.0f)); // amber
             ImGui::Text("  %d %s not applied (Square)", staged.Count(), staged.Count() == 1 ? "change" : "changes");
@@ -3384,7 +3380,7 @@ void DrawGameMenu(vk::Extent2D extent) {
             if (next_start && RestartExitCode() != 0) { // (Restart game is a Main page row)
                 note += note.empty() || note.back() == ' ' ? "To apply it now: Main page, Restart game." : " To apply it now: Main page, Restart game.";
             }
-            // KYTY_MENU_V2: a staged row says what is in use now and how to apply (its note's "changes from the next frame"
+            // menu V2: a staged row says what is in use now and how to apply (its note's "changes from the next frame"
             // then means: after Apply).
             if (MenuV2() && (selected_item == UpItemUpscaler || selected_item == UpItemFrameGen ||
                              ((selected_item == UpItemRenderMode || selected_item == UpItemRenderValue) && RrViewNow().live))) {
