@@ -191,6 +191,10 @@ export const FLAG_TABS: FlagTab[] = [
             ]),
             needs: "vrr_anchor",
           },
+          {
+            ...f("KYTY_MENU_LEGACY", "Home menu: old menu", "Off", "The old Home menu instead of the new one. The new menu is a side panel with tabs (L1 / R1) and PS5 button icons; Left / Right change values, Cross opens and runs rows; the upscaler, frame generation and a live render resolution are applied together with Square, then kept or undone after 15 s; Triangle held resets a row; Exit and Restart ask in a small card; after a change that needs a restart the menu offers one. Temporary: the old menu goes once the new one is checked"),
+            needs: "menu_legacy",
+          },
         ],
       },
     ],

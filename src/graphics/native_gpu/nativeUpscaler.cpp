@@ -6432,6 +6432,9 @@ RenderResolutionInfo RenderResolutionState() {
 }
 void     RenderResolutionSet(int, int, bool) {}
 void     RenderResolutionReprobe() {}
+bool     RenderTableMapped() {
+	return false;
+}
 Settings CurrentSettings() {
 	return {};
 }

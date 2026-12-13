@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -339,6 +340,29 @@ void AddSystemFontFallbacks(ImGuiIO& io) {
 		LOGF("[Trophy] no installed fallback font for %.*s\n", static_cast<int>(locale.size()),
 		     locale.data());
 	}
+}
+
+// menu V2: the menu's proportional font (menu-design.md section 5), a font of its own after the default one, so
+// every other overlay keeps ImGui's built-in font. Not loaded without the switch. (The button icons are drawn, not
+// taken from a font: gameMenu.cpp V2DrawIcon.)
+void AddGameMenuFont(ImGuiIO& io) {
+	if (!GameMenuV2()) {
+		return;
+	}
+	for (const char* path: {"/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+	                        "/usr/share/fonts/noto/NotoSans-Regular.ttf", "C:/Windows/Fonts/segoeui.ttf"}) {
+		std::error_code error;
+		if (std::filesystem::is_regular_file(path, error)) {
+			ImFontConfig config;
+			config.Flags = ImFontFlags_NoLoadError;
+			if (ImFont* font = io.Fonts->AddFontFromFileTTF(path, 0.0f, &config); font != nullptr) {
+				SetGameMenuFont(font);
+				std::fprintf(stderr, "game menu: font %s\n", path);
+				return;
+			}
+		}
+	}
+	std::fprintf(stderr, "game menu: no proportional font found, using the built-in one\n");
 }
 
 void ClearInputEvents() {
@@ -943,6 +967,7 @@ struct SystemOverlay::Impl {
 		io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
 		io.BackendPlatformName = "Kyty system overlay input";
 		AddSystemFontFallbacks(io);
+		AddGameMenuFont(io);
 		ImGui::StyleColorsDark();
 		auto& style          = ImGui::GetStyle();
 		style.WindowRounding = 10.0f;
