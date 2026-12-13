@@ -946,7 +946,10 @@ bool InitDevice(const Snapshot& s) {
 		full_bytes(r.w, r.h, r.bpp);
 		// KYTY_UPSCALER_FIT: the title's own target extent where neither a preset nor the output setting sized the region.
 		// The output keeps the output setting's size (a deliberate scale, scale4_a0); only an extent-sized output can grow.
-		if (fit && (r.w == base_w && r.h == base_h) && !(fixed && i != kOutput)) {
+		// Not the composite route's output: the TAA's output target is render-sized there, and HLX's output is the
+		// composite's scene at the output setting's height or 4K (GTA VI: fitted, HLX ran 1:1 at the render size).
+		const bool composite_out = i == kOutput && fixed && GetMode() == Mode::Hlx && CompositeRouteWanted();
+		if (fit && (r.w == base_w && r.h == base_h) && !(fixed && i != kOutput) && !composite_out) {
 			fit_size(r, s.res[i].t.Width5() + 1u, s.res[i].t.Height5() + 1u, i == kOutput ? need_out : need_in);
 			if (i == kOutput) g_fit_out_extent.store(true);
 		}
