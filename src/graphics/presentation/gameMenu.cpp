@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -39,7 +40,9 @@ namespace Libs::Graphics {
 namespace {
 
 enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, Picture, Controllers, Pad, PadMapping, ConfirmExit, ConfirmRestart,
-                            ConfirmKeep, ConfirmLeave }; // (the last two: KYTY_MENU_V2's keep / revert and leave-page prompts)
+                            ConfirmKeep, ConfirmLeave, // KYTY_MENU_V2's keep / revert and leave-page prompts
+                            Settings,                  // KYTY_MENU_V2: the tabbed settings (MenuState::tab)
+                            AskRestart };              // KYTY_MENU_V2: "Restart now to apply?" (V2AskRestart)
 
 enum MainItem : int {
 	ItemResume,
@@ -88,6 +91,7 @@ struct MenuState {
 	int  selected  = 0;
 	int  pad       = -1;    // Pad and PadMapping pages: the pad's SDL joystick id
 	bool all_games = false; // Pad and PadMapping pages: the layer for every game instead of this game's
+	int  tab       = 0;     // KYTY_MENU_V2: the Settings page's tab (V2Tab), kept on its Pad and PadMapping pages
 };
 
 std::mutex            g_mutex;
@@ -1275,6 +1279,8 @@ void Back(const MenuState& state);
 void ApplyStaged(MenuState after);
 void KeepResolve(bool keep);
 bool LeavePrompt(const MenuState& from, MenuState to);
+bool V2AskRestart(MenuState then);
+void V2MenuOpened();
 
 // Graphics settings row `row` (GraphicsRowAt): Cross or Left / Right on a setting stages the next value; Cross on an
 // action runs it.
@@ -1672,7 +1678,14 @@ void CloseMenu() {
 		SetState({});
 		return;
 	}
+	if (MenuV2() && state.page == Page::AskRestart) {
+		SetState({}); // (PS on the question: Later, and close)
+		return;
+	}
 	if (LeavePrompt(state, {})) {
+		return;
+	}
+	if (V2AskRestart({})) {
 		return;
 	}
 	SetState({});
@@ -1699,13 +1712,1185 @@ int NextStartChanges() {
 	return c;
 }
 
+// ==== KYTY_MENU_V2 step 3: one row table for every page, tabs, side panel (menu-design.md, sections 2, 4, 5) ====
+// Each page is built as a list of rows (V2Build); navigation, the value arrows, staging marks, the description area
+// and drawing all come from that list. What a row does is the existing code above (StepUpscaling, StepPicture,
+// StepPadRow, ...): only how the menu is laid out and walked through is new. Values do not wrap: a side whose step
+// would wrap has no arrow and Left / Right there do nothing. Main: Resume, Settings, Restart game, Exit game; Settings:
+// the tabs (L1 / R1), each a list; a pad's page and its mapping page stay under the Controllers tab.
+enum class V2Tab : int { Graphics, Picture, Game, Controllers, Patches, Count }; // (the overlay mode: a Main page row)
+constexpr const char* kV2TabNames[] = {"Graphics", "Picture", "Game", "Controllers", "Patches"};
+static_assert(std::size(kV2TabNames) == static_cast<size_t>(V2Tab::Count));
+
+struct V2Row {
+	std::string label, value, detail; // detail: a smaller second line under the label
+	bool        can_left = false, can_right = false; // Left / Right step (the arrows shown)
+	bool        submenu  = false;                    // Cross opens a page
+	bool        staged   = false;                    // a staged value (Apply)
+	bool        next     = false;                    // takes effect at the next start
+	bool        enabled  = true;                     // greyed with the reason as its description otherwise
+	bool        repeat   = false;                    // a held Left / Right repeats (numbers that clamp)
+	std::string desc;
+	std::function<void(int)> step;    // Left / Right, called only on a side that can step
+	std::function<void()>    activate; // Cross
+	std::function<void()>    reset;    // Triangle held 0.5 s: back to the default
+};
+// The PlayStation button icons as the PS5 shows them: the bare symbol, outlined, in the text colour; L1 / R1 in a
+// rounded outline. Drawn (V2DrawIcon), no icon font. Inside running text the matching DejaVu Sans shape is used.
+enum class V2Icon : uint8_t { Cross, Circle, Square, Triangle, L1, R1 };
+constexpr const char* kIconSquare = "\xe2\x96\xa1"; // U+25A1 (running text)
+
+struct V2Prompt {
+	V2Icon      icon;
+	std::string label;
+};
+struct V2Page {
+	std::string              title;   // "" none (a Settings tab: the tab bar names it)
+	std::vector<std::string> header;  // grey lines under the title
+	std::vector<V2Row>       rows;
+	std::vector<std::string> status;  // grey lines under the list (what runs now)
+	std::vector<std::string> warn;    // amber lines under the list
+	bool                     tabs = false;
+	// A dialog answered with buttons (no rows): its prompts, shown large in the body and in the button bar, and what
+	// Cross does (Circle: V2Back).
+	std::vector<V2Prompt>    prompts;
+	std::function<void()>    on_accept;
+};
+
+// Exit and Restart: Cross confirms only after the dialog has been open 0.4 s (a double press on the Main row must not
+// exit at once). The time the dialog opened, window thread.
+constexpr uint64_t kConfirmGuardNs = 400000000ull;
+uint64_t           g_confirm_since = 0;
+
+// "Restart now to apply?": asked once when the menu closes or Settings is left with next-start changes made since the
+// menu opened (NextStartChanges above the count at opening, or at the last time it was asked). Window thread.
+int       g_restart_seen = 0;
+MenuState g_ask_then;      // where Later goes (Closed: close the menu)
+
+void V2MenuOpened() {
+	g_restart_seen = NextStartChanges();
+}
+
+bool V2AskRestart(MenuState then) {
+	if (!MenuV2() || RestartExitCode() == 0) {
+		return false;
+	}
+	const int n = NextStartChanges();
+	if (n <= g_restart_seen) {
+		return false;
+	}
+	g_restart_seen  = n;
+	g_ask_then      = then;
+	g_confirm_since = SDL_GetTicksNS();
+	SetState({Page::AskRestart, 0});
+	return true;
+}
+
+ImFont* g_menu_font = nullptr; // DejaVu Sans, loaded by the overlay (SetGameMenuFont); null: ImGui's own font
+int     g_v2_tab    = 0;       // the last tab and its row (the menu remembers them while the game runs)
+int     g_v2_row[static_cast<int>(V2Tab::Count)] {};
+
+std::vector<V2Tab> V2Tabs() {
+	std::vector<V2Tab> t;
+	if (UpscalingItems().size() > 1) t.push_back(V2Tab::Graphics);
+	t.push_back(V2Tab::Picture);
+	if (Loader::GraphicsSettings::Snapshot().active) t.push_back(V2Tab::Game);
+	t.push_back(V2Tab::Controllers);
+	t.push_back(V2Tab::Patches);
+	return t;
+}
+
+V2Tab V2TabOf(const MenuState& s) {
+	const auto tabs = V2Tabs();
+	const auto want = static_cast<V2Tab>(s.tab);
+	return std::find(tabs.begin(), tabs.end(), want) != tabs.end() ? want : tabs.front();
+}
+
+std::string V2Strip(std::string v) { // "< x >" -> "x" (the row draws its own arrows)
+	if (v.size() >= 4 && v.rfind("< ", 0) == 0 && v.compare(v.size() - 2, 2, " >") == 0) return v.substr(2, v.size() - 4);
+	return v;
+}
+
+// A choice among `n` (index `at`, -1 unknown: both sides open).
+void V2Sides(V2Row& r, int at, int n) {
+	r.can_left  = at < 0 || at > 0;
+	r.can_right = at < 0 || at < n - 1;
+}
+
+template <size_t N>
+int V2IndexIn(const int (&steps)[N], int value) {
+	for (size_t i = 0; i < N; i++) {
+		if (steps[i] == value) return static_cast<int>(i);
+	}
+	return -1;
+}
+
+// Main page rows: Resume, Settings, Restart game (with the launch wrapper's restart), Exit game.
+enum class V2Main : uint8_t { Resume, Overlay, Settings, Restart, Exit };
+std::vector<V2Main> V2MainRows() {
+	std::vector<V2Main> m {V2Main::Resume, V2Main::Overlay, V2Main::Settings};
+	if (RestartExitCode() != 0) m.push_back(V2Main::Restart);
+	m.push_back(V2Main::Exit);
+	return m;
+}
+int V2MainIndex(V2Main which) {
+	const auto m = V2MainRows();
+	return static_cast<int>(std::find(m.begin(), m.end(), which) - m.begin());
+}
+MenuState V2SettingsState(int tab) {
+	MenuState s;
+	s.page     = Page::Settings;
+	s.tab      = tab;
+	s.tab      = static_cast<int>(V2TabOf(s)); // (a tab the title does not have: the first it has)
+	s.selected = g_v2_row[s.tab];
+	return s;
+}
+MenuState V2MainState(V2Main which) {
+	MenuState s;
+	s.page     = Page::Main;
+	s.selected = V2MainIndex(which);
+	return s;
+}
+
+// ---- the Graphics tab: the Upscaling page's rows ----
+void V2GraphicsRows(V2Page& p, const MenuState& state) {
+	using namespace NativeUpscaler;
+	const Staged st    = StagedNow();
+	const auto   items = UpscalingItems();
+	const bool   restart_row = RestartExitCode() != 0;
+	for (const UpscalingItem item: items) {
+		if (item == UpItemBack) continue;
+		V2Row r;
+		r.desc = UpscalingNote(item);
+		r.step = [item](int d) { StepUpscaling(item, d); };
+		if (item == UpItemUpscaler) {
+			static const UpscalerKind kOrder[] = {UpscalerKind::Game, UpscalerKind::Hlx, UpscalerKind::HlxFull, UpscalerKind::HlxDlss, UpscalerKind::Fsr3};
+			std::vector<UpscalerKind> avail;
+			for (const auto k: kOrder) {
+				if (UpscalerAvailable(k)) avail.push_back(k);
+			}
+			const UpscalerKind shown = st.up ? st.upscaler : CurrentSettings().upscaler;
+			const auto         it    = std::find(avail.begin(), avail.end(), shown);
+			r.label  = "Upscaler";
+			r.value  = UpscalerName(shown);
+			r.staged = st.up;
+			V2Sides(r, it != avail.end() ? static_cast<int>(it - avail.begin()) : -1, static_cast<int>(avail.size()));
+			if (st.up) r.desc = std::string("Now: ") + UpscalerName(CurrentSettings().upscaler) + ". " + kIconSquare + " applies. " + r.desc;
+		} else if (item == UpItemSharpness) {
+			const auto s = CurrentSettings();
+			char       v[32];
+			if (s.sharpness < 0) {
+				std::snprintf(v, sizeof(v), "The game's");
+			} else if (s.sharpness == 0) {
+				std::snprintf(v, sizeof(v), "Off");
+			} else {
+				std::snprintf(v, sizeof(v), "%d.%d", s.sharpness / 10, s.sharpness % 10);
+			}
+			r.label     = "FSR 3.1 sharpening";
+			r.value     = v;
+			r.can_left  = s.sharpness > -1;
+			r.can_right = s.sharpness < 10;
+			r.reset     = [] {
+                auto s      = CurrentSettings();
+                s.sharpness = -1;
+                ApplySettings(s);
+                SaveMenuChoice();
+			};
+		} else if (item == UpItemFrameGen) {
+			const FrameGenMode shown = st.fg ? st.framegen : FrameGen();
+			const int          n     = shown == FrameGenMode::Fsr3Dynamic ? 3 : 2;
+			r.label  = "Frame generation";
+			r.value  = FrameGenName(shown);
+			r.staged = st.fg;
+			V2Sides(r, static_cast<int>(shown), n);
+			if (st.fg) r.desc = std::string("Now: ") + FrameGenName(FrameGen()) + ". " + kIconSquare + " applies. " + r.desc;
+		} else if (item == UpItemFlipRate) {
+			const int flip = VideoOut::VideoOutFlipRateOverride();
+			const int own  = VideoOut::VideoOutTitleFlipRate();
+			r.label = "Flip rate cap";
+			r.value = flip < 0   ? std::string("The game's own") + (own == 0 ? " (every vblank)" : own == 1 ? " (every 2nd)" : own == 2 ? " (every 3rd)" : "")
+			          : flip == 0 ? "Off (every vblank)"
+			          : flip == 1 ? "On (every 2nd vblank)"
+			                      : "On (every 3rd vblank)";
+			V2Sides(r, flip < 0 ? 0 : flip == 0 ? 1 : 2, 3);
+			r.reset = [] {
+				g_flip_rate_title = true;
+				VideoOut::VideoOutSetFlipRateOverride(-1);
+				SaveMenuChoice();
+			};
+		} else if (item == UpItemRenderMode || item == UpItemRenderValue) {
+			const RrView  v = RrViewNow();
+			const RrShown s = RrDisplayChoice(v);
+			r.next          = !v.live;
+			r.staged        = st.rr;
+			if (item == UpItemRenderMode) {
+				r.label = "Render resolution";
+				if (v.unavailable) {
+					r.value   = "Not available";
+					r.enabled = false;
+				} else {
+					r.value     = RR::KindName(s.c.kind);
+					r.can_left  = s.c.kind == RR::Kind::Scale || s.c.kind == RR::Kind::Fixed; // (Game, Scale, Fixed)
+					r.can_right = s.c.kind != RR::Kind::Fixed;
+				}
+			} else {
+				const auto& list = s.c.kind == RR::Kind::Scale ? v.scales : v.heights;
+				r.label          = s.c.kind == RR::Kind::Scale ? "Scale" : "Height";
+				r.value          = V2Strip(RrValueText(v, s));
+				r.can_left       = RR::StepValue(list, s.c.value, -1) != s.c.value;
+				r.can_right      = RR::StepValue(list, s.c.value, 1) != s.c.value;
+			}
+			if (st.rr) {
+				r.desc = "Now: " + V2Strip(RrValueText(v, RrShownChoice(v))) + ". " + kIconSquare + " applies. " + r.desc;
+			}
+		} else if (item == UpItemRender || item == UpItemOutput) {
+			const auto        choices = item == UpItemRender ? RenderChoices() : OutputChoices();
+			const NextStart   next    = NextStartChoice();
+			const std::string cur     = item == UpItemRender ? next.preset : next.output;
+			const auto        it      = std::find(choices.begin(), choices.end(), cur);
+			r.label = item == UpItemRender ? "Render resolution" : "Output";
+			r.value = item == UpItemRender ? RenderChoiceName(cur) : OutputChoiceName(cur);
+			r.next  = true;
+			V2Sides(r, it != choices.end() ? static_cast<int>(it - choices.begin()) : -1, static_cast<int>(choices.size()));
+			r.reset = [item] {
+				{
+					NextStartChoice();
+					std::scoped_lock lock(g_next_mutex);
+					(item == UpItemRender ? g_next.preset : g_next.output).clear();
+				}
+				SaveMenuChoice();
+			};
+		} else if (item == UpItemHlxBackend) {
+			const bool vulkan = HlxBackendNext() == "vulkan";
+			r.label     = "HLX DLSS backend";
+			r.value     = vulkan ? "Vulkan" : "D3D12 (default, faster)";
+			r.next      = true;
+			r.can_left  = vulkan;
+			r.can_right = !vulkan;
+		}
+		if (r.next && restart_row) r.desc += r.desc.empty() || r.desc.back() == ' ' ? "Main page, Restart game applies it now." : " Main page, Restart game applies it now.";
+		p.rows.push_back(std::move(r));
+	}
+	// What runs now (as the old page's lines), the render size's status, the amber notes.
+	if (TitleSupported()) {
+		const auto s     = CurrentSettings();
+		const int  level = s.preset == Preset::Custom ? s.level : PresetLevel(s.preset);
+		p.status.push_back(Status());
+		if (s.upscaler != UpscalerKind::Game && level >= 0 && LevelSize(level).first != 0) {
+			const auto size = LevelSize(level);
+			const auto to   = TargetSize().first != 0 ? TargetSize() : OutputSize();
+			char       ratio[160];
+			std::snprintf(ratio, sizeof(ratio), "Render preset %s: %u x %u -> %u x %u", PresetName(s.preset), size.first, size.second,
+			              to.first, to.second);
+			p.status.emplace_back(ratio);
+		}
+		if (const std::string fg = FrameGenStatus(); !fg.empty()) p.status.push_back(fg);
+		const UpscalingItem sel = state.selected >= 0 && state.selected < static_cast<int>(items.size()) ? items[static_cast<size_t>(state.selected)] : UpItemBack;
+		if (sel == UpItemUpscaler || sel == UpItemFrameGen) {
+			p.warn.emplace_back("Applying restarts the upscaler; with frame generation and little free memory that can take the "
+			                    "BC-250 down. Safer: choose before the game starts.");
+		}
+	} else {
+		p.status.push_back(NativeUpscaler::Status());
+	}
+	if (const RrView v = RrViewNow(); v.backend != RrBackend::None) {
+		if (const std::string rs = RrStatus(v); !rs.empty()) p.status.push_back(rs);
+	}
+}
+
+void V2PictureRows(V2Page& p) {
+	using PostFx::Value;
+	static constexpr const char* kLabels[] = {"Sharpening (CAS)", "Debanding", "Saturation", "Vibrance", "Contrast", "Gamma", "Brightness", "Colour LUT"};
+	for (int i = PicSharpen; i <= PicLut; i++) {
+		const auto v = static_cast<Value>(i);
+		const auto g = PostFx::RangeOf(v);
+		const int  x = PostFx::Get(v);
+		V2Row      r;
+		r.label     = kLabels[i];
+		r.value     = V2Strip(PictureLabel(v));
+		r.can_left  = x > g.min;
+		r.can_right = x < g.max;
+		r.repeat    = true;
+		r.desc      = "Applied to the game's frame on its way to the screen, at once; kept for this game's next start.";
+		r.step      = [i](int d) { StepPicture(i, d); };
+		r.reset     = [v, g] {
+            PostFx::Set(v, g.neutral);
+            SaveMenuChoice();
+            g_revision.fetch_add(1, std::memory_order_acq_rel);
+		};
+		if (v == Value::LutMix && PostFx::LutPath().empty()) {
+			r.enabled = false;
+			r.desc    = "No colour LUT: a .cube file at ~/.config/KytyPS5-Native/lut/<title id>.cube is read when the game starts.";
+		} else if (v == Value::LutMix) {
+			r.desc = "Colour LUT: " + PostFx::LutPath();
+		}
+		p.rows.push_back(std::move(r));
+	}
+	V2Row reset;
+	reset.label    = "Reset all";
+	reset.desc     = "Every value back to neutral.";
+	reset.activate = [] {
+		PostFx::Reset();
+		SaveMenuChoice();
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+	};
+	p.rows.push_back(std::move(reset));
+}
+
+void V2GameRows(V2Page& p) {
+	namespace Gfx   = Loader::GraphicsSettings;
+	const auto snap = Gfx::Snapshot();
+	if (!snap.active) return;
+	p.header.push_back(snap.game_name);
+	const int n = static_cast<int>(snap.settings.size());
+	for (int i = 0; i < n; i++) {
+		const auto& v = snap.settings[static_cast<size_t>(i)];
+		V2Row       r;
+		r.label     = v.label;
+		r.value     = v.formatted_staged;
+		r.staged    = v.staged_has_override != v.has_override;
+		r.next      = v.apply_mode != Gfx::ApplyMode::Live;
+		r.can_left  = true;
+		r.can_right = true;
+		char line[192];
+		std::snprintf(line, sizeof(line), "game's own: %s  ·  now: %s%s%s", v.original_known ? v.formatted_original.c_str() : "?",
+		              v.formatted_effective.c_str(), v.pending_restart ? "  ·  restart" : "", v.overwritten_by_game ? "  ·  game changed" : "");
+		r.detail = line;
+		r.desc   = v.description + (v.apply_mode == Gfx::ApplyMode::Live ? " Live: takes effect with Apply." : " At start: Save, then a restart.");
+		r.step   = [i](int d) { ActivateGraphics(i, d); };
+		p.rows.push_back(std::move(r));
+	}
+	static constexpr const char* kActions[GfxActionCount] = {"Apply (live settings now)", "Save to the settings file", "Give all back to the game"};
+	static constexpr const char* kDescs[GfxActionCount]   = {"The live settings take effect now.", "Written to the game's settings file; 'at start' settings need a restart.",
+                                                           "Every setting back to the game's own value."};
+	for (int a = 0; a < static_cast<int>(GfxActionCount); a++) {
+		V2Row r;
+		r.label    = kActions[a];
+		r.desc     = kDescs[a];
+		r.activate = [n, a] { ActivateGraphics(n + a, 0); };
+		p.rows.push_back(std::move(r));
+	}
+	if (!snap.last_action_message.empty()) p.status.push_back(snap.last_action_message);
+}
+
+void V2ControllerRows(V2Page& p, const MenuState& state) {
+	const PadRows rows = ReadPadRows();
+	for (int i = 0; i < rows.n; i++) {
+		const auto& e = rows.pads[static_cast<size_t>(i)];
+		V2Row       r;
+		char        detail[48];
+		if (e.battery >= 0) {
+			std::snprintf(detail, sizeof(detail), "%s, %d%%", e.wireless ? "Wireless" : "USB", e.battery);
+		} else {
+			std::snprintf(detail, sizeof(detail), "%s", e.wireless ? "Wireless" : "USB");
+		}
+		r.label     = e.name;
+		r.detail    = detail;
+		r.value     = e.player >= 0 ? "Player " + std::to_string(e.player + 1) : std::string("None");
+		r.can_left  = true;
+		r.can_right = true;
+		r.submenu   = true;
+		r.desc      = "Left / Right: the player this controller is. Cross: its strengths and button mapping.";
+		r.step      = [i](int d) { ActivateControllers(i, d); };
+		const int id  = e.id;
+		const int tab = state.tab;
+		r.activate    = [id, tab] {
+            MenuState s;
+            s.page      = Page::Pad;
+            s.pad       = id;
+            s.all_games = Profiles::Title().empty();
+            s.tab       = tab;
+            SetState(s);
+		};
+		p.rows.push_back(std::move(r));
+	}
+	const int keyboard = Libs::Controller::KeyboardPlayerSetting();
+	V2Row     kb;
+	kb.label     = "Keyboard";
+	kb.value     = keyboard == 0 ? std::string("Shared with player 1") : "Player " + std::to_string(keyboard);
+	kb.can_left  = true;
+	kb.can_right = true;
+	kb.desc      = "The player the keyboard controls.";
+	const int at = rows.Keyboard();
+	kb.step      = [at](int d) { ActivateControllers(at, d); };
+	p.rows.push_back(std::move(kb));
+}
+
+void V2PadRows(V2Page& p, const MenuState& state) {
+	const PadRows rows  = ReadPadRows();
+	const auto*   e     = FindPad(rows, state.pad);
+	const auto    kind  = Profiles::PadKind(state.pad);
+	const bool    title = !state.all_games && !Profiles::Title().empty();
+	p.title = e != nullptr ? e->name : "Controller";
+	if (e == nullptr) {
+		p.header.emplace_back("Disconnected.");
+	} else if (!kind.empty()) {
+		p.header.push_back("Strength and mapping apply to all " + Profiles::KindLabel(kind) + " and are kept.");
+	}
+	for (const PadRow pr: PadPageRows(state.pad)) {
+		if (pr == PadRow::Back) continue;
+		V2Row r;
+		r.step = [pr](int d) { StepPadRow(GetState(), pr, d); };
+		switch (pr) {
+			case PadRow::Scope:
+				r.label     = "Applies to";
+				r.value     = title ? "This game (" + Profiles::Title() + ")" : std::string("All games");
+				r.can_left  = true;
+				r.can_right = true;
+				r.activate  = [pr] { StepPadRow(GetState(), pr, 0); };
+				break;
+			case PadRow::Player:
+				r.label     = "Player";
+				r.value     = e != nullptr && e->player >= 0 ? "Player " + std::to_string(e->player + 1) : std::string("None");
+				r.can_left  = true;
+				r.can_right = true;
+				r.desc      = "Cross: make it player 1.";
+				r.activate  = [pr] { StepPadRow(GetState(), pr, 0); };
+				break;
+			case PadRow::Vibration:
+			case PadRow::Triggers:
+			case PadRow::Speaker:
+			case PadRow::Click: {
+				const auto strength = StrengthOf(pr);
+				const int  own      = Profiles::StrengthPercentIn(state.pad, strength, title);
+				const int  every    = title ? Profiles::StrengthPercentIn(state.pad, strength, false) : -1;
+				const int  percent  = own >= 0 ? own : every;
+				const int  stepped  = title ? Profiles::StrengthPercent(state.pad, strength) : Profiles::StrengthPercentIn(state.pad, strength, false);
+				const auto setting  = pr == PadRow::Triggers ? Libs::Controller::Setting::TriggerEffectIntensity
+				                      : pr == PadRow::Speaker ? Libs::Controller::Setting::SpeakerVolume
+				                                              : Libs::Controller::Setting::VibrationIntensity;
+				const int  shown    = pr == PadRow::Vibration && kind == "steam" ? Profiles::kSteamVibrationShown : 1;
+				const char* from    = own < 0 && every >= 0 ? "All games: " : "";
+				char        text[64];
+				if (percent < 0) {
+					std::snprintf(text, sizeof(text), "Default (%d%%)",
+					              pr == PadRow::Click ? 100 : static_cast<int>(std::lround(Libs::Controller::GetSettingScale(setting) * 100.0f)));
+				} else if (percent == 0) {
+					std::snprintf(text, sizeof(text), "%sOff", from);
+				} else {
+					std::snprintf(text, sizeof(text), "%s%d%%", from, percent * shown);
+				}
+				r.label = pr == PadRow::Vibration ? (kind == "steam" ? "Haptics strength" : "Vibration strength")
+				          : pr == PadRow::Triggers ? "Adaptive trigger strength"
+				          : pr == PadRow::Speaker  ? "Speaker volume"
+				                                   : "Trackpad click feedback";
+				r.value = text;
+				const int at = pr == PadRow::Vibration ? V2IndexIn(kVibrationSteps, stepped)
+				               : pr == PadRow::Triggers ? V2IndexIn(kTriggerSteps, stepped)
+				               : pr == PadRow::Click    ? V2IndexIn(kClickSteps, stepped)
+				                                        : V2IndexIn(kSpeakerSteps, stepped);
+				const int n  = pr == PadRow::Vibration ? static_cast<int>(std::size(kVibrationSteps))
+				               : pr == PadRow::Triggers ? static_cast<int>(std::size(kTriggerSteps))
+				               : pr == PadRow::Click    ? static_cast<int>(std::size(kClickSteps))
+				                                        : static_cast<int>(std::size(kSpeakerSteps));
+				V2Sides(r, at, n);
+				r.repeat = true;
+				break;
+			}
+			case PadRow::GripSpeaker:
+			case PadRow::Receiver: {
+				constexpr int kSwitchSteps[] = {-1, 0, 1};
+				const auto    option = pr == PadRow::GripSpeaker ? Profiles::Option::GripSpeaker : Profiles::Option::ReceiverMono;
+				const int     own    = Profiles::OptionValueIn(state.pad, option, title);
+				const int     all    = title ? Profiles::OptionValueIn(state.pad, option, false) : -1;
+				const int     value  = own >= 0 ? own : all;
+				const bool    from   = own < 0 && all >= 0;
+				const int     stepped = title ? Profiles::OptionValue(state.pad, option) : Profiles::OptionValueIn(state.pad, option, false);
+				if (pr == PadRow::GripSpeaker) {
+					const bool on = Libs::Controller::SteamGrip::SpeakerEnabled(state.pad);
+					r.label = "Speaker on grips";
+					r.value = value < 0 ? (on ? "Default (On)" : "Default (Off)") : std::string(from ? "All games: " : "") + (value == 1 ? "On" : "Off");
+				} else {
+					const bool mono = Libs::Controller::SteamGrip::ReceiverMono(state.pad);
+					r.label = "Receiver audio";
+					r.value = value < 0 ? (mono ? "Default (8 kHz mono)" : "Default (4 kHz stereo)")
+					                    : std::string(from ? "All games: " : "") + (value == 1 ? "8 kHz mono" : "4 kHz stereo");
+				}
+				V2Sides(r, V2IndexIn(kSwitchSteps, stepped), 3);
+				break;
+			}
+			case PadRow::Mapping: {
+				r.label    = "Button mapping";
+				r.value    = Profiles::HasMapping(state.pad) ? "Changed" : "";
+				r.submenu  = true;
+				r.step     = nullptr;
+				r.activate = [] {
+					MenuState s = GetState();
+					s.page      = Page::PadMapping;
+					s.selected  = 0;
+					SetState(s);
+				};
+				break;
+			}
+			case PadRow::Back: break;
+		}
+		p.rows.push_back(std::move(r));
+	}
+}
+
+void V2MappingRows(V2Page& p, const MenuState& state) {
+	const PadRows rows  = ReadPadRows();
+	const auto*   e     = FindPad(rows, state.pad);
+	const bool    title = !state.all_games;
+	p.title = "Button mapping";
+	p.header.push_back(std::string(e != nullptr ? e->name : "Controller") + ": every " + Profiles::KindLabel(Profiles::PadKind(state.pad)));
+	for (const int m: MappingRows(state.pad)) {
+		if (m == kBackRow) continue;
+		V2Row r;
+		r.desc = "Default: the input settings' mapping. L2 / R2 at a percentage: a button gives that pull, a trigger is scaled "
+		         "to it. Saved at once.";
+		if (m == kScopeRow) {
+			r.label     = "Applies to";
+			r.value     = title ? "This game (" + Profiles::Title() + ")" : std::string("All games");
+			r.can_left  = true;
+			r.can_right = true;
+			r.step      = [m](int d) { StepMappingRow(GetState(), m, d); };
+			r.activate  = [m] { StepMappingRow(GetState(), m, 0); };
+		} else if (m == kResetRow) {
+			r.label    = title ? "Reset this game's mapping" : "Reset the mapping for all games";
+			r.activate = [m] { StepMappingRow(GetState(), m, 0); };
+		} else {
+			const char* source = Profiles::kSources[m].name;
+			const auto  own    = Profiles::TargetIn(state.pad, source, title);
+			if (!own.empty()) {
+				r.value = TargetLabel(own);
+			} else if (const auto shipped = title ? Profiles::ShippedTarget(state.pad, source) : std::string {}; !shipped.empty()) {
+				r.value = "Game default: " + TargetLabel(shipped);
+			} else if (const auto every = title ? Profiles::TargetIn(state.pad, source, false) : std::string {}; !every.empty()) {
+				r.value = "All games: " + TargetLabel(every);
+			} else {
+				r.value = "Default";
+			}
+			r.label = Profiles::kSources[m].label;
+			V2Sides(r, own.empty() ? 0 : TargetIndex(own), Profiles::kTargetCount);
+			r.step = [m](int d) { StepMappingRow(GetState(), m, d); };
+		}
+		p.rows.push_back(std::move(r));
+	}
+}
+
+void V2PatchRows(V2Page& p) {
+	const auto cheats = Loader::GamePatch::ListCheats();
+	if (cheats.empty()) p.header.push_back(Loader::GamePatch::CheatStatus());
+	const std::string message = CheatMessage();
+	for (size_t i = 0; i < cheats.size(); i++) {
+		const auto& c = cheats[i];
+		V2Row       r;
+		r.label    = c.name;
+		r.value    = c.applied != c.enabled ? (c.enabled ? "On at next start" : "Off at next start")
+		             : c.live               ? (c.enabled ? "On (live)" : "Off (live)")
+		                                    : (c.applied ? "On" : "Off");
+		r.next     = c.applied != c.enabled;
+		r.desc     = !message.empty() ? message : std::string("Live: a safe one-byte patch. Code hooks need the game restarted.");
+		r.activate = [i] { SetCheatMessage(Loader::GamePatch::ToggleCheat(i).message); };
+		p.rows.push_back(std::move(r));
+	}
+}
+
+void V2OverlayRows(V2Page& p) {
+	const int mode = PerformanceOverlayMode();
+	V2Row     r;
+	r.label     = "Performance overlay";
+	r.value     = MonitoringLabel(mode);
+	r.can_left  = mode > 0;
+	r.can_right = mode < 4;
+	r.desc      = "FPS, Compact, Detailed or Machine: frame times, memory and the GPU, drawn over the game.";
+	r.step      = [](int d) { StepMonitoring(d); };
+	r.reset     = [] { SetPerformanceOverlayMode(0); g_revision.fetch_add(1, std::memory_order_acq_rel); };
+	p.rows.push_back(std::move(r));
+}
+
+V2Page V2Build(const MenuState& state) {
+	V2Page p;
+	switch (state.page) {
+		case Page::Main:
+			p.title = "KytyPS5-Native";
+			for (const V2Main m: V2MainRows()) {
+				if (m == V2Main::Overlay) { // Left / Right from the first page, as before the rework
+					V2OverlayRows(p);
+					continue;
+				}
+				V2Row r;
+				if (m == V2Main::Resume) {
+					r.label    = "Resume";
+					r.activate = [] {
+						if (!V2AskRestart({})) SetState({});
+					};
+				} else if (m == V2Main::Settings) {
+					r.label    = "Settings";
+					r.submenu  = true;
+					r.desc     = "Graphics, picture, the game's own settings, controllers, patches.";
+					r.activate = [] { SetState(V2SettingsState(g_v2_tab)); };
+				} else if (m == V2Main::Restart) {
+					const int n = NextStartChanges();
+					r.label     = "Restart game";
+					r.value     = n > 0 ? std::to_string(n) + (n == 1 ? " change" : " changes") : std::string();
+					r.next      = n > 0;
+					r.desc      = "The game closes and starts again with the choices marked \xe2\x86\xbb (next start).";
+					r.activate  = [] {
+                        g_confirm_since = SDL_GetTicksNS();
+                        SetState({Page::ConfirmRestart, ConfirmCancel});
+					};
+				} else {
+					r.label    = "Exit game";
+					r.activate = [] {
+						g_confirm_since = SDL_GetTicksNS();
+						SetState({Page::ConfirmExit, ConfirmCancel});
+					};
+				}
+				p.rows.push_back(std::move(r));
+			}
+			break;
+		case Page::Settings: {
+			p.tabs = true;
+			switch (V2TabOf(state)) {
+				case V2Tab::Graphics: V2GraphicsRows(p, state); break;
+				case V2Tab::Picture: V2PictureRows(p); break;
+				case V2Tab::Game: V2GameRows(p); break;
+				case V2Tab::Controllers: V2ControllerRows(p, state); break;
+				default: V2PatchRows(p); break;
+			}
+			break;
+		}
+		case Page::Pad:
+			p.tabs = true;
+			V2PadRows(p, state);
+			break;
+		case Page::PadMapping:
+			p.tabs = true;
+			V2MappingRows(p, state);
+			break;
+		case Page::ConfirmExit:
+		case Page::ConfirmRestart: {
+			const bool restart = state.page == Page::ConfirmRestart;
+			p.title            = restart ? "Restart the game?" : "Exit the game?";
+			p.header.emplace_back("Progress the game has not saved is lost.");
+			if (restart) {
+				if (const int n = NextStartChanges(); n > 0) {
+					p.header.push_back("The restart applies " + std::to_string(n) + (n == 1 ? " change." : " changes."));
+				}
+			}
+			p.prompts   = {{V2Icon::Cross, restart ? "Restart game" : "Exit game"}, {V2Icon::Circle, "Cancel"}};
+			p.on_accept = [restart] {
+				if (SDL_GetTicksNS() - g_confirm_since < kConfirmGuardNs) {
+					return; // (the press that opened it, repeated)
+				}
+				SetState({});
+				if (restart) {
+					MarkUserRestart();
+				} else {
+					MarkUserExit();
+				}
+				LeaveGame();
+			};
+			break;
+		}
+		case Page::AskRestart: {
+			const int n = NextStartChanges();
+			p.title     = "Restart now to apply?";
+			p.header.push_back(std::to_string(n) + (n == 1 ? " change takes" : " changes take") + " effect when the game restarts.");
+			p.header.emplace_back("Progress the game has not saved is lost.");
+			p.prompts   = {{V2Icon::Cross, "Restart game"}, {V2Icon::Circle, "Later"}};
+			p.on_accept = [] {
+				if (SDL_GetTicksNS() - g_confirm_since < kConfirmGuardNs) {
+					return;
+				}
+				SetState({});
+				MarkUserRestart();
+				LeaveGame();
+			};
+			break;
+		}
+		case Page::ConfirmKeep: {
+			uint64_t deadline = 0;
+			{
+				std::scoped_lock lock(g_stage_mutex);
+				deadline = g_keep.deadline_ns;
+			}
+			const uint64_t now = SDL_GetTicksNS();
+			p.title            = "Keep these settings?";
+			p.header.push_back("Reverting in " + std::to_string(deadline > now ? (deadline - now + 999999999ull) / 1000000000ull : 0) + " s");
+			p.prompts   = {{V2Icon::Cross, "Keep"}, {V2Icon::Circle, "Revert"}};
+			p.on_accept = [] { KeepResolve(true); };
+			break;
+		}
+		case Page::ConfirmLeave: {
+			const int n = StagedNow().Count();
+			p.title     = "Apply the changes on this page?";
+			p.header.push_back(std::to_string(n) + (n == 1 ? " change is" : " changes are") + " not applied yet.");
+			static constexpr const char* kLabels[] = {"Apply", "Discard", "Cancel"};
+			for (int i = 0; i < static_cast<int>(LeaveItemCount); i++) {
+				V2Row r;
+				r.label    = kLabels[i];
+				r.activate = [i] {
+					MenuState s = GetState();
+					s.selected  = i;
+					Activate(s); // (the leave prompt's Apply / Discard / Cancel)
+				};
+				p.rows.push_back(std::move(r));
+			}
+			break;
+		}
+		default: break;
+	}
+	if (p.tabs) { // a next-start row says what its mark means
+		for (auto& r: p.rows) {
+			if (r.next) r.desc = "\xe2\x86\xbb Takes effect when the game restarts. " + r.desc;
+		}
+	}
+	return p;
+}
+
+void V2Back(const MenuState& state) {
+	switch (state.page) {
+		case Page::Main: CloseMenu(); break;
+		case Page::Settings: {
+			const MenuState to = V2MainState(V2Main::Settings);
+			if (!LeavePrompt(state, to) && !V2AskRestart(to)) SetState(to);
+			break;
+		}
+		case Page::AskRestart: SetState(g_ask_then); break; // Later
+		case Page::Pad: {
+			const PadRows rows = ReadPadRows();
+			MenuState     s    = V2SettingsState(state.tab);
+			for (int i = 0; i < rows.n; i++) {
+				if (rows.pads[static_cast<size_t>(i)].id == state.pad) s.selected = i;
+			}
+			SetState(s);
+			break;
+		}
+		case Page::PadMapping: {
+			const auto rows = PadPageRows(state.pad);
+			const auto it   = std::find(rows.begin(), rows.end(), PadRow::Mapping);
+			MenuState  s    = state;
+			s.page          = Page::Pad;
+			s.selected      = it != rows.end() ? static_cast<int>(it - rows.begin()) : 0;
+			SetState(s);
+			break;
+		}
+		case Page::ConfirmExit: SetState(V2MainState(V2Main::Exit)); break;
+		case Page::ConfirmRestart: SetState(V2MainState(V2Main::Restart)); break;
+		case Page::ConfirmKeep: KeepResolve(false); break;
+		case Page::ConfirmLeave: SetState(g_leave_back); break;
+		default: SetState({}); break;
+	}
+}
+
+// L1 / R1 (Q / E): the previous / next tab, from anywhere under Settings. Leaving a tab with staged rows asks first.
+void V2TabStep(int step) {
+	const MenuState state = GetState();
+	if (state.page != Page::Settings && state.page != Page::Pad && state.page != Page::PadMapping) return;
+	const auto tabs = V2Tabs();
+	const auto cur  = std::find(tabs.begin(), tabs.end(), V2TabOf(state));
+	const int  at   = static_cast<int>(cur - tabs.begin());
+	const int  n    = static_cast<int>(tabs.size());
+	const int  to   = static_cast<int>(tabs[static_cast<size_t>((at + step + n) % n)]);
+	g_v2_tab        = to;
+	const MenuState next = V2SettingsState(to);
+	if (!LeavePrompt(state, next)) SetState(next);
+}
+
+bool V2Navigate(int up_down, int left_right, bool accept, bool back, bool repeat) {
+	MenuState state = GetState();
+	if (state.page == Page::Closed) return false;
+	V2Page    p = V2Build(state);
+	const int n = static_cast<int>(p.rows.size());
+	if (back) {
+		V2Back(state);
+		return true;
+	}
+	if (p.on_accept) { // a dialog answered with buttons: only Cross and Circle
+		if (accept) p.on_accept();
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+		return true;
+	}
+	if (n == 0) return true;
+	const int sel = std::clamp(state.selected, 0, n - 1);
+	if (up_down != 0) {
+		if (repeat && (sel + up_down < 0 || sel + up_down >= n)) return true; // a held direction stops at the ends
+		state.selected = (sel + up_down + n) % n;
+		if (state.page == Page::Settings) {
+			g_v2_tab                 = static_cast<int>(V2TabOf(state));
+			g_v2_row[g_v2_tab]       = state.selected;
+		}
+		SetState(state);
+		return true;
+	}
+	V2Row& r = p.rows[static_cast<size_t>(sel)];
+	if (left_right != 0) {
+		if (r.enabled && r.step && (left_right < 0 ? r.can_left : r.can_right)) r.step(left_right);
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+	} else if (accept) {
+		if (r.enabled && r.activate) r.activate();
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+	}
+	return true;
+}
+
+bool V2LeftRightRepeats(const MenuState& state) {
+	const V2Page p = V2Build(state);
+	return state.selected >= 0 && state.selected < static_cast<int>(p.rows.size()) && p.rows[static_cast<size_t>(state.selected)].repeat;
+}
+
+// Triangle (R on the keyboard) held 0.5 s: the focused row back to its default. A one-shot timer posts kResetTick; a
+// release before it bumps the token, so the tick does nothing.
+constexpr int         kResetTick    = -2;
+std::atomic<uint32_t> g_reset_token {0};
+SDL_TimerID           g_reset_timer = 0; // window thread
+
+Uint32 ResetTick(void* userdata, SDL_TimerID /*timer*/, Uint32 /*interval*/) {
+	SDL_Event e {};
+	e.type       = g_repeat_event;
+	e.user.code  = kResetTick;
+	e.user.data1 = userdata; // the token at the press
+	SDL_PushEvent(&e);
+	return 0;
+}
+void V2ResetArm() {
+	if (g_repeat_event == 0) g_repeat_event = SDL_RegisterEvents(1);
+	if (g_repeat_event == 0) return;
+	if (g_reset_timer != 0) SDL_RemoveTimer(g_reset_timer);
+	const uint32_t token = g_reset_token.fetch_add(1) + 1;
+	g_reset_timer        = SDL_AddTimer(500, ResetTick, reinterpret_cast<void*>(static_cast<uintptr_t>(token)));
+}
+void V2ResetCancel() {
+	g_reset_token.fetch_add(1);
+	if (g_reset_timer != 0) {
+		SDL_RemoveTimer(g_reset_timer);
+		g_reset_timer = 0;
+	}
+}
+void V2ResetFire(const SDL_Event& event) {
+	g_reset_timer = 0;
+	if (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(event.user.data1)) != g_reset_token.load() || !GameMenuOpen()) return;
+	const MenuState state = GetState();
+	V2Page          p     = V2Build(state);
+	if (state.selected >= 0 && state.selected < static_cast<int>(p.rows.size())) {
+		V2Row& r = p.rows[static_cast<size_t>(state.selected)];
+		if (r.enabled && r.reset) {
+			r.reset();
+			std::fprintf(stderr, "game menu: reset %s\n", r.label.c_str());
+		}
+	}
+	g_revision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+// ---- drawing: a panel on the left third inside the 90 % safe area; tab bar, list, status, description, buttons ----
+ImVec2 V2TextSize(ImFont* font, float size, const char* text, float wrap = 0.0f) {
+	return font->CalcTextSizeA(size, FLT_MAX, wrap, text);
+}
+
+// One button icon on a text line of height `size` whose top is at `at`; returns its width.
+float V2DrawIcon(ImDrawList* draw, ImFont* font, V2Icon icon, ImVec2 at, float size, ImU32 col) {
+	const float  t = std::max(size * 0.085f, 1.5f); // stroke
+	const float  r = size * 0.34f;                  // the symbol's half size
+	if (icon == V2Icon::L1 || icon == V2Icon::R1) {
+		const char*  text = icon == V2Icon::L1 ? "L1" : "R1";
+		const float  fs   = size * 0.55f;
+		const ImVec2 tsz  = V2TextSize(font, fs, text);
+		const float  w    = tsz.x + size * 0.5f, h = size * 0.78f;
+		const ImVec2 a(at.x + t * 0.5f, at.y + (size - h) * 0.5f);
+		draw->AddRect(a, {a.x + w, a.y + h}, col, h * 0.3f, 0, t);
+		draw->AddText(font, fs, {a.x + (w - tsz.x) * 0.5f, a.y + (h - tsz.y) * 0.5f}, col, text);
+		return w + t;
+	}
+	const ImVec2 c(at.x + r + t, at.y + size * 0.52f);
+	switch (icon) {
+		case V2Icon::Circle: draw->AddCircle(c, r, col, 0, t); break;
+		case V2Icon::Square: draw->AddRect({c.x - r * 0.86f, c.y - r * 0.86f}, {c.x + r * 0.86f, c.y + r * 0.86f}, col, 0.0f, 0, t); break;
+		case V2Icon::Triangle:
+			draw->AddTriangle({c.x, c.y - r * 0.95f}, {c.x + r, c.y + r * 0.75f}, {c.x - r, c.y + r * 0.75f}, col, t);
+			break;
+		default: // Cross
+			draw->AddLine({c.x - r * 0.85f, c.y - r * 0.85f}, {c.x + r * 0.85f, c.y + r * 0.85f}, col, t);
+			draw->AddLine({c.x - r * 0.85f, c.y + r * 0.85f}, {c.x + r * 0.85f, c.y - r * 0.85f}, col, t);
+			break;
+	}
+	return 2.0f * (r + t);
+}
+
+void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
+	const ImVec2 display(static_cast<float>(extent.width), static_cast<float>(extent.height));
+	const float  s      = std::max(display.y / 2160.0f, 0.3f); // sizes below are for 4K
+	ImFont*      font   = g_menu_font != nullptr ? g_menu_font : ImGui::GetFont();
+	// menu-design.md section 5: body 56 px, headers 72 px, description 48 px at 4K; panel one third wide (at least
+	// 1280 px at 4K) inside the central 90 %.
+	const float  f_body = 56.0f * s, f_head = 72.0f * s, f_desc = 48.0f * s, f_small = 40.0f * s;
+	const float  x0 = display.x * 0.05f, y0 = display.y * 0.05f;
+	const float  w = std::min(std::max(display.x / 3.0f, 1280.0f * s), display.x * 0.90f), h = display.y * 0.90f;
+	const float  pad = 44.0f * s;
+	const ImU32  c_text = IM_COL32(236, 238, 244, 255), c_grey = IM_COL32(160, 166, 180, 255), c_dim = IM_COL32(110, 114, 126, 255);
+	const ImU32  c_value = IM_COL32(170, 205, 255, 255), c_amber = IM_COL32(255, 184, 72, 255), c_accent = IM_COL32(120, 170, 255, 255);
+
+	const V2Page p   = V2Build(state);
+	const int    n   = static_cast<int>(p.rows.size());
+	const int    sel = n > 0 ? std::clamp(state.selected, 0, n - 1) : -1;
+
+	// A dialog answered with buttons (Exit, Restart, Keep, Restart now): a card in the middle of the screen over a dim,
+	// the question, its lines, and the answers side by side as button shapes.
+	if (!p.prompts.empty()) {
+		auto*       bg    = ImGui::GetBackgroundDrawList();
+		const float cw    = std::min(1500.0f * s, display.x * 0.9f);
+		const float cpad  = 64.0f * s;
+		const float tw    = cw - 2.0f * cpad;
+		const float bh    = f_body * 1.9f; // button height
+		float       ch    = cpad + f_head + 24.0f * s;
+		for (const auto& l: p.header) ch += V2TextSize(font, f_desc, l.c_str(), tw).y + 10.0f * s;
+		ch += 40.0f * s + bh + cpad;
+		const ImVec2 c0((display.x - cw) * 0.5f, (display.y - ch) * 0.5f);
+		bg->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 150));
+		bg->AddRectFilled(c0, {c0.x + cw, c0.y + ch}, IM_COL32(22, 25, 33, 248), 28.0f * s);
+		bg->AddRect(c0, {c0.x + cw, c0.y + ch}, IM_COL32(255, 255, 255, 28), 28.0f * s, 0, 2.0f * s);
+		float cy = c0.y + cpad;
+		bg->AddText(font, f_head, {c0.x + cpad, cy}, c_text, p.title.c_str());
+		cy += f_head + 24.0f * s;
+		for (const auto& l: p.header) {
+			bg->AddText(font, f_desc, {c0.x + cpad, cy}, c_grey, l.c_str(), nullptr, tw);
+			cy += V2TextSize(font, f_desc, l.c_str(), tw).y + 10.0f * s;
+		}
+		cy += 40.0f * s;
+		// The buttons, right-aligned, the first (Cross) on the left of the pair.
+		const float bpad = 40.0f * s, bgap = 32.0f * s, isz = f_body;
+		std::vector<float> widths;
+		float              total = 0.0f;
+		for (const auto& pr: p.prompts) {
+			const float iw = pr.icon == V2Icon::L1 || pr.icon == V2Icon::R1 ? isz * 1.5f : isz * 0.85f;
+			widths.push_back(2.0f * bpad + iw + isz * 0.35f + V2TextSize(font, f_body, pr.label.c_str()).x);
+			total += widths.back();
+		}
+		total += bgap * static_cast<float>(p.prompts.size() - 1);
+		float bx = c0.x + cw - cpad - total;
+		for (size_t i = 0; i < p.prompts.size(); i++) {
+			const auto& pr = p.prompts[i];
+			bg->AddRectFilled({bx, cy}, {bx + widths[i], cy + bh}, IM_COL32(255, 255, 255, i == 0 ? 30 : 16), bh * 0.5f);
+			float tx = bx + bpad;
+			tx += V2DrawIcon(bg, font, pr.icon, {tx, cy + (bh - isz) * 0.5f}, isz, c_text) + isz * 0.35f;
+			bg->AddText(font, f_body, {tx, cy + (bh - f_body) * 0.5f}, c_text, pr.label.c_str());
+			bx += widths[i] + bgap;
+		}
+		return;
+	}
+
+	ImGui::SetNextWindowPos({x0, y0}, ImGuiCond_Always);
+	ImGui::SetNextWindowSize({w, h}, ImGuiCond_Always);
+	constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+	                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground;
+	ImGui::Begin("##KytyGameMenuV2", nullptr, flags);
+	auto* draw = ImGui::GetWindowDrawList();
+	draw->AddRectFilled({x0, y0}, {x0 + w, y0 + h}, IM_COL32(14, 16, 22, 236), 24.0f * s);
+	const float left = x0 + pad, right = x0 + w - pad, inner = right - left;
+	float       y    = y0 + pad * 0.7f;
+
+	// Tab bar (Settings and its pages): "L1  previous  [current]  next  R1", the current tab underlined.
+	if (p.tabs) {
+		const auto  tabs = V2Tabs();
+		const auto  cur  = V2TabOf(state);
+		const int   at   = static_cast<int>(std::find(tabs.begin(), tabs.end(), cur) - tabs.begin());
+		const int   tn   = static_cast<int>(tabs.size());
+		const char* prev = kV2TabNames[static_cast<int>(tabs[static_cast<size_t>((at + tn - 1) % tn)])];
+		const char* next = kV2TabNames[static_cast<int>(tabs[static_cast<size_t>((at + 1) % tn)])];
+		const char* name = kV2TabNames[static_cast<int>(cur)];
+		(void)V2DrawIcon(draw, font, V2Icon::L1, {left, y}, f_head * 0.8f, c_grey);
+		const float r1w = V2TextSize(font, f_head * 0.8f * 0.55f, "R1").x + f_head * 0.8f * 0.6f;
+		(void)V2DrawIcon(draw, font, V2Icon::R1, {right - r1w, y}, f_head * 0.8f, c_grey);
+		const float nw = V2TextSize(font, f_head, name).x;
+		const float cx = left + inner * 0.5f;
+		draw->AddText(font, f_head, {cx - nw * 0.5f, y}, c_text, name);
+		draw->AddRectFilled({cx - nw * 0.5f, y + f_head * 1.12f}, {cx + nw * 0.5f, y + f_head * 1.12f + 6.0f * s}, c_accent, 3.0f * s);
+		if (tn > 1) {
+			const float pw = V2TextSize(font, f_desc, prev).x;
+			draw->AddText(font, f_desc, {std::max(left + r1w * 1.6f, cx - nw * 0.5f - 48.0f * s - pw), y + (f_head - f_desc) * 0.5f}, c_grey, prev);
+			draw->AddText(font, f_desc, {cx + nw * 0.5f + 48.0f * s, y + (f_head - f_desc) * 0.5f}, c_grey, next);
+		}
+		char dots[16] = {};
+		std::snprintf(dots, sizeof(dots), "%d / %d", at + 1, tn);
+		y += f_head * 1.12f + 6.0f * s + 18.0f * s;
+		draw->AddText(font, f_small, {cx - V2TextSize(font, f_small, dots).x * 0.5f, y}, c_dim, dots);
+		y += f_small + 20.0f * s;
+	}
+	if (!p.title.empty()) {
+		draw->AddText(font, f_head, {left, y}, c_text, p.title.c_str());
+		y += f_head + 14.0f * s;
+	}
+	for (const auto& line: p.header) {
+		draw->AddText(font, f_small, {left, y}, c_grey, line.c_str(), nullptr, inner);
+		y += V2TextSize(font, f_small, line.c_str(), inner).y + 8.0f * s;
+	}
+	y += 10.0f * s;
+
+	// Button prompts: the icon in the label's colour, then the label.
+	const auto draw_prompts = [&](const std::vector<V2Prompt>& list, float px, float py, float size, ImU32 col, float gap) {
+		for (const auto& pr: list) {
+			px += V2DrawIcon(draw, font, pr.icon, {px, py}, size, col) + size * 0.3f;
+			draw->AddText(font, size, {px, py}, col, pr.label.c_str());
+			px += V2TextSize(font, size, pr.label.c_str()).x + gap;
+		}
+	};
+
+	// Fixed areas from the bottom: button bar, description (4 lines), status lines.
+	const float bar_h    = f_small + 24.0f * s;
+	const float desc_h   = f_desc * 1.2f * 3.0f + 24.0f * s; // three lines (the design's two cut most notes short)
+	float       status_h = 0.0f;
+	for (const auto& l: p.status) status_h += V2TextSize(font, f_small, l.c_str(), inner).y + 6.0f * s;
+	for (const auto& l: p.warn) status_h += V2TextSize(font, f_small, l.c_str(), inner).y + 6.0f * s;
+	if (status_h > 0.0f) status_h += 16.0f * s;
+	const float bottom    = y0 + h - pad * 0.6f;
+	const float bar_y     = bottom - bar_h;
+	const float desc_y    = bar_y - desc_h;
+	const float status_y  = desc_y - status_h;
+	const float list_top  = y;
+	const float list_h    = std::max(status_y - list_top, 120.0f * s);
+	const float row_h     = 120.0f * s;
+	const int   visible   = std::max(1, static_cast<int>(list_h / row_h));
+
+	// Scrolling: the focus stays two rows from the edges when the list is longer than the room.
+	static int first = 0;
+	if (n <= visible) {
+		first = 0;
+	} else {
+		if (sel - 2 < first) first = sel - 2;
+		if (sel + 2 > first + visible - 1) first = sel + 2 - visible + 1;
+		first = std::clamp(first, 0, n - visible);
+	}
+	const bool  bar      = n > visible;
+	const float row_w    = inner - (bar ? 24.0f * s : 0.0f);
+	for (int i = first; i < std::min(n, first + visible); i++) {
+		const V2Row& r   = p.rows[static_cast<size_t>(i)];
+		const float  ry  = list_top + static_cast<float>(i - first) * row_h;
+		const bool   foc = i == sel;
+		if (foc) {
+			draw->AddRectFilled({left - 12.0f * s, ry + 6.0f * s}, {left + row_w + 12.0f * s, ry + row_h - 6.0f * s}, IM_COL32(255, 255, 255, 34), 12.0f * s);
+			draw->AddRectFilled({left - 12.0f * s, ry + 14.0f * s}, {left - 4.0f * s, ry + row_h - 14.0f * s}, c_accent, 4.0f * s);
+		}
+		// Value with its arrows (an arrow only on a side that can step), a submenu's ">", the marks.
+		std::string val = r.value;
+		if (r.staged) val = "\xe2\x80\xa2 " + val; // (bullet, amber below)
+		const float arrow_w = V2TextSize(font, f_body, "<  ").x;
+		float       vx      = left + row_w;
+		const float vy      = ry + (row_h - f_body) * 0.5f;
+		const ImU32 vcol    = !r.enabled ? c_dim : r.staged ? c_amber : c_value;
+		if (r.submenu && !r.can_left && !r.can_right) {
+			vx -= V2TextSize(font, f_body, ">").x;
+			draw->AddText(font, f_body, {vx, vy}, c_grey, ">");
+			vx -= 24.0f * s;
+		} else if (r.step) {
+			vx -= V2TextSize(font, f_body, ">").x;
+			if (r.can_right && r.enabled) draw->AddText(font, f_body, {vx, vy}, c_value, ">");
+			vx -= 18.0f * s;
+		}
+		float val_w = val.empty() ? 0.0f : V2TextSize(font, f_body, val.c_str()).x;
+		// The label keeps at least 45 % of the row; a longer value is cut from its end.
+		const float val_room = std::max(row_w * 0.55f - (left + row_w - vx), 80.0f * s);
+		std::string shown    = val;
+		while (!shown.empty() && val_w > val_room) {
+			shown.pop_back();
+			while (!shown.empty() && (static_cast<unsigned char>(shown.back()) & 0xC0u) == 0x80u) shown.pop_back();
+			val_w = V2TextSize(font, f_body, (shown + "\xe2\x80\xa6").c_str()).x;
+			if (val_w <= val_room) shown += "\xe2\x80\xa6";
+		}
+		vx -= val_w;
+		if (!shown.empty()) draw->AddText(font, f_body, {vx, vy}, vcol, shown.c_str());
+		if (r.step && !(r.submenu && !r.can_left && !r.can_right)) {
+			vx -= arrow_w;
+			if (r.can_left && r.enabled) draw->AddText(font, f_body, {vx, vy}, c_value, "<");
+		}
+		// Label (and its detail line), cut to the room left of the value.
+		const char* mark   = "\xe2\x86\xbb"; // (anticlockwise arrow: next start, after the label; the values stay aligned)
+		const float mark_w = r.next ? V2TextSize(font, f_desc, mark).x + 16.0f * s : 0.0f;
+		const float room   = vx - left - 32.0f * s - mark_w;
+		std::string label = r.label;
+		while (!label.empty() && V2TextSize(font, f_body, label.c_str()).x > room) {
+			label.pop_back();
+			while (!label.empty() && (static_cast<unsigned char>(label.back()) & 0xC0u) == 0x80u) label.pop_back();
+			if (!label.empty() && V2TextSize(font, f_body, (label + "\xe2\x80\xa6").c_str()).x <= room) {
+				label += "\xe2\x80\xa6";
+				break;
+			}
+		}
+		const ImU32 lcol = r.enabled ? c_text : c_dim;
+		const float lw   = V2TextSize(font, f_body, label.c_str()).x;
+		if (r.detail.empty()) {
+			draw->AddText(font, f_body, {left + 8.0f * s, vy}, lcol, label.c_str());
+			if (r.next) draw->AddText(font, f_desc, {left + 8.0f * s + lw + 16.0f * s, vy + (f_body - f_desc) * 0.5f}, c_grey, mark);
+		} else {
+			const float ly = ry + (row_h - f_body - f_small) * 0.5f;
+			draw->AddText(font, f_body, {left + 8.0f * s, ly}, lcol, label.c_str());
+			if (r.next) draw->AddText(font, f_desc, {left + 8.0f * s + lw + 16.0f * s, ly + (f_body - f_desc) * 0.5f}, c_grey, mark);
+			draw->PushClipRect({left, ly + f_body}, {left + row_w, ly + f_body + f_small + 4.0f * s}, true);
+			draw->AddText(font, f_small, {left + 8.0f * s, ly + f_body}, c_grey, r.detail.c_str());
+			draw->PopClipRect();
+		}
+	}
+	if (bar) { // scroll bar
+		const float bx    = left + inner - 6.0f * s;
+		const float track = static_cast<float>(visible) * row_h;
+		const float thumb = std::max(track * static_cast<float>(visible) / static_cast<float>(n), 40.0f * s);
+		const float ty    = list_top + (track - thumb) * static_cast<float>(first) / static_cast<float>(n - visible);
+		draw->AddRectFilled({bx - 3.0f * s, list_top}, {bx + 3.0f * s, list_top + track}, IM_COL32(255, 255, 255, 30), 3.0f * s);
+		draw->AddRectFilled({bx - 5.0f * s, ty}, {bx + 5.0f * s, ty + thumb}, c_accent, 5.0f * s);
+	}
+
+	// Status, description (the focused row's, its reason when greyed), button bar.
+	float sy = status_y + 8.0f * s;
+	for (const auto& l: p.status) {
+		draw->AddText(font, f_small, {left, sy}, c_grey, l.c_str(), nullptr, inner);
+		sy += V2TextSize(font, f_small, l.c_str(), inner).y + 6.0f * s;
+	}
+	for (const auto& l: p.warn) {
+		draw->AddText(font, f_small, {left, sy}, c_amber, l.c_str(), nullptr, inner);
+		sy += V2TextSize(font, f_small, l.c_str(), inner).y + 6.0f * s;
+	}
+	draw->AddLine({left, desc_y + 4.0f * s}, {right, desc_y + 4.0f * s}, IM_COL32(255, 255, 255, 40), 2.0f * s);
+	if (sel >= 0) { // up to three lines, word-wrapped; text past the third line ends it with an ellipsis
+		const std::string& d     = p.rows[static_cast<size_t>(sel)].desc;
+		const char*        at    = d.c_str();
+		const char*        end   = at + d.size();
+		float              ly    = desc_y + 18.0f * s;
+		const float        ellw  = V2TextSize(font, f_desc, "\xe2\x80\xa6").x;
+		for (int line = 0; line < 3 && at < end; line++) {
+			const char* wrap = font->CalcWordWrapPosition(f_desc, at, end, inner);
+			if (wrap == at) wrap = at + 1; // (a word wider than the panel)
+			if (line == 2 && wrap < end) { // the last line and more text: cut it to fit "…"
+				wrap = font->CalcWordWrapPosition(f_desc, at, end, inner - ellw);
+				std::string cut(at, wrap);
+				while (!cut.empty() && cut.back() == ' ') cut.pop_back();
+				cut += "\xe2\x80\xa6";
+				draw->AddText(font, f_desc, {left, ly}, c_grey, cut.c_str());
+				break;
+			}
+			draw->AddText(font, f_desc, {left, ly}, c_grey, at, wrap);
+			at = wrap;
+			while (at < end && (*at == ' ' || *at == '\n')) at++;
+			ly += f_desc * 1.2f;
+		}
+	}
+	if (p.prompts.empty()) { // (a dialog has its prompts in the body)
+		std::vector<V2Prompt> bar {{V2Icon::Cross, "Select"}, {V2Icon::Circle, "Back"}};
+		if (StagedNow().Count() > 0 && state.page == Page::Settings) bar.push_back({V2Icon::Square, "Apply"});
+		if (sel >= 0 && p.rows[static_cast<size_t>(sel)].reset) bar.push_back({V2Icon::Triangle, "Default (hold)"});
+		draw_prompts(bar, left, bar_y + 12.0f * s, f_small, c_grey, 40.0f * s);
+		if (p.tabs) { // L1 R1 Tab at the right end of the bar
+			const float lw = V2TextSize(font, f_small * 0.55f, "L1").x + f_small * 0.6f;
+			float       tx = right - (2.0f * lw + 8.0f * s + V2TextSize(font, f_small, " Tab").x);
+			tx += V2DrawIcon(draw, font, V2Icon::L1, {tx, bar_y + 12.0f * s}, f_small, c_grey) + 8.0f * s;
+			tx += V2DrawIcon(draw, font, V2Icon::R1, {tx, bar_y + 12.0f * s}, f_small, c_grey);
+			draw->AddText(font, f_small, {tx, bar_y + 12.0f * s}, c_grey, " Tab");
+		}
+	}
+	ImGui::End();
+}
+
 bool LeftRightRepeats(const MenuState& state) {
+	if (MenuV2()) return V2LeftRightRepeats(state);
 	return state.page == Page::Picture && state.selected >= PicSharpen && state.selected <= PicLut;
 }
 
 // Navigation shared by the gamepad and the keyboard. True when the menu took the input. `repeat`: a held direction's
 // repeat (KYTY_MENU_V2 timer, or a keyboard repeat), which does not wrap around.
 bool Navigate(int up_down, int left_right, bool accept, bool back, bool repeat = false) {
+	if (MenuV2()) {
+		return V2Navigate(up_down, left_right, accept, back, repeat);
+	}
 	MenuState state = GetState();
 	if (state.page == Page::Closed) {
 		return false;
@@ -1770,6 +2955,10 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 		}
 		return true;
 	}
+	if (g_repeat_event != 0 && event.type == g_repeat_event && event.user.code == kResetTick) { // Triangle held 0.5 s
+		V2ResetFire(event);
+		return true;
+	}
 	if (g_repeat_event != 0 && event.type == g_repeat_event) { // KYTY_MENU_V2: a held D-pad direction's repeat
 		if (!GameMenuOpen() || g_held.load() != event.user.code) {
 			return true;
@@ -1800,6 +2989,9 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 		if (!down && g_held.load() == static_cast<int>(button) + 1) {
 			HoldStop();
 		}
+		if (!down && button == SDL_GAMEPAD_BUTTON_NORTH) {
+			V2ResetCancel(); // (released before 0.5 s: no reset)
+		}
 		if (!down) {
 			return false; // releases go on to the game: nothing stays held there
 		}
@@ -1809,15 +3001,26 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 			if (GameMenuOpen()) {
 				CloseMenu();
 			} else {
+				if (MenuV2()) V2MenuOpened();
 				SetState({Page::Main, ItemResume});
 			}
 			return true;
 		}
 		if (button == SDL_GAMEPAD_BUTTON_WEST && MenuV2() && GameMenuOpen()) { // Square: Apply the page's staged rows
-			if (const MenuState st = GetState(); (st.page == Page::Upscaling || st.page == Page::Picture) && StagedNow().Count() > 0) {
+			if (const MenuState st = GetState(); st.page == Page::Settings && StagedNow().Count() > 0) {
 				ApplyStaged(st);
 			}
 			return true;
+		}
+		if (MenuV2() && GameMenuOpen()) { // L1 / R1: tabs; Triangle: hold to reset the row
+			if (button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER || button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) {
+				V2TabStep(button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ? -1 : 1);
+				return true;
+			}
+			if (button == SDL_GAMEPAD_BUTTON_NORTH) {
+				V2ResetArm();
+				return true;
+			}
 		}
 		if (MenuV2() && GameMenuOpen() &&
 		    (button == SDL_GAMEPAD_BUTTON_DPAD_UP || button == SDL_GAMEPAD_BUTTON_DPAD_DOWN ||
@@ -1840,6 +3043,9 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 	// A key the menu took on its way down is the menu's on its way up too: the game must not see a lone release
 	// (Yotei opened its own pause menu from the Enter/arrow releases of a menu session).
 	static std::array<bool, SDL_SCANCODE_COUNT> taken {};
+	if (event.type == SDL_EVENT_KEY_UP && event.key.key == SDLK_R) {
+		V2ResetCancel();
+	}
 	if (event.type == SDL_EVENT_KEY_UP && event.key.scancode < SDL_SCANCODE_COUNT && taken[event.key.scancode]) {
 		taken[event.key.scancode] = false;
 		return true;
@@ -1853,6 +3059,7 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 			if (GameMenuOpen()) {
 				CloseMenu();
 			} else {
+				if (MenuV2()) V2MenuOpened();
 				SetState({Page::Main, ItemResume});
 			}
 		}
@@ -1876,10 +3083,16 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 			case SDLK_ESCAPE:
 			case SDLK_BACKSPACE: return Navigate(0, 0, false, true);
 			case SDLK_SPACE: // KYTY_MENU_V2: Apply, as Square
-				if (const MenuState st = GetState();
-				    MenuV2() && (st.page == Page::Upscaling || st.page == Page::Picture) && StagedNow().Count() > 0) {
+				if (const MenuState st = GetState(); MenuV2() && st.page == Page::Settings && StagedNow().Count() > 0) {
 					ApplyStaged(st);
 				}
+				return true;
+			case SDLK_Q: // KYTY_MENU_V2: tabs, as L1 / R1; R held: reset, as Triangle
+			case SDLK_E:
+				if (MenuV2() && !repeat) V2TabStep(event.key.key == SDLK_Q ? -1 : 1);
+				return true;
+			case SDLK_R:
+				if (MenuV2() && !repeat) V2ResetArm();
 				return true;
 			default: return true;
 		}
@@ -1889,6 +3102,14 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 
 bool GameMenuOpen() noexcept {
 	return g_open.load(std::memory_order_acquire);
+}
+
+bool GameMenuV2() noexcept {
+	return MenuV2();
+}
+
+void SetGameMenuFont(ImFont* font) noexcept {
+	g_menu_font = font;
 }
 
 int TakeGameMenuPadSync() noexcept {
@@ -1903,6 +3124,10 @@ uint64_t GameMenuRevision() noexcept {
 void DrawGameMenu(vk::Extent2D extent) {
 	const MenuState state = GetState();
 	if (state.page == Page::Closed) {
+		return;
+	}
+	if (MenuV2()) {
+		DrawGameMenuV2(extent, state);
 		return;
 	}
 	const ImVec2 display(static_cast<float>(extent.width), static_cast<float>(extent.height));

@@ -192,7 +192,7 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "vrr_anchor",
           },
           {
-            ...f("KYTY_MENU_V2", "Home menu: new controls", "Off", "The menu that replaces the current one, in steps. Restart and Exit open on Cancel; Cross opens and runs rows but never changes a value (Left / Right do); a held D-pad repeats (Up / Down everywhere, Left / Right on Post-processing); the game sees the controllers at rest while the menu is open, so nothing stays pushed after closing; the menu file is written once when the menu closes. Upscaler, frame generation and a live render resolution are chosen first and applied together with Square, then kept or undone after 15 s; leaving the page asks to apply or discard; Restart game shows how many choices wait for it"),
+            ...f("KYTY_MENU_V2", "Home menu: new controls", "Off", "The menu that replaces the current one, in steps. Restart and Exit open on Cancel; Cross opens and runs rows but never changes a value (Left / Right do); a held D-pad repeats (Up / Down everywhere, Left / Right on Post-processing); the game sees the controllers at rest while the menu is open, so nothing stays pushed after closing; the menu file is written once when the menu closes. Upscaler, frame generation and a live render resolution are chosen first and applied together with Square, then kept or undone after 15 s; leaving the page asks to apply or discard; Restart game shows how many choices wait for it. The menu is a side panel with tabs (L1 / R1) and PS5 button icons; Triangle held resets a row; Exit, Restart and Keep ask in a small card; after a change that needs a restart the menu offers one"),
             needs: "menu_v2",
           },
         ],

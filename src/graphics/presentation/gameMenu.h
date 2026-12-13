@@ -6,6 +6,7 @@
 #include <cstdint>
 
 union SDL_Event;
+struct ImFont;
 
 namespace Libs::Graphics {
 
@@ -22,6 +23,9 @@ bool ProcessGameMenuInput(const SDL_Event& event);
 // rest), 2 it has just closed (the game is to see the sticks and triggers as they are now), 0 nothing to do. Once each.
 [[nodiscard]] int      TakeGameMenuPadSync() noexcept;
 [[nodiscard]] uint64_t GameMenuRevision() noexcept;
+// KYTY_MENU_V2 is on (read once). The overlay then loads the menu's font and hands it over (null: ImGui's own font).
+[[nodiscard]] bool     GameMenuV2() noexcept;
+void                   SetGameMenuFont(ImFont* font) noexcept;
 
 // Present thread, between ImGui::NewFrame() and ImGui::Render().
 void DrawGameMenu(vk::Extent2D extent);
