@@ -484,6 +484,45 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 	}
 }
 
+// KYTY_MENU_V2: the Home menu has just opened (`opened`) or closed. Opened: the game sees every pad at rest (buttons up,
+// sticks centred, triggers released, no touch: ResetInputState, as the system overlay does; no rotation) while the menu
+// holds the pads. Closed: the sticks and triggers as they are now, so a stick released while the menu was open does not
+// stay pushed in the game. Buttons held across the close are not pressed for the game; their releases reach it as before.
+static void SyncPadsForMenu(bool opened, double time_s) {
+	if (opened) {
+		Controller::ResetInputState();
+	}
+	int             n   = 0;
+	SDL_JoystickID* ids = SDL_GetGamepads(&n);
+	if (ids == nullptr) {
+		return;
+	}
+	for (int i = 0; i < n; i++) {
+		SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[i]);
+		if (pad == nullptr) {
+			continue;
+		}
+		if (opened) {
+			if (SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO)) {
+				const float still[3] = {0.0f, 0.0f, 0.0f};
+				Controller::SetSensor(static_cast<int>(ids[i]), Controller::Sensor::Gyro, still, 0); // (time 0: no integration)
+			}
+			continue;
+		}
+		for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; a++) {
+			EventController c {};
+			c.id                = static_cast<int>(ids[i]);
+			c.button            = SDL_GAMEPAD_BUTTON_INVALID;
+			c.axis_id           = a;
+			c.axis_value        = SDL_GetGamepadAxis(pad, static_cast<SDL_GamepadAxis>(a));
+			c.axis              = true;
+			c.timestamp_seconds = time_s;
+			GameEventController(c);
+		}
+	}
+	SDL_free(ids);
+}
+
 void WindowContext::ProcessEvent(double time_s) {
 	auto& game  = loop;
 	auto* event = &game.event;
@@ -524,7 +563,11 @@ void WindowContext::ProcessEvent(double time_s) {
 			default: break;
 		}
 	}
-	if (ProcessGameMenuInput(*event)) {
+	const bool menu_took = ProcessGameMenuInput(*event);
+	if (const int sync = TakeGameMenuPadSync(); sync != 0) {
+		SyncPadsForMenu(sync == 1, time_s);
+	}
+	if (menu_took) {
 		return;
 	}
 	if (ProcessSystemOverlayInput(*event)) {

@@ -18,6 +18,9 @@ namespace Libs::Graphics {
 bool ProcessGameMenuInput(const SDL_Event& event);
 
 [[nodiscard]] bool     GameMenuOpen() noexcept;
+// KYTY_MENU_V2, window thread, after ProcessGameMenuInput: 1 the menu has just opened (the game is to see every pad at
+// rest), 2 it has just closed (the game is to see the sticks and triggers as they are now), 0 nothing to do. Once each.
+[[nodiscard]] int      TakeGameMenuPadSync() noexcept;
 [[nodiscard]] uint64_t GameMenuRevision() noexcept;
 
 // Present thread, between ImGui::NewFrame() and ImGui::Render().

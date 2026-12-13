@@ -96,17 +96,50 @@ std::string g_cheat_message;
 bool g_back_down  = false;
 bool g_start_down = false;
 
+// KYTY_MENU_V2=1: the menu's step-1 behaviour (menu-design.md), off by default while it is checked on the titles:
+// Restart / Exit open on Cancel and Enter / Esc do not repeat; Cross never steps a value (Left / Right do); a held D-pad
+// direction repeats; the game sees every pad at rest while the menu is open and the sticks as they are when it closes;
+// the menu file is written once, when the menu closes.
+bool MenuV2() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MENU_V2");
+		const bool  b = v != nullptr && std::strcmp(v, "1") == 0;
+		if (b) {
+			std::fprintf(stderr, "game menu: KYTY_MENU_V2=1: Cancel first on Restart / Exit, Cross never steps a value, held "
+			                     "D-pad repeats, pads at rest for the game while open, menu file written on close\n");
+		}
+		return b;
+	}();
+	return on;
+}
+std::atomic<int>  g_pad_sync {0};         // KYTY_MENU_V2: 1 the menu opened, 2 it closed (TakeGameMenuPadSync)
+std::atomic<bool> g_save_pending {false}; // KYTY_MENU_V2: a menu-file change waits for the menu to close
+void SaveMenuChoiceNow();
+void HoldStop();
+
 MenuState GetState() {
 	std::scoped_lock lock(g_mutex);
 	return g_state;
 }
 
 void SetState(MenuState state) {
+	bool was_open = false;
 	{
 		std::scoped_lock lock(g_mutex);
-		g_state = state;
+		was_open = g_state.page != Page::Closed;
+		g_state  = state;
 	}
-	g_open.store(state.page != Page::Closed, std::memory_order_release);
+	const bool open = state.page != Page::Closed;
+	g_open.store(open, std::memory_order_release);
+	if (MenuV2() && open != was_open) {
+		g_pad_sync.store(open ? 1 : 2, std::memory_order_release);
+		if (!open) {
+			HoldStop();
+			if (g_save_pending.exchange(false)) {
+				SaveMenuChoiceNow();
+			}
+		}
+	}
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
 }
 
@@ -921,7 +954,8 @@ bool g_flip_rate_title = [] {
 
 // The run script passes KYTY_MENU_SETTINGS (~/.config/KytyPS5-Native/menu/<title id>): the upscaler, frame
 // generation and flip rate cap chosen on the Upscaling page are written there, and the next start uses them.
-void SaveMenuChoice() {
+// Every change calls SaveMenuChoice (below); with KYTY_MENU_V2 the file is written once, when the menu closes.
+void SaveMenuChoiceNow() {
 	const char* path = std::getenv("KYTY_MENU_SETTINGS");
 	if (path == nullptr || path[0] == '\0') {
 		return;
@@ -994,6 +1028,14 @@ void SaveMenuChoice() {
 			std::rename(tmp.c_str(), path);
 		}
 	}
+}
+
+void SaveMenuChoice() {
+	if (MenuV2() && GameMenuOpen()) {
+		g_save_pending.store(true);
+		return;
+	}
+	SaveMenuChoiceNow();
 }
 
 // Upscaling page: the upscaler switches live (next frame). Resolution and preset come from the game's settings in
@@ -1140,6 +1182,9 @@ void ActivateGraphics(int row, int step) {
 		return;
 	}
 	if (row < n) {
+		if (step == 0 && MenuV2()) {
+			return; // (Cross never steps a value)
+		}
 		(void)Gfx::StageStep(snap.settings[static_cast<size_t>(row)].id, step == 0 ? 1 : step);
 		return;
 	}
@@ -1158,7 +1203,9 @@ void Activate(const MenuState& state) {
 	if (state.page == Page::Main) {
 		switch (state.selected) {
 			case ItemResume: SetState({}); break;
-			case ItemMonitoring: StepMonitoring(1); break;
+			case ItemMonitoring:
+				if (!MenuV2()) StepMonitoring(1);
+				break;
 			case ItemUpscaling:
 				// Scale on a mapped table: the game's graphics mode may have changed since the last probe.
 				if (RrWhich() == RrBackend::Table && RrLive(RrBackend::Table)) NativeUpscaler::RenderResolutionReprobe();
@@ -1171,9 +1218,9 @@ void Activate(const MenuState& state) {
                 break;
 			case ItemControllers: SetState({Page::Controllers, 0}); break;
 			case ItemRestart:
-				if (RestartExitCode() != 0) SetState({Page::ConfirmRestart, ConfirmExitGame});
+				if (RestartExitCode() != 0) SetState({Page::ConfirmRestart, MenuV2() ? ConfirmCancel : ConfirmExitGame});
 				break;
-			case ItemExit: SetState({Page::ConfirmExit, ConfirmExitGame}); break;
+			case ItemExit: SetState({Page::ConfirmExit, MenuV2() ? ConfirmCancel : ConfirmExitGame}); break;
 			default: break;
 		}
 		return;
@@ -1184,8 +1231,8 @@ void Activate(const MenuState& state) {
 			SetState({Page::Main, ItemControllers});
 		} else if (state.selected < rows.n) {
 			SetState({Page::Pad, 0, rows.pads[static_cast<size_t>(state.selected)].id, Profiles::Title().empty()});
-		} else {
-			ActivateControllers(state.selected, 0);
+		} else if (!MenuV2()) {
+			ActivateControllers(state.selected, 0); // (the keyboard row: Left / Right with KYTY_MENU_V2)
 		}
 		return;
 	}
@@ -1196,7 +1243,7 @@ void Activate(const MenuState& state) {
 			Back(state);
 		} else if (row == PadRow::Mapping) {
 			SetState({Page::PadMapping, 0, state.pad, state.all_games}); // the scope carries over
-		} else {
+		} else if (!MenuV2() || row == PadRow::Scope || row == PadRow::Player) { // (an on/off row; Player: make it player 1)
 			StepPadRow(state, row, 0);
 		}
 		return;
@@ -1206,7 +1253,7 @@ void Activate(const MenuState& state) {
 		const int  row  = rows[static_cast<size_t>(std::clamp(state.selected, 0, static_cast<int>(rows.size()) - 1))];
 		if (row == kBackRow) {
 			Back(state);
-		} else {
+		} else if (!MenuV2() || row == kScopeRow || row == kResetRow) { // (an on/off row, an action)
 			StepMappingRow(state, row, 0);
 		}
 		return;
@@ -1218,7 +1265,7 @@ void Activate(const MenuState& state) {
             PostFx::Reset();
             SaveMenuChoice();
             g_revision.fetch_add(1, std::memory_order_acq_rel);
-        } else {
+        } else if (!MenuV2()) {
             StepPicture(state.selected, 1);
         }
         return;
@@ -1230,7 +1277,7 @@ void Activate(const MenuState& state) {
             SetState({Page::Picture, 0});
         } else if (const UpscalingItem item = UpscalingItemAt(state.selected); item == UpItemBack) {
             SetState({Page::Main, ItemUpscaling});
-        } else {
+        } else if (!MenuV2()) {
             StepUpscaling(item, 1);
         }
         return;
@@ -1305,14 +1352,64 @@ void Back(const MenuState& state) {
     }
 }
 
-// Navigation shared by the gamepad and the keyboard. True when the menu took the input.
-bool Navigate(int up_down, int left_right, bool accept, bool back) {
+// KYTY_MENU_V2: a held D-pad direction repeats after 400 ms, 8 steps a second, 16 after 1.5 s. An SDL timer posts a
+// user event back to the window thread (ProcessGameMenuInput), which steps as for a press. Up / Down everywhere (a
+// held one stops at the first and last row); Left / Right only where a value clamps (Post-processing), never on a row
+// whose step restarts or resizes something.
+std::atomic<int>      g_held {0}; // the SDL_GamepadButton held + 1, 0 none
+std::atomic<uint64_t> g_held_since_ns {0};
+Uint32                g_repeat_event = 0; // window thread
+SDL_TimerID           g_repeat_timer = 0; // window thread
+
+Uint32 RepeatTick(void* /*userdata*/, SDL_TimerID /*timer*/, Uint32 /*interval*/) {
+	const int held = g_held.load();
+	if (held == 0) {
+		return 0;
+	}
+	SDL_Event e {};
+	e.type      = g_repeat_event;
+	e.user.code = held;
+	SDL_PushEvent(&e);
+	return (SDL_GetTicksNS() - g_held_since_ns.load()) >= 1500000000ull ? 62 : 125;
+}
+
+void HoldStart(SDL_GamepadButton button) {
+	if (g_repeat_event == 0) {
+		g_repeat_event = SDL_RegisterEvents(1);
+		if (g_repeat_event == 0) {
+			return;
+		}
+	}
+	HoldStop();
+	g_held_since_ns.store(SDL_GetTicksNS());
+	g_held.store(static_cast<int>(button) + 1);
+	g_repeat_timer = SDL_AddTimer(400, RepeatTick, nullptr);
+}
+
+void HoldStop() {
+	g_held.store(0);
+	if (g_repeat_timer != 0) {
+		SDL_RemoveTimer(g_repeat_timer);
+		g_repeat_timer = 0;
+	}
+}
+
+bool LeftRightRepeats(const MenuState& state) {
+	return state.page == Page::Picture && state.selected >= PicSharpen && state.selected <= PicLut;
+}
+
+// Navigation shared by the gamepad and the keyboard. True when the menu took the input. `repeat`: a held direction's
+// repeat (KYTY_MENU_V2 timer, or a keyboard repeat), which does not wrap around.
+bool Navigate(int up_down, int left_right, bool accept, bool back, bool repeat = false) {
 	MenuState state = GetState();
 	if (state.page == Page::Closed) {
 		return false;
 	}
 	if (up_down != 0) {
 		const int count = ItemCount(state);
+		if (repeat && MenuV2() && (state.selected + up_down < 0 || state.selected + up_down >= count)) {
+			return true; // a held direction stops at the ends; a new press wraps
+		}
 		state.selected  = (state.selected + up_down + count) % count;
 		if (state.page == Page::Main && state.selected == ItemRestart && RestartExitCode() == 0) {
 			state.selected = (state.selected + up_down + count) % count; // hidden: no wrapper restart
@@ -1351,6 +1448,25 @@ bool Navigate(int up_down, int left_right, bool accept, bool back) {
 } // namespace
 
 bool ProcessGameMenuInput(const SDL_Event& event) {
+	if (g_repeat_event != 0 && event.type == g_repeat_event) { // KYTY_MENU_V2: a held D-pad direction's repeat
+		if (!GameMenuOpen() || g_held.load() != event.user.code) {
+			return true;
+		}
+		switch (static_cast<SDL_GamepadButton>(event.user.code - 1)) {
+			case SDL_GAMEPAD_BUTTON_DPAD_UP: return Navigate(-1, 0, false, false, true);
+			case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return Navigate(1, 0, false, false, true);
+			case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return LeftRightRepeats(GetState()) ? Navigate(0, -1, false, false, true) : true;
+			case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return LeftRightRepeats(GetState()) ? Navigate(0, 1, false, false, true) : true;
+			default: return true;
+		}
+	}
+	// KYTY_MENU_V2: the touch pad and the motion sensors are the menu's too while it is open (the game had them at rest
+	// from the moment it opened: TakeGameMenuPadSync).
+	if (MenuV2() && GameMenuOpen() &&
+	    (event.type == SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN || event.type == SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION ||
+	     event.type == SDL_EVENT_GAMEPAD_TOUCHPAD_UP || event.type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE)) {
+		return true;
+	}
 	if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
 		const bool down   = event.gbutton.down;
 		const auto button = static_cast<SDL_GamepadButton>(event.gbutton.button);
@@ -1358,6 +1474,9 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 			g_back_down = down;
 		} else if (button == SDL_GAMEPAD_BUTTON_START) {
 			g_start_down = down;
+		}
+		if (!down && g_held.load() == static_cast<int>(button) + 1) {
+			HoldStop();
 		}
 		if (!down) {
 			return false; // releases go on to the game: nothing stays held there
@@ -1367,6 +1486,11 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 		if (button == SDL_GAMEPAD_BUTTON_GUIDE || combination) {
 			SetState(GameMenuOpen() ? MenuState {} : MenuState {Page::Main, ItemResume});
 			return true;
+		}
+		if (MenuV2() && GameMenuOpen() &&
+		    (button == SDL_GAMEPAD_BUTTON_DPAD_UP || button == SDL_GAMEPAD_BUTTON_DPAD_DOWN ||
+		     ((button == SDL_GAMEPAD_BUTTON_DPAD_LEFT || button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) && LeftRightRepeats(GetState())))) {
+			HoldStart(button); // (before the step: the step may leave the page, the repeat then checks the page again)
 		}
 		switch (button) {
 			case SDL_GAMEPAD_BUTTON_DPAD_UP: return Navigate(-1, 0, false, false);
@@ -1399,11 +1523,18 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 		return true;
 	}
 	if (event.type == SDL_EVENT_KEY_DOWN && GameMenuOpen()) {
+		const bool repeat = event.key.repeat;
+		if (MenuV2() && repeat) { // a held key: no repeated confirm / back, no repeated step on a row that does not clamp
+			const bool lr = event.key.key == SDLK_LEFT || event.key.key == SDLK_RIGHT;
+			if ((lr && !LeftRightRepeats(GetState())) || !(lr || event.key.key == SDLK_UP || event.key.key == SDLK_DOWN)) {
+				return true;
+			}
+		}
 		switch (event.key.key) {
-			case SDLK_UP: return Navigate(-1, 0, false, false);
-			case SDLK_DOWN: return Navigate(1, 0, false, false);
-			case SDLK_LEFT: return Navigate(0, -1, false, false);
-			case SDLK_RIGHT: return Navigate(0, 1, false, false);
+			case SDLK_UP: return Navigate(-1, 0, false, false, repeat);
+			case SDLK_DOWN: return Navigate(1, 0, false, false, repeat);
+			case SDLK_LEFT: return Navigate(0, -1, false, false, repeat);
+			case SDLK_RIGHT: return Navigate(0, 1, false, false, repeat);
 			case SDLK_RETURN:
 			case SDLK_KP_ENTER: return Navigate(0, 0, true, false);
 			case SDLK_ESCAPE:
@@ -1416,6 +1547,10 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 
 bool GameMenuOpen() noexcept {
 	return g_open.load(std::memory_order_acquire);
+}
+
+int TakeGameMenuPadSync() noexcept {
+	return g_pad_sync.exchange(0, std::memory_order_acq_rel);
 }
 
 uint64_t GameMenuRevision() noexcept {

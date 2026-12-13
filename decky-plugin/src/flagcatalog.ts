@@ -191,6 +191,10 @@ export const FLAG_TABS: FlagTab[] = [
             ]),
             needs: "vrr_anchor",
           },
+          {
+            ...f("KYTY_MENU_V2", "Home menu: new controls (step 1)", "Off", "Restart and Exit open on Cancel; Cross opens and runs rows but never changes a value (Left / Right do); a held D-pad repeats (Up / Down everywhere, Left / Right on Post-processing); the game sees the controllers at rest while the menu is open, so nothing stays pushed after closing; the menu file is written once when the menu closes"),
+            needs: "menu_v2",
+          },
         ],
       },
     ],
