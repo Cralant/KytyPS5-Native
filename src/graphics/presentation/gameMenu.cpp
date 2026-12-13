@@ -1860,6 +1860,9 @@ void V2GraphicsRows(V2Page& p, const MenuState& state) {
 	const bool   restart_row = RestartExitCode() != 0;
 	for (const UpscalingItem item: items) {
 		if (item == UpItemBack) continue;
+		if (item == UpItemSharpness && (st.up ? st.upscaler : CurrentSettings().upscaler) != UpscalerKind::Fsr3) {
+			continue; // (RCAS sharpness is FSR 3.1 (Kyty)'s only: shown while it is in use or staged)
+		}
 		V2Row r;
 		r.desc = UpscalingNote(item);
 		r.step = [item](int d) { StepUpscaling(item, d); };
