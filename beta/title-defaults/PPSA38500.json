@@ -38,7 +38,7 @@
     "KYTY_STEAM_GRIP_SPEAKER_GAIN": "1.5"
   },
   "env_16cpu": {
-    "KYTY_THREAD_LAYOUT": "host",
+    "KYTY_THREAD_LAYOUT": "1",
     "KYTY_GUEST_CPU_THREADS": ""
   },
   "env_framegen": {
