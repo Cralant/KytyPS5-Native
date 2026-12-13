@@ -543,8 +543,15 @@ bool Claims(int controller) {
 	}
 	const auto     id      = static_cast<SDL_JoystickID>(controller);
 	const uint16_t vendor  = SDL_GetGamepadVendorForID(id);
-	const uint16_t product = SDL_GetGamepadProductForID(id);
+	uint16_t       product = SDL_GetGamepadProductForID(id);
 	const bool     triton  = vendor == kValve && (product == kTritonUsb || product == kTritonDongle);
+	// Steam Input's virtual gamepad says 28DE:1302 (USB) for a pad on the wireless dongle too: with no USB grip node and
+	// a dongle one, it is the dongle's (its own rate, format and mono check). (huntyh, #41)
+	if (triton && product == kTritonUsb && GripNodes(kTritonUsb).empty() && !GripNodes(kTritonDongle).empty()) {
+		std::fprintf(stderr, "SteamGrip: controller %d: no USB grip node but a dongle one: taken as 28DE:%04X\n", controller,
+		             kTritonDongle);
+		product = kTritonDongle;
+	}
 	const char*    name    = SDL_GetGamepadNameForID(id);
 	const char*    sdlpath = SDL_GetGamepadPathForID(id);
 	std::fprintf(stderr, "SteamGrip: controller %d is %04X:%04X (%s, type %d, %s)%s\n", controller, vendor, product,
@@ -604,7 +611,17 @@ bool Supported(int controller) {
 }
 
 bool OnReceiver(int controller) {
-	return Supported(controller) && SDL_GetGamepadProductForID(static_cast<SDL_JoystickID>(controller)) == kTritonDongle;
+	if (!Supported(controller)) {
+		return false;
+	}
+	// The product Claims settled on: Steam Input's virtual gamepad says 1302 (USB) for a pad on the dongle too.
+	{
+		std::lock_guard lock(g_mutex);
+		if (auto it = g_grips.find(controller); it != g_grips.end()) {
+			return it->second->pid == kTritonDongle;
+		}
+	}
+	return SDL_GetGamepadProductForID(static_cast<SDL_JoystickID>(controller)) == kTritonDongle;
 }
 
 bool ReceiverMono(int controller) {
