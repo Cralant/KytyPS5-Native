@@ -26,8 +26,5 @@
   "env_16cpu": {
     "KYTY_THREAD_LAYOUT": "host",
     "KYTY_GUEST_CPU_THREADS": ""
-  },
-  "env_framegen": {
-    "KYTY_FRAMEGEN_WORKING_HEIGHT": "1440"
   }
 }
