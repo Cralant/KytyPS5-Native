@@ -2961,11 +2961,8 @@ public:
 	// whose GPU waits are timed was, to tell a GPU wait for compute work from one for our own latency.
 	void NoteLabelWriters(bool acb, const Pm4TranslateResult& result) {
 		const double now = NowSecShadow();
-		if (m_label_writer.size() > 262144) {
-			m_label_writer.clear();
-		}
 		for (const auto& [addr, value]: result.label_writes) {
-			m_label_writer[addr] = LabelWriter {now, acb};
+			m_label_writer.Note(addr, LabelWriter {now, acb});
 		}
 		if (!acb) {
 			for (; m_wait_stamped < m_translator.GpuWaitsNext(); m_wait_stamped++) {
@@ -3139,9 +3136,9 @@ public:
 					}
 					if (label_waits == 2) {
 						const auto& info = m_acb_translator.GpuWait(from);
-						const auto  w    = m_label_writer.find(info.addr);
-						WaitAgg&    agg  = acb_by_writer[w == m_label_writer.end() ? "no writer seen"
-						                                    : w->second.acb       ? "an ACB"
+						const auto* w    = m_label_writer.Find(info.addr);
+						WaitAgg&    agg  = acb_by_writer[w == nullptr ? "no writer seen"
+						                                    : w->acb       ? "an ACB"
 						                                                          : "a DCB"];
 						agg.ms += one;
 						agg.max_ms = std::max(agg.max_ms, one);
@@ -3151,12 +3148,12 @@ public:
 					if (label_waits == 1) {
 						const auto&  info = m_translator.GpuWait(from);
 						const double t    = m_wait_dcb_time[from % kGpuTimesPairs];
-						const auto   w    = m_label_writer.find(info.addr);
+						const auto*  w    = m_label_writer.Find(info.addr);
 						double       lag  = 0;
 						std::string  key  = "no writer seen";
-						if (w != m_label_writer.end()) {
-							lag = (w->second.t - t) * 1e3;
-							if (!w->second.acb) {
+						if (w != nullptr) {
+							lag = (w->t - t) * 1e3;
+							if (!w->acb) {
 								key = "the DCB (or another DCB)";
 							} else if (lag <= 0) {
 								key = "an ACB translated before the DCB";
@@ -8983,8 +8980,42 @@ private:
 		double t   = 0;
 		bool   acb = false;
 	};
-	bool                                      m_trace_gpu = false;
-	std::unordered_map<uint64_t, LabelWriter> m_label_writer;
+	// The last writer of each label address, direct-mapped: a fixed 2^18 slots (6 MB, allocated on the first write),
+	// a new address overwrites whatever shared its slot. Bounded without a bulk clear: the unordered_map this replaces
+	// was cleared at 262,144 entries, and freeing them one by one stalled the submitting thread 20-40 ms every few
+	// seconds (Saros: every ~7 s), which showed up as a long frame in every FLIP_TRACE=gpu measurement.
+	class LabelWriterTable {
+	public:
+		void Note(uint64_t addr, const LabelWriter& w) {
+			if (m_slots.empty()) {
+				m_slots.resize(kSlots);
+			}
+			Slot& s = m_slots[Index(addr)];
+			s.addr  = addr;
+			s.used  = true;
+			s.w     = w;
+		}
+		[[nodiscard]] const LabelWriter* Find(uint64_t addr) const {
+			if (m_slots.empty()) {
+				return nullptr;
+			}
+			const Slot& s = m_slots[Index(addr)];
+			return s.used && s.addr == addr ? &s.w : nullptr;
+		}
+
+	private:
+		static constexpr uint32_t kBits  = 18;
+		static constexpr size_t   kSlots = size_t {1} << kBits;
+		struct Slot {
+			uint64_t    addr = 0;
+			LabelWriter w;
+			bool        used = false;
+		};
+		static size_t Index(uint64_t addr) { return static_cast<size_t>(((addr >> 2u) * 0x9E3779B97F4A7C15ull) >> (64u - kBits)); }
+		std::vector<Slot> m_slots;
+	};
+	bool             m_trace_gpu = false;
+	LabelWriterTable m_label_writer;
 	std::vector<double>                       m_wait_dcb_time;
 	// Per gfx GPU clock pair (FLIP_TRACE=gpu): the guest's submission, the worker taking it, the translation done, the CS
 	// ioctl done; FlipTrace splits the gfx ring's idle time between buffers by which of these came last.
