@@ -3825,7 +3825,7 @@ Pm4Translator::SplitHandle::~SplitHandle() = default;
 bool Pm4Translator::TranslateFastDefault() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_NATIVE_GPU_TRANSLATE_FAST");
-		return v != nullptr && v[0] == '1';
+		return v == nullptr || v[0] != '0'; // (bc250) on unless =0
 	}();
 	const int forced = g_translate_fast_override.load(std::memory_order_relaxed);
 	return forced >= 0 ? forced != 0 : on;
