@@ -1610,22 +1610,34 @@ int GetActiveControllerIdForUser(int user_id) {
 	return g_players[player]->GetActiveControllerId();
 }
 
-// The DualSense haptics backend drives a single pad (player 1's), so the pad-speaker and vibration ports
-// answer for that pad: a DualShock 4 must not be advertised as having them (padPorts.h). A Steam Controller (2026)
-// that the grip backend drives (KYTY_STEAM_GRIP_HAPTICS=1, its USB or dongle ids: SteamGrip::Supported) keeps them:
-// its grips play the vibration port's haptics and, with the grip speaker on, the pad speaker port, so answering the
-// main output there would leave the grips silent.
+// The DualSense haptics backend drives a single pad (player 1's), so the pad speaker and vibration ports
+// answer for that pad. The vibration port is advertised to every pad with rumble motors, but the pad speaker
+// only to a DualSense (or a Steam Controller (2026) whose grips take it); a DualShock 4 keeps both on the
+// main output (padPorts.h). A Steam Controller (2026) that the grip backend drives (KYTY_STEAM_GRIP_HAPTICS=1,
+// its USB or dongle ids: SteamGrip::Supported) keeps both: its grips play the vibration port's haptics and,
+// with the grip speaker on, the pad speaker port, so answering the main output there would leave them silent.
 // Caller holds g_router_mutex.
 static void PublishPadPorts() {
-	const int id = g_players[0] != nullptr ? g_players[0]->GetActiveControllerId() : -1;
-	bool      dualsense = false;
+	const int id        = g_players[0] != nullptr ? g_players[0]->GetActiveControllerId() : -1;
+	bool      speaker   = false;
+	bool      vibration = false;
 	if (id >= 0 && id != HOST_INPUT_CONTROLLER_ID) {
 		SDL_LockJoysticks();
 		auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
-		dualsense = pad != nullptr && (SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5 || SteamGrip::Supported(id));
+		if (pad != nullptr) {
+			const auto type = SDL_GetGamepadType(pad);
+			// A DualShock 4 is the pad whose Bluetooth input stopped when a title fed both ports.
+			vibration = type != SDL_GAMEPAD_TYPE_PS4;
+			speaker   = type == SDL_GAMEPAD_TYPE_PS5;
+		}
 		SDL_UnlockJoysticks();
+		// Asked outside the joystick lock: SDL_GetGamepad*ForID takes it itself.
+		if (SteamGrip::Supported(id)) {
+			speaker   = true;
+			vibration = true;
+		}
 	}
-	SetActiveControllerHasDualSensePorts(dualsense);
+	SetActiveControllerPadPorts(speaker, vibration);
 }
 
 bool IsPlayerConnected(int player) {

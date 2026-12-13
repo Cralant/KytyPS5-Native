@@ -1024,17 +1024,21 @@ int KYTY_SYSV_ABI AudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortS
 		// Report where each port type plays, as sceAudioOutGetPortState does (audio.cpp). Every port
 		// used to report output 1 (the main output), so a title polling the state of its pad speaker
 		// and vibration ports saw no controller there and fed them silence (the open-world title: no HD
-		// haptics or controller speaker). Pad ports play on the DualSense: 4.
+		// haptics or controller speaker). A pad port plays on the controller: 4.
 		if (!audioout2_port_type_is_object(port_state->port_type)) {
 			switch (audioout2_port_type_to_audio_out_type(port_state->port_type)) {
 				case AUDIO_OUT_PORT_TYPE_VOICE:
 				case AUDIO_OUT_PORT_TYPE_PERSONAL: state->output = 0x40; break;
 				case AUDIO_OUT_PORT_TYPE_PADSPK:
+					// Only a DualSense (or a Steam Controller (2026) whose grips take it) has this port.
+					// A DualShock 4 keeps the main-output answer: a title that feeds it a pad speaker
+					// the pad cannot take backs up its Bluetooth output until its input stops (PPSA38500).
+					state->output = Libs::Controller::ActiveControllerHasPadSpeakerPort() ? 4 : 1;
+					break;
 				case AUDIO_OUT_PORT_TYPE_VIBRATION:
-					// Only a host DualSense has these ports. A DualShock 4 keeps the old main-output
-					// answer, so a title does not feed a pad speaker the DS4 cannot take: its Bluetooth
-					// output path backs up and its input stops (PPSA38500, DualShock 4 over Bluetooth).
-					state->output = Libs::Controller::ActiveControllerHasDualSensePorts() ? 4 : 1;
+					// Every pad with rumble motors takes this port (an Xbox/XInput pad turns its PCM into
+					// motor requests); a DualShock 4 keeps the main-output answer with the pad speaker.
+					state->output = Libs::Controller::ActiveControllerHasVibrationPort() ? 4 : 1;
 					break;
 				case AUDIO_OUT_PORT_TYPE_AUX: state->output = 0x80; break;
 				default: state->output = 1; break;

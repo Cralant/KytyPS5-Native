@@ -770,46 +770,53 @@ void TestAdvancedGrainsPlayOldestFirst() {
 	AudioOut2::AudioOut2ContextDestroy(context);
 }
 
-// AudioOut2PortGetState tells a title where a port plays. Only a DualSense has the pad speaker (3) and
-// vibration (6) ports; a DualShock 4 has neither, and a title that feeds them congests the pad's Bluetooth
-// output until its input stops (PPSA38500). So those two ports report output 4 only when the active pad is
-// a DualSense, and the main output otherwise.
+// AudioOut2PortGetState tells a title where a port plays. The pad speaker (3) exists on a DualSense (and a
+// Steam Controller (2026) with grip speaker), while the vibration (6) port also serves every pad with rumble
+// motors: an Xbox/XInput pad turns its PCM into motor requests. A DualShock 4 keeps both on the main output,
+// because a title that fed them to it backed up its Bluetooth output until its input stopped (PPSA38500).
 void TestPadPortsFollowTheActivePad() {
 	auto make = [](uint16_t port_type) {
 		PortParam param    = MakeParam();
 		param.port_type    = port_type;
 		return param;
 	};
-	for (const uint16_t pad_port: {uint16_t {3}, uint16_t {6}}) {
-		const auto context = CreateContext();
-		const auto port    = CreatePort(context, make(pad_port));
+	const auto context        = CreateContext();
+	const auto speaker_port   = CreatePort(context, make(3));
+	const auto vibration_port = CreatePort(context, make(6));
+	PortState  state {};
 
-		Libs::Controller::SetActiveControllerHasDualSensePorts(false);
-		PortState state {};
-		Check(AudioOut2::AudioOut2PortGetState(port, AsState(&state)) == OK,
-		      "pad port state without a DualSense failed");
-		Check(state.output == 1, "a pad port claimed a DualSense output without one");
+	auto output = [&](auto port) {
+		Check(AudioOut2::AudioOut2PortGetState(port, AsState(&state)) == OK, "pad port state failed");
+		return state.output;
+	};
 
-		Libs::Controller::SetActiveControllerHasDualSensePorts(true);
-		Check(AudioOut2::AudioOut2PortGetState(port, AsState(&state)) == OK,
-		      "pad port state with a DualSense failed");
-		Check(state.output == 4, "a pad port did not report the DualSense output");
+	// No pad, or a DualShock 4: the main output.
+	Libs::Controller::SetActiveControllerPadPorts(false, false);
+	Check(output(speaker_port) == 1 && output(vibration_port) == 1, "a pad port claimed a controller without one");
 
-		Libs::Controller::SetActiveControllerHasDualSensePorts(false);
-		AudioOut2::AudioOut2PortDestroy(port);
-		AudioOut2::AudioOut2ContextDestroy(context);
-	}
+	// A DualSense has both ports.
+	Libs::Controller::SetActiveControllerPadPorts(true, true);
+	Check(output(speaker_port) == 4, "the pad speaker port did not report a DualSense");
+	Check(output(vibration_port) == 4, "the vibration port did not report a DualSense");
+
+	// An Xbox/XInput pad has no pad speaker, but its rumble motors take the vibration port.
+	Libs::Controller::SetActiveControllerPadPorts(false, true);
+	Check(output(speaker_port) == 1, "an Xbox pad claimed a pad speaker it does not have");
+	Check(output(vibration_port) == 4, "an Xbox pad did not report its vibration port");
+
+	Libs::Controller::SetActiveControllerPadPorts(false, false);
+	AudioOut2::AudioOut2PortDestroy(speaker_port);
+	AudioOut2::AudioOut2PortDestroy(vibration_port);
+	AudioOut2::AudioOut2ContextDestroy(context);
 
 	// Ports that are not the pad's keep their own answers either way.
-	const auto context = CreateContext();
-	const auto main    = CreatePort(context, make(0));
-	Libs::Controller::SetActiveControllerHasDualSensePorts(true);
-	PortState state {};
-	Check(AudioOut2::AudioOut2PortGetState(main, AsState(&state)) == OK && state.output == 1,
-	      "the main output followed the pad");
-	Libs::Controller::SetActiveControllerHasDualSensePorts(false);
+	const auto main_context = CreateContext();
+	const auto main         = CreatePort(main_context, make(0));
+	Libs::Controller::SetActiveControllerPadPorts(true, true);
+	Check(output(main) == 1, "the main output followed the pad");
+	Libs::Controller::SetActiveControllerPadPorts(false, false);
 	AudioOut2::AudioOut2PortDestroy(main);
-	AudioOut2::AudioOut2ContextDestroy(context);
+	AudioOut2::AudioOut2ContextDestroy(main_context);
 }
 
 void TestPortGainAndValidation() {
