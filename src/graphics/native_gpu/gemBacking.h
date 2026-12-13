@@ -798,10 +798,11 @@ public:
 	}
 
 	~GemBacking() {
-		if (m_win != nullptr) {
-			m_win->Close();
-			delete m_win;
-			m_win = nullptr;
+		if (m_win_own != nullptr) { // every window, opened or not yet published
+			m_win.store(nullptr, std::memory_order_release);
+			m_win_own->Close();
+			delete m_win_own;
+			m_win_own = nullptr;
 		}
 		if (PrtNetOnUnlocked()) {
 			std::fprintf(stderr, "GemBacking: PRT net: %llu pre-splits (%llu skipped), %llu unmaps left PRT\n",
@@ -910,7 +911,10 @@ public:
 		m_mapping_index.Erase(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
 		// KYTY_AMM_WINMAP: pieces inside a window with its CPU side are queued window ops (no pretouch: the kernel writes
 		// their page tables at the batch).
-		const bool win = m_win != nullptr && m_win->CpuTouches(vaddr, size);
+		const bool win = Win() != nullptr && Win()->CpuTouches(vaddr, size);
+		if (const auto* wo = Win(); wo != nullptr) { // KYTY_AMM_STATS / KYTY_DMEM_WINMAP: where views land
+			m_win_views[win ? 0 : (wo->Overlaps(vaddr, size) ? 1 : 2)].fetch_add(1, std::memory_order_relaxed);
+		}
 		bool ok = ForEachBackingPiece(offset, size,
 		                              [&](const Bo& bo, uint64_t bo_size, uint64_t inner, bool resident, bool carved, uint64_t done, uint64_t part) {
 			if (win) {
@@ -1031,6 +1035,8 @@ public:
 	// GPU ops pass through to GEM_VA (counted by reason); CPU pieces make the window give its CPU side up for good
 	// (WinEjectCpuLocked: placeholder over the window, every piece mapped again with mmap), counted and logged once by
 	// reason. The page-table waits a VaSync would make inside a scope are made once at its end, with the same rules.
+	// KYTY_DMEM_WINMAP (AddDmemWindows) adds windows over direct memory below the AMM range to the same object, with the
+	// same rules; the two switches share the kernel's budget of windows per DRM file.
 	static int WinMapMode() {
 		static const int mode = [] {
 			const char* v = std::getenv("KYTY_AMM_WINMAP");
@@ -1044,13 +1050,42 @@ public:
 		}();
 		return mode;
 	}
-	[[nodiscard]] bool WinActive() const { return m_win != nullptr; }
-	[[nodiscard]] const WinMap::Stats* WinStats() const { return m_win != nullptr ? &m_win->stats : nullptr; }
+	// (bc250) KYTY_DMEM_WINMAP: windows over direct memory below the AMM range, read once; off by default. 1: windows at
+	// start over the explicit ranges of KYTY_DMEM_WINMAP_RANGES (Saros, Ghost of Yotei: the ranges a trace showed their
+	// direct maps in) and at sceKernelSetPrtAperture over each PRT aperture (Demon's Souls, GT7), the CPU side where the
+	// window's range is one empty host placeholder when it opens, the GPU side always; 2: GPU side only; 0 or unset: off.
+	// Windows are never closed during a run: an aperture that moves keeps its old windows (they stay valid for whatever is
+	// mapped there) and the new range gets windows only while the budget lasts. The part of a range without windows maps
+	// as before (per piece: mmap and GEM_VA).
+	static int DmemWinMapMode() {
+		static const int mode = [] {
+			const char* v = std::getenv("KYTY_DMEM_WINMAP");
+			if (v == nullptr || v[0] == '\0' || v[0] == '0') {
+				return 0;
+			}
+			return v[0] == '2' ? 2 : 1;
+		}();
+		return mode;
+	}
+	static bool AnyWinMapWanted() { return WinMapMode() != 0 || DmemWinMapMode() != 0; }
+	[[nodiscard]] bool WinActive() const { return Win() != nullptr; }
+	[[nodiscard]] const WinMap::Stats* WinStats() const { return Win() != nullptr ? &Win()->stats : nullptr; }
+	// Window count and budget (0 and 0 before any window opened).
+	[[nodiscard]] uint32_t WinCount() const { return Win() != nullptr ? Win()->Count() : 0; }
+	[[nodiscard]] uint32_t WinLimit() const { return Win() != nullptr ? Win()->Limit() : 0; }
+	// MapView's views so far: [0] in windows with their CPU side, [1] in windows without it (GPU side only or ejected),
+	// [2] outside every window (counted only once a window exists).
+	[[nodiscard]] uint64_t WinViews(uint32_t k) const { return k < m_win_views.size() ? m_win_views[k].load(std::memory_order_relaxed) : 0; }
 
-	// Windows over guest range [base, base + size). False (and everything as before) when KYTY_AMM_WINMAP=0, blocks are
-	// not always-valid GTT buffers, or the kernel has no windows; the reason is logged once.
+	// Windows over guest range [base, base + size) (the AMM range, at startup, before any other window). False (and
+	// everything as before) when KYTY_AMM_WINMAP=0, blocks are not always-valid GTT buffers, or the kernel has no
+	// windows; the reason is logged once.
 	bool EnableWindows(uint64_t base, uint64_t size) {
-		if (WinMapMode() == 0 || m_win != nullptr) {
+		if (WinMapMode() == 0) {
+			return false;
+		}
+		std::lock_guard<std::mutex> add(m_win_add_lock);
+		if (m_win_amm) {
 			return false;
 		}
 		if (!AlwaysValidWanted() || m_kfd_memory) {
@@ -1058,34 +1093,107 @@ public:
 			                     "direct memory maps as before\n");
 			return false;
 		}
-		const int fd = m_drm_fd;
-		auto*     w  = new WinMap::Windows([fd](unsigned long request, void* arg) { return ::ioctl(fd, request, arg) == -1 ? -errno : 0; });
-		char      why[256] = {};
+		char  why[256] = {};
+		auto* w        = WinObjectAddLocked();
+		const uint32_t first = w->Count();
 		if (!w->Open(base, size, WinMapMode() == 1, m_drm_fd, why, sizeof(why))) {
 			std::fprintf(stderr, "[amm-winmap] off: %s; direct memory maps as before\n", why);
-			delete w;
 			return false;
 		}
+		m_win_amm = true;
 		uint32_t cpu = 0;
 		uint32_t exec = 0;
-		for (uint32_t i = 0; i < w->Count(); i++) {
+		for (uint32_t i = first; i < w->Count(); i++) {
 			cpu += w->At(i).cpu.load() ? 1u : 0u;
 			exec += w->At(i).exec ? 1u : 0u;
 		}
-		{
-			GemLockSite                 gem_lock_site(__func__);
-			std::lock_guard<TimedMutex> lock(m_lock);
-			m_win = w;
-		}
+		WinPublishAddLocked();
 		const auto& q = w->Query();
 		std::fprintf(stderr,
 		             "[amm-winmap] on: %u window(s) of up to %llu GiB over 0x%llx +0x%llx (the extended/AMM guest range), CPU side on %u "
 		             "(%u executable), GPU side on all; kernel: version %u, max ops %u, max pinned %llu MiB; batches %s, explicit sync %d\n",
-		             w->Count(), static_cast<unsigned long long>((q.max_size != 0 ? std::min(q.max_size, WinMap::Uapi::kMaxSize) : WinMap::Uapi::kMaxSize) >> 30u),
+		             w->Count() - first, static_cast<unsigned long long>(w->Chunk() >> 30u),
 		             static_cast<unsigned long long>(base), static_cast<unsigned long long>(size), cpu, exec, q.version, q.max_ops,
 		             static_cast<unsigned long long>(q.max_pinned >> 20u), WinScopeBatching() ? "span each mapping call" : "one per update",
 		             m_va_explicit ? 1 : 0);
 		return true;
+	}
+
+	// KYTY_DMEM_WINMAP: windows over the parts of direct-memory range [base, base + size) that have none yet, while the
+	// budget lasts (`label` names the range in the log: "range N", "aperture N"). cpu_ok decides each window's CPU side
+	// (mode 1; mode 2 opens the GPU side only). Logs one line per call that opened a window, one per window (which sides
+	// it got and why not the CPU side), the first time the budget runs out, and a failed CREATE. The number of windows
+	// opened. Called before the title runs (explicit ranges) or under the memory operation lock (apertures); not with
+	// m_lock held.
+	uint32_t AddDmemWindows(uint64_t base, uint64_t size, const char* label, const WinMap::Windows::CpuCheck& cpu_ok) {
+		if (DmemWinMapMode() == 0 || size == 0) {
+			return 0;
+		}
+		std::lock_guard<std::mutex> add(m_win_add_lock);
+		if (!AlwaysValidWanted() || m_kfd_memory) {
+			if (!m_dmem_win_told_off) {
+				m_dmem_win_told_off = true;
+				std::fprintf(stderr, "[dmem-winmap] off: blocks are not always-valid GTT buffers here (KFD memory or always-valid off); "
+				                     "direct memory maps as before\n");
+			}
+			return 0;
+		}
+		auto* w        = WinObjectAddLocked();
+		char  why[256] = {};
+		if (!w->Init(why, sizeof(why))) {
+			if (!m_dmem_win_told_off) {
+				m_dmem_win_told_off = true;
+				std::fprintf(stderr, "[dmem-winmap] off: %s; direct memory maps as before\n", why);
+			}
+			return 0;
+		}
+		WinMap::Windows::Added added;
+		w->AddRange(base, size, DmemWinMapMode() == 1 ? cpu_ok : WinMap::Windows::CpuCheck(), m_drm_fd, &added);
+		WinPublishAddLocked();
+		uint32_t cpu = 0;
+		for (uint32_t k = 0; k < added.count; k++) {
+			cpu += added.windows[k].cpu ? 1u : 0u;
+		}
+		m_dmem_win_opened += added.count;
+		if (added.count != 0 || added.error != 0) {
+			std::fprintf(stderr,
+			             "[dmem-winmap] %s 0x%llx +0x%llx: %u window(s) opened, CPU and GPU side %u, GPU side only %u; %llu MiB already in "
+			             "windows, %llu MiB left without (maps as before); windows of the DRM file %u of %u (mode %d)\n",
+			             label, static_cast<unsigned long long>(base), static_cast<unsigned long long>(size), added.count, cpu, added.count - cpu,
+			             static_cast<unsigned long long>(added.already >> 20u), static_cast<unsigned long long>(added.left_size >> 20u), w->Count(),
+			             w->Limit(), DmemWinMapMode());
+			for (uint32_t k = 0; k < added.count; k++) {
+				const auto& o = added.windows[k];
+				if (o.cpu) {
+					std::fprintf(stderr, "[dmem-winmap]   window %u 0x%llx +0x%llx: CPU and GPU side%s\n", o.id, static_cast<unsigned long long>(o.va),
+					             static_cast<unsigned long long>(o.size), o.exec ? "" : " (not executable)");
+				} else {
+					std::fprintf(stderr, "[dmem-winmap]   window %u 0x%llx +0x%llx: GPU side only (%s)\n", o.id, static_cast<unsigned long long>(o.va),
+					             static_cast<unsigned long long>(o.size), o.why);
+				}
+			}
+		}
+		if (added.error != 0) {
+			std::fprintf(stderr, "[dmem-winmap] %s: CREATE at 0x%llx failed: %s; the rest (%llu MiB) maps as before\n", label,
+			             static_cast<unsigned long long>(added.left_va), std::strerror(-added.error),
+			             static_cast<unsigned long long>(added.left_size >> 20u));
+		}
+		if (added.budget) {
+			m_dmem_win_budget_out++;
+			if (m_dmem_win_budget_out == 1) {
+				std::fprintf(stderr,
+				             "[dmem-winmap] %s: window budget used up (%u of %u windows of the DRM file): 0x%llx, %llu MiB of it maps as before "
+				             "(per piece); logged once, later ranges without budget only counted\n",
+				             label, w->Count(), w->Limit(), static_cast<unsigned long long>(added.left_va),
+				             static_cast<unsigned long long>(added.left_size >> 20u));
+			}
+		}
+		return added.count;
+	}
+	// Ranges that found the budget used up so far (0 when it never ran out).
+	[[nodiscard]] uint32_t DmemWinBudgetOut() const {
+		std::lock_guard<std::mutex> add(m_win_add_lock);
+		return m_dmem_win_budget_out;
 	}
 
 	// The per-thread scope state: depth, and the page-table wait the thread's VaSyncs left for the scope's end.
@@ -1114,7 +1222,7 @@ public:
 	// without windows. Must not be opened or closed with m_lock held.
 	class WinScope {
 	public:
-		explicit WinScope(const GemBacking* g): m_gem(g != nullptr && g->m_win != nullptr ? g : nullptr) {
+		explicit WinScope(const GemBacking* g): m_gem(g != nullptr && g->Win() != nullptr ? g : nullptr) {
 			if (m_gem != nullptr) {
 				WinThread().depth++;
 			}
@@ -1134,14 +1242,14 @@ public:
 	// UnmapRun's CPU side: 0 when [vaddr, vaddr + size) touches no window with its CPU side (the caller maps its
 	// placeholder as before), 1 done (window parts queued, other parts given their placeholder), -1 a placeholder failed.
 	int WinCpuUnmap(uint64_t vaddr, uint64_t size) const {
-		if (m_win == nullptr || !m_win->CpuTouches(vaddr, size)) {
+		if (Win() == nullptr || !Win()->CpuTouches(vaddr, size)) {
 			return 0;
 		}
 		bool       ok = true;
 		WinCpuLock cpu(*this);
-		m_win->Split(vaddr, size, [&](int i, uint64_t va, uint64_t len, uint64_t) {
-			if (i >= 0 && m_win->At(static_cast<uint32_t>(i)).cpu.load(std::memory_order_acquire)) {
-				m_win->At(static_cast<uint32_t>(i)).pieces.Erase(va, len);
+		Win()->Split(vaddr, size, [&](int i, uint64_t va, uint64_t len, uint64_t) {
+			if (i >= 0 && Win()->At(static_cast<uint32_t>(i)).cpu.load(std::memory_order_acquire)) {
+				Win()->At(static_cast<uint32_t>(i)).pieces.Erase(va, len);
 				WinCpuEnqueueLocked(static_cast<uint32_t>(i), {va, len, 0, 0, WinMap::Uapi::kUnmap, WinMap::Uapi::kSkipGpu, 0});
 				return;
 			}
@@ -1158,16 +1266,16 @@ public:
 	// side (the caller calls mprotect as before), 1 done, -1 an mprotect outside the windows failed. Execute-only and
 	// write-only pages map readable too (WinMap::CpuProt).
 	int WinCpuProtect(uint64_t vaddr, uint64_t size, int prot) const {
-		if (m_win == nullptr || !m_win->CpuTouches(vaddr, size)) {
+		if (Win() == nullptr || !Win()->CpuTouches(vaddr, size)) {
 			return 0;
 		}
 		bool                              ok = true;
 		const uint32_t                    cp = WinMap::CpuProt(prot);
 		std::vector<WinMap::Uapi::Op>     ops;
 		WinCpuLock                        cpu(*this);
-		m_win->Split(vaddr, size, [&](int i, uint64_t va, uint64_t len, uint64_t) {
-			if (i >= 0 && m_win->At(static_cast<uint32_t>(i)).cpu.load(std::memory_order_acquire)) {
-				auto& w = m_win->At(static_cast<uint32_t>(i));
+		Win()->Split(vaddr, size, [&](int i, uint64_t va, uint64_t len, uint64_t) {
+			if (i >= 0 && Win()->At(static_cast<uint32_t>(i)).cpu.load(std::memory_order_acquire)) {
+				auto& w = Win()->At(static_cast<uint32_t>(i));
 				if ((cp & WinMap::Uapi::kCpuExec) == 0 || w.exec) {
 					ops.clear();
 					w.pieces.Protect(va, len, cp, [&](uint64_t start, const WinMap::Piece& p) {
@@ -1191,11 +1299,11 @@ public:
 
 	// A private (anonymous) commit is about to go into [vaddr, vaddr + size): each window there gives its CPU side up.
 	void WinEjectRange(uint64_t vaddr, uint64_t size, uint32_t reason) const {
-		if (m_win == nullptr || !m_win->CpuTouches(vaddr, size)) {
+		if (Win() == nullptr || !Win()->CpuTouches(vaddr, size)) {
 			return;
 		}
 		WinCpuLock cpu(*this);
-		m_win->Split(vaddr, size, [&](int i, uint64_t, uint64_t, uint64_t) {
+		Win()->Split(vaddr, size, [&](int i, uint64_t, uint64_t, uint64_t) {
 			if (i >= 0) {
 				WinEjectCpuLocked(static_cast<uint32_t>(i), reason);
 			}
@@ -1207,7 +1315,7 @@ public:
 	// up). An access where nothing is mapped in a window gets SEGV_MAPERR where the placeholder gave SEGV_ACCERR; Kyty's
 	// handlers do not look at si_code. One retry per address in a row, so a real fault still reaches the other handlers.
 	bool WinFaultRetry(uint64_t addr) const noexcept {
-		const WinMap::Windows* win = m_win;
+		const WinMap::Windows* win = Win();
 		if (win == nullptr) {
 			return false;
 		}
@@ -1241,6 +1349,25 @@ public:
 	}
 
 private:
+	// The published window object (null until it holds a window); acquire, so a reader sees the entries it publishes.
+	[[nodiscard]] WinMap::Windows* Win() const { return m_win.load(std::memory_order_acquire); }
+	// The window object, created at the first range added; not published until it holds a window. m_win_add_lock held.
+	WinMap::Windows* WinObjectAddLocked() {
+		if (m_win_own == nullptr) {
+			const int fd = m_drm_fd;
+			m_win_own    = new WinMap::Windows([fd](unsigned long request, void* arg) { return ::ioctl(fd, request, arg) == -1 ? -errno : 0; });
+		}
+		return m_win_own;
+	}
+	// Publishes the object once it holds a window (under m_lock, as the AMM windows always were); later windows publish
+	// themselves through the object's count. m_win_add_lock held.
+	void WinPublishAddLocked() {
+		if (m_win_own != nullptr && m_win_own->Count() != 0 && Win() == nullptr) {
+			GemLockSite                 gem_lock_site(__func__);
+			std::lock_guard<TimedMutex> lock(m_lock);
+			m_win.store(m_win_own, std::memory_order_release);
+		}
+	}
 	static int WinTid() {
 		static thread_local int tid = 0;
 		if (tid == 0) {
@@ -1266,7 +1393,7 @@ private:
 	};
 
 	void WinNote(uint32_t reason, const char* detail) const {
-		m_win->stats.reasons[reason].fetch_add(1, std::memory_order_relaxed);
+		Win()->stats.reasons[reason].fetch_add(1, std::memory_order_relaxed);
 		static std::array<std::atomic<bool>, WinMap::kReasonCount> told {};
 		if (!told[reason].exchange(true)) {
 			std::fprintf(stderr, "[amm-winmap] first fallback, %s: %s\n", WinMap::ReasonName(reason), detail);
@@ -1278,7 +1405,7 @@ private:
 		return m_av_handles.count(handle) != 0;
 	}
 	void NoteAlwaysValidHandle(uint32_t handle, bool add) const {
-		if (WinMapMode() == 0) {
+		if (!AnyWinMapWanted()) {
 			return;
 		}
 		std::lock_guard<std::mutex> lock(m_av_lock);
@@ -1291,15 +1418,15 @@ private:
 
 	// m_win_cpu_lock held.
 	void WinCpuEnqueueLocked(uint32_t i, const WinMap::Uapi::Op& op) const {
-		auto& w = m_win->At(i);
+		auto& w = Win()->At(i);
 		w.cpu_ops.push_back(op);
 		w.cpu_queued.store(static_cast<uint32_t>(w.cpu_ops.size()), std::memory_order_release);
-		if (w.cpu_ops.size() >= m_win->MaxOps()) {
+		if (w.cpu_ops.size() >= Win()->MaxOps()) {
 			WinFlushCpuWindowLocked(i);
 		}
 	}
 	void WinFlushCpuWindowLocked(uint32_t i) const {
-		auto& w = m_win->At(i);
+		auto& w = Win()->At(i);
 		if (w.cpu_ops.empty()) {
 			return;
 		}
@@ -1307,7 +1434,7 @@ private:
 		uint32_t       done  = 0;
 		uint32_t       fail  = ~0u;
 		const uint32_t n     = static_cast<uint32_t>(w.cpu_ops.size());
-		const int      r     = m_win->Submit(i, w.cpu_ops.data(), n, 0, 0, nullptr, &point, &done, &fail, false);
+		const int      r     = Win()->Submit(i, w.cpu_ops.data(), n, 0, 0, nullptr, &point, &done, &fail, false);
 		w.cpu_ops.clear();
 		w.cpu_queued.store(0, std::memory_order_release);
 		if (r != 0) {
@@ -1319,7 +1446,7 @@ private:
 		}
 	}
 	void WinFlushCpuLocked() const {
-		for (uint32_t i = 0; i < m_win->Count(); i++) {
+		for (uint32_t i = 0; i < Win()->Count(); i++) {
 			WinFlushCpuWindowLocked(i);
 		}
 	}
@@ -1330,14 +1457,16 @@ private:
 	// table names (a block changes buffer only after WinSettleBackingUnlocked).
 	void WinEjectCpuLocked(uint32_t i, uint32_t reason) const {
 		char detail[96];
-		std::snprintf(detail, sizeof(detail), "window %u", m_win->At(i).id);
+		std::snprintf(detail, sizeof(detail), "window %u", Win()->At(i).id);
 		WinEjectCpuLockedNoted(i, reason, detail);
 	}
 	void WinEjectCpuLockedNoted(uint32_t i, uint32_t reason, const char* detail) const {
-		auto& w = m_win->At(i);
+		auto& w = Win()->At(i);
 		if (!w.cpu.load(std::memory_order_acquire)) {
 			return;
 		}
+		struct timespec t0 {};
+		clock_gettime(CLOCK_MONOTONIC, &t0);
 		m_win_ejecting.fetch_add(1, std::memory_order_seq_cst);
 		w.cpu_ops.clear();
 		w.cpu_queued.store(0, std::memory_order_release);
@@ -1365,11 +1494,14 @@ private:
 		w.pieces.Clear();
 		w.ejected.fetch_add(1, std::memory_order_release);
 		m_win_ejecting.fetch_sub(1, std::memory_order_seq_cst);
+		struct timespec t1 {};
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		const double ms = static_cast<double>((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)) / 1e6;
 		WinNote(reason, detail);
-		std::fprintf(stderr, "[amm-winmap] window %u (0x%llx +0x%llx): CPU side given up (%s): %llu piece(s) mapped again with mmap, %llu failed; "
-		             "its GPU side stays batched\n",
+		std::fprintf(stderr, "[amm-winmap] window %u (0x%llx +0x%llx): CPU side given up (%s): %llu piece(s) mapped again with mmap, %llu failed, "
+		             "in %.1f ms (faulting threads waited); its GPU side stays batched\n",
 		             w.id, static_cast<unsigned long long>(w.va), static_cast<unsigned long long>(w.size), WinMap::ReasonName(reason),
-		             static_cast<unsigned long long>(pieces), static_cast<unsigned long long>(failed));
+		             static_cast<unsigned long long>(pieces), static_cast<unsigned long long>(failed), ms);
 	}
 
 	// m_lock held: a buffer under backing [offset, offset + size) is about to change (promotion of a resident block,
@@ -1377,13 +1509,13 @@ private:
 	// those bytes gives its CPU side up (the window cannot map the new buffer when it is not always valid, and its pieces
 	// name the old one).
 	void WinSettleBackingUnlocked(uint64_t offset, uint64_t size) const {
-		if (m_win == nullptr) {
+		if (Win() == nullptr) {
 			return;
 		}
 		WinFlushGpuUnlocked();
 		WinCpuLock cpu(*this);
-		for (uint32_t i = 0; i < m_win->Count(); i++) {
-			auto& w = m_win->At(i);
+		for (uint32_t i = 0; i < Win()->Count(); i++) {
+			auto& w = Win()->At(i);
 			if (w.cpu.load(std::memory_order_acquire) && w.pieces.RefersTo(offset, size)) {
 				WinEjectCpuLocked(i, WinMap::kEjectBacking);
 			}
@@ -1397,9 +1529,9 @@ private:
 	                            uint64_t backing, int prot) const {
 		bool       ok = true;
 		WinCpuLock cpu(*this);
-		m_win->Split(dst, part, [&](int i, uint64_t va, uint64_t len, uint64_t delta) {
-			if (i >= 0 && m_win->At(static_cast<uint32_t>(i)).cpu.load(std::memory_order_acquire)) {
-				auto&          w   = m_win->At(static_cast<uint32_t>(i));
+		Win()->Split(dst, part, [&](int i, uint64_t va, uint64_t len, uint64_t delta) {
+			if (i >= 0 && Win()->At(static_cast<uint32_t>(i)).cpu.load(std::memory_order_acquire)) {
+				auto&          w   = Win()->At(static_cast<uint32_t>(i));
 				const uint32_t cp  = WinMap::CpuProt(prot);
 				uint32_t       why = WinMap::kReasonCount;
 				if (carved) {
@@ -1439,13 +1571,13 @@ private:
 	// queue went out, so the updates keep their order).
 	static constexpr int kWinPass = 1;
 	int WinVaOpUnlocked(uint32_t op, uint32_t handle, uint64_t vaddr, uint64_t offset_in_bo, uint64_t size, uint32_t page_flags) const {
-		if (!m_win->Overlaps(vaddr, size)) {
+		if (!Win()->Overlaps(vaddr, size)) {
 			return kWinPass;
 		}
 		uint32_t reason = WinMap::kReasonCount;
 		uint32_t kind   = 0;
 		uint32_t gflags = 0;
-		if (!m_win->Covers(vaddr, size)) {
+		if (!Win()->Covers(vaddr, size)) {
 			reason = WinMap::kPassEdge;
 		} else if (op == AMDGPU_VA_OP_REPLACE && handle != 0) {
 			if ((page_flags & ~WinMap::Uapi::kGpuMapFlags) != 0) {
@@ -1478,12 +1610,12 @@ private:
 		if (VaJournal::On()) {
 			VaJournal::Op(op, 0, handle, page_flags, vaddr, size, offset_in_bo, 0, VaChanges(), 0);
 		}
-		m_win->Split(vaddr, size, [&](int i, uint64_t va, uint64_t len, uint64_t delta) {
-			auto& w = m_win->At(static_cast<uint32_t>(i));
+		Win()->Split(vaddr, size, [&](int i, uint64_t va, uint64_t len, uint64_t delta) {
+			auto& w = Win()->At(static_cast<uint32_t>(i));
 			w.gpu_ops.push_back({va, len, kind == WinMap::Uapi::kMap ? offset_in_bo + delta : 0, kind == WinMap::Uapi::kMap ? handle : 0, kind,
 			                     WinMap::Uapi::kSkipCpu, gflags});
 			m_win_gpu_queued.fetch_add(1, std::memory_order_release);
-			if (w.gpu_ops.size() >= m_win->MaxOps()) {
+			if (w.gpu_ops.size() >= Win()->MaxOps()) {
 				WinFlushGpuWindowUnlocked(static_cast<uint32_t>(i));
 			}
 		});
@@ -1492,11 +1624,11 @@ private:
 	}
 
 	int WinFlushGpuUnlocked() const {
-		if (m_win == nullptr) {
+		if (Win() == nullptr) {
 			return 0;
 		}
 		int result = 0;
-		for (uint32_t i = 0; i < m_win->Count(); i++) {
+		for (uint32_t i = 0; i < Win()->Count(); i++) {
 			const int r = WinFlushGpuWindowUnlocked(i);
 			result      = r != 0 ? r : result;
 		}
@@ -1505,7 +1637,7 @@ private:
 	// One batch: one timeline point, as one GEM_VA. A refused batch turns window GPU ops off for good: the ops not
 	// applied go out as GEM_VA now (logged by VaOpDirect if they fail too) and later updates pass through.
 	int WinFlushGpuWindowUnlocked(uint32_t i) const {
-		auto& w = m_win->At(i);
+		auto& w = Win()->At(i);
 		if (w.gpu_ops.empty()) {
 			return 0;
 		}
@@ -1513,7 +1645,7 @@ private:
 		uint32_t       done  = 0;
 		uint32_t       fail  = ~0u;
 		const uint32_t n     = static_cast<uint32_t>(w.gpu_ops.size());
-		const int      r     = m_win->Submit(i, w.gpu_ops.data(), n, m_va_explicit ? kVmExplicitSync : 0u, m_va_syncobj,
+		const int      r     = Win()->Submit(i, w.gpu_ops.data(), n, m_va_explicit ? kVmExplicitSync : 0u, m_va_syncobj,
 		                                     m_va_syncobj != 0 ? &m_va_next_point : nullptr, &point, &done, &fail, true);
 		m_win_gpu_queued.fetch_sub(n, std::memory_order_release);
 		if (done != 0) {
@@ -1606,7 +1738,7 @@ private:
 		}
 		const bool first  = m_win_report_at == 0;
 		m_win_report_at   = now.tv_sec + 10;
-		const auto& s     = m_win->stats;
+		const auto& s     = Win()->stats;
 		const std::array<uint64_t, 5> cur {s.cpu_batches.load(), s.gpu_batches.load(), s.cpu_ops.load(), s.gpu_ops.load(), s.ioctl_ns.load()};
 		std::array<uint64_t, 5>       d {};
 		for (size_t k = 0; k < cur.size(); k++) {
@@ -1617,22 +1749,24 @@ private:
 			return;
 		}
 		uint32_t cpu_on = 0;
-		for (uint32_t i = 0; i < m_win->Count(); i++) {
-			cpu_on += m_win->At(i).cpu.load() ? 1u : 0u;
+		for (uint32_t i = 0; i < Win()->Count(); i++) {
+			cpu_on += Win()->At(i).cpu.load() ? 1u : 0u;
 		}
 		const uint64_t batches = d[0] + d[1];
 		const auto     r       = [&](uint32_t k) { return static_cast<unsigned long long>(s.reasons[k].load()); };
 		std::fprintf(stderr,
 		             "[amm-winmap] 10s: batches cpu %llu gpu %llu, ops cpu %llu gpu %llu, %.1f ops/batch, ioctl %.2f ms (%.1f us/batch), retries %llu | "
 		             "total: cpu pages mapped %llu unmapped %llu; gpu pass-through flags %llu handle %llu kind %llu edge %llu; "
-		             "ejects non-resident %llu carve %llu exec %llu commit %llu backing %llu cpu-batch %llu; gpu-batch-off %llu; windows with CPU side %u/%u\n",
+		             "ejects non-resident %llu carve %llu exec %llu commit %llu backing %llu cpu-batch %llu; gpu-batch-off %llu; windows with CPU side %u/%u; "
+		             "views in CPU-side windows %llu, in windows without CPU side %llu, outside %llu\n",
 		             static_cast<unsigned long long>(d[0]), static_cast<unsigned long long>(d[1]), static_cast<unsigned long long>(d[2]),
 		             static_cast<unsigned long long>(d[3]), batches != 0 ? static_cast<double>(d[2] + d[3]) / static_cast<double>(batches) : 0.0,
 		             static_cast<double>(d[4]) / 1e6, batches != 0 ? static_cast<double>(d[4]) / 1e3 / static_cast<double>(batches) : 0.0,
 		             static_cast<unsigned long long>(s.retries.load()), static_cast<unsigned long long>(s.cpu_pages_mapped.load()),
 		             static_cast<unsigned long long>(s.cpu_pages_unmapped.load()), r(WinMap::kPassFlags), r(WinMap::kPassHandle),
 		             r(WinMap::kPassKind), r(WinMap::kPassEdge), r(WinMap::kEjectNonResident), r(WinMap::kEjectCarve), r(WinMap::kEjectExec),
-		             r(WinMap::kEjectCommit), r(WinMap::kEjectBacking), r(WinMap::kEjectBatch), r(WinMap::kGpuOff), cpu_on, m_win->Count());
+		             r(WinMap::kEjectCommit), r(WinMap::kEjectBacking), r(WinMap::kEjectBatch), r(WinMap::kGpuOff), cpu_on, Win()->Count(),
+		             static_cast<unsigned long long>(WinViews(0)), static_cast<unsigned long long>(WinViews(1)), static_cast<unsigned long long>(WinViews(2)));
 	}
 
 public:
@@ -2603,7 +2737,7 @@ public:
 	[[nodiscard]] uint64_t VaChanges() const { return m_va_changes.load(std::memory_order_acquire); }
     void MarkVaStale() const {
         m_va_changes.fetch_add(1, std::memory_order_release);
-        if (m_win != nullptr && m_win_gpu_queued.load(std::memory_order_acquire) != 0) {
+        if (Win() != nullptr && m_win_gpu_queued.load(std::memory_order_acquire) != 0) {
             m_win_stale_pending.store(true, std::memory_order_release); // KYTY_AMM_WINMAP: again after the batch
         }
     }
@@ -3809,7 +3943,7 @@ private:
 		explicit VaSync(const GemBacking& b, bool wait = true): g(b), start(b.m_va_point), on(wait) {}
 		~VaSync() { Finish(true); }
 		void Finish(bool at_end = false) {
-			if (on && g.m_win != nullptr && g.WinGpuQueuedUnlocked()) {
+			if (on && g.Win() != nullptr && g.WinGpuQueuedUnlocked()) {
 				if (WinBatchHere()) {
 					auto& t     = WinThread();
 					t.need      = true;
@@ -3864,7 +3998,7 @@ private:
 
 	int VaOp(uint32_t op, uint32_t handle, uint64_t vaddr, uint64_t offset_in_bo, uint64_t size,
 	         uint32_t page_flags = kRwxPageFlags) const {
-		if (m_win != nullptr && !m_win_gpu_off) {
+		if (Win() != nullptr && !m_win_gpu_off) {
 			const int r = WinVaOpUnlocked(op, handle, vaddr, offset_in_bo, size, page_flags);
 			if (r != kWinPass) {
 				return r;
@@ -5573,7 +5707,16 @@ private:
 	mutable TimedMutex            m_lock;     // guards blocks, views, m_external, the carves and the dummy (build L: timed)
 	// KYTY_AMM_WINMAP (EnableWindows): the windows, null when off. Their GPU queues are under m_lock; their CPU queues
 	// and piece tables under m_win_cpu_lock, taken after m_lock and by the fault handler (WinFaultRetry).
-	WinMap::Windows*                     m_win          = nullptr;
+	// KYTY_DMEM_WINMAP adds windows to the same object later (AddDmemWindows), so the pointer is published with release
+	// when the object gets its first window, and read with acquire (Win()) by the lock-free paths.
+	std::atomic<WinMap::Windows*>        m_win {nullptr};
+	WinMap::Windows*                     m_win_own      = nullptr; // the object, created at the first range (m_win_add_lock)
+	mutable std::mutex                   m_win_add_lock;         // serialises adding windows (EnableWindows, AddDmemWindows)
+	mutable std::array<std::atomic<uint64_t>, 3> m_win_views {}; // MapView: in CPU-side windows, in windows without, outside
+	bool                                 m_win_amm            = false; // EnableWindows opened the AMM windows (m_win_add_lock)
+	bool                                 m_dmem_win_told_off  = false; // "[dmem-winmap] off" logged (m_win_add_lock)
+	uint32_t                             m_dmem_win_opened    = 0;     // KYTY_DMEM_WINMAP windows opened (m_win_add_lock)
+	uint32_t                             m_dmem_win_budget_out = 0;    // ranges that found the budget used up (m_win_add_lock)
 	mutable bool                         m_win_gpu_off  = false; // a GPU batch was refused: updates go to GEM_VA (m_lock)
 	mutable std::atomic<uint64_t>        m_win_gpu_queued {0};   // GPU ops waiting in the window queues
 	mutable std::atomic<bool>            m_win_stale_pending {false}; // MarkVaStale while GPU ops waited

@@ -89,6 +89,9 @@ RENDER_RES_TIER_MARK = b"render fixed tier: Astro Bot 01.019.000"
 RENDER_RES_TIER_HEIGHTS = (2160, 1872, 1368)
 # A kyty_emulator that reads KYTY_AMM_WINMAP (the BC-250 window map) has this log line.
 AMM_WINMAP_MARK = b"[amm-winmap] on: "
+# A kyty_emulator that reads KYTY_DMEM_WINMAP / KYTY_DMEM_WINMAP_RANGES (windows over direct memory below the AMM
+# range) has this log line.
+DMEM_WINMAP_MARK = b"[dmem-winmap] on (mode "
 # A kyty_emulator that writes KYTY_STATUS_SHM (flip intervals for the USB status panel) has this log line.
 STATUS_SHM_MARK = b"status shm: flip intervals in "
 # A kyty_emulator that reads KYTY_UPSCALER_FIT (upscaler textures and contexts sized to the job) has this event name.
@@ -203,7 +206,10 @@ def _pad_maps(path, tid):
         elif tid and key.startswith(tid + ".map.") and value:
             game[key[len(tid) + 5:]] = value
     return every, game
-FLAG_NAME = re.compile(r"KYTY_[A-Z0-9_]{1,64}")
+# Kyty's switches, and the one switch of the launch wrapper the flag manager offers: KYTYPS5_OOM_ADJ (kytyps5-run.sh
+# oom_adj, the OOM killer's oom_score_adj for Kyty; the wrapper's other KYTYPS5_ names stay with the env file).
+FLAG_NAME = re.compile(r"KYTY_[A-Z0-9_]{1,64}|KYTYPS5_OOM_ADJ")
+OOM_ADJ_WRAPPER_MARK = "oom_adj() {"
 FLAG_VALUE = re.compile(r"[A-Za-z0-9_.,:/+-]{1,128}")
 # Names the wrapper sets itself and does not take from env-default.
 FLAG_WRAPPER_OWN = {"KYTY_UPSCALER", "KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT", "KYTY_UPSCALER_PROFILE", "KYTY_FRAMEGEN",
@@ -354,6 +360,8 @@ HLX_FULL_DLL = os.path.join(SHARE, "hlx/dlls/hlx-full/amd_fidelityfx_upscaler_dx
 HLX_SKIP_FILE = os.path.join(SHARE, "hlx/dlls/hlx/HLX_FSR_skip.txt")
 HLX_D3D12CORE = os.path.join(SHARE, "hlx/wine-prefix/drive_c/windows/system32/d3d12core.dll")
 HLX_SKIP_WRAPPER_MARK = "def hlx_skip_guard("
+# A wrapper with hlx_skip_retry reads KYTY_HLX_SKIP_RETRY: a line for the current d3d12core.dll gets one more try.
+HLX_SKIP_RETRY_MARK = "def hlx_skip_retry("
 HLX_SKIP_BACKUPS = 3
 HLX_SKIP_BACKUP = re.compile(r"HLX_FSR_skip\.txt\.bak-\d{8}-\d{6}")
 # KYTY_UPSCALER_SHARPNESS (FSR 3.1 (Kyty) only): "off" or RCAS sharpness 0.0..1.0 in tenths, as Kyty's menu writes it;
@@ -1751,14 +1759,18 @@ def _flags(tid):
         "global_supported": _wrapper_has("'env-default'"),
         # Switches only a newer helper or Kyty reads: KYTY_HLX_BACKEND=vulkan (hlx_server's hlx_vulkan.cpp),
         # KYTY_LIVE_RENDER_SCALE=menu (runtimeLinker.cpp), KYTY_AMM_WINMAP (gemBacking.h),
-        # KYTY_STATUS_SHM (performanceOverlay.cpp), KYTY_UPSCALER_FIT (nativeUpscaler.cpp); KYTY_HLX_SKIP_GUARD
-        # (kytyps5-run.sh hlx_skip_guard).
+        # KYTY_STATUS_SHM (performanceOverlay.cpp), KYTY_UPSCALER_FIT (nativeUpscaler.cpp), KYTY_DMEM_WINMAP and
+        # KYTY_DMEM_WINMAP_RANGES (memoryAddressSpace.inc); KYTY_HLX_SKIP_GUARD (kytyps5-run.sh hlx_skip_guard),
+        # KYTY_HLX_SKIP_RETRY (hlx_skip_retry); KYTYPS5_OOM_ADJ (kytyps5-run.sh oom_adj).
         "supports": {"hlx_vulkan": _binary_has(HLX_HELPER, HLX_VULKAN_MARK),
                      "live_render_scale": _binary_has(_emulator(), LIVE_SCALE_MARK),
                      "amm_winmap": _binary_has(_emulator(), AMM_WINMAP_MARK),
+                     "dmem_winmap": _binary_has(_emulator(), DMEM_WINMAP_MARK),
                      "status_shm": _binary_has(_emulator(), STATUS_SHM_MARK),
                      "upscaler_fit": _binary_has(_emulator(), UPSCALER_FIT_MARK),
-                     "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK)},
+                     "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK),
+                     "hlx_skip_retry": _wrapper_has(HLX_SKIP_RETRY_MARK),
+                     "oom_adj": _wrapper_has(OOM_ADJ_WRAPPER_MARK)},
         # HLX FSR 4's skip list (the Upscaler tab's row while there is one).
         "hlx_skip": _hlx_skip(),
     }
@@ -3387,7 +3399,7 @@ class Plugin:
 
     async def set_flag(self, title_id, name, value):
         """Sets a Kyty switch (value None: no line for it) in the game's env file, or with no title id in
-        env-default. Only KYTY_ names and plain values; env-default refuses the names the wrapper decides."""
+        env-default. Only KYTY_ names (and KYTYPS5_OOM_ADJ) and plain values; env-default refuses the names the wrapper decides."""
         if not isinstance(name, str) or not FLAG_NAME.fullmatch(name) or \
                 (value is not None and (not isinstance(value, str) or not FLAG_VALUE.fullmatch(value))):
             return {"ok": False, "log": "not a Kyty switch and value"}

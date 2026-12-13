@@ -96,6 +96,21 @@ export const FLAG_TABS: FlagTab[] = [
             ]),
             needs: "amm_winmap",
           },
+          {
+            ...f("KYTY_DMEM_WINMAP", "Batched mapping of other direct memory (BC-250 kernel)", "Off", "Direct memory below the streamed-memory range is mapped in batches through the BC-250 kernel's window map: windows over the ranges in the next row (set at start) and over the game's PRT apertures (sparse memory, set when the game declares them). Shares the kernel's 16 windows with the row above; what does not fit maps as before. The CPU side opens only where the range is still empty. Needs the BC-250 window-map kernel; does nothing on other kernels. Being measured on Saros; not yet a default for any game", [
+              ["1", "On"],
+              ["0", "Off"],
+              ["2", "GPU side only"],
+            ]),
+            needs: "dmem_winmap",
+          },
+          {
+            ...f("KYTY_DMEM_WINMAP_RANGES", "Window ranges for the row above", "None", "Guest ranges that get windows at start when the row above is on, from a trace of where the game maps: Saros maps its loading data in 0x1000000000 +192 GiB, Ghost of Yotei in 0x8000000000 +256 GiB. Used only with the row above on", [
+              ["0x1000000000+192G", "Saros (0x1000000000 +192 GiB)"],
+              ["0x8000000000+256G", "Ghost of Yotei (0x8000000000 +256 GiB)"],
+            ]),
+            needs: "dmem_winmap",
+          },
           f("KYTY_NATIVE_GPU_VA_DEFER", "Deferred page-table updates", "On", "Mapping calls return before page tables are updated. Off on Ghost of Yotei (stutter)"),
           f("KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP", "Flush compute VMIDs on map", "Off", "After a mapping change, also invalidate compute queues. Costs frame time; SAROS uses 1", [
             ["1", "While compute work queued"],
@@ -177,6 +192,14 @@ export const FLAG_TABS: FlagTab[] = [
         title: "Host memory",
         flags: [
           f("KYTY_MALLOC_MMAP_THRESHOLD", "Allocator mmap threshold", "glibc's", "Fixes glibc's threshold. SAROS kept 20-70 MiB freed memory instead of 433 MiB", nums("1M", "4M", "16M", "32M")),
+          {
+            ...f("KYTYPS5_OOM_ADJ", "Out of memory: keep the game", "Off", "When RAM runs out, Linux's OOM killer ends one process. On: Kyty and what it starts get a lower oom_score_adj than the session's 200 (system services have 0), so another process is ended first; gamescope and its Xwayland (the screen the game runs on) get the same value and keep it after the game; HLX's helper stays first in line. Needs passwordless sudo for choom (the game's log says when it is refused). It does not add memory: a game that needs more than there is still runs out", [
+              ["-500", "On (-500)"],
+              ["-250", "Mild (-250)"],
+              ["-900", "Strong (-900)"],
+            ]),
+            needs: "oom_adj",
+          },
         ],
       },
       {
@@ -304,6 +327,10 @@ export const FLAG_TABS: FlagTab[] = [
           {
             ...f("KYTY_HLX_SKIP_GUARD", "Skip list: drop stale lines", "Off", "HLX FSR 4 leaves out a shader set for good once a game ended while that set was being built (HelixSR's HLX_FSR_skip.txt); a slower set then runs (GTA VI: 10.4 instead of 5.0 ms a frame). On: at the game's start, lines written under another vkd3d-proton (d3d12core.dll) than the one in use are dropped, the file kept as a backup first; lines for the one in use stay"),
             needs: "hlx_skip_guard",
+          },
+          {
+            ...f("KYTY_HLX_SKIP_RETRY", "Skip list: one more try", "Off", "HelixSR cannot tell a shader set that fails to build from a game stopped (from Steam, a time limit, out of memory) while it was building: either leaves the set out for good. On: at the game's start, a line for the vkd3d-proton in use seen for the first time is dropped (the file kept as a backup first) and noted; if HelixSR writes it again, it stays. A set that really fails is built, and fails, once more"),
+            needs: "hlx_skip_retry",
           },
         ],
       },

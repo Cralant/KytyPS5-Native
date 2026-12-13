@@ -3023,6 +3023,13 @@ int KYTY_SYSV_ABI KernelSetPrtAperture(int index, void* addr, size_t len) {
 	if (auto* gem = GetGemBacking(); gem != nullptr) {
 		std::fprintf(stderr, "memory: PRT aperture %d: 0x%llx +0x%llx\n", index, static_cast<unsigned long long>(address),
 		             static_cast<unsigned long long>(len));
+		// KYTY_DMEM_WINMAP: windows over the aperture's parts that have none yet, before its holes get their PRT mappings
+		// (so those go through the windows too). Under the operation lock: no mapping call changes the range meanwhile.
+		if (len != 0 && Libs::Graphics::NativeGpu::GemBacking::DmemWinMapMode() != 0) {
+			char label[32];
+			std::snprintf(label, sizeof(label), "aperture %d", index);
+			g_guest_address_space->OpenDmemWindows(address, len, label);
+		}
 		gem->SetPrtAperture(index, address, len);
 	}
 #endif

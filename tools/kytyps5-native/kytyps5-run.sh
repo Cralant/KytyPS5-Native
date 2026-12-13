@@ -517,23 +517,82 @@ def hlx_setup():
 # vkd3d-proton since replaced, which builds everything anew) are dropped, the file kept first as
 # HLX_FSR_skip.txt.bak-<date> (the last 3 kept); lines for the current one stay (HelixSR wrote them after a real failure),
 # as do lines of another form. Either way, a skip list left afterwards is named in the log. HLX FSR 4 Full has none.
+# KYTY_HLX_SKIP_RETRY=1 (default off; hlx_skip_retry) gives a line for the current d3d12core.dll one more try.
+#
+# HelixSR cannot tell a tier that fails to build from a game ended from outside while it was building (stopped from Steam
+# or the Home menu, a test run's time limit, the kernel's out-of-memory killer, a Kyty crash): either leaves the tier out
+# for good. On 2026-12-12 the BC-250 got "tier 0, tier 8" for its current d3d12core.dll twice in a day, and tier 0 built
+# and ran each time the file was moved aside. With the switch, a line for the current d3d12core.dll seen for the
+# first time is dropped (the file kept first as HLX_FSR_skip.txt.bak-<date>, as above) and noted in HLX_FSR_skip.kyty
+# next to it; if HelixSR writes the same line again, it stays. A note goes when HLX_FSR.log (the last load's) names that
+# tier active, or when the d3d12core.dll changes; at most 32 notes. A tier that really fails is thus built, and fails,
+# once more before it is left out.
+def hlx_skip_retry(home, skip, note, current, read, entry):
+    try: tried = {e for e in map(entry, read(note)) if e and e[1] == current}
+    except OSError: tried = set()
+    ran = None  # the tier the last load ran, from HelixSR's log ("own runtime active: <set> (tier <n>)")
+    try:
+        with open(os.path.join(home, 'dlls/hlx/HLX_FSR.log'), 'rb') as f:
+            f.seek(0, 2); f.seek(max(0, f.tell() - (1 << 16)))
+            log = f.read().decode('utf-8', 'replace')
+        log = log[log.rfind('HLX-FSR-4 loaded'):]  # the last load's part (rfind -1: the whole tail)
+        at = log.rfind('own runtime active: ')
+        if at >= 0:
+            t = log[at:].split('\n', 1)[0].partition('(tier ')[2].partition(')')[0]
+            if t.isdigit(): ran = int(t)
+    except OSError: pass
+    if ran is not None: tried.discard((ran, current))
+    lines = read() if os.path.isfile(skip) else []
+    mine = [l for l in lines if entry(l) and entry(l)[1] == current]
+    fresh = [l for l in mine if entry(l) not in tried]
+    kept = sorted({entry(l)[0] for l in mine if entry(l) in tried})
+    if fresh:
+        bak = skip + time.strftime('.bak-%Y%m%d-%H%M%S')
+        if not os.path.exists(bak): shutil.copy2(skip, bak)
+        for old in sorted(glob.glob(glob.escape(skip) + '.bak-' + '[0-9]' * 8 + '-' + '[0-9]' * 6))[:-3]: os.remove(old)
+        rest = [l for l in lines if l not in fresh]
+        if any(l.strip() for l in rest):
+            with open(skip + '.new', 'w', encoding='utf-8') as f: f.write(''.join(l + '\n' for l in rest))
+            os.replace(skip + '.new', skip)
+        else:
+            os.remove(skip)
+        tried |= {entry(l) for l in fresh}
+        print('kytyps5-run: HLX FSR 4 skip list: tier %s given one more try (d3d12core %d; KYTY_HLX_SKIP_RETRY), '
+              'the file was kept as %s' % (', '.join(str(t) for t in sorted({entry(l)[0] for l in fresh})), current,
+                                           os.path.basename(bak)), file=sys.stderr)
+    if kept:
+        print('kytyps5-run: HLX FSR 4 skip list: tier %s written again after one more try, left out (KYTY_HLX_SKIP_RETRY)'
+              % ', '.join(map(str, kept)), file=sys.stderr)
+    if tried:
+        with open(note + '.new', 'w', encoding='utf-8') as f:
+            f.write(''.join('tier %d d3d12core %d\n' % e for e in sorted(tried)[:32]))
+        os.replace(note + '.new', note)
+    elif os.path.isfile(note):
+        os.remove(note)
+
 def hlx_skip_guard(home):
     skip = os.path.join(home, 'dlls/hlx/HLX_FSR_skip.txt')
-    if not os.path.isfile(skip): return
+    note = os.path.join(home, 'dlls/hlx/HLX_FSR_skip.kyty')
+    retry = E.get('KYTY_HLX_SKIP_RETRY') == '1'
+    if not os.path.isfile(skip) and not (retry and os.path.isfile(note)): return
     try: current = os.path.getsize(os.path.join(home, 'wine-prefix/drive_c/windows/system32/d3d12core.dll'))
     except OSError: current = None
-    def read():
-        with open(skip, encoding='utf-8', errors='replace') as f: return f.read(1 << 16).splitlines()
+    def read(path=skip):
+        with open(path, encoding='utf-8', errors='replace') as f: return f.read(1 << 16).splitlines()
     def entry(line):  # (tier, d3d12core bytes), or None for a line of another form
         p = line.split()
         return (int(p[1]), int(p[3])) if len(p) == 4 and p[0] == 'tier' and p[2] == 'd3d12core' and p[1].isdigit() and p[3].isdigit() else None
+    if retry and current is not None:
+        try: hlx_skip_retry(home, skip, note, current, read, entry)
+        except OSError as e: print('kytyps5-run: HLX FSR 4 skip list not retried (%s)' % e, file=sys.stderr)
+    if not os.path.isfile(skip): return
     try:
         lines = read()
         if E.get('KYTY_HLX_SKIP_GUARD') == '1' and current is not None:
             keep = [l for l in lines if (entry(l) or (0, current))[1] == current]
             if len(keep) != len(lines):
                 bak = skip + time.strftime('.bak-%Y%m%d-%H%M%S')
-                shutil.copy2(skip, bak)
+                if not os.path.exists(bak): shutil.copy2(skip, bak)  # one made this second (hlx_skip_retry) holds the original
                 for old in sorted(glob.glob(glob.escape(skip) + '.bak-' + '[0-9]' * 8 + '-' + '[0-9]' * 6))[:-3]: os.remove(old)
                 gone = sorted({entry(l)[0] for l in lines if l not in keep})
                 if any(l.strip() for l in keep):
@@ -833,8 +892,54 @@ printf '%s-%s\n' "$TITLE" "$(date +%Y%m%d-%H%M%S)" > "$SHARE/data/flips.owner"
 MARKER=$SHARE/data/.exit-$TITLE
 rm -f "$MARKER" "$VIDEO_FLAG"
 front "$GAME_APPID"
+# KYTYPS5_OOM_ADJ=<n> (the env file, or env-default for every game; unset: off): Kyty and everything it starts get
+# oom_score_adj <n> (-999 to 1000) instead of the session's 200, so that when RAM runs out the kernel's OOM killer picks
+# another process first (a lower value is picked later; system services have 0). Called in the block below that runs
+# Kyty: $BASHPID is that subshell, and the processes it starts inherit the value; this script, the videos and Steam's
+# helpers keep theirs. HLX's helper still sets 1000 for itself (nativeUpscaler.cpp), so it stays first in line. A value
+# below the current one needs root: choom then runs through sudo -n (never asks for a password; refused, the log says so
+# and the game starts as before). -1000 (never killed) is refused: the kernel would kill everything else first.
+# gamescope and its Xwayland servers (this user's) get the same value when it is lower than theirs (never raised): the
+# game ends with them, and at the session's 200 they were next in line after HLX's helper. At the same value the kernel
+# picks the process with more memory first (Kyty, several GB, before gamescope's ~50 MB), so a game that has to go goes
+# before the display it runs on. They keep the value after the game: they are the session (Steam's UI runs on them), and
+# the next start sets the same; a restarted gamescope session starts at 200 again.
+oom_adj_display() { # <value>
+	local p cur now
+	for p in $(pgrep -u "$(id -u)" -x 'gamescope|gamescope-wl|Xwayland'); do
+		cur=$(cat "/proc/$p/oom_score_adj" 2>/dev/null) || continue
+		if [ "$cur" -le "$1" ]; then
+			echo "oom_score_adj: $(cat "/proc/$p/comm" 2>/dev/null) $p left at $cur (not above $1)"
+			continue
+		fi
+		"$choom" -n "$1" -p "$p" >/dev/null 2>&1 || sudo -n "$choom" -n "$1" -p "$p" >/dev/null 2>&1
+		now=$(cat "/proc/$p/oom_score_adj" 2>/dev/null)
+		echo "oom_score_adj: $(cat "/proc/$p/comm" 2>/dev/null) $p $([ "$now" = "$1" ] && echo "$now (was $cur)" || echo "not set, left at $now")"
+	done
+}
+oom_adj() {
+	local want=${KYTYPS5_OOM_ADJ:-} cur now choom
+	[ -n "$want" ] || return 0
+	cur=$(cat "/proc/$BASHPID/oom_score_adj" 2>/dev/null)
+	case ${want#-} in '' | *[!0-9]*) want=x ;; *) [ ${#want} -gt 5 ] && want=x ;; esac
+	[ "$want" = x ] || want=$(( ${want%%[0-9]*}10#${want#-} ))   # (10#: 0500 is 500, not octal)
+	if [ "$want" = x ] || [ "$want" -lt -999 ] || [ "$want" -gt 1000 ]; then
+		echo "oom_score_adj: KYTYPS5_OOM_ADJ='$KYTYPS5_OOM_ADJ' is not -999 to 1000: left at $cur"
+		return 0
+	fi
+	choom=$(command -v choom || echo /usr/bin/choom)
+	"$choom" -n "$want" -p "$BASHPID" >/dev/null 2>&1 || sudo -n "$choom" -n "$want" -p "$BASHPID" >/dev/null 2>&1
+	now=$(cat "/proc/$BASHPID/oom_score_adj" 2>/dev/null)
+	if [ "$now" = "$want" ]; then
+		echo "oom_score_adj $now for Kyty and what it starts (KYTYPS5_OOM_ADJ; was $cur)"
+	else
+		echo "oom_score_adj: $want not set (KYTYPS5_OOM_ADJ; below $cur it needs sudo -n $choom): left at $now"
+	fi
+	oom_adj_display "$want"
+}
 {
 	echo "== $(date) $GAME"
+	oom_adj
 	[ ${#ADDCONT_ARGS[@]} -gt 0 ] && echo "add-ons: ${ADDCONT_ARGS[*]}"
 	if [ ${#PATCH_ARGS[@]} -gt 0 ]; then
 		echo "patches from $PATCH"

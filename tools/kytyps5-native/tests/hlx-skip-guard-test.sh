@@ -4,7 +4,8 @@
 # HLX home whose prefix holds a d3d12core.dll of a known size. Checks: no file (nothing logged), only stale lines, only
 # current lines, both (switch on and off), the switch from env-default, the bound on the backups (the last 3 of the
 # script's own; a backup of another name stays), a prefix without d3d12core.dll (nothing dropped), lines of another form
-# (kept).
+# (kept). KYTY_HLX_SKIP_RETRY: a current line seen first is dropped and noted, kept when written again; a tier HLX_FSR.log
+# names active loses its note; with the guard in the same second; stale notes and the bound of 32; switch off.
 # Usage: bash tools/kytyps5-native/tests/hlx-skip-guard-test.sh
 # Needs bash, python3, flock. Works in a temp dir; systemctl, systemd-run and xprop are stubs. Exit status 0 when every
 # check passed.
@@ -149,6 +150,70 @@ sed -i '/^KYTY_HLX_HOME=/d' "$C/env/TEST00001"
 skip_file "tier 0 d3d12core $OLD"
 run
 check "file unchanged, nothing logged" 'cmp -s "$T/orig" "$K" && ! grep -q "HLX FSR 4 skip" "$L"'
+rm -rf "$T"
+
+# KYTY_HLX_SKIP_RETRY (hlx_skip_retry): one more try for a line of the current d3d12core.dll.
+N=; hlxlog() { printf '[16:44:05.290000] [I] HLX-FSR-4 loaded (build Nov 15 2026 19:28:31)\n[16:44:05.610000] [I] HLX-FSR-4 own runtime active: fast-m-std-k03 (tier %s), output 3840x2160, max render 2560x1440, flags 0x79\n' "$1" > "$H/dlls/hlx/HLX_FSR.log"; }
+
+echo "== retry: current lines seen for the first time"
+setup KYTY_HLX_SKIP_RETRY=1
+N=$H/dlls/hlx/HLX_FSR_skip.kyty
+skip_file "tier 0 d3d12core $CUR" "tier 8 d3d12core $CUR"
+run
+check "file removed" '[ ! -e "$K" ]'
+check "one backup, the original" '[ "$(baks)" = 1 ] && cmp -s "$T/orig" "$(ls "$K".bak-* | head -1)"'
+check "both noted" '[ "$(cat "$N")" = "$(printf "tier 0 d3d12core $CUR\ntier 8 d3d12core $CUR")" ]'
+check "log: one more try" 'grep -q "skip list: tier 0, 8 given one more try (d3d12core $CUR; KYTY_HLX_SKIP_RETRY)" "$L"'
+echo "-- HelixSR writes tier 0 again, the load ran tier 1"
+skip_file "tier 0 d3d12core $CUR"; hlxlog 1; : > "$L"
+run
+check "tier 0 stays" 'cmp -s "$T/orig" "$K" && [ "$(baks)" = 1 ]'
+check "log: written again" 'grep -q "skip list: tier 0 written again after one more try, left out (KYTY_HLX_SKIP_RETRY)" "$L"'
+check "log: skips tier 0" 'grep -q "HLX FSR 4 skips tier 0 (HLX_FSR_skip.txt" "$L"'
+check "notes kept" 'grep -q "^tier 0 d3d12core $CUR$" "$N" && grep -q "^tier 8 d3d12core $CUR$" "$N"'
+rm -rf "$T"
+
+echo "== retry: a tier that ran loses its note"
+setup KYTY_HLX_SKIP_RETRY=1
+N=$H/dlls/hlx/HLX_FSR_skip.kyty
+skip_file "tier 0 d3d12core $CUR"
+run
+check "noted" '[ "$(cat "$N")" = "tier 0 d3d12core $CUR" ] && [ ! -e "$K" ]'
+echo "-- the load ran tier 0, no skip list"
+hlxlog 0; : > "$L"
+run
+check "note removed, nothing logged" '[ ! -e "$N" ] && ! grep -q "HLX FSR 4 skip" "$L"'
+echo "-- a later line for tier 0 gets one more try again"
+skip_file "tier 0 d3d12core $CUR"; : > "$L"
+run
+check "dropped again" '[ ! -e "$K" ] && grep -q "tier 0 given one more try" "$L"'
+rm -rf "$T"
+
+echo "== retry and guard together, same second"
+setup KYTY_HLX_SKIP_RETRY=1 KYTY_HLX_SKIP_GUARD=1
+skip_file "tier 0 d3d12core $OLD" "tier 1 d3d12core $CUR"
+run
+check "file removed" '[ ! -e "$K" ]'
+check "backups hold the original" 'for b in "$K".bak-2*; do cmp -s "$T/orig" "$b" || exit 1; done'
+check "log: both" 'grep -q "tier 1 given one more try" "$L" && grep -q "tier 0 dropped, written for another d3d12core.dll" "$L"'
+rm -rf "$T"
+
+echo "== retry: notes for another d3d12core.dll go, at most 32 kept"
+setup KYTY_HLX_SKIP_RETRY=1
+N=$H/dlls/hlx/HLX_FSR_skip.kyty
+{ echo "tier 0 d3d12core $OLD"; for t in $(seq 100 139); do echo "tier $t d3d12core $CUR"; done; } > "$N"
+skip_file "tier 5 d3d12core $CUR"
+run
+check "stale note gone" '! grep -q "d3d12core $OLD" "$N"'
+check "32 notes" '[ "$(wc -l < "$N")" = 32 ]'
+check "tier 5 dropped and noted" '[ ! -e "$K" ] && grep -q "^tier 5 d3d12core $CUR$" "$N"'
+rm -rf "$T"
+
+echo "== retry off: current lines stay, no note"
+setup KYTY_HLX_SKIP_RETRY=0
+skip_file "tier 0 d3d12core $CUR"
+run
+check "file unchanged, no note" 'cmp -s "$T/orig" "$K" && [ ! -e "$H/dlls/hlx/HLX_FSR_skip.kyty" ] && [ "$(baks)" = 0 ]'
 rm -rf "$T"
 
 echo "== $FAILS failed"

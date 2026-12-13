@@ -211,6 +211,7 @@ int main() {
 		             [probe](unsigned long request, void* arg) { return ::ioctl(probe, request, arg) == -1 ? -errno : 0; }, &q) == 0 &&
 		         q.enabled != 0;
 		::setenv("KYTY_AMM_WINMAP", winmap ? "1" : "0", 1);
+		::setenv("KYTY_DMEM_WINMAP", winmap ? "1" : "0", 1); // case 10
 	}
 	::close(probe);
 
@@ -842,6 +843,124 @@ int main() {
 		::munmap(res, res_len);
 	} else {
 		std::puts("NativeGpuGemBackingTests: window case skipped (no DRM_IOCTL_AMDGPU_BC250_WINMAP on this kernel)");
+	}
+
+	// Case 10: KYTY_DMEM_WINMAP windows over separate ranges (AddDmemWindows), as for direct memory below the AMM range.
+	// Skipped without the ioctl. Three ranges in 70 MiB of reserved address space: A (32 MiB) and B (32 MiB) with a 2 MiB
+	// gap between them, both with their CPU side, and C (2 MiB) whose check says "not empty", GPU side only. A view across
+	// the gap splits: its window parts are window ops, the gap part mmap; its bind goes to GEM_VA (not covered: gpu-edge).
+	// A private commit into A (WinEjectRange) ejects A alone: a new view in B still goes through B's CPU side. A view in
+	// C maps by mmap and binds through C's GPU side. A retype (coherent memory type) and an unmap to PRT in a window stay
+	// window GPU ops. The GPU reading through the windows is not checked here (no GPU work in this test).
+	if (winmap) {
+		namespace WM  = Libs::Graphics::NativeGpu::WinMap;
+		GemBacking* g = GemBacking::Create(chunk * 2);
+		Check(g != nullptr, "Create for the separate-ranges case failed");
+		Check(g->PromoteBackingAtAlloc(0, chunk) && g->IsBlockResident(0), "block 0 must be resident");
+		const uint64_t mib     = 1ull << 20u;
+		const uint64_t res_len = 72 * mib;
+		auto*          res     = static_cast<uint8_t*>(ReserveGuest(res_len));
+		const uint64_t base    = (reinterpret_cast<uint64_t>(res) + 2 * mib - 1) & ~(2 * mib - 1);
+		const uint64_t ra = base, rb = base + 34 * mib, rc = base + 66 * mib;
+		const WM::Windows::CpuCheck empty     = [](uint64_t, uint64_t, char*, size_t) { return true; };
+		const WM::Windows::CpuCheck not_empty = [](uint64_t, uint64_t, char* why, size_t n) {
+			std::snprintf(why, n, "range not empty (test)");
+			return false;
+		};
+		Check(g->AddDmemWindows(ra, 32 * mib, "test range A", empty) == 1, "range A did not get a window");
+		Check(g->AddDmemWindows(rb, 32 * mib, "test range B", empty) == 1, "range B did not get a window");
+		Check(g->AddDmemWindows(rc, 2 * mib, "test range C", not_empty) == 1, "range C did not get a window");
+		Check(g->AddDmemWindows(ra, 32 * mib, "test range A again", empty) == 0, "a range already in windows must open nothing");
+		Check(g->WinCount() == 3 && g->WinLimit() >= 3, "three windows expected");
+		const auto* stats = g->WinStats();
+		Check(stats != nullptr, "no window stats");
+		const auto r = [&](uint32_t k) { return stats->reasons[k].load(); };
+
+		// A view across the gap between A and B: 64 KiB in A, the 2 MiB gap, 64 KiB in B.
+		const uint64_t view = ra + 32 * mib - 0x10000;
+		const uint64_t vlen = 0x10000 + 2 * mib + 0x10000;
+		const uint64_t voff = 0x100000;
+		const uint64_t edge0 = r(WM::kPassEdge);
+		{
+			const GemBacking::WinScope scope(g);
+			Check(g->MapView(view, vlen, voff, PROT_READ | PROT_WRITE), "MapView across the gap failed");
+			Check(g->BindView(view, vlen, voff), "BindView across the gap failed");
+		}
+		Check(stats->cpu_batches.load() == 2, "a view across the gap must send one CPU batch per window (A and B)");
+		Check(r(WM::kPassEdge) >= edge0 + 1, "a bind across the gap must pass through to GEM_VA (Covers false across a gap)");
+		auto*       v = reinterpret_cast<uint32_t*>(view);
+		const auto* a = reinterpret_cast<const uint32_t*>(g->AliasBase() + voff);
+		for (uint64_t i = 0; i < vlen / 4; i += 1024) {
+			v[i] = 0x3c000000u + static_cast<uint32_t>(i);
+		}
+		for (uint64_t i = 0; i < vlen / 4; i += 1024) {
+			Check(a[i] == 0x3c000000u + static_cast<uint32_t>(i), "a view split across the gap lost a store (window or gap part)");
+		}
+
+		// A private commit into A: A gives its CPU side up, B keeps it.
+		g->WinEjectRange(ra, 0x10000, WM::kEjectCommit);
+		Check(r(WM::kEjectCommit) == 1, "the commit eject was not counted");
+		Check(v[0] == 0x3c000000u, "the A part of the view lost its bytes in the eject");
+		const uint64_t cpu0 = stats->cpu_batches.load();
+		const uint64_t vb   = rb + 4 * mib;
+		{
+			const GemBacking::WinScope scope(g);
+			Check(g->MapView(vb, 0x10000, voff + 0x40000, PROT_READ | PROT_WRITE), "MapView in B failed");
+		}
+		Check(stats->cpu_batches.load() == cpu0 + 1, "after A's eject a view in B must still go through B's CPU side");
+		const uint64_t va2 = ra + 4 * mib;
+		{
+			const GemBacking::WinScope scope(g);
+			Check(g->MapView(va2, 0x10000, voff + 0x80000, PROT_READ | PROT_WRITE), "MapView in A after the eject failed");
+		}
+		Check(stats->cpu_batches.load() == cpu0 + 1, "after the eject a view in A must take the old path");
+		reinterpret_cast<uint32_t*>(vb)[3]  = 0x11u;
+		reinterpret_cast<uint32_t*>(va2)[3] = 0x22u;
+		Check(a[(0x40000 / 4) + 3] == 0x11u && a[(0x80000 / 4) + 3] == 0x22u, "views in B and in ejected A must both write the block");
+
+		// C (GPU side only): the view maps by mmap, the bind is a window GPU op.
+		const uint64_t vc   = rc + 0x10000;
+		const uint64_t gpu0 = stats->gpu_batches.load();
+		const uint64_t c0   = stats->cpu_batches.load();
+		{
+			const GemBacking::WinScope scope(g);
+			Check(g->MapView(vc, 0x10000, voff + 0xc0000, PROT_READ | PROT_WRITE), "MapView in C failed");
+			Check(g->BindView(vc, 0x10000, voff + 0xc0000), "BindView in C failed");
+		}
+		Check(stats->cpu_batches.load() == c0 && stats->gpu_batches.load() == gpu0 + 1, "a view in a GPU-only window must bind through the window alone");
+		reinterpret_cast<uint32_t*>(vc)[1] = 0x33u;
+		Check(a[(0xc0000 / 4) + 1] == 0x33u, "a view in a GPU-only window did not write the block");
+
+		// Retype and unmap to PRT inside B: window GPU ops, no pass-through by flags.
+		const uint64_t flags0 = r(WM::kPassFlags);
+		{
+			const GemBacking::WinScope scope(g);
+			Check(g->BindView(vb, 0x10000, voff + 0x40000), "BindView in B failed");
+		}
+		g->SetMemoryType(voff + 0x40000, 0x10000, 12);
+		const uint64_t gpu1 = stats->gpu_batches.load();
+		{
+			const GemBacking::WinScope scope(g);
+			Check(g->BindView(vb, 0x10000, voff + 0x40000), "BindView after the retype failed");
+		}
+		Check(stats->gpu_batches.load() == gpu1 + 1 && r(WM::kPassFlags) == flags0, "a retyped bind must stay a window GPU op");
+		const uint64_t gpu2 = stats->gpu_batches.load();
+		{
+			const GemBacking::WinScope scope(g);
+			Check(g->UnbindView(vb, 0x10000), "UnbindView in B failed");
+		}
+		Check(stats->gpu_batches.load() == gpu2 + 1, "an unmap in a window must be a window GPU op");
+		Check(r(WM::kGpuOff) == 0 && r(WM::kEjectBatch) == 0, "a window batch was refused");
+		Check(g->WinViews(0) >= 2 && g->WinViews(1) >= 2, "the view counters did not count views in CPU-side and in other windows");
+		std::printf("NativeGpuGemBackingTests: separate-ranges case: 3 windows, %llu CPU and %llu GPU batches, views cpu-side %llu other %llu "
+		            "outside %llu, one commit eject as expected\n",
+		            static_cast<unsigned long long>(stats->cpu_batches.load()), static_cast<unsigned long long>(stats->gpu_batches.load()),
+		            static_cast<unsigned long long>(g->WinViews(0)), static_cast<unsigned long long>(g->WinViews(1)),
+		            static_cast<unsigned long long>(g->WinViews(2)));
+		delete g;
+		::munmap(res, res_len);
+	} else {
+		std::puts("NativeGpuGemBackingTests: separate-ranges case skipped (no DRM_IOCTL_AMDGPU_BC250_WINMAP on this kernel)");
 	}
 
 	std::puts("NativeGpuGemBackingTests: all cases passed");
