@@ -4624,6 +4624,230 @@ bool FgHudlessDisplayCopy(const HudlessDisplay::DisplayTarget& target, std::vect
 	return emitted;
 }
 
+// ---- HDR HUD-less frame: the composite replayed over a snapshot taken before the UI blend (nativeUpscaler.h) ----
+namespace {
+constexpr uint64_t kHdrSnapTables       = 0xD000; // the snapshot's copy4 tables, one 64-byte table per guide set
+constexpr uint64_t kHdrReplayTables     = 0xD200; // the replayed composite's descriptor table copies, 256 bytes per guide set
+constexpr uint32_t kHdrReplayTableBytes = 0x60;   // what the HDR composite reads from its table: V# +0, T#s +0x10 and +0x30, pointers +0x50/+0x58
+constexpr uint64_t kHdrEmptyUi          = 0xD800; // linear 32x32 RGBA16F of zeros (8 KiB): the UI blend's empty UI
+constexpr uint64_t kHdrBlendTables      = 0xF800; // the UI blend's descriptor table copies, 128 bytes per guide set
+constexpr uint32_t kHdrBlendTableBytes  = 0x60;   // what the UI blend reads from its table: T#s +0 and +0x20, pointers +0x40/+0x48
+static_assert(kEarlyTables + kSlots * 2u * 64u <= kHdrSnapTables && kHdrSnapTables + kFgSets * 64u <= kHdrReplayTables &&
+              kHdrReplayTables + kFgSets * 256u <= kHdrEmptyUi && kHdrEmptyUi + 0x2000u <= kHdrBlendTables &&
+              kHdrBlendTables + kFgSets * 128u <= kFlags && kHdrReplayTableBytes <= 256u && kHdrBlendTableBytes <= 128u);
+struct HdrUi {
+	std::mutex                  mutex;
+	std::map<uint64_t, uint8_t> shaders; // pixel shader address -> 1 a listed UI blend, 0 not (cleared at 4096 entries)
+	std::atomic<int>            state {0}; // the snapshot buffer: 0 none, 1 allocating (own thread), 2 ready, -1 failed
+	KfdBuffer                   buf;
+	uint64_t                    base = 0, bytes = 0; // its 64 KiB-aligned start and the bytes usable from there
+	uint64_t                    cb_id = 0, cb_base = 0; // the frame of the last first UI blend, and that blend's colour target
+	uint32_t                    cb_w = 0, cb_h = 0;
+	ShaderTextureResource       learned {}; // the composite's T# that reads that target (from an earlier frame's composite)
+	bool                        have_learned = false;
+	uint64_t                    snap_id = 0; // the frame whose snapshot was emitted, and the T# it copied
+	ShaderTextureResource       snap_src {};
+	unsigned                    next_snap = 0, next_replay = 0, next_blend = 0, learned_count = 0;
+	bool                        empty_ui = false; // kHdrEmptyUi written
+} g_hdr_ui;
+bool HdrUiConfigured() {
+	return !Prof().taa_hl_hashes_hdr_ui.empty() && !Prof().taa_hl_hashes_hdr.empty();
+}
+// (g_hdr_ui.mutex held)
+bool HdrUiBlendShader(uint64_t ps) {
+	auto it = g_hdr_ui.shaders.find(ps);
+	if (it == g_hdr_ui.shaders.end()) {
+		const uint64_t hash = CodeHash64(ps);
+		if (hash == 0) return false; // (unreadable now: asked again at its next draw)
+		const auto& v = Prof().taa_hl_hashes_hdr_ui;
+		if (g_hdr_ui.shaders.size() >= 4096) g_hdr_ui.shaders.clear();
+		it = g_hdr_ui.shaders.emplace(ps, std::find(v.begin(), v.end(), hash) != v.end() ? 1 : 0).first;
+		if (it->second != 0) {
+			LogJson("{\"event\":\"hdr_ui_blend\",\"address\":\"0x%llx\",\"hash\":\"0x%016llx\"}", static_cast<unsigned long long>(ps),
+			        static_cast<unsigned long long>(hash));
+		}
+	}
+	return it->second != 0;
+}
+// `t` onto the snapshot: same layout, the title's tile swizzle bits (address bits 8-15) kept, so the copy writing it and
+// the replay reading it address it alike.
+ShaderTextureResource HdrUiRebased(const ShaderTextureResource& t) {
+	ShaderTextureResource r  = t;
+	const uint64_t        va = g_hdr_ui.base | (t.Base40() & 0xff00u);
+	r.fields[0]              = static_cast<uint32_t>(va >> 8u);
+	r.fields[1]              = (t.fields[1] & ~0xffu) | (static_cast<uint32_t>(va >> 40u) & 0xffu);
+	return r;
+}
+// A 32-bit target in any tile mode with blocks of up to 64 KiB (128x128 texels at 4 bytes), mip 0 only.
+uint64_t HdrUiBytes(uint32_t w, uint32_t h) {
+	return ((static_cast<uint64_t>(w) + 255u) & ~255ull) * ((static_cast<uint64_t>(h) + 255u) & ~255ull) * 4u;
+}
+// The copy's own view of `t`: DST_SEL X,Y,Z,W = R,G,B,A, so the bits move as they are whatever the title's swizzle.
+ShaderTextureResource HdrUiIdentity(const ShaderTextureResource& t) {
+	ShaderTextureResource r = t;
+	r.fields[3]             = (t.fields[3] & ~0xfffu) | 4u | (5u << 3u) | (6u << 6u) | (7u << 9u);
+	return r;
+}
+} // namespace
+
+bool FgHdrUiSnapshot(uint64_t ps, uint64_t target, uint32_t w, uint32_t h, uint32_t format, bool dcc, std::vector<uint32_t>& ib) {
+	if (ps == 0 || target == 0 || !HdrUiConfigured() || !CompositeHdr() || !FgHudlessDisplayWanted()) return false;
+	const uint64_t id = g_fg_translated.load(std::memory_order_acquire);
+	if (id == 0) return false;
+	std::lock_guard lock(g_hdr_ui.mutex);
+	if (!HdrUiBlendShader(ps) || g_hdr_ui.cb_id == id) return false; // (the frame's first UI blend only)
+	g_hdr_ui.cb_id   = id;
+	g_hdr_ui.cb_base = target;
+	g_hdr_ui.cb_w    = w;
+	g_hdr_ui.cb_h    = h;
+	// CB formats 4-10 hold 32 bits a texel (32, 16_16, 10_11_11, 11_11_10, 10_10_10_2, 2_10_10_10, 8_8_8_8): HdrUiBytes' bound.
+	if (dcc || format < 4u || format > 10u) {
+		static std::atomic<unsigned> told {0};
+		if (told.fetch_add(1) < 2) {
+			LogJson("{\"event\":\"hdr_ui_skipped\",\"why\":\"UI blend target not a 32-bit target without DCC\",\"format\":%u,\"dcc\":%u}",
+			        format, dcc ? 1u : 0u);
+		}
+		return false;
+	}
+	const ShaderTextureResource& t = g_hdr_ui.learned;
+	if (!g_hdr_ui.have_learned || t.Base40() != target || t.Width5() + 1u != w || t.Height5() + 1u != h) return false;
+	const uint64_t need = HdrUiBytes(w, h);
+	const int      st   = g_hdr_ui.state.load(std::memory_order_acquire);
+	if (st == 0) {
+		// One buffer for the process, sized for the first target: a larger target later is refused, not reallocated.
+		g_hdr_ui.state.store(1, std::memory_order_release);
+		std::thread([need] {
+			const bool ok = g_hdr_ui.buf.Create(need + 0x10000u, false);
+			if (ok) {
+				g_hdr_ui.base  = (g_hdr_ui.buf.va + 0xffffu) & ~0xffffull;
+				g_hdr_ui.bytes = need;
+			}
+			LogJson("{\"event\":\"hdr_ui_snapshot_buffer\",\"bytes\":%llu,\"ok\":%u}", static_cast<unsigned long long>(need + 0x10000u),
+			        ok ? 1u : 0u);
+			g_hdr_ui.state.store(ok ? 2 : -1, std::memory_order_release);
+		}).detach();
+		return false;
+	}
+	if (st != 2 || need > g_hdr_ui.bytes) return false;
+	const uint64_t tab = kHdrSnapTables + (g_hdr_ui.next_snap++ % kFgSets) * 64u;
+	WriteCopyTable(tab, HdrUiIdentity(t), HdrUiIdentity(HdrUiRebased(t)));
+	Region r {};
+	r.pitch = w;
+	EmitDispatch(ib, kCodeCopy4, tab, r, w, h, false);
+	g_hdr_ui.snap_id  = id;
+	g_hdr_ui.snap_src = t;
+	static std::atomic<unsigned> logged {0};
+	if (logged.fetch_add(1) < 2) {
+		LogJson("{\"event\":\"hdr_ui_snapshot\",\"boundary\":%llu,\"target\":\"0x%llx\",\"size\":[%u,%u],\"format\":%u,\"snapshot\":\"0x%llx\"}",
+		        static_cast<unsigned long long>(id), static_cast<unsigned long long>(target), w, h, format,
+		        static_cast<unsigned long long>(g_hdr_ui.base));
+	}
+	return true;
+}
+
+bool FgHdrUiBlendReplay(const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib, uint64_t* cb_base) {
+	if ((have & 3u) != 3u || cb_base == nullptr || !HdrUiConfigured()) return false;
+	const uint64_t id    = g_fg_translated.load(std::memory_order_acquire);
+	const uint64_t table = (static_cast<uint64_t>(ud[0]) | (static_cast<uint64_t>(ud[1]) << 32u)) & 0xffffffffffffull;
+	uint32_t       words[kHdrBlendTableBytes / 4u] {};
+	if (id == 0 || table < 0x10000 || TryRead(table, words, sizeof(words)) != sizeof(words)) return false;
+	std::lock_guard lock(g_hdr_ui.mutex);
+	if (g_hdr_ui.snap_id != id || g_hdr_ui.state.load(std::memory_order_acquire) != 2) return false;
+	ShaderTextureResource ui {};
+	std::memcpy(ui.fields, words + 8, 32);
+	if (ui.IsNull()) {
+		static std::atomic<unsigned> told {0};
+		if (told.fetch_add(1) < 2) LogJson("{\"event\":\"hdr_ui_skipped\",\"why\":\"UI blend has no UI texture at +0x20\"}");
+		return false;
+	}
+	if (!g_hdr_ui.empty_ui) {
+		std::memset(g_dev.control.cpu + kHdrEmptyUi, 0, 0x2000);
+		g_hdr_ui.empty_ui = true;
+	}
+	// The empty UI: a private linear 32x32 16_16_16_16_FLOAT texture of zeros (colour 0, alpha 0: nothing blended but the
+	// pass's own dither); the title's sampler, noise texture and constants stay.
+	const uint64_t zero = g_dev.control.va + kHdrEmptyUi;
+	uint32_t       t[8] {};
+	t[0] = static_cast<uint32_t>(zero >> 8u);
+	t[1] = static_cast<uint32_t>(zero >> 40u) | (71u << 20u) | (3u << 30u);
+	t[2] = (31u >> 2u) | (31u << 14u);
+	t[3] = 4u | (5u << 3u) | (6u << 6u) | (7u << 9u) | (9u << 28u);
+	const uint64_t tab = kHdrBlendTables + (g_hdr_ui.next_blend++ % kFgSets) * 128u;
+	auto*          p   = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + tab);
+	for (unsigned i = 0; i < kHdrBlendTableBytes / 4u; i++) p[i] = words[i];
+	for (unsigned i = 0; i < 8; i++) p[8 + i] = t[i];
+	const uint64_t va = g_dev.control.va + tab;
+	ib.push_back(Pkt3(0x76, 3, false)); // SET_SH_REG SPI_SHADER_USER_DATA_PS_0..1
+	ib.push_back(0x00Cu);
+	ib.push_back(static_cast<uint32_t>(va));
+	ib.push_back(static_cast<uint32_t>(va >> 32u));
+	*cb_base = HdrUiRebased(g_hdr_ui.snap_src).Base40();
+	static std::atomic<unsigned> logged {0};
+	if (logged.fetch_add(1) < 2) {
+		LogJson("{\"event\":\"hdr_ui_blend_replay\",\"boundary\":%llu,\"table\":\"0x%llx\",\"ui_format\":%u,\"target\":\"0x%llx\"}",
+		        static_cast<unsigned long long>(id), static_cast<unsigned long long>(table), static_cast<unsigned>(ui.Format()),
+		        static_cast<unsigned long long>(*cb_base));
+	}
+	return true;
+}
+
+bool FgHdrReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib) {
+	if (ps == 0 || (have & 3u) != 3u || !HdrUiConfigured() || !CompositeHdr() || !FgHudlessDisplayWanted()) return false;
+	const uint64_t id = g_fg_translated.load(std::memory_order_acquire);
+	if (id == 0 || g_fg.hl_last.load(std::memory_order_relaxed) == id) return false;
+	const uint64_t table = (static_cast<uint64_t>(ud[0]) | (static_cast<uint64_t>(ud[1]) << 32u)) & 0xffffffffffffull;
+	uint32_t       words[kHdrReplayTableBytes / 4u] {};
+	if (table < 0x10000 || TryRead(table, words, sizeof(words)) != sizeof(words)) return false;
+	std::lock_guard lock(g_hdr_ui.mutex);
+	if (g_hdr_ui.cb_id != id || g_hdr_ui.cb_base == 0) return false; // (no UI blend before it this frame)
+	int                   at = -1;
+	ShaderTextureResource t {};
+	for (uint32_t off = 0; off + 32u <= sizeof(words); off += 16u) {
+		ShaderTextureResource c {};
+		std::memcpy(c.fields, reinterpret_cast<const uint8_t*>(words) + off, 32);
+		if (c.Base40() == g_hdr_ui.cb_base && Plain2D(c) && c.LastLevel() == 0 && c.Width5() + 1u == g_hdr_ui.cb_w &&
+		    c.Height5() + 1u == g_hdr_ui.cb_h) {
+			at = static_cast<int>(off);
+			t  = c;
+			break;
+		}
+	}
+	if (at < 0) {
+		static std::atomic<unsigned> told {0};
+		if (told.fetch_add(1) < 2) {
+			LogJson("{\"event\":\"hdr_ui_skipped\",\"why\":\"no plain 2D T# in the composite's table reads the UI blend's target\","
+			        "\"target\":\"0x%llx\",\"table\":\"0x%llx\"}",
+			        static_cast<unsigned long long>(g_hdr_ui.cb_base), static_cast<unsigned long long>(table));
+		}
+		return false;
+	}
+	if (!g_hdr_ui.have_learned || std::memcmp(g_hdr_ui.learned.fields, t.fields, 32) != 0) {
+		g_hdr_ui.learned      = t;
+		g_hdr_ui.have_learned = true;
+		if (g_hdr_ui.learned_count++ < 4) {
+			LogJson("{\"event\":\"hdr_ui_learned\",\"offset\":%d,\"base\":\"0x%llx\",\"format\":%u,\"size\":[%u,%u]}", at,
+			        static_cast<unsigned long long>(t.Base40()), static_cast<unsigned>(t.Format()), t.Width5() + 1u, t.Height5() + 1u);
+		}
+	}
+	if (g_hdr_ui.snap_id != id || std::memcmp(g_hdr_ui.snap_src.fields, t.fields, 32) != 0) return false;
+	const uint64_t tab = kHdrReplayTables + (g_hdr_ui.next_replay++ % kFgSets) * 256u;
+	auto*          p   = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + tab);
+	for (unsigned i = 0; i < kHdrReplayTableBytes / 4u; i++) p[i] = words[i];
+	const ShaderTextureResource r = HdrUiRebased(t);
+	for (unsigned i = 0; i < 8; i++) p[at / 4 + i] = r.fields[i];
+	const uint64_t va = g_dev.control.va + tab;
+	ib.push_back(Pkt3(0x76, 3, false)); // SET_SH_REG SPI_SHADER_USER_DATA_PS_0..1
+	ib.push_back(0x00Cu);
+	ib.push_back(static_cast<uint32_t>(va));
+	ib.push_back(static_cast<uint32_t>(va >> 32u));
+	static std::atomic<unsigned> logged {0};
+	if (logged.fetch_add(1) < 2) {
+		LogJson("{\"event\":\"hdr_ui_replay\",\"boundary\":%llu,\"table\":\"0x%llx\",\"offset\":%d}", static_cast<unsigned long long>(id),
+		        static_cast<unsigned long long>(table), at);
+	}
+	return true;
+}
+
 namespace {
 bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32_t>& ib, bool mirror_x, bool encoded, int rgba8) {
 	if (!FgHudlessWanted() || id == 0 || g_fg.hl_last.load(std::memory_order_relaxed) == id) return false;
@@ -6512,6 +6736,9 @@ bool FgHudlessShaderMatch(uint64_t) { return false; }
 void NoteKeepTaaShader(uint64_t, bool) {}
 bool FgHudlessReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHudlessReplayCopy(uint64_t, uint32_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }
+bool FgHdrUiSnapshot(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, bool, std::vector<uint32_t>&) { return false; }
+bool FgHdrReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) { return false; }
+bool FgHdrUiBlendReplay(const uint32_t*, uint32_t, std::vector<uint32_t>&, uint64_t*) { return false; }
 bool FgHudlessDisplayWanted() {
 	return false;
 }
