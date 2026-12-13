@@ -1611,7 +1611,10 @@ int GetActiveControllerIdForUser(int user_id) {
 }
 
 // The DualSense haptics backend drives a single pad (player 1's), so the pad-speaker and vibration ports
-// answer for that pad: a DualShock 4 must not be advertised as having them (padPorts.h).
+// answer for that pad: a DualShock 4 must not be advertised as having them (padPorts.h). A Steam Controller (2026)
+// that the grip backend drives (KYTY_STEAM_GRIP_HAPTICS=1, its USB or dongle ids: SteamGrip::Supported) keeps them:
+// its grips play the vibration port's haptics and, with the grip speaker on, the pad speaker port, so answering the
+// main output there would leave the grips silent.
 // Caller holds g_router_mutex.
 static void PublishPadPorts() {
 	const int id = g_players[0] != nullptr ? g_players[0]->GetActiveControllerId() : -1;
@@ -1619,7 +1622,7 @@ static void PublishPadPorts() {
 	if (id >= 0 && id != HOST_INPUT_CONTROLLER_ID) {
 		SDL_LockJoysticks();
 		auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
-		dualsense = pad != nullptr && SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5;
+		dualsense = pad != nullptr && (SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5 || SteamGrip::Supported(id));
 		SDL_UnlockJoysticks();
 	}
 	SetActiveControllerHasDualSensePorts(dualsense);
