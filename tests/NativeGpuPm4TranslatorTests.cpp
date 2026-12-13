@@ -360,6 +360,67 @@ void TestComputeCuClampNeverEmpty() {
 	Check(seen, "the SET_SH_REG passes through");
 }
 
+void TestGeometryCuMask() {
+	// SET_SH_REG of SPI_SHADER_PGM_RSRC3_GS: CU_EN ANDed, the other fields kept; RSRC3_PS untouched.
+	{
+		Pm4Translator t;
+		t.SetGeometryCuMask(0x003fu);
+		std::vector<uint32_t> dcb;
+		Append(dcb, IT_SET_SH_REG, {Pm4Translator::kShRsrc3Gs, 0x0123ffffu}, false);
+		Append(dcb, IT_SET_SH_REG, {0x007u, 0x0000ffffu}, false); // RSRC3_PS
+		auto r  = t.Translate(dcb);
+		bool gs = false;
+		bool ps = false;
+		for (const auto& p: Decode(r.ib)) {
+			if (p.op == IT_SET_SH_REG && p.body.size() == 2 && p.body[0] == Pm4Translator::kShRsrc3Gs) {
+				gs = true;
+				Check(p.body[1] == 0x0123003fu, "RSRC3_GS CU_EN ANDed with the geometry mask, WAVE_LIMIT and the rest kept");
+			}
+			if (p.op == IT_SET_SH_REG && p.body.size() == 2 && p.body[0] == 0x007u) {
+				ps = true;
+				Check(p.body[1] == 0x0000ffffu, "RSRC3_PS untouched");
+			}
+		}
+		Check(r.ok && gs && ps, "both SET_SH_REGs pass through");
+	}
+	// A CU_EN naming only CUs outside the mask gets the mask, not none; without a mask the value goes as written.
+	{
+		Pm4Translator t;
+		t.SetGeometryCuMask(0x003fu);
+		std::vector<uint32_t> dcb;
+		Append(dcb, IT_SET_SH_REG, {Pm4Translator::kShRsrc3Gs, 0x0000ff00u}, false);
+		bool seen = false;
+		for (const auto& p: Decode(t.Translate(dcb).ib)) {
+			if (p.op == IT_SET_SH_REG && p.body.size() == 2 && p.body[0] == Pm4Translator::kShRsrc3Gs) {
+				seen = true;
+				Check(p.body[1] == 0x0000003fu, "a CU_EN outside the mask gets the mask's CUs");
+			}
+		}
+		Check(seen, "RSRC3_GS passes through");
+		Pm4Translator plain;
+		Check(plain.PatchSh(Pm4Translator::kShRsrc3Gs, 0x0000ffffu) == 0x0000ffffu, "no mask: RSRC3_GS as written");
+	}
+	// A SET_SH_REG_INDIRECT table (libSceAgc's shader state) holding RSRC3_GS is patched too, not run as written.
+	{
+		Pm4Translator t;
+		t.SetGeometryCuMask(0x003fu);
+		std::vector<uint32_t> pairs = {Pm4Translator::kShRsrc3Gs, 0x0000ffffu, 0x089u, 0x12345678u};
+		std::vector<uint32_t> dcb;
+		AppendIndirect(dcb, IT_SET_SH_REG_INDIRECT, pairs);
+		auto r = t.Translate(dcb);
+		Check(r.ok && r.stats.loads_verbatim == 0, "a table with RSRC3_GS is not run as written under a geometry mask");
+		bool seen = false;
+		for (const auto& p: Decode(r.ib)) {
+			if (p.op == IT_SET_SH_REG && p.body.size() >= 2 && p.body[0] <= Pm4Translator::kShRsrc3Gs &&
+			    p.body[0] + p.body.size() - 1 > Pm4Translator::kShRsrc3Gs) {
+				seen = true;
+				Check(p.body[1 + Pm4Translator::kShRsrc3Gs - p.body[0]] == 0x0000003fu, "the table's RSRC3_GS is ANDed");
+			}
+		}
+		Check(seen, "the table's RSRC3_GS reaches the IB");
+	}
+}
+
 void TestUconfigWhitelist() {
 	Pm4Translator t;
 	// 0x243 (VGT_INDEX_TYPE) is allowed; 0x300 is not.
@@ -8082,16 +8143,18 @@ void TestTranslateFastSame() {
 	     true},
 	    // KYTY_NATIVE_GPU_REGISTER_ONCE's identity proof against registers the translator does patch: CB_TARGET_MASK
 	    // (0x08E), DB_Z_INFO / DB_STENCIL_INFO (0x010, 0x011), CB_COLOR0_INFO (0x31C), COMPUTE_STATIC_THREAD_MGMT_SE0/1/3
-	    // (0x216, 0x217, 0x21A), all in make_dcb's ranges; once on the copied path (its coalesced copy), once with direct runs.
-	    {"patched registers: target mask, PS5 overrides, no HTILE, CU clamp", false, true,
+	    // (0x216, 0x217, 0x21A), SPI_SHADER_PGM_RSRC3_GS (0x087, the geometry CU mask), all in make_dcb's ranges; once on the
+	    // copied path (its coalesced copy), once with direct runs.
+	    {"patched registers: target mask, PS5 overrides, no HTILE, CU clamp, geometry CU mask", false, true,
 	     [](Pm4Translator& t, TestOracle&) {
 		     t.SeedPs5Defaults();
 		     t.SetTargetMask(0x0000ffffu);
 		     t.SetPs5RegOverrides(true);
 		     t.SetDepthDebugMode(Pm4Translator::DepthDebugMode::NoHtile);
 		     t.SetComputeCuClamp({0x3fu, 0x3fu, 0u, 0x0fu});
+		     t.SetGeometryCuMask(0x3fu);
 	     }},
-	    {"patched registers with labels and direct runs: no DCC, HiZ off, CU clamp", false, true,
+	    {"patched registers with labels and direct runs: no DCC, HiZ off, CU clamp, geometry CU mask", false, true,
 	     [](Pm4Translator& t, TestOracle& o) {
 		     o.plan = LabelOracle::Plan::Native;
 		     t.SeedPs5Defaults();
@@ -8103,6 +8166,7 @@ void TestTranslateFastSame() {
 		     t.SetNoDcc(true);
 		     t.SetDepthDebugMode(Pm4Translator::DepthDebugMode::HizOff);
 		     t.SetComputeCuClamp({0u, 0xffu, 0u, 0u});
+		     t.SetGeometryCuMask(0x0fu);
 	     }},
 	};
 	// KYTY_NATIVE_GPU_TYPED_BASE_ELISION=1 in the environment (the backend's switch, which this binary does not read
@@ -8229,6 +8293,7 @@ void RunAllCases() {
 	TestIndirectShComputeBit();
 	TestComputeCuClamp();
 	TestComputeCuClampNeverEmpty();
+	TestGeometryCuMask();
 	TestUconfigWhitelist();
 	TestUconfigProbed();
 	TestIndirectTablesVerbatim();
