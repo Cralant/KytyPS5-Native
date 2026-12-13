@@ -481,7 +481,8 @@ public:
 	void PresentThread(std::stop_token token);
 	// VRR: waits for the vblank after one at monotonic second `last_vblank` (Vrr::NextVblank) and
 	// returns its time; `for_flip` tells whether it comes for a flip rather than one period after the last.
-	double VrrWaitForVblank(std::stop_token& token, double last_vblank, bool& for_flip);
+	// Returns when the vblank came (now); `scheduled` is when it was due.
+	double VrrWaitForVblank(std::stop_token& token, double last_vblank, bool& for_flip, double& scheduled);
 
 	const uint32_t width; // The output size of every port.
 	const uint32_t height;
@@ -762,6 +763,21 @@ static uint32_t TitleVblankHzNow() {
 }
 
 // The timing of VRR vblanks now: the output mode's period and the display's highest refresh.
+// KYTY_VRR_ANCHOR (read once). Under VRR the vblank thread times the next vblank (Vrr::NextVblank) and a port's
+// next flip (Vrr::FlipDue, from vrr_flip_time) from the previous ones. Unset: from the time the thread woke for them,
+// as before, so its wake-up lateness (Linux's default timer slack is 50 us) adds to every period and 60 vblanks a
+// second come at ~59.8. =1: from the time they were due, when the thread woke less than kVrrAnchorMax after that; a
+// later vblank (a frame that came late, a preempted thread) still counts from when it came. =0 or =1: every 600 VRR
+// vblanks one line with how late the thread woke (mean, max, count over kVrrAnchorMax) and how many were anchored.
+static int VrrAnchorMode() {
+	static const int mode = [] {
+		const char* v = std::getenv("KYTY_VRR_ANCHOR");
+		return v != nullptr && (v[0] == '0' || v[0] == '1') && v[1] == '\0' ? v[0] - '0' : -1;
+	}();
+	return mode;
+}
+constexpr double kVrrAnchorMax = 0.0005;
+
 static Vrr::Timing VrrTimingNow() {
 	return Vrr::MakeTiming(TitleVblankHzNow(), Vrr::DisplayHz());
 }
@@ -1210,7 +1226,8 @@ void VideoOutDriver::Impl::VblankEnd() {
 
 static double DirectNow();
 
-double VideoOutDriver::Impl::VrrWaitForVblank(std::stop_token& token, double last_vblank, bool& for_flip) {
+double VideoOutDriver::Impl::VrrWaitForVblank(std::stop_token& token, double last_vblank, bool& for_flip,
+                                              double& scheduled) {
 	const auto timing = VrrTimingNow();
 	// A flip the last vblank came for but did not show (its port closed meanwhile) waits for the next
 	// change of the queue, so the vblanks do not follow it every millisecond.
@@ -1224,7 +1241,8 @@ double VideoOutDriver::Impl::VrrWaitForVblank(std::stop_token& token, double las
 		const double next = Vrr::NextVblank(last_vblank, due, pending, timing);
 		const double now  = DirectNow();
 		if (now >= next || token.stop_requested()) {
-			for_flip = due <= next;
+			for_flip  = due <= next;
+			scheduled = next;
 			return now;
 		}
 		m_flip_queue.VrrWait(serial, next);
@@ -1240,6 +1258,9 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	std::chrono::nanoseconds total_wait {};
 	bool                     vrr             = false;
 	double                   vrr_last_vblank = 0;
+	// KYTY_VRR_ANCHOR's lateness line (VrrAnchorMode): this thread's counts since the last line.
+	uint32_t vrr_n = 0, vrr_over = 0, vrr_anchored = 0;
+	double   vrr_late_sum = 0, vrr_late_max = 0;
 	while (!token.stop_requested()) {
 		// The rate follows the title's output mode (TitleVblankHzNow); the VRR path reads it per vblank (VrrTimingNow).
 		const uint32_t output = OutputHzNow();
@@ -1273,16 +1294,36 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			             vrr ? "follow the flips (VRR)" : "at a fixed rate");
 		}
 		if (vrr) {
-			bool         for_flip = false;
-			const double now      = VrrWaitForVblank(token, vrr_last_vblank, for_flip);
+			bool         for_flip  = false;
+			double       scheduled = 0;
+			const double now       = VrrWaitForVblank(token, vrr_last_vblank, for_flip, scheduled);
 			if (token.stop_requested()) {
 				break;
 			}
-			vrr_last_vblank = now;
+			const double late   = now - scheduled;
+			const bool   anchor = VrrAnchorMode() == 1 && late >= 0 && late < kVrrAnchorMax;
+			const double at     = anchor ? scheduled : now; // the time the next vblank and flip are counted from
+			if (VrrAnchorMode() >= 0) {
+				vrr_n++;
+				vrr_late_sum += std::max(late, 0.0);
+				vrr_late_max = std::max(vrr_late_max, late);
+				vrr_over += late >= kVrrAnchorMax ? 1u : 0u;
+				vrr_anchored += anchor ? 1u : 0u;
+				if (vrr_n == 600) {
+					std::fprintf(stderr,
+					             "video out: VRR vblanks, last 600: woke %.1f us late on average, max %.1f us, %u over %.1f ms; "
+					             "%u counted from their due time (KYTY_VRR_ANCHOR=%d)\n",
+					             vrr_late_sum / vrr_n * 1e6, vrr_late_max * 1e6, vrr_over, kVrrAnchorMax * 1e3, vrr_anchored,
+					             VrrAnchorMode());
+					vrr_n = vrr_over = vrr_anchored = 0;
+					vrr_late_sum = vrr_late_max = 0;
+				}
+			}
+			vrr_last_vblank = at;
 			VblankBegin();
 			// A direct flip held back until it is due goes to the display at its vblank.
 			bool presented = m_flip_queue.PumpDirect();
-			presented |= m_flip_queue.Flip(true, now);
+			presented |= m_flip_queue.Flip(true, at);
 			m_vrr_skip_serial = for_flip && !presented ? m_flip_queue.VrrSerial() : ~uint64_t {0};
 			if (!presented && m_presenter.NeedsSystemOverlayRefresh() && OverlayFrameReady()) {
 				if (!m_presenter.PresentLastFrame()) {
