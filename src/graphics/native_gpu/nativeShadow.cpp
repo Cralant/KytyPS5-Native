@@ -3042,6 +3042,7 @@ public:
 		static uint64_t prev_end = 0;
 		double         gap[7] = {0, 0, 0, 0, 0, 0, 0};
 		uint32_t       clock_bad = 0;
+		static uint64_t gap_long = 0; // gfx gaps over 50 ms, not split (printed every 600 flips)
 		const double   clock_off = m_trace_gpu ? GpuClockOffset() : 0.0;
 		auto split_gap = [&](uint64_t from_tick, uint64_t to_tick, const SpanTimes& st) {
 			const double g0 = clock_off + static_cast<double>(from_tick) / kGpuClockHz;
@@ -3127,11 +3128,18 @@ public:
 					q[0] = 0;
 					q[1] = 0;
 				}
-				if (label_waits == 0 && b != 0 && e >= b) {
-					if (prev_end != 0 && b > prev_end && b - prev_end < 100000000ull) {
-						split_gap(prev_end, b, m_span_times[from % kGpuTimesPairs]);
+				// The gfx ring's spans only: the ACB spans come through here too (label_waits 0), and taking their
+				// clocks as gfx ends and their indices as gfx buffers' made gaps of up to the 2048-span ring period
+				// (~365 ms in Saros) in idle_game/idle_kernel. A gap over 50 ms is counted, not split.
+				if (label_waits == 0 && offset == kGpuTimesOffset && b != 0 && e >= b) {
+					if (prev_end != 0 && b > prev_end) {
+						if (b - prev_end < 5000000ull) {
+							split_gap(prev_end, b, m_span_times[from % kGpuTimesPairs]);
+						} else {
+							gap_long++;
+						}
 					}
-					prev_end = e;
+					prev_end = std::max(prev_end, e);
 				}
 				if (b != 0 && e >= b) {
 					const double one = static_cast<double>(e - b) * 1e-5; // 100 MHz
@@ -3405,6 +3413,11 @@ public:
 				             100.0 * static_cast<double>(agg.sized) / static_cast<double>(agg.n), agg.groups[0], agg.groups[1], agg.groups[2]);
 			}
 			by_cs.clear();
+		}
+		if (m_trace_gpu && flip % 600 == 599) {
+			std::fprintf(stderr, "native trace: gfx gaps over 50 ms in the last 600 flips (not split): %llu\n",
+			             static_cast<unsigned long long>(gap_long));
+			gap_long = 0;
 		}
 		if (m_trace_gpu && flip % 600 == 599 && acb_flips != 0) {
 			const double n = static_cast<double>(acb_flips);
