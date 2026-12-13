@@ -7575,6 +7575,20 @@ private:
 			m_translator.SetTargetMask(static_cast<uint32_t>(std::strtoul(mask, nullptr, 0)));
 			std::fprintf(stderr, "native shadow: CB_TARGET_MASK limited to %s (experiment)\n", mask);
 		}
+		// KYTY_NATIVE_GPU_GS_CUS_PER_SH=N (off by default; N even, 2-16: gfx10 enables CUs in WGP pairs): the title's
+		// geometry waves (NGG primitive shaders, which run as GS) launch on CU0..N-1 of each shader array only, through
+		// SPI_SHADER_PGM_RSRC3_GS's CU_EN; pixel, hull and compute waves keep every CU. For the BC-250 stall of #15 at
+		// more than 24 CUs (0 waves, GE/SPI/PA/SX busy, the CP waiting for the end of a pass of heavily instanced
+		// draws): 6 = the factory 24 CUs' share, the rest stays for everything else.
+		if (const char* v = std::getenv("KYTY_NATIVE_GPU_GS_CUS_PER_SH"); v != nullptr && v[0] != '\0') {
+			const long n = std::strtol(v, nullptr, 0);
+			if (n >= 2 && n <= 16) {
+				const uint32_t cus = static_cast<uint32_t>(n & ~1L);
+				m_translator.SetGeometryCuMask(cus >= 16 ? 0xffffu : (1u << cus) - 1u);
+				std::fprintf(stderr, "native shadow: geometry waves on %u CUs per shader array (KYTY_NATIVE_GPU_GS_CUS_PER_SH), CU_EN mask 0x%04x\n",
+				             cus, m_translator.GeometryCuMask());
+			}
+		}
 		// KYTY_NATIVE_GPU_INSPECT_PS=0xADDR[,0xADDR...]: pixel or compute shaders whose draws and dispatches
 		// InspectDraw logs.
 		if (const char* list = std::getenv("KYTY_NATIVE_GPU_INSPECT_PS"); list != nullptr) {

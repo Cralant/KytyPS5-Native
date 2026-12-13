@@ -6580,7 +6580,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 	// patched value), in a loop of its own. What the walk does for such a packet without the general steps that do
 	// nothing for it: no COND_EXEC range open, no label write ahead, a gfx ring, none of the diagnostic switches
 	// (KYTY_NATIVE_GPU_WATCH_ADDR, skipped or refused opcodes), a range in the dense registers clear of
-	// COMPUTE_STATIC_THREAD_MGMT_SE* (the only ones PatchSh changes). The copy, mark_sh, the writer, the shaders, then
+	// COMPUTE_STATIC_THREAD_MGMT_SE* and, with a geometry CU mask, SPI_SHADER_PGM_RSRC3_GS (the ones PatchSh changes). The copy, mark_sh, the writer, the shaders, then
 	// the end of the walk's step for a packet run in place: statistics, the verbatim and cut runs, the direct run.
 	static const bool watch_off = [] {
 		const char* v = std::getenv("KYTY_NATIVE_GPU_WATCH_ADDR");
@@ -6606,7 +6606,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
                (m_depth_mode != DepthDebugMode::NoHtile || (!in_range(base, count, kDbZInfo) && !in_range(base, count, kDbStencilInfo)));
 	};
 	auto sh_identity = [&](uint32_t base, uint32_t count) {
-		return (m_cu_clamp[0] == 0 || !in_range(base, count, 0x216u)) && (m_cu_clamp[1] == 0 || !in_range(base, count, 0x217u)) &&
+		return (m_gs_cu_mask == 0 || !in_range(base, count, kShRsrc3Gs)) &&
+		       (m_cu_clamp[0] == 0 || !in_range(base, count, 0x216u)) && (m_cu_clamp[1] == 0 || !in_range(base, count, 0x217u)) &&
 		       (m_cu_clamp[2] == 0 || !in_range(base, count, 0x219u)) && (m_cu_clamp[3] == 0 || !in_range(base, count, 0x21au));
 	};
 	// KYTY_NATIVE_GPU_REGISTER_ONCE's coalesced copy: on the copied path, consecutive packets proven unchanged are appended
@@ -6657,7 +6658,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				const uint32_t* const bptr = dcb.data() + dw + 1;
 				const uint32_t        base = bptr[0];
 				const uint32_t        last = base + size - 3;
-				if (last >= RegFile::kDense || last < base || (last >= 0x216u && base <= 0x21au)) {
+				if (last >= RegFile::kDense || last < base || (last >= 0x216u && base <= 0x21au) ||
+				    (m_gs_cu_mask != 0 && last >= kShRsrc3Gs && base <= kShRsrc3Gs)) {
 					break;
 				}
 				cur_op = IT_SET_SH_REG;
@@ -7488,7 +7490,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						const uint32_t raw   = pairs[2 * i];
 						const uint32_t value = pairs[2 * i + 1];
 						// No program address, no NOP and no patch (user data mostly): the copy, mark_sh, the writer.
-						if (raw < RegFile::kDense && (kShFlags[raw] & (kShProgram | kShSpecial)) == 0) {
+						if (raw < RegFile::kDense && (kShFlags[raw] & (kShProgram | kShSpecial)) == 0 &&
+						    (raw != kShRsrc3Gs || m_gs_cu_mask == 0)) {
 							if constexpr (fast) {
 								sh.SetDense(raw, value);
 							} else {
