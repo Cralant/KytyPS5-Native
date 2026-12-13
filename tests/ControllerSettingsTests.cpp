@@ -30,6 +30,8 @@ std::array<Rumble, 6>               pad_rumble {};
 std::vector<int>                    closed_pads;
 std::array<std::array<Uint8, 3>, 6> pad_colors {};
 std::array<bool, 6>                 mono_led {};
+SDL_GamepadType                     fake_type      = SDL_GAMEPAD_TYPE_PS5;
+bool                                grip_supported = false;
 } // namespace
 
 namespace Fake {
@@ -41,7 +43,7 @@ SDL_Gamepad* GetGamepadFromID(SDL_JoystickID id) {
 	                          : nullptr;
 }
 SDL_GamepadType GetGamepadType(SDL_Gamepad*) {
-	return SDL_GAMEPAD_TYPE_PS5;
+	return fake_type;
 }
 bool RumbleGamepad(SDL_Gamepad* pad, Uint16 large, Uint16 small, Uint32 duration) {
 	rumble.push_back({large, small, duration});
@@ -145,7 +147,7 @@ bool grip_busy = false;
 namespace Libs::Controller::SteamGrip {
 bool Busy(int) { return grip_busy; }
 void Forget(int) {}
-bool Supported(int) { return false; }
+bool Supported(int) { return grip_supported; }
 bool Tick(int controller, int side, int gain_db) {
 	grip_ticks.push_back({controller, side, gain_db});
 	return true;
@@ -399,6 +401,37 @@ void TestGripsBusyStopsRumble() {
 	now += 100;
 	SetRumble(0, 0);
 	Check(rumble.back().large == 0 && rumble.back().small == 0, "a stop did not reach idle grips' motors");
+}
+
+// What a title is told about the pad speaker and vibration ports follows the active pad: a DualSense has
+// both, an Xbox/XInput pad has the vibration port (its rumble motors), and a Steam Controller (2026) with
+// grip haptics has both. A DualShock 4 keeps both on the main output (PPSA38500, its Bluetooth input stopped).
+void TestPadPortsFollowTheActivePad() {
+	Controller controller;
+	Check(ActiveControllerHasPadSpeakerPort() && ActiveControllerHasVibrationPort(),
+	      "a DualSense did not report both pad ports");
+
+	auto set_pad = [](SDL_GamepadType type, bool grips) {
+		Disconnect(1);
+		fake_type      = type;
+		grip_supported = grips;
+		Connect(1);
+	};
+	set_pad(SDL_GAMEPAD_TYPE_XBOXONE, false);
+	Check(!ActiveControllerHasPadSpeakerPort() && ActiveControllerHasVibrationPort(),
+	      "an Xbox pad did not report its vibration port alone");
+	set_pad(SDL_GAMEPAD_TYPE_PS4, false);
+	Check(!ActiveControllerHasPadSpeakerPort() && !ActiveControllerHasVibrationPort(),
+	      "a DualShock 4 reported a pad port");
+	set_pad(SDL_GAMEPAD_TYPE_STANDARD, true);
+	Check(ActiveControllerHasPadSpeakerPort() && ActiveControllerHasVibrationPort(),
+	      "a Steam Controller with grips did not report both pad ports");
+	Disconnect(1);
+	Check(!ActiveControllerHasPadSpeakerPort() && !ActiveControllerHasVibrationPort(),
+	      "a host with no pad reported a pad port");
+	fake_type      = SDL_GAMEPAD_TYPE_PS5;
+	grip_supported = false;
+	Connect(1);
 }
 
 void TestMaskedTriggersAndValidation() {
@@ -1151,6 +1184,7 @@ int main() {
 	TestTrackpadClickFeedback();
 	TestPerGameStrengths();
 	TestGripsBusyStopsRumble();
+	TestPadPortsFollowTheActivePad();
 	TestMultiplayerRouting();
 	TestDedicatedKeyboardOutputs();
 	Config::Shutdown();
