@@ -3,10 +3,14 @@
 
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 union SDL_Event;
 struct ImFont;
+struct ImTextureData;
 
 namespace Libs::Graphics {
 
@@ -29,6 +33,9 @@ void                   SetGameMenuFont(ImFont* font) noexcept;
 // Present thread: the overlay is to draw a frame although nothing shows (the menu just closed and its trophy icons
 // are still to be released by the backend).
 [[nodiscard]] bool     GameMenuWantsFrame() noexcept;
+// Present thread, inside the ImGui frame: a PNG decoded and shrunk to px x px (area average), registered with ImGui
+// as a user texture; null when it cannot be decoded. Shared by the menu's trophy list and the trophy popup.
+[[nodiscard]] std::unique_ptr<ImTextureData> DecodeMenuIcon(const std::vector<std::byte>& png, int px);
 
 // Present thread, between ImGui::NewFrame() and ImGui::Render().
 void DrawGameMenu(vk::Extent2D extent);

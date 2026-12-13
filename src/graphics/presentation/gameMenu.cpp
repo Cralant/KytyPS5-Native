@@ -3379,6 +3379,10 @@ bool GameMenuWantsFrame() noexcept {
 	return g_icon_pending.load(std::memory_order_acquire);
 }
 
+std::unique_ptr<ImTextureData> DecodeMenuIcon(const std::vector<std::byte>& png, int px) {
+	return V2DecodeIcon(png, px);
+}
+
 bool GameMenuOpen() noexcept {
 	return g_open.load(std::memory_order_acquire);
 }
