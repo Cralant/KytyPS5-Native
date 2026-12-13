@@ -18,7 +18,10 @@
 #include "libs/controller.h"
 #include "libs/padProfiles.h"
 #include "libs/steamGripHaptics.h"
+#include "libs/trophyList.h"
+#include "stb_image.h"
 #include "imgui.h"
+#include "imgui_internal.h" // (ImGui::RegisterUserTexture, for the trophy icons)
 
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -31,9 +34,17 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <ctime>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+// "v<version> · <commit> · built <time>" for the Main page (src/buildTime.cpp, linked into kyty_emulator only). This weak
+// default (empty: no line) is what the test programs, which do not link that file, get.
+__attribute__((weak)) const char* KytyBuildInfo() {
+	return "";
+}
 
 namespace Libs::Graphics {
 
@@ -42,7 +53,8 @@ namespace {
 enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, Picture, Controllers, Pad, PadMapping, ConfirmExit, ConfirmRestart,
                             ConfirmKeep, ConfirmLeave, // menu V2's keep / revert and leave-page prompts
                             Settings,                  // menu V2: the tabbed settings (MenuState::tab)
-                            AskRestart };              // menu V2: "Restart now to apply?" (V2AskRestart)
+                            AskRestart,              // menu V2: "Restart now to apply?" (V2AskRestart)
+                            Trophies };                // menu V2: the Trophies page (V2TrophyRows)
 
 enum MainItem : int {
 	ItemResume,
@@ -1726,6 +1738,10 @@ struct V2Row {
 	bool        next     = false;                    // takes effect at the next start
 	bool        enabled  = true;                     // greyed with the reason as its description otherwise
 	bool        repeat   = false;                    // a held Left / Right repeats (numbers that clamp)
+	int         grade    = 0;                        // a trophy row (1 platinum .. 4 bronze): drawn with its icon
+	int         image    = -1;                       // the trophy whose icon the row shows (-1: none, e.g. hidden)
+	bool        dim      = false;                    // a trophy not earned yet: icon drawn faded
+	float       bar      = -1.0f;                    // 0..1: a progress bar under the row (progressive trophies)
 	std::string desc;
 	std::function<void(int)> step;    // Left / Right, called only on a side that can step
 	std::function<void()>    activate; // Cross
@@ -1825,9 +1841,26 @@ int V2IndexIn(const int (&steps)[N], int value) {
 }
 
 // Main page rows: Resume, Settings, Restart game (with the launch wrapper's restart), Exit game.
-enum class V2Main : uint8_t { Resume, Overlay, Settings, Restart, Exit };
+// The running game's trophies (libTrophy's copy), refreshed at most once a second while the menu builds its pages:
+// one snapshot, shared by the window and render threads. Null until the game has registered its trophies.
+std::shared_ptr<const LibNpTrophy2::TrophyList> V2TrophiesNow() {
+	static std::mutex                                      m;
+	static std::shared_ptr<const LibNpTrophy2::TrophyList> cached;
+	static uint64_t                                        at = 0;
+	const uint64_t                                         now = SDL_GetTicksNS();
+	std::scoped_lock                                       lock(m);
+	if (at == 0 || now - at > 1000000000ull) {
+		auto list = LibNpTrophy2::GetTrophyList();
+		cached    = list ? std::make_shared<const LibNpTrophy2::TrophyList>(std::move(*list)) : nullptr;
+		at        = now;
+	}
+	return cached;
+}
+
+enum class V2Main : uint8_t { Resume, Overlay, Settings, Trophies, Restart, Exit };
 std::vector<V2Main> V2MainRows() {
 	std::vector<V2Main> m {V2Main::Resume, V2Main::Overlay, V2Main::Settings};
+	if (V2TrophiesNow()) m.push_back(V2Main::Trophies);
 	if (RestartExitCode() != 0) m.push_back(V2Main::Restart);
 	m.push_back(V2Main::Exit);
 	return m;
@@ -2302,11 +2335,68 @@ void V2OverlayRows(V2Page& p) {
 	p.rows.push_back(std::move(r));
 }
 
+constexpr const char* kTrophyGradeNames[] = {"", "Platinum", "Gold", "Silver", "Bronze"};
+
+// The Trophies page: earned ones first (newest first), then the rest in the game's order; a hidden trophy not earned
+// yet shows neither its name nor its icon.
+void V2TrophyRows(V2Page& p) {
+	const auto t = V2TrophiesNow();
+	p.title      = "Trophies";
+	if (!t) {
+		p.header.emplace_back("The game has not loaded its trophies.");
+		return;
+	}
+	p.header.push_back(std::to_string(t->earned) + " of " + std::to_string(t->total) + " earned \xc2\xb7 " +
+	                   std::to_string(t->percent) + " %");
+	std::string grades;
+	for (int g = 1; g <= 4; g++) {
+		if (t->total_grade[static_cast<size_t>(g)] == 0) continue;
+		if (!grades.empty()) grades += " \xc2\xb7 ";
+		grades += std::string(kTrophyGradeNames[g]) + " " + std::to_string(t->earned_grade[static_cast<size_t>(g)]) + "/" +
+		          std::to_string(t->total_grade[static_cast<size_t>(g)]);
+	}
+	if (!grades.empty()) p.header.push_back(grades);
+	std::vector<const LibNpTrophy2::TrophyListEntry*> order;
+	for (const auto& e: t->entries) order.push_back(&e);
+	std::stable_sort(order.begin(), order.end(), [](const auto* a, const auto* b) {
+		if (a->unlocked != b->unlocked) return a->unlocked;
+		return a->unlocked && a->unlocked_at > b->unlocked_at;
+	});
+	for (const auto* e: order) {
+		const bool secret = e->hidden && !e->unlocked;
+		V2Row      r;
+		r.grade  = std::clamp(e->grade, 1, 4);
+		r.image  = e->has_icon && !secret ? e->id : -1;
+		r.dim    = !e->unlocked;
+		r.label  = secret ? std::string("Hidden trophy") : e->name;
+		r.detail = secret ? std::string() : e->description;
+		if (e->unlocked) {
+			r.value = "Earned";
+		} else if (e->target && *e->target > 0) {
+			const uint64_t v = std::min(e->progress.value_or(0), *e->target);
+			r.value          = std::to_string(v) + " / " + std::to_string(*e->target);
+			r.bar            = static_cast<float>(static_cast<double>(v) / static_cast<double>(*e->target));
+		}
+		r.desc = std::string(kTrophyGradeNames[r.grade]) + " trophy. " +
+		         (secret ? std::string("Its name and description show once it is earned.") : e->description);
+		if (e->unlocked && e->unlocked_at > 0) {
+			const time_t secs = static_cast<time_t>(e->unlocked_at / 1000000ull);
+			tm           lt {};
+			char         when[64];
+			if (localtime_r(&secs, &lt) != nullptr && std::strftime(when, sizeof(when), "%d %b %Y, %H:%M", &lt) > 0) {
+				r.desc += std::string(" Earned ") + when + ".";
+			}
+		}
+		p.rows.push_back(std::move(r));
+	}
+}
+
 V2Page V2Build(const MenuState& state) {
 	V2Page p;
 	switch (state.page) {
 		case Page::Main:
 			p.title = "KytyPS5-Native";
+			if (const char* b = KytyBuildInfo(); b != nullptr && b[0] != '\0') p.header.emplace_back(b);
 			for (const V2Main m: V2MainRows()) {
 				if (m == V2Main::Overlay) { // Left / Right from the first page, as before the rework
 					V2OverlayRows(p);
@@ -2323,6 +2413,13 @@ V2Page V2Build(const MenuState& state) {
 					r.submenu  = true;
 					r.desc     = "Graphics, picture, the game's own settings, controllers, patches.";
 					r.activate = [] { SetState(V2SettingsState(g_v2_tab)); };
+				} else if (m == V2Main::Trophies) {
+					const auto t = V2TrophiesNow();
+					r.label      = "Trophies";
+					r.submenu    = true;
+					r.value      = t ? std::to_string(t->earned) + " / " + std::to_string(t->total) : std::string();
+					r.desc       = t ? "This game's trophies and your progress: " + std::to_string(t->percent) + " % complete." : std::string();
+					r.activate   = [] { SetState({Page::Trophies, 0}); };
 				} else if (m == V2Main::Restart) {
 					const int n = NextStartChanges();
 					r.label     = "Restart game";
@@ -2387,6 +2484,7 @@ V2Page V2Build(const MenuState& state) {
 			};
 			break;
 		}
+		case Page::Trophies: V2TrophyRows(p); break;
 		case Page::AskRestart: {
 			const int n = NextStartChanges();
 			p.title     = "Restart now to apply?";
@@ -2453,6 +2551,7 @@ void V2Back(const MenuState& state) {
 			break;
 		}
 		case Page::AskRestart: SetState(g_ask_then); break; // Later
+		case Page::Trophies: SetState(V2MainState(V2Main::Trophies)); break;
 		case Page::Pad: {
 			const PadRows rows = ReadPadRows();
 			MenuState     s    = V2SettingsState(state.tab);
@@ -2626,6 +2725,107 @@ float V2DrawIcon(ImDrawList* draw, ImFont* font, V2Icon icon, ImVec2 at, float s
 			break;
 	}
 	return 2.0f * (r + t);
+}
+
+// Trophy icons for the Trophies page, decoded on the render thread for the rows on screen only, shrunk to the size they
+// are drawn at (96 px at 4K: 36 KiB, plus the same on the GPU), at most kTrophyIconsMax kept (least recently drawn
+// evicted) and all dropped when the page is left or the menu closes. Two decodes a frame at most.
+struct V2IconSlot {
+	int                            id   = 0;
+	std::unique_ptr<ImTextureData> tex;  // null: the icon could not be decoded (not tried again while the page is open)
+	uint64_t                       used = 0;
+};
+constexpr size_t                            kTrophyIconsMax = 16;
+std::vector<V2IconSlot>                     g_icon_slots;
+std::vector<std::unique_ptr<ImTextureData>> g_icon_retired; // until the backend has destroyed them
+uint64_t                                    g_icon_tick    = 0;
+int                                         g_icon_decoded = 0, g_icon_px = 0;
+size_t                                      g_icon_peak    = 0;
+std::atomic<bool>                           g_icon_pending {false}; // icons held or retired: keep overlay frames coming
+
+void V2IconRetire(std::unique_ptr<ImTextureData> tex) {
+	if (tex == nullptr) return;
+	tex->WantDestroyNextFrame = true; // (the backend may still have it in a frame in flight)
+	g_icon_retired.push_back(std::move(tex));
+}
+
+// Every drawn menu frame (closed included, when one is drawn): forget destroyed textures; leave the page: drop all.
+void V2IconHousekeep(const MenuState& state) {
+	std::erase_if(g_icon_retired, [](const auto& tex) {
+		if (tex->Status != ImTextureStatus_Destroyed) return false;
+		ImGui::UnregisterUserTexture(tex.get());
+		return true;
+	});
+	g_icon_pending.store(!g_icon_slots.empty() || !g_icon_retired.empty(), std::memory_order_release);
+	if (state.page == Page::Trophies || g_icon_slots.empty()) return;
+	g_icon_pending.store(true, std::memory_order_release);
+	for (auto& slot: g_icon_slots) V2IconRetire(std::move(slot.tex));
+	g_icon_slots.clear();
+	std::fprintf(stderr, "game menu: trophy icons: %d decoded, at most %zu held, %d px (%d KiB each, as much again on the GPU)\n",
+	             g_icon_decoded, g_icon_peak, g_icon_px, g_icon_px * g_icon_px * 4 / 1024);
+	g_icon_decoded = 0;
+	g_icon_peak    = 0;
+}
+
+std::unique_ptr<ImTextureData> V2DecodeIcon(const std::vector<std::byte>& png, int px) {
+	if (png.empty() || png.size() > (16u << 20) || px <= 0) return nullptr;
+	const auto* data = reinterpret_cast<const stbi_uc*>(png.data());
+	const int   size = static_cast<int>(png.size());
+	int         w = 0, h = 0;
+	if (!stbi_info_from_memory(data, size, &w, &h, nullptr) || w <= 0 || h <= 0 || w > 1024 || h > 1024) return nullptr;
+	stbi_uc* src = stbi_load_from_memory(data, size, &w, &h, nullptr, 4);
+	if (src == nullptr) return nullptr;
+	auto tex = std::make_unique<ImTextureData>();
+	tex->Create(ImTextureFormat_RGBA32, px, px);
+	auto* dst = static_cast<unsigned char*>(tex->Pixels);
+	for (int oy = 0; oy < px; oy++) { // area average (the icon only shrinks; a smaller one is stretched)
+		const int y0 = oy * h / px, y1 = std::max(y0 + 1, (oy + 1) * h / px);
+		for (int ox = 0; ox < px; ox++) {
+			const int x0 = ox * w / px, x1 = std::max(x0 + 1, (ox + 1) * w / px);
+			uint32_t  acc[4] {};
+			for (int y = y0; y < y1; y++) {
+				const stbi_uc* row = src + (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x0)) * 4u;
+				for (int x = x0; x < x1; x++, row += 4) {
+					for (int c = 0; c < 4; c++) acc[c] += row[c];
+				}
+			}
+			const uint32_t n   = static_cast<uint32_t>((y1 - y0) * (x1 - x0));
+			unsigned char* out = dst + (static_cast<size_t>(oy) * static_cast<size_t>(px) + static_cast<size_t>(ox)) * 4u;
+			for (int c = 0; c < 4; c++) out[c] = static_cast<unsigned char>(acc[c] / n);
+		}
+	}
+	stbi_image_free(src);
+	tex->UseColors = true;
+	ImGui::RegisterUserTexture(tex.get());
+	return tex;
+}
+
+ImTextureData* V2TrophyIcon(int id, int px, int& budget) {
+	for (auto& slot: g_icon_slots) {
+		if (slot.id == id) {
+			slot.used = ++g_icon_tick;
+			return slot.tex.get();
+		}
+	}
+	if (budget <= 0) return nullptr;
+	budget--;
+	std::vector<std::byte> png;
+	V2IconSlot             slot;
+	slot.id   = id;
+	slot.used = ++g_icon_tick;
+	if (LibNpTrophy2::GetTrophyIconPng(id, &png)) slot.tex = V2DecodeIcon(png, px);
+	if (slot.tex) {
+		g_icon_decoded++;
+		g_icon_px = px;
+	}
+	if (g_icon_slots.size() >= kTrophyIconsMax) {
+		const auto old = std::min_element(g_icon_slots.begin(), g_icon_slots.end(), [](const auto& a, const auto& b) { return a.used < b.used; });
+		V2IconRetire(std::move(old->tex));
+		g_icon_slots.erase(old);
+	}
+	g_icon_slots.push_back(std::move(slot));
+	g_icon_peak = std::max(g_icon_peak, g_icon_slots.size());
+	return g_icon_slots.back().tex.get();
 }
 
 void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
@@ -2804,6 +3004,7 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	}
 	const bool  bar      = n > visible;
 	const float row_w    = inner - (bar ? 24.0f * s : 0.0f);
+	int         decodes  = 2; // trophy icons decoded this frame at most
 	for (int i = first; i < std::min(n, first + visible); i++) {
 		const V2Row& r   = p.rows[static_cast<size_t>(i)];
 		const float  ry  = list_top + static_cast<float>(i - first) * row_h;
@@ -2847,7 +3048,31 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 		// Label (and its detail line), cut to the room left of the value.
 		const char* mark   = "\xe2\x86\xbb"; // (anticlockwise arrow: next start, after the label; the values stay aligned)
 		const float mark_w = r.next ? V2TextSize(font, f_desc, mark).x + 16.0f * s : 0.0f;
-		const float room   = vx - left - 32.0f * s - mark_w;
+		float       lx     = left + 8.0f * s; // where the label starts (after a trophy row's icon)
+		if (r.grade > 0) {
+			static constexpr ImU32 kGrade[] = {IM_COL32(161, 225, 245, 255), IM_COL32(255, 207, 82, 255),
+			                                   IM_COL32(211, 220, 232, 255), IM_COL32(211, 142, 91, 255)};
+			const float  isz = std::round(96.0f * s);
+			const ImVec2 i0(left + 4.0f * s, ry + (row_h - isz) * 0.5f), i1(i0.x + isz, i0.y + isz);
+			ImTextureData* tex = r.image >= 0 ? V2TrophyIcon(r.image, static_cast<int>(isz), decodes) : nullptr;
+			if (tex != nullptr) {
+				draw->AddImageRounded(tex->GetTexRef(), i0, i1, {0, 0}, {1, 1}, IM_COL32(255, 255, 255, r.dim ? 110 : 255), 10.0f * s);
+			} else {
+				draw->AddRectFilled(i0, i1, IM_COL32(255, 255, 255, 16), 10.0f * s);
+				if (r.image < 0) {
+					const ImVec2 q = V2TextSize(font, f_head, "?");
+					draw->AddText(font, f_head, {i0.x + (isz - q.x) * 0.5f, i0.y + (isz - q.y) * 0.5f}, c_grey, "?");
+				}
+			}
+			draw->AddRect(i0, i1, (kGrade[r.grade - 1] & 0x00FFFFFFu) | (r.dim ? 0x50000000u : 0xC0000000u), 10.0f * s, 0, 3.0f * s);
+			lx += isz + 20.0f * s;
+		}
+		if (r.bar >= 0.0f) {
+			const float bx0 = lx, bx1 = left + row_w - 8.0f * s, by = ry + row_h - 20.0f * s;
+			draw->AddRectFilled({bx0, by}, {bx1, by + 6.0f * s}, IM_COL32(255, 255, 255, 30), 3.0f * s);
+			draw->AddRectFilled({bx0, by}, {bx0 + (bx1 - bx0) * std::clamp(r.bar, 0.0f, 1.0f), by + 6.0f * s}, c_accent, 3.0f * s);
+		}
+		const float room   = vx - lx - 24.0f * s - mark_w;
 		std::string label = r.label;
 		while (!label.empty() && V2TextSize(font, f_body, label.c_str()).x > room) {
 			label.pop_back();
@@ -2860,14 +3085,14 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 		const ImU32 lcol = r.enabled ? c_text : c_dim;
 		const float lw   = V2TextSize(font, f_body, label.c_str()).x;
 		if (r.detail.empty()) {
-			draw->AddText(font, f_body, {left + 8.0f * s, vy}, lcol, label.c_str());
-			if (r.next) draw->AddText(font, f_desc, {left + 8.0f * s + lw + 16.0f * s, vy + (f_body - f_desc) * 0.5f}, c_grey, mark);
+			draw->AddText(font, f_body, {lx, vy}, lcol, label.c_str());
+			if (r.next) draw->AddText(font, f_desc, {lx + lw + 16.0f * s, vy + (f_body - f_desc) * 0.5f}, c_grey, mark);
 		} else {
 			const float ly = ry + (row_h - f_body - f_small) * 0.5f;
-			draw->AddText(font, f_body, {left + 8.0f * s, ly}, lcol, label.c_str());
-			if (r.next) draw->AddText(font, f_desc, {left + 8.0f * s + lw + 16.0f * s, ly + (f_body - f_desc) * 0.5f}, c_grey, mark);
-			draw->PushClipRect({left, ly + f_body}, {left + row_w, ly + f_body + f_small + 4.0f * s}, true);
-			draw->AddText(font, f_small, {left + 8.0f * s, ly + f_body}, c_grey, r.detail.c_str());
+			draw->AddText(font, f_body, {lx, ly}, lcol, label.c_str());
+			if (r.next) draw->AddText(font, f_desc, {lx + lw + 16.0f * s, ly + (f_body - f_desc) * 0.5f}, c_grey, mark);
+			draw->PushClipRect({lx, ly + f_body}, {vx - 16.0f * s, ly + f_body + f_small + 4.0f * s}, true);
+			draw->AddText(font, f_small, {lx, ly + f_body}, c_grey, r.detail.c_str());
 			draw->PopClipRect();
 		}
 	}
@@ -3150,6 +3375,14 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 	return false;
 }
 
+bool GameMenuWantsFrame() noexcept {
+	return g_icon_pending.load(std::memory_order_acquire);
+}
+
+std::unique_ptr<ImTextureData> DecodeMenuIcon(const std::vector<std::byte>& png, int px) {
+	return V2DecodeIcon(png, px);
+}
+
 bool GameMenuOpen() noexcept {
 	return g_open.load(std::memory_order_acquire);
 }
@@ -3173,6 +3406,7 @@ uint64_t GameMenuRevision() noexcept {
 
 void DrawGameMenu(vk::Extent2D extent) {
 	const MenuState state = GetState();
+	if (MenuV2()) V2IconHousekeep(state);
 	if (state.page == Page::Closed) {
 		return;
 	}

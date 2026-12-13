@@ -172,6 +172,15 @@ add_custom_target(KytyGitVersion
 add_library(kyty_git_version INTERFACE)
 add_dependencies(kyty_git_version KytyGitVersion)
 
+# The build time for the Home menu's build line (src/buildTime.cpp, kyty_emulator only).
+add_custom_target(KytyBuildTime
+	COMMAND ${CMAKE_COMMAND}
+		-D OUTPUT_FILE=${PROJECT_BINARY_DIR}/kytyBuildTime.h
+		-P ${KYTY_SOURCE_DIR}/generate_build_time.cmake
+	BYPRODUCTS ${PROJECT_BINARY_DIR}/kytyBuildTime.h
+	COMMENT "Generate kytyBuildTime.h"
+)
+
 if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0.0)
 	list(APPEND KYTY_IWYU
 		kyty_emulator
@@ -1049,7 +1058,8 @@ endif()
 
 include("${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeGpu.cmake")
 
-add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
+add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" "${KYTY_SOURCE_DIR}/buildTime.cpp" ${kyty_emulator_src})
+add_dependencies(kyty_emulator KytyBuildTime)
 configure_macos_guest_address_space(kyty_emulator)
 
 # BC-250 fork: the native HLX upscaler and FSR 3 frame generation (graphics/native_gpu/nativeUpscaler.cpp,

@@ -3,6 +3,7 @@
 #include "graphics/presentation/systemOverlay.h"
 #include "kernel/fileSystem.h"
 #include "libs/libs.h"
+#include "libs/trophyList.h"
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
 
@@ -565,6 +566,76 @@ LIB_DEFINE(InitNet_1_NpTrophy2) {
 	LIB_FUNC("fYapWA9xVmA", LibNpTrophy2::NpTrophy2AbortHandle);
 	LIB_FUNC("d8P11CI40KE", LibNpTrophy2::NpTrophy2DestroyHandle);
 	LIB_FUNC("sysY2FHYff4", LibNpTrophy2::NpTrophy2DestroyContext);
+}
+
+// ---- the Home menu's Trophies page (trophyList.h) ----
+
+// Caller holds g_trophy_mutex. The first player's record with a loaded package (the menu shows one list).
+static const TrophyState* MenuTrophyState() {
+	const TrophyState* best = nullptr;
+	int                best_user = 0;
+	for (const auto& [key, state]: g_states) {
+		if (state.guest || state.package == nullptr || state.package->trophies.empty()) {
+			continue;
+		}
+		if (best == nullptr || key.first < best_user) {
+			best      = &state;
+			best_user = key.first;
+		}
+	}
+	return best;
+}
+
+std::optional<TrophyList> GetTrophyList() {
+	std::scoped_lock   lock(g_trophy_mutex);
+	const TrophyState* state = MenuTrophyState();
+	if (state == nullptr) {
+		return std::nullopt;
+	}
+	const auto& package  = *state->package;
+	const auto  progress = Trophies::GetProgress(package, state->unlocks);
+	TrophyList  list;
+	list.title        = package.title;
+	list.earned       = progress.earned;
+	list.total        = progress.total;
+	list.percent      = progress.Percentage();
+	list.earned_grade = progress.earned_grade;
+	list.total_grade  = progress.total_grade;
+	list.entries.reserve(package.trophies.size());
+	for (const auto& [id, trophy]: package.trophies) {
+		TrophyListEntry e;
+		e.id          = id;
+		e.grade       = trophy.grade;
+		e.hidden      = trophy.hidden;
+		e.unlocked    = state->unlocks.unlocked.contains(id);
+		e.has_icon    = !trophy.icon_png.empty();
+		e.name        = trophy.name;
+		e.description = trophy.description;
+		if (const auto t = state->unlocks.timestamps.find(id); t != state->unlocks.timestamps.end() &&
+		                                                       t->second > Trophies::UnixEpochTick) {
+			e.unlocked_at = t->second - Trophies::UnixEpochTick;
+		}
+		if (trophy.progressive && trophy.target) {
+			e.target   = *trophy.target;
+			e.progress = e.unlocked ? *trophy.target : Trophies::TrophyProgress(trophy, state->unlocks).value_or(0);
+		}
+		list.entries.push_back(std::move(e));
+	}
+	return list;
+}
+
+bool GetTrophyIconPng(int trophy_id, std::vector<std::byte>* png) {
+	std::scoped_lock   lock(g_trophy_mutex);
+	const TrophyState* state = MenuTrophyState();
+	if (state == nullptr || png == nullptr) {
+		return false;
+	}
+	const auto it = state->package->trophies.find(trophy_id);
+	if (it == state->package->trophies.end() || it->second.icon_png.empty()) {
+		return false;
+	}
+	*png = it->second.icon_png;
+	return true;
 }
 
 } // namespace LibNpTrophy2
