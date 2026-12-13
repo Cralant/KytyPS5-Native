@@ -2537,6 +2537,8 @@ bool V2LeftRightRepeats(const MenuState& state) {
 constexpr int         kResetTick    = -2;
 std::atomic<uint32_t> g_reset_token {0};
 SDL_TimerID           g_reset_timer = 0; // window thread
+constexpr uint64_t    kResetHoldNs  = 500000000ull;
+std::atomic<uint64_t> g_reset_since {0}; // SDL_GetTicksNS at the press while the hold runs, else 0 (the ring around Triangle)
 
 Uint32 ResetTick(void* userdata, SDL_TimerID /*timer*/, Uint32 /*interval*/) {
 	SDL_Event e {};
@@ -2551,10 +2553,13 @@ void V2ResetArm() {
 	if (g_repeat_event == 0) return;
 	if (g_reset_timer != 0) SDL_RemoveTimer(g_reset_timer);
 	const uint32_t token = g_reset_token.fetch_add(1) + 1;
-	g_reset_timer        = SDL_AddTimer(500, ResetTick, reinterpret_cast<void*>(static_cast<uintptr_t>(token)));
+	g_reset_timer        = SDL_AddTimer(static_cast<Uint32>(kResetHoldNs / 1000000ull), ResetTick,
+	                                    reinterpret_cast<void*>(static_cast<uintptr_t>(token)));
+	g_reset_since.store(SDL_GetTicksNS(), std::memory_order_release);
 }
 void V2ResetCancel() {
 	g_reset_token.fetch_add(1);
+	g_reset_since.store(0, std::memory_order_release);
 	if (g_reset_timer != 0) {
 		SDL_RemoveTimer(g_reset_timer);
 		g_reset_timer = 0;
@@ -2562,6 +2567,7 @@ void V2ResetCancel() {
 }
 void V2ResetFire(const SDL_Event& event) {
 	g_reset_timer = 0;
+	g_reset_since.store(0, std::memory_order_release);
 	if (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(event.user.data1)) != g_reset_token.load() || !GameMenuOpen()) return;
 	const MenuState state = GetState();
 	V2Page          p     = V2Build(state);
@@ -2719,9 +2725,21 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	y += 10.0f * s;
 
 	// Button prompts: the icon in the label's colour, then the label.
+	const uint64_t hold_since = g_reset_since.load(std::memory_order_acquire);
+	const float    hold       = hold_since == 0 ? 0.0f
+	                            : std::min(static_cast<float>(SDL_GetTicksNS() - hold_since) / static_cast<float>(kResetHoldNs), 1.0f);
 	const auto draw_prompts = [&](const std::vector<V2Prompt>& list, float px, float py, float size, ImU32 col, float gap) {
 		for (const auto& pr: list) {
-			px += V2DrawIcon(draw, font, pr.icon, {px, py}, size, col) + size * 0.3f;
+			const bool tri = pr.icon == V2Icon::Triangle;
+			if (tri) px += size * 0.25f; // room for the hold ring, kept also when it is not drawn (no jump)
+			if (tri && hold > 0.0f) {    // the hold's progress: a ring filling clockwise from the top
+				const ImVec2 c(px + size * 0.425f, py + size * 0.5f);
+				constexpr float kPi = 3.14159265f;
+				const float     rr  = size * 0.64f, a0 = -kPi * 0.5f;
+				draw->PathArcTo(c, rr, a0, a0 + 2.0f * kPi * hold, 48);
+				draw->PathStroke(c_text, ImDrawFlags_None, std::max(0.1f * size, 2.0f));
+			}
+			px += V2DrawIcon(draw, font, pr.icon, {px, py}, size, col) + size * (tri ? 0.55f : 0.3f);
 			draw->AddText(font, size, {px, py}, col, pr.label.c_str());
 			px += V2TextSize(font, size, pr.label.c_str()).x + gap;
 		}
