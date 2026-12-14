@@ -30,7 +30,10 @@
 // - 0x107d8e0 sets the render size to n x 1920x1080 (`imul eax, r14d, 1920` at 0x107d96c, `imul ecx, r14d, 1080` at
 //   0x107d973), n = 2 at any output up to 2160 lines: 3840x2160 on Kyty. 0xb18450 builds the render targets from it
 //   (checkerboard halves the width: 1920x2160 shaded per frame). A render height above 2160 takes the game's 8K path
-//   (everything halved), so nothing above 2160. No dynamic resolution; photo mode and Scapes size their own targets.
+//   (everything halved), so nothing above 2160. Photo mode and Scapes size their own targets.
+// - Correction (2026-12-14, gdb on the box): the frame does resize targets. 0x25af70 copies the G-buffer targets every
+//   frame and sizes the copies from a template's region (3840x2160) times a scale (1.0); with only the immediates
+//   above patched, the copies describe the smaller allocation as 3840x2160 and the GPU hangs. kGt7Frame below fixes it.
 // - Kyty writes W/2 and H/2 into the two immediates (W = H x 16/9 to a multiple of 16, H a multiple of 8).
 // Not covered: whether the 4K output composite stretches a smaller scene to the full screen (the decisive unknown: one
 // run); whether races use checkerboard.
@@ -58,8 +61,25 @@ constexpr uint32_t kArraysOff[4][5] = {{1600, 1920, 2560, 3840, 2688},
                                        {1920, 1920, 3840, 3840, 3840},
                                        {1080, 1080, 2160, 2160, 2160}};
 // GT7
-constexpr uint64_t kGt7Size      = 0x107d96c; // imul eax, r14d, imm32 (1920); imul ecx, r14d, imm32 (1080)
+// 0x107d96c in the notes is the console address (image at 0x400000, as patch files use); the image-relative
+// address is 0xc7d96c (eboot file offset 0xc9dc5c, segment 0). Found by huntyh.
+constexpr uint64_t kGt7Size      = 0xc7d96c; // imul eax, r14d, imm32 (1920); imul ecx, r14d, imm32 (1080)
 constexpr uint8_t  kGt7SizeOff[] = {0x41, 0x69, 0xc6, 0x80, 0x07, 0x00, 0x00, 0x41, 0x69, 0xce, 0x38, 0x04, 0x00, 0x00};
+// 0x25af70 resizes the frame's G-buffer target copies (colour and depth) every frame to base x scale, where the base
+// is the region of a template target that stays 3840x2160 when the targets are allocated smaller. The copies then
+// describe a smaller allocation as 3840x2160 and the GPU writes past it (GPU hang at 1800p/1728p, 2026-12-14). The
+// view at rbx holds the render size at +0x48/+0x4c (3072x1728 at scale:80, read under gdb); this takes the base from
+// there instead of the template's region getters (vtable +0x50/+0x58), so the copies get the render size.
+constexpr uint64_t kGt7Frame      = 0x25b32a;
+constexpr uint8_t  kGt7FrameOff[] = {0xff, 0x50, 0x50, 0x48, 0x8b, 0x3b, 0x41, 0x89, 0xc6, 0x48, 0x8b, 0x07, 0xff, 0x50,
+                                     0x58, 0x8b, 0x53, 0x48, 0x8b, 0x4b, 0x4c, 0x48, 0x8b, 0x7b, 0x20, 0x41, 0x89, 0xc7};
+constexpr uint8_t  kGt7FrameOn[]  = {0x8b, 0x53, 0x48,                          // mov edx, [rbx+0x48]
+                                     0x8b, 0x4b, 0x4c,                          // mov ecx, [rbx+0x4c]
+                                     0x41, 0x89, 0xd6,                          // mov r14d, edx
+                                     0x41, 0x89, 0xcf,                          // mov r15d, ecx
+                                     0x48, 0x8b, 0x7b, 0x20,                    // mov rdi, [rbx+0x20]
+                                     0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x1f, 0x40, 0x00}; // nop
+static_assert(sizeof(kGt7FrameOff) == sizeof(kGt7FrameOn));
 
 std::mutex g_mutex;
 Info       g_info;
@@ -84,7 +104,9 @@ bool DesMatches(uint64_t base, uint64_t size) {
 }
 
 bool Gt7Matches(uint64_t base, uint64_t size) {
-	return kGt7Size + sizeof(kGt7SizeOff) <= size && std::memcmp(reinterpret_cast<const void*>(base + kGt7Size), kGt7SizeOff, sizeof(kGt7SizeOff)) == 0;
+	return kGt7Size + sizeof(kGt7SizeOff) <= size && std::memcmp(reinterpret_cast<const void*>(base + kGt7Size), kGt7SizeOff, sizeof(kGt7SizeOff)) == 0 &&
+	       kGt7Frame + sizeof(kGt7FrameOff) <= size &&
+	       std::memcmp(reinterpret_cast<const void*>(base + kGt7Frame), kGt7FrameOff, sizeof(kGt7FrameOff)) == 0;
 }
 
 void Put32(uint64_t base, uint64_t rva, uint32_t v) {
@@ -150,6 +172,7 @@ void Setup(uint64_t base, uint64_t size) {
 		const auto w = static_cast<uint32_t>(RR::Gt7Width(h));
 		Put32(base, kGt7Size + 3, w / 2);  // (n = 2 at Kyty's 4K output)
 		Put32(base, kGt7Size + 10, static_cast<uint32_t>(h) / 2);
+		std::memcpy(reinterpret_cast<void*>(base + kGt7Frame), kGt7FrameOn, sizeof(kGt7FrameOn));
 		g_info.width = static_cast<int>(w);
 		::printf("render mode table: %s, KYTY_RENDER_RESOLUTION=%s: render %ux%d (checkerboard %ux%d a frame; output 3840x2160 kept)\n",
 		         name, rr, w, h, w / 2, h);
