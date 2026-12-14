@@ -2079,13 +2079,20 @@ public:
 					continue;
 				}
 				const uint64_t offset = it->second.offset + (vs - it->first);
+				// A failed remap leaves the kept part unmapped once the unmap cuts the window: say so (the result was
+				// dropped before 2026-12-14; huntyh, #33).
+				bool remapped = true;
 				ForEachBackingPiece(offset, ve - vs,
 				                    [&](const Bo& bo, uint64_t, uint64_t inner, bool resident, bool carved, uint64_t done, uint64_t part) {
-					                    if (carved) {
-						                    return VaOp(AMDGPU_VA_OP_REPLACE, bo.handle, vs + done, inner, part) == 0;
-					                    }
-					                    return VaReplace(resident ? bo.handle : m_dummy.handle, vs + done, inner, offset + done, part) == 0;
+					                    const bool ok = carved ? VaOp(AMDGPU_VA_OP_REPLACE, bo.handle, vs + done, inner, part) == 0
+					                                           : VaReplace(resident ? bo.handle : m_dummy.handle, vs + done, inner, offset + done, part) == 0;
+					                    remapped = remapped && ok;
+					                    return ok;
 				                    });
+				if (!remapped && m_kept_remap_failures.fetch_add(1, std::memory_order_relaxed) < 8) {
+					std::fprintf(stderr, "GemBacking: 0x%llx (+0x%llx): the kept part of a 2 MiB window could NOT be mapped again before the unmap\n",
+					             static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ve - vs));
+				}
 				if (m_kept_remaps.fetch_add(1, std::memory_order_relaxed) < 4) {
 					std::fprintf(stderr, "GemBacking: 0x%llx (+0x%llx) mapped again before an unmap cuts its 2 MiB window\n",
 					             static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ve - vs));
@@ -2101,6 +2108,7 @@ public:
 		}
 	}
 	mutable std::atomic<uint64_t> m_kept_remaps {0}; // RemapKeptUnlocked's maps of kept parts
+	mutable std::atomic<uint64_t> m_kept_remap_failures {0}; // of those, the ones a VA call refused
 
 	// True when [vaddr, vaddr + size) lies in one PRT aperture, whose unmapped pages read zeros on the GPU.
 	bool InPrtApertureUnlocked(uint64_t vaddr, uint64_t size) const {
