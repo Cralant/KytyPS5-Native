@@ -251,32 +251,61 @@ const TitleProfile& Prof() {
 // composite's scene at the output size, as PPSA38500's startup presets do. Before this, only a KYTY_RENDER_PRESET_PATCH
 // plan (taa_startup_presets) opened the route. The grid level of the written size (> 0), or -1; decided once, after the
 // executable was patched (LoadSettings), and logged with the reason when it does not apply.
-int RrCompositeLevel() {
-	static const int level = [] {
+// The written sizes, decided once: the Performance mode's (or every mode's, Fixed) and, with Scale and
+// KYTY_RENDER_SCALE_CINEMATIC=1, the Cinematic mode's own. A size counts when it is a level below 4K. Scale writes the
+// Performance mode only without the Cinematic switch: before 2026-12-14 that kept the route off ("applies to one display
+// mode only"), and the upscaler sat at the TAA, where this title writes at its render size (DLAA at the render size,
+// then the game's own bicubic stretch to 4K). A frame of another size never takes the route: the TAA hand-off keeps the
+// title's TAA and TakeComposite refuses the scene ("scene size"), so a mode whose size was not written keeps the game's path.
+int LevelOfSize(int w, int h) {
+	if (h <= 0 || h >= 2160 || (2160 - h) % 72 != 0) return -1;
+	const int l = (2160 - h) / 72;
+	return LevelSize(l).first == static_cast<uint32_t>(w) ? l : -1;
+}
+struct RrLevels {
+	int first = -1, second = -1; // the Performance (every mode) level, the Cinematic level; -1 none
+};
+const RrLevels& RrCompositeLevels() {
+	static const RrLevels levels = [] {
+		RrLevels    r;
 		const char* v = std::getenv("KYTY_UPSCALER_RR_COMPOSITE");
-		if (v == nullptr || std::strcmp(v, "1") != 0) return -1;
+		if (v == nullptr || std::strcmp(v, "1") != 0) return r;
 		const TitleProfile& P = Prof();
 		const auto          i = Loader::RenderModeTable::State();
 		const char*         why = "";
-		int                 l   = -1;
 		if (!P.usable || !P.taa || P.taa_composite_hash == 0) {
 			why = "the profile has no final composite";
 		} else if (P.taa_startup_presets) {
 			why = "a startup render preset plan decides the render size";
 		} else if (i.status != 1 || i.height <= 0 || i.width <= 0) {
 			why = "the render mode table wrote no render size at this start";
-		} else if (!i.every_mode) {
-			why = "the written size applies to one display mode only (a Fixed choice applies to every mode)";
-		} else if (i.height >= 2160 || (2160 - i.height) % 72 != 0 ||
-		           LevelSize((2160 - i.height) / 72).first != static_cast<uint32_t>(i.width)) {
-			why = "the written size is not a level below 4K";
 		} else {
-			l = (2160 - i.height) / 72;
+			r.first  = LevelOfSize(i.width, i.height);
+			r.second = i.cin_height > 0 ? LevelOfSize(i.cin_width, i.cin_height) : -1;
+			if (r.first < 0 && r.second < 0) why = "the written size is not a level below 4K";
+			else if (r.first < 0) why = "the Performance size is not a level below 4K (only the Cinematic one is used)";
+			else if (i.cin_height > 0 && r.second < 0) why = "the Cinematic size is not a level below 4K (that mode keeps the game's path)";
+			else if (!i.every_mode && i.cin_height <= 0) why = "Performance mode only (the Cinematic mode keeps the game's path)";
 		}
-		LogJson("{\"event\":\"rr_composite\",\"level\":%d,\"render\":[%d,%d],\"why\":\"%s\"}", l, i.width, i.height, why);
-		return l;
+		LogJson("{\"event\":\"rr_composite\",\"level\":%d,\"render\":[%d,%d],\"cinematic_level\":%d,\"cinematic\":[%d,%d],\"why\":\"%s\"}",
+		        r.first, i.width, i.height, r.second, i.cin_width, i.cin_height, why);
+		return r;
 	}();
-	return level;
+	return levels;
+}
+// The level the route works at now: the first written level that exists, then whichever written level the title's TAA
+// was last seen rendering at (RrFollowSize, at the TAA hand-off). -1: the route is off. Bounded: only the two written
+// levels, so a mode switch flips it once and restarts the helper at the new size.
+std::atomic<int> g_rr_level {-2}; // -2 not decided yet
+int RrCompositeLevel() {
+	int l = g_rr_level.load(std::memory_order_acquire);
+	if (l == -2) {
+		const auto& r = RrCompositeLevels();
+		l             = r.first > 0 ? r.first : r.second > 0 ? r.second : -1;
+		int expect    = -2;
+		if (!g_rr_level.compare_exchange_strong(expect, l)) l = expect;
+	}
+	return l;
 }
 // The render size is fixed for this start: a startup render preset plan, or the render mode table's (above).
 bool StartupSized() {
@@ -5859,6 +5888,19 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		const uint32_t w = s->Field<uint32_t>(0x6f8), h = s->Field<uint32_t>(0x6fc);
 		// (Only while HLX can take the frame at the composite: a stopped or failed helper gives the title its TAA back, and so
 		// does a render size other than the preset's, which the composite would refuse: a startup patch that did not apply.)
+		// Two written levels (Scale with the Cinematic switch): follow the one the title renders at now. A mode switch flips
+		// the route once; the helper restarts at the new size (its textures and network are sized for it), meanwhile the
+		// title keeps its TAA.
+		if (const auto& rr = RrCompositeLevels(); rr.first > 0 && rr.second > 0 && rr.first != rr.second) {
+			const int seen = LevelOfSize(static_cast<int>(w), static_cast<int>(h));
+			int       cur  = g_rr_level.load(std::memory_order_acquire);
+			if ((seen == rr.first || seen == rr.second) && seen != cur && g_rr_level.compare_exchange_strong(cur, seen)) {
+				g_level  = seen;
+				g_preset = PresetOfLevel(seen);
+				if (g_dev.state.load(std::memory_order_acquire) == 2 && g_hlx >= 0) g_hlx_retire.store(true);
+				LogJson("{\"event\":\"rr_composite_follow\",\"from\":%d,\"to\":%d,\"render\":[%u,%u]}", cur, seen, w, h);
+			}
+		}
 		const auto level = LevelSize(g_level.load());
 		if (w != o.Width5() + 1u || h != o.Height5() + 1u || w != level.first || h != level.second || !RuntimeVerified() ||
 		    !g_hlx_healthy.load() || g_hlx_retire.load() || !DeviceReady(*s)) {

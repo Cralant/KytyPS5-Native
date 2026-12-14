@@ -54,7 +54,7 @@ export const FLAG_TABS: FlagTab[] = [
           f("KYTY_SYNC_FASTPATH", "Lockless sync fast path", "Off", "Event flag waits and semaphores skip the lock while no thread is queued"),
           f("KYTY_EQUEUE_WAKE_ALL", "Wake every event-queue waiter", "Off", "Adding or triggering an event wakes all threads waiting on the queue"),
           f("KYTY_EVENT_FLAG_WAKE_UNLOCKED", "Wake event-flag waiters after unlock", "Off", "Waiters an event-flag Set releases are woken after the flag's lock is left, not under it, so other threads wait less for that lock. A line in ~/.config/KytyPS5-Native/live also changes it while a game runs. Not measured in a game"),
-          f("KYTY_DIRECT_MEMORY_SHRINK_MB", "Shrink game memory (MiB)", "0", "Tells the game this many MiB less direct memory than a PS5 gives, for a game that fills all of it (Demon's Souls) so an upscaler fits. The game may stream less detail. Applies at the next start", nums("512", "1024", "2048")),
+          f("KYTY_GUEST_MUTEX_FAST", "Fast game mutexes", "Off", "A contended game mutex spins before sleeping and waiters are not handed the mutex in strict order until they have waited the starvation limit. Off: every unlock hands it to the first waiter, as before. The open-world title streams harder with it and overflowed its streaming buffer at load"),
           f("KYTY_GUEST_MUTEX_SPIN", "Mutex spin tries", "256", "How often a contended game mutex is tried before the thread sleeps; 0 sleeps at once", nums("0", "64", "1024")),
           f("KYTY_GUEST_MUTEX_STARVE_US", "Mutex starvation limit (us)", "1000", "A thread that has waited this long for a game mutex gets it handed over at the next unlock", nums("250", "4000")),
         ],
@@ -77,6 +77,7 @@ export const FLAG_TABS: FlagTab[] = [
       {
         title: "Shaders and registers",
         flags: [
+          f("KYTY_NATIVE_GPU_GS_CUS_PER_SH", "Geometry waves: CUs per shader array", "Off", "Geometry (NGG) waves start only on the first N CUs of each shader array; pixel, hull and compute waves keep every CU. For the BC-250 stall with heavily instanced draws at more than 24 CUs; 6 is the factory 24 CUs' share. Frame-time cost not measured", nums("4", "6", "8", "10", "12")),
           f("KYTY_NATIVE_GPU_PS5_REGS", "PS5 register settings", "hqd,kfd_gds,shmem", "Register settings applied in native mode; align also sets DWORD alignment (SAROS)", [
             ["hqd,kfd_gds,shmem", "Standard"],
             ["hqd,kfd_gds,shmem,align", "Standard + align"],
@@ -232,6 +233,13 @@ export const FLAG_TABS: FlagTab[] = [
         title: "Host memory",
         flags: [
           f("KYTY_MALLOC_MMAP_THRESHOLD", "Allocator mmap threshold", "glibc's", "Fixes glibc's threshold. SAROS kept 20-70 MiB freed memory instead of 433 MiB", nums("1M", "4M", "16M", "32M")),
+          f("KYTY_DIRECT_MEMORY_SHRINK_MB", "Shrink game memory (MiB)", "0", "Tells the game this many MiB less direct memory than a PS5 gives, for a game that fills all of it (Demon's Souls) so an upscaler fits. The game may stream less detail. Applies at the next start", [
+            ["0", "Off"],
+            ["1024", "1024"],
+            ["1536", "1536 (Demon's Souls default)"],
+            ["2048", "2048"],
+            ["3072", "3072"],
+          ]),
           {
             ...f("KYTYPS5_OOM_ADJ", "Out of memory: keep the game", "Off", "When RAM runs out, Linux's OOM killer ends one process. On: Kyty and what it starts get a lower oom_score_adj than the session's 200 (system services have 0), so another process is ended first; gamescope and its Xwayland (the screen the game runs on) get the same value and keep it after the game; HLX's helper stays first in line. Needs passwordless sudo for choom (the game's log says when it is refused). It does not add memory: a game that needs more than there is still runs out", [
               ["-500", "On (-500)"],
@@ -328,6 +336,7 @@ export const FLAG_TABS: FlagTab[] = [
       {
         title: "Network",
         flags: [
+          f("KYTY_DATA_MOUNT", "Writable /data for the game", "Off", "Gives the game a writable /data folder of its own (_Data/<title id>, also as /SYSTEM_ROOT/data). Gran Turismo 7's offline patch keeps its dealership list there; without it that store shows a loading error"),
           f("KYTY_NET_OFFLINE_ISOLATE", "Isolate offline games", "Off", "While the network is set as not connected, the game cannot reach outside the PC"),
         ],
       },
@@ -365,6 +374,18 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "upscaler_fit",
           },
           {
+            ...f("KYTY_HLX_DEFER_FREE", "Free after the GPU is done", "Off", "When HLX FSR 4, HLX DLSS or FSR 3.1 (Kyty) stops during play (out of memory, a menu switch), its images are freed only once the GPU has finished every frame that still reads them, instead of after a fixed one-second wait. Without it a frame queued behind a slow one can read freed memory and hang the GPU (Demon's Souls, 13 Dec). At most two stopped sets wait, each at most 10 s"),
+            needs: "hlx_defer_free",
+          },
+          {
+            ...f("KYTY_UPSCALER_RR_COMPOSITE", "Upscale at the final composite", "Off", "Demon's Souls: with an upscaler picked and a lower Render resolution, the upscaler works at the game's final composite and writes the output size. Needed there because the game's TAA writes at its render size, so an upscaler at the TAA upscales nothing. On in its title defaults"),
+            needs: "rr_composite",
+          },
+          {
+            ...f("KYTY_RENDER_SCALE_CINEMATIC", "Scale the Cinematic mode too", "Off", "Demon's Souls: Render resolution Scale below 100 also lowers the Cinematic mode's 4K by the same percentage (80 %: 3072x1728), not only the Performance mode's 1440. Applies at the next start. On in its title defaults"),
+            needs: "cinematic_scale",
+          },
+          {
             ...f("KYTY_HLX_SKIP_GUARD", "Skip list: drop stale lines", "Off", "HLX FSR 4 leaves out a shader set for good once a game ended while that set was being built (HelixSR's HLX_FSR_skip.txt); a slower set then runs (GTA VI: 10.4 instead of 5.0 ms a frame). On: at the game's start, lines written under another vkd3d-proton (d3d12core.dll) than the one in use are dropped, the file kept as a backup first; lines for the one in use stay"),
             needs: "hlx_skip_guard",
           },
@@ -392,6 +413,16 @@ export const FLAG_TABS: FlagTab[] = [
     title: "Advanced",
     note: "Logging and diagnostics: for chasing a problem. Several cost frame time or memory; turn them off afterwards.",
     sections: [
+      {
+        title: "Render resolution backends",
+        flags: [
+          f("KYTY_RENDER_MODE_TABLE", "Demon's Souls / GT7 size patch", "On", "Off: Render resolution writes nothing into these games before they start; they render at their own sizes"),
+          f("KYTY_RENDER_STEP_TABLE", "Wolverine size patch", "On", "Off: Render resolution leaves Wolverine's resolution steps as the game has them"),
+          f("KYTY_RENDER_DRS_BOUNDS", "Saros dynamic resolution bounds", "On", "Off: Render resolution leaves Saros's dynamic resolution bounds as the game sets them"),
+          f("KYTY_RENDER_DRS_LOCK", "Saros: one fixed size", "Off", "Diagnostic: the dynamic resolution minimum is set to the maximum, so Saros renders at one size"),
+          f("KYTY_RENDER_FIXED_TIER", "Astro Bot fixed tier", "On", "Off: Render resolution leaves Astro Bot's own Fixed Resolution setting alone"),
+        ],
+      },
       {
         title: "Logging",
         flags: [

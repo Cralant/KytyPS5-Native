@@ -3,10 +3,12 @@
 // page in Steam.
 import {
   DialogBody,
+  DialogButton,
   DialogControlsSection,
   DialogControlsSectionHeader,
   DropdownItem,
   Field,
+  Focusable,
   Tabs,
   ToggleField,
   useParams,
@@ -17,6 +19,7 @@ import { FaChevronRight } from "react-icons/fa";
 import {
   PluginView,
   State,
+  addToSteam,
   gigabytes,
   setAudioDefault,
   setGamesDir,
@@ -52,8 +55,35 @@ export const Scroll = ({ children }: { children: ReactNode }) => (
   </div>
 );
 
+// The game's Steam shortcut is in Steam's library.
+const inSteam = (appid: number) => {
+  try {
+    return !!appid && !!(window as any).appStore?.GetAppOverviewByAppID(appid);
+  } catch {
+    return false;
+  }
+};
+
 function GamesTab({ view, state }: { view: PluginView; state: State }) {
   const total = state.games.reduce((sum, g) => sum + g.size, 0);
+  // Shortcuts added from this list since the state was read (its app ids are those of the last read).
+  const [added, setAdded] = useState<Record<string, number>>({});
+  const [adding, setAdding] = useState("");
+  const add = async (titleId: string, name: string) => {
+    setAdding(titleId);
+    try {
+      const appid = await addToSteam(titleId);
+      setAdded((a) => ({ ...a, [titleId]: appid }));
+      toast("Added to Steam", name);
+    } catch (e) {
+      toast(String((e as Error)?.message ?? e), name);
+    }
+    setAdding("");
+  };
+  const about = (g: State["games"][number]) =>
+    `${g.title_id} · ${gigabytes(g.size)}` +
+    (g.addons ? ` · ${g.addons_on === g.addons ? g.addons : `${g.addons_on} of ${g.addons}`} ${g.addons === 1 ? "add-on" : "add-ons"} on` : "") +
+    (g.patches_on ? ` · ${g.patches_on} ${g.patches_on === 1 ? "patch" : "patches"} on` : "");
   return (
     <Scroll>
       <DialogControlsSection>
@@ -65,23 +95,37 @@ function GamesTab({ view, state }: { view: PluginView; state: State }) {
               : "Games"}
         </DialogControlsSectionHeader>
         {!state.kyty_installed && <Field label="Install KytyPS5-Native first" description="On the Setup tab" focusable />}
-        {state.games.map((g) => (
-          <Field
-            key={g.title_id}
-            label={g.name}
-            description={
-              `${g.title_id} · ${gigabytes(g.size)}` +
-              (g.addons ? ` · ${g.addons_on === g.addons ? g.addons : `${g.addons_on} of ${g.addons}`} ${g.addons === 1 ? "add-on" : "add-ons"} on` : "") +
-              (g.patches_on ? ` · ${g.patches_on} ${g.patches_on === 1 ? "patch" : "patches"} on` : "")
-            }
-            focusable
-            highlightOnFocus
-            onActivate={() => openGame(g.title_id)}
-            onClick={() => openGame(g.title_id)}
-          >
-            <FaChevronRight style={{ opacity: 0.5 }} />
-          </Field>
-        ))}
+        {state.games.map((g) =>
+          inSteam(added[g.title_id] ?? g.appid) ? (
+            <Field
+              key={g.title_id}
+              label={g.name}
+              description={about(g)}
+              focusable
+              highlightOnFocus
+              onActivate={() => openGame(g.title_id)}
+              onClick={() => openGame(g.title_id)}
+            >
+              <FaChevronRight style={{ opacity: 0.5 }} />
+            </Field>
+          ) : (
+            // Not in Steam's library (removed there, or not made yet): a button adds it; the arrow opens the game's page.
+            <Field key={g.title_id} label={g.name} description={`${about(g)} · not in Steam`} childrenContainerWidth="max">
+              <Focusable flow-children="horizontal" style={{ display: "flex", gap: "0.5em", justifyContent: "flex-end" }}>
+                <DialogButton
+                  style={{ minWidth: "10em", width: "auto" }}
+                  disabled={!!adding || !state.kyty_installed}
+                  onClick={() => add(g.title_id, g.name)}
+                >
+                  {adding === g.title_id ? "Adding..." : "Add to Steam"}
+                </DialogButton>
+                <DialogButton style={{ minWidth: "3em", width: "3em", padding: 0 }} onClick={() => openGame(g.title_id)}>
+                  <FaChevronRight />
+                </DialogButton>
+              </Focusable>
+            </Field>
+          ),
+        )}
         {!state.games.length && (
           <Field
             label={state.games_dir_state === "missing" ? "Games folder not found" : "No games in the folder"}

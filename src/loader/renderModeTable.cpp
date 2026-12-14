@@ -21,7 +21,13 @@
 // Set B (Fixed, every mode): the two jump-table entries of mode 4 point at mode 3's case (so mode 4 renders the
 // constant above and keeps its 4K output) and the getter's row 4 (index 3) gets the same size. Mode 4 keeps its number
 // (its 30 fps config and 4K video-out buffers stay). Scale in the Cinematic mode is not possible data-only (mode 4's
-// render constant is every 4K mode's output): Scale applies to the Performance mode only.
+// render constant is every 4K mode's output). Set C (Scale below 100, KYTY_RENDER_SCALE_CINEMATIC=1; 2026-12-14):
+// mode 4's two jump-table entries point at two stubs Kyty writes into the unused tail of the code segment (segment 0
+// ends at 0x1e7848c, segment 1 starts at 0x1e7c000; the program is mapped read-write-execute as one block and nothing
+// refers to that tail). Each stub does what mode 3's case does with its own constant: output (xmm1) from 0x24f4830
+// {3840, 2160}, render (xmm0) from an 8-byte slot after the stubs that holds the scaled Cinematic size, then jumps
+// to the code after the cases (setter 0x90a6ab, init 0x90b210). Mode 4 originally loads 0x24f4830 into xmm0 and copies
+// it to xmm1 (0x90a66d, 0x90b1d2). The getter's row 4 gets the scaled size too. Without the switch: as before.
 // No relocation covers these bytes. Not covered: the game itself only uses TAA ratios 1.0 and 1.5; other ratios were
 // not run on the box.
 //
@@ -30,7 +36,10 @@
 // - 0x107d8e0 sets the render size to n x 1920x1080 (`imul eax, r14d, 1920` at 0x107d96c, `imul ecx, r14d, 1080` at
 //   0x107d973), n = 2 at any output up to 2160 lines: 3840x2160 on Kyty. 0xb18450 builds the render targets from it
 //   (checkerboard halves the width: 1920x2160 shaded per frame). A render height above 2160 takes the game's 8K path
-//   (everything halved), so nothing above 2160. No dynamic resolution; photo mode and Scapes size their own targets.
+//   (everything halved), so nothing above 2160. Photo mode and Scapes size their own targets.
+// - Correction (2026-12-14, gdb on the box): the frame does resize targets. 0x25af70 copies the G-buffer targets every
+//   frame and sizes the copies from a template's region (3840x2160) times a scale (1.0); with only the immediates
+//   above patched, the copies describe the smaller allocation as 3840x2160 and the GPU hangs. kGt7Frame below fixes it.
 // - Kyty writes W/2 and H/2 into the two immediates (W = H x 16/9 to a multiple of 16, H a multiple of 8).
 // Not covered: whether the 4K output composite stretches a smaller scene to the full screen (the decisive unknown: one
 // run); whether races use checkerboard.
@@ -53,13 +62,46 @@ constexpr uint8_t  kJumpSet4On[]   = {0x6f, 0xbb, 0x3f, 0xfe}; // -> mode 3's ca
 constexpr uint8_t  kJumpInit4Off[] = {0xb6, 0xc6, 0x3f, 0xfe};
 constexpr uint8_t  kJumpInit4On[]  = {0xc0, 0xc6, 0x3f, 0xfe};
 constexpr uint64_t kArrays          = 0x250eb48; // the four getter arrays (render W, render H, output W, output H)
+// Set C: the Cinematic mode's own scaled render size (stubs in the code segment's unused tail, see the notes above).
+constexpr uint64_t kSetTable      = 0x250eb08; // setter jump table (entries relative to it)
+constexpr uint64_t kInitTable     = 0x250eb1c; // init jump table
+constexpr uint64_t kOut4K         = 0x24f4830; // {3840, 2160}: every 4K mode's output (mode 4's render too)
+constexpr uint64_t kSetAfter      = 0x90a6ab;  // setter: the code after the cases (render xmm0, output xmm1)
+constexpr uint64_t kInitAfter     = 0x90b210;  // init: the same
+constexpr uint64_t kSetCase4      = 0x90a66d;  // setter: mode 4's case (vmovsd xmm0, [0x24f4830]; jmp 0x90a6a7)
+constexpr uint64_t kInitCase4     = 0x90b1d2;  // init: mode 4's case
+constexpr uint64_t kCodeTailStart = 0x1e7848c; // segment 0's end (file and memory size)
+constexpr uint64_t kCodeTailEnd   = 0x1e7c000; // segment 1's start
+constexpr uint64_t kStubSet       = 0x1e7bf00; // the setter's stub (21 bytes)
+constexpr uint64_t kStubInit      = 0x1e7bf20; // the init's stub (21 bytes)
+constexpr uint64_t kStubSlot      = 0x1e7bf40; // u32 W, u32 H: the Cinematic render size the stubs load
+constexpr uint8_t  kCase4Bytes[]  = {0xc5, 0xfb, 0x10, 0x05}; // vmovsd xmm0, [rip+disp32] at both mode 4 cases
+constexpr uint8_t  kSetAfterBytes[]  = {0x48, 0xb9, 0x00, 0x0f, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00}; // movabs rcx, ...
+constexpr uint8_t  kInitAfterBytes[] = {0x4c, 0x8b, 0x35, 0xa9, 0x70, 0xdc, 0x01};                 // mov r14, [rip+..]
 constexpr uint32_t kArraysOff[4][5] = {{1600, 1920, 2560, 3840, 2688},
                                        {900, 1080, 1440, 2160, 1512},
                                        {1920, 1920, 3840, 3840, 3840},
                                        {1080, 1080, 2160, 2160, 2160}};
 // GT7
-constexpr uint64_t kGt7Size      = 0x107d96c; // imul eax, r14d, imm32 (1920); imul ecx, r14d, imm32 (1080)
+// 0x107d96c in the notes is the console address (image at 0x400000, as patch files use); the image-relative
+// address is 0xc7d96c (eboot file offset 0xc9dc5c, segment 0). Found by huntyh.
+constexpr uint64_t kGt7Size      = 0xc7d96c; // imul eax, r14d, imm32 (1920); imul ecx, r14d, imm32 (1080)
 constexpr uint8_t  kGt7SizeOff[] = {0x41, 0x69, 0xc6, 0x80, 0x07, 0x00, 0x00, 0x41, 0x69, 0xce, 0x38, 0x04, 0x00, 0x00};
+// 0x25af70 resizes the frame's G-buffer target copies (colour and depth) every frame to base x scale, where the base
+// is the region of a template target that stays 3840x2160 when the targets are allocated smaller. The copies then
+// describe a smaller allocation as 3840x2160 and the GPU writes past it (GPU hang at 1800p/1728p, 2026-12-14). The
+// view at rbx holds the render size at +0x48/+0x4c (3072x1728 at scale:80, read under gdb); this takes the base from
+// there instead of the template's region getters (vtable +0x50/+0x58), so the copies get the render size.
+constexpr uint64_t kGt7Frame      = 0x25b32a;
+constexpr uint8_t  kGt7FrameOff[] = {0xff, 0x50, 0x50, 0x48, 0x8b, 0x3b, 0x41, 0x89, 0xc6, 0x48, 0x8b, 0x07, 0xff, 0x50,
+                                     0x58, 0x8b, 0x53, 0x48, 0x8b, 0x4b, 0x4c, 0x48, 0x8b, 0x7b, 0x20, 0x41, 0x89, 0xc7};
+constexpr uint8_t  kGt7FrameOn[]  = {0x8b, 0x53, 0x48,                          // mov edx, [rbx+0x48]
+                                     0x8b, 0x4b, 0x4c,                          // mov ecx, [rbx+0x4c]
+                                     0x41, 0x89, 0xd6,                          // mov r14d, edx
+                                     0x41, 0x89, 0xcf,                          // mov r15d, ecx
+                                     0x48, 0x8b, 0x7b, 0x20,                    // mov rdi, [rbx+0x20]
+                                     0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x1f, 0x40, 0x00}; // nop
+static_assert(sizeof(kGt7FrameOff) == sizeof(kGt7FrameOn));
 
 std::mutex g_mutex;
 Info       g_info;
@@ -84,11 +126,55 @@ bool DesMatches(uint64_t base, uint64_t size) {
 }
 
 bool Gt7Matches(uint64_t base, uint64_t size) {
-	return kGt7Size + sizeof(kGt7SizeOff) <= size && std::memcmp(reinterpret_cast<const void*>(base + kGt7Size), kGt7SizeOff, sizeof(kGt7SizeOff)) == 0;
+	return kGt7Size + sizeof(kGt7SizeOff) <= size && std::memcmp(reinterpret_cast<const void*>(base + kGt7Size), kGt7SizeOff, sizeof(kGt7SizeOff)) == 0 &&
+	       kGt7Frame + sizeof(kGt7FrameOff) <= size &&
+	       std::memcmp(reinterpret_cast<const void*>(base + kGt7Frame), kGt7FrameOff, sizeof(kGt7FrameOff)) == 0;
 }
 
 void Put32(uint64_t base, uint64_t rva, uint32_t v) {
 	std::memcpy(reinterpret_cast<void*>(base + rva), &v, 4);
+}
+
+int32_t Rel32(uint64_t from_next, uint64_t to) {
+	return static_cast<int32_t>(static_cast<int64_t>(to) - static_cast<int64_t>(from_next));
+}
+
+// KYTY_RENDER_SCALE_CINEMATIC=1 (Demon's Souls title default; off by default): Scale also scales the Cinematic mode.
+bool CinematicScaleWanted() {
+	const char* v = std::getenv("KYTY_RENDER_SCALE_CINEMATIC");
+	return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
+// Set C's preconditions: the two mode 4 cases load 0x24f4830, the code after the cases is what was analysed, 0x24f4830
+// is {3840, 2160}, and the code tail the stubs use is inside the mapping and all zero.
+bool DesCinematicStubsFit(uint64_t base, uint64_t size) {
+	if (kCodeTailEnd > size) return false;
+	const auto* b = reinterpret_cast<const uint8_t*>(base);
+	for (uint64_t c: {kSetCase4, kInitCase4}) {
+		int32_t d = 0;
+		std::memcpy(&d, b + c + 4, 4);
+		if (std::memcmp(b + c, kCase4Bytes, 4) != 0 || c + 8 + static_cast<int64_t>(d) != kOut4K) return false;
+	}
+	if (std::memcmp(b + kSetAfter, kSetAfterBytes, sizeof(kSetAfterBytes)) != 0 ||
+	    std::memcmp(b + kInitAfter, kInitAfterBytes, sizeof(kInitAfterBytes)) != 0)
+		return false;
+	uint32_t out[2] {};
+	std::memcpy(out, b + kOut4K, 8);
+	if (out[0] != 3840 || out[1] != 2160) return false;
+	for (uint64_t a = kCodeTailStart; a < kCodeTailEnd; a++) {
+		if (b[a] != 0) return false;
+	}
+	return true;
+}
+
+// One stub: vmovsd xmm1, [kOut4K]; vmovsd xmm0, [kStubSlot]; jmp after.
+void WriteStub(uint64_t base, uint64_t at, uint64_t after) {
+	uint8_t s[21] = {0xc5, 0xfb, 0x10, 0x0d, 0, 0, 0, 0, 0xc5, 0xfb, 0x10, 0x05, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0};
+	const int32_t r1 = Rel32(at + 8, kOut4K), r0 = Rel32(at + 16, kStubSlot), rj = Rel32(at + 21, after);
+	std::memcpy(s + 4, &r1, 4);
+	std::memcpy(s + 12, &r0, 4);
+	std::memcpy(s + 17, &rj, 4);
+	std::memcpy(reinterpret_cast<void*>(base + at), s, sizeof(s));
 }
 } // namespace
 
@@ -144,12 +230,36 @@ void Setup(uint64_t base, uint64_t size) {
 		}
 		g_info.width      = static_cast<int>(w);
 		g_info.every_mode = every;
+		// Set C: Scale below 100 scales the Cinematic mode's own 4K too (Scale is a percent of the current mode's size).
+		const int h4 = c.kind == RR::Kind::Scale ? RR::ModeTableHeight(c, 2160) : 0;
+		std::string cin = every ? " and the Cinematic mode" : " (Cinematic keeps 3840x2160)";
+		if (!every && h4 > 0 && h4 < 2160) {
+			if (!CinematicScaleWanted()) {
+				cin += " (KYTY_RENDER_SCALE_CINEMATIC=1 would scale it too)";
+			} else if (!DesCinematicStubsFit(base, size)) {
+				cin += " (its stubs do not fit this executable: Cinematic left as it is)";
+			} else {
+				const auto w4 = static_cast<uint32_t>(RR::ModeTableWidth(h4));
+				WriteStub(base, kStubSet, kSetAfter);
+				WriteStub(base, kStubInit, kInitAfter);
+				Put32(base, kStubSlot, w4);
+				Put32(base, kStubSlot + 4, static_cast<uint32_t>(h4));
+				Put32(base, kSetTable + 3 * 4, static_cast<uint32_t>(Rel32(kSetTable, kStubSet)));
+				Put32(base, kInitTable + 3 * 4, static_cast<uint32_t>(Rel32(kInitTable, kStubInit)));
+				Put32(base, kRowW4, w4);
+				Put32(base, kRowH4, static_cast<uint32_t>(h4));
+				g_info.cin_width  = static_cast<int>(w4);
+				g_info.cin_height = h4;
+				cin = " and " + std::to_string(w4) + "x" + std::to_string(h4) + " in the Cinematic mode";
+			}
+		}
 		::printf("render mode table: %s, KYTY_RENDER_RESOLUTION=%s: render %ux%d in the Performance mode%s (output 3840x2160 kept)\n",
-		         name, rr, w, h, every ? " and the Cinematic mode" : " (Cinematic keeps 3840x2160)");
+		         name, rr, w, h, cin.c_str());
 	} else {
 		const auto w = static_cast<uint32_t>(RR::Gt7Width(h));
 		Put32(base, kGt7Size + 3, w / 2);  // (n = 2 at Kyty's 4K output)
 		Put32(base, kGt7Size + 10, static_cast<uint32_t>(h) / 2);
+		std::memcpy(reinterpret_cast<void*>(base + kGt7Frame), kGt7FrameOn, sizeof(kGt7FrameOn));
 		g_info.width = static_cast<int>(w);
 		::printf("render mode table: %s, KYTY_RENDER_RESOLUTION=%s: render %ux%d (checkerboard %ux%d a frame; output 3840x2160 kept)\n",
 		         name, rr, w, h, w / 2, h);
