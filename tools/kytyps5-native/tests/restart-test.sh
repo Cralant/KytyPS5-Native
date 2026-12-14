@@ -47,7 +47,8 @@ echo "KYTY_UPSCALE_PRESET=balanced$((n + 1))" > "$C/menu/TEST00001"
 exit "${status:-0}"
 EMU
 	printf '#!/bin/sh\necho "systemctl $*" >> %s/stubs\ncase "$*" in *show*) echo 0 ;; esac\nexit 0\n' "$T" > "$T/stub/systemctl"
-	printf '#!/bin/sh\necho "systemd-run $*" >> %s/stubs\nexit 0\n' "$T" > "$T/stub/systemd-run"
+	# The restore command spans two lines. Keep one log line per call so the last call can be checked.
+	printf '#!/bin/bash\necho "systemd-run ${*@Q}" >> %s/stubs\nexit 0\n' "$T" > "$T/stub/systemd-run"
 	printf '#!/bin/sh\nexit 0\n' > "$T/stub/xprop"
 	printf 'import sys\nopen("%s/stubs", "a").write("decky %%s\\n" %% sys.argv[1])\n' "$T" > "$T/bin/kytyps5-decky.py"
 	chmod +x "$T/bin/kyty_emulator" "$T/stub/"*

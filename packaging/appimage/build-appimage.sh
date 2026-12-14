@@ -54,6 +54,7 @@ cp -r "$src/tools/upscaler-scan" "$app/program/tools/"
 rm -rf "$app/program/tools/upscaler-scan/tests"
 find "$app/program" -name __pycache__ -prune -exec rm -rf {} +
 install -m755 "$sync" "$app/program/kytyps5-steam-sync"
+install -m644 "$src/tools/kytyps5-native/kytyps5-session.sh" "$app/program/"
 install -m644 "$src/LICENSE" "$app/program/LICENSE"
 # HLX and the patch files, next to kytyps5-run.sh where it looks for them (hlx/, helixsr/, patches/).
 if [ -n "${HLX_EXTRAS:-}" ]; then

@@ -69,7 +69,8 @@ Also good to know:
 - **btrfs compression** (CachyOS default `compress=zstd`) makes streaming games read 1.5 times what they ask for.
   Turn it off for the games folder before copying games into it: `mkdir -p ~/Games/PS5 && chattr +m ~/Games/PS5`.
 - **Memory**: no zram (`systemd.zram=0`), swap or zswap instead; `vm.max_map_count=1048576` or more. A game started
-  from a Steam shortcut stops Steam while it runs (2-3 GB more RAM; `--keep-steam` in the launch options keeps it).
+  from a Steam shortcut can stop Steam while it runs (2-3 GB more RAM). On Bazzite, first install the
+  [session wrapper](#bazzite-and-gamescope-session-plus). Use `--keep-steam` in the launch options to keep Steam running.
 
 ## Set up the system (once)
 
@@ -141,6 +142,30 @@ pointed at this AppImage.
 Steam reads its shortcuts when it starts, so it is stopped while the list is written and started again (you are
 asked; `--yes` does not ask). `--dry-run` and `--list` show what would happen. Add-on content: an `addcont` folder
 inside the game folder, or for a `.zar` in a folder named like the archive without `.zar` next to it.
+
+### Bazzite and gamescope-session-plus
+
+On Bazzite, quitting Steam normally closes the display too. To let a shortcut unload Steam while keeping
+the game visible, run this once as your usual user while Gaming Mode is active (for example over SSH).
+
+```sh
+~/Applications/KytyPS5-Native-x86_64.AppImage --install-session-wrapper
+```
+
+Leave Gaming Mode and enter it again. The wrapper runs the session's Steam command and starts it again
+when the game ends. Quitting Steam yourself, rebooting and shutting down still end the session. Without
+the wrapper running, Steam stays loaded and the game's log says why. Systems with an active
+`steam-launcher.service` need no wrapper.
+
+To undo it, run the following in the same Gaming Mode session type and log out and back in again.
+
+```sh
+~/Applications/KytyPS5-Native-x86_64.AppImage --remove-session-wrapper
+```
+
+Both options also work with `kytyps5-run.sh` directly. They use the active `gamescope-session-plus@<client>.service`
+and only manage `~/.config/gamescope-session-plus/sessions.d/<client>` (under `$XDG_CONFIG_HOME` if set).
+For example, the file for `ogui-steam` is named `ogui-steam`. Installing again updates an older wrapper; any other file there (an override of your own) is left alone.
 
 ## The GPU helper `kyty-lodhw`
 
