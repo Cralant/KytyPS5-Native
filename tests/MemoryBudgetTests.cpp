@@ -55,6 +55,22 @@ TEST(PlanGuestMemory, OverrideNeverShrinksTheConsoleArena) {
 	EXPECT_EQ(plan.guest_memory, 12736ull * MiB);
 }
 
+TEST(PlanGuestMemory, ShrinkTakesMiBOffTheDirectSize) {
+	const auto plan = Memory::PlanGuestMemory(12800 * MiB, 64 * MiB, 0, 448 * MiB, 0, 1024);
+	ASSERT_TRUE(plan.valid);
+	EXPECT_EQ(plan.direct, 11264ull * MiB);
+	EXPECT_EQ(plan.guest_memory, 11712ull * MiB); // flexible keeps its 448 MiB
+}
+
+TEST(PlanGuestMemory, ShrinkAppliesAfterTheOverrideAndKeepsHalf) {
+	const auto after = Memory::PlanGuestMemory(12800 * MiB, 64 * MiB, 0, 448 * MiB, 12800, 512);
+	EXPECT_EQ(after.direct, 12288ull * MiB);
+	const auto floor = Memory::PlanGuestMemory(12800 * MiB, 64 * MiB, 0, 448 * MiB, 0, 100000);
+	ASSERT_TRUE(floor.valid);
+	EXPECT_EQ(floor.direct, 6144ull * MiB); // never below half of the console's 12288
+	EXPECT_EQ(floor.guest_memory, 6144ull * MiB + 448ull * MiB);
+}
+
 TEST(PlanGuestMemory, RejectsABudgetThatCannotHoldItsReservations) {
 	EXPECT_FALSE(Memory::PlanGuestMemory(512 * MiB, 64 * MiB, 0, 448 * MiB, 0).valid);
 }
