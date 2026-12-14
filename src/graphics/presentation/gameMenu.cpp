@@ -257,9 +257,9 @@ std::vector<std::string> OutputChoices() {
 std::string RenderChoiceName(const std::string& p) {
 	if (p.empty()) {
 		const std::string d = RenderDefault();
-		return d.empty() || d == "dynamic" ? std::string("The game's own") : "Title default (" + RenderChoiceName(d) + ")";
+		return d.empty() || d == "dynamic" ? std::string("Game default") : "Title default (" + RenderChoiceName(d) + ")";
 	}
-	if (p == "dynamic") return "The game's own (dynamic)";
+	if (p == "dynamic") return "Dynamic (as on PS5)";
 	for (int i = 1; i < static_cast<int>(std::size(kPresetKeys)); i++) {
 		if (p == kPresetKeys[i]) return NativeUpscaler::PresetName(static_cast<NativeUpscaler::Preset>(i));
 	}
@@ -267,7 +267,7 @@ std::string RenderChoiceName(const std::string& p) {
 }
 
 std::string OutputChoiceName(const std::string& h) {
-	if (h.empty()) return "4K (the game's own)";
+	if (h.empty()) return "4K (as on PS5)";
 	if (h == "1800") return "3200 x 1800";
 	if (h == "1440") return "2560 x 1440";
 	if (h == "1080") return "1920 x 1080";
@@ -545,8 +545,8 @@ std::string RrStatus(const RrView& v) {
 		const auto i   = Loader::RenderModeTable::State();
 		const bool gt7 = i.game == Loader::RenderModeTable::Game::Gt7;
 		if (i.height == 0) {
-			return gt7 ? "This start: the game's own size (3840x2160, checkerboard)"
-			           : "This start: the game's own sizes (Performance 2560x1440, Cinematic 3840x2160)";
+			return gt7 ? "This start: the PS5 size (3840x2160, checkerboard)"
+			           : "This start: the PS5 sizes (Performance 2560x1440, Cinematic 3840x2160)";
 		}
 		return "This start: " + std::to_string(i.width) + "x" + std::to_string(i.height) +
 		       (gt7 ? std::string(" (checkerboard)") :
@@ -678,9 +678,9 @@ std::string UpscalingNote(UpscalingItem item) {
 			return "Not available for this version of the game: its resolution controls were found in 01.019.000.";
 		}
 		if (v.backend == RrBackend::Tier) {
-			return "Game: the game's own dynamic resolution (up to 1368p in a level on a PS5, 1872p and more in menus). Fixed: one "
-			       "render size in every scene (the game's own Fixed Resolution setting). Kept for the next start. 2160, 1872 and "
-			       "1368p are the game's own sizes and change now (the game rebuilds its render targets: a short pause); the sizes "
+			return "Game: dynamic resolution as on a PS5 (up to 1368p in a level, 1872p and more in menus). Fixed: one "
+			       "render size in every scene (the game's Fixed Resolution setting). Kept for the next start. 2160, 1872 and "
+			       "1368p are sizes the game offers and change now (the game rebuilds its render targets: a short pause); the sizes "
 			       "between them resize one of the game's sizes when it starts: from the next start. The output stays 4K.";
 		}
 		if (v.backend == RrBackend::Bounds && v.unavailable) {
@@ -709,7 +709,7 @@ std::string UpscalingNote(UpscalingItem item) {
 			n += "Changes now. The game's resolution is dynamic within its graphics mode's range; Scale and Fixed hold one step of "
 			     "it (Fixed: the mode's nearest height not above the one chosen), and follow a change of mode.";
 		} else if (v.backend == RrBackend::Gta) {
-			n += "Changes now, through the game's own graphics reset (a short pause). Up to " + std::to_string(v.heights.empty() ? 0 : v.heights.front()) +
+			n += "Changes now, through the game's graphics reset (a short pause). Up to " + std::to_string(v.heights.empty() ? 0 : v.heights.front()) +
 			     "p: the game plans its render memory at start.";
 		} else if (v.backend == RrBackend::Table) {
 			n += "The game's resolution is dynamic: the value is an upper limit, and its graphics mode can allow less; Scale follows the "
@@ -2088,7 +2088,7 @@ void V2GameRows(V2Page& p) {
 		r.can_left  = true;
 		r.can_right = true;
 		char line[192];
-		std::snprintf(line, sizeof(line), "game's own: %s  ·  now: %s%s%s", v.original_known ? v.formatted_original.c_str() : "?",
+		std::snprintf(line, sizeof(line), "default: %s  ·  now: %s%s%s", v.original_known ? v.formatted_original.c_str() : "?",
 		              v.formatted_effective.c_str(), v.pending_restart ? "  ·  restart" : "", v.overwritten_by_game ? "  ·  game changed" : "");
 		r.detail = line;
 		r.desc   = v.description + (v.apply_mode == Gfx::ApplyMode::Live ? " Live: takes effect with Apply." : " At start: Save, then a restart.");
@@ -2097,7 +2097,7 @@ void V2GameRows(V2Page& p) {
 	}
 	static constexpr const char* kActions[GfxActionCount] = {"Apply (live settings now)", "Save to the settings file", "Give all back to the game"};
 	static constexpr const char* kDescs[GfxActionCount]   = {"The live settings take effect now.", "Written to the game's settings file; 'at start' settings need a restart.",
-                                                           "Every setting back to the game's own value."};
+                                                           "Every setting back to the game's default."};
 	for (int a = 0; a < static_cast<int>(GfxActionCount); a++) {
 		V2Row r;
 		r.label    = kActions[a];
@@ -2411,7 +2411,7 @@ V2Page V2Build(const MenuState& state) {
 				} else if (m == V2Main::Settings) {
 					r.label    = "Settings";
 					r.submenu  = true;
-					r.desc     = "Graphics, picture, the game's own settings, controllers, patches.";
+					r.desc     = "Graphics, picture, in-game settings, controllers, patches.";
 					r.activate = [] { SetState(V2SettingsState(g_v2_tab)); };
 				} else if (m == V2Main::Trophies) {
 					const auto t = V2TrophiesNow();
