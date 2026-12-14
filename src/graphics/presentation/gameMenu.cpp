@@ -1013,9 +1013,9 @@ void SetCheatMessage(std::string message) {
 const char* MonitoringLabel(int mode) {
 	switch (mode) {
 		case 1: return "FPS";
-		case 2: return "Compact";
-		case 3: return "Detailed";
-		case 4: return "Machine";
+		case 2: return "Bar";
+		case 3: return "Compact";
+		case 4: return "Full";
 		default: return "Off";
 	}
 }
@@ -2320,7 +2320,9 @@ void V2OverlayRows(V2Page& p) {
 	r.value     = MonitoringLabel(mode);
 	r.can_left  = mode > 0;
 	r.can_right = mode < 4;
-	r.desc      = "FPS, Compact, Detailed or Machine: frame times, memory and the GPU, drawn over the game.";
+	r.desc      = "FPS; Bar: one line with CPU, GPU, RAM and the time; Compact: also the game, a frame-time graph and "
+	              "the GPU's clock and temperature; Full: every core, clocks, temperatures, memory. Shift+F2: the emulator's "
+	              "developer counters.";
 	r.step      = [](int d) { StepMonitoring(d); };
 	r.reset     = [] { SetPerformanceOverlayMode(0); g_revision.fetch_add(1, std::memory_order_acq_rel); };
 	p.rows.push_back(std::move(r));
@@ -3391,6 +3393,10 @@ bool GameMenuV2() noexcept {
 
 void SetGameMenuFont(ImFont* font) noexcept {
 	g_menu_font = font;
+}
+
+ImFont* GameMenuFont() noexcept {
+	return g_menu_font;
 }
 
 int TakeGameMenuPadSync() noexcept {

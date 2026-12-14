@@ -30,6 +30,8 @@ bool ProcessGameMenuInput(const SDL_Event& event);
 // menu V2 is on (the default; read once). The overlay then loads the menu's font and hands it over (null: ImGui's own font).
 [[nodiscard]] bool     GameMenuV2() noexcept;
 void                   SetGameMenuFont(ImFont* font) noexcept;
+// The menu's font (null before SetGameMenuFont or with menu V1): the performance overlay draws with it too.
+[[nodiscard]] ImFont*  GameMenuFont() noexcept;
 // Present thread: the overlay is to draw a frame although nothing shows (the menu just closed and its trophy icons
 // are still to be released by the backend).
 [[nodiscard]] bool     GameMenuWantsFrame() noexcept;

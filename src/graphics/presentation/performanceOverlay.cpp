@@ -4,10 +4,12 @@
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/presentation/gameMenu.h"
 #include "graphics/presentation/vrr.h"
 #include "graphics/presentation/window/frameGen.h"
 #include "imgui.h"
 #include "kernel/memory.h"
+#include "loader/systemContent.h"
 
 #include <algorithm>
 #include <array>
@@ -24,6 +26,7 @@
 #include <thread>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -162,8 +165,10 @@ std::mutex            g_frame_mutex;
 FrameWindow           g_frames;
 std::atomic<uint64_t> g_generation {0};
 std::atomic<bool>     g_details {false};
-// What the panel shows: 0 FPS and graph only, 1 compact, 2 detailed, 3 the machine (cores, temperatures, GPU).
-std::atomic<int>      g_view {1};
+// What the panel shows: 0 FPS, 1 a bar (one line: FPS, CPU, GPU, RAM, the clock), 2 compact (the game, a frame-time
+// graph, the machine's load), 3 full (every core, clocks, temperatures, memory). g_details (Shift+F2) puts the
+// emulator's developer counters in its place, whatever the view.
+std::atomic<int>      g_view {2};
 std::atomic<uint64_t> g_revision {0};
 
 std::mutex                  g_host_mutex;
@@ -174,7 +179,7 @@ std::jthread                g_sampler;
 
 void SetView(int view) {
 	g_view.store(view, std::memory_order_release);
-	g_details.store(view == 2, std::memory_order_release);
+	g_details.store(false, std::memory_order_release);
 }
 
 void SetOverlayEnabled(bool enabled) {
@@ -213,7 +218,7 @@ void SamplerThread(const std::stop_token& stop) {
 			sampler.emplace();
 			sampled_generation = generation;
 		}
-		sampler->SetGpuLoadWanted(g_view.load(std::memory_order_acquire) == 3);
+		sampler->SetGpuLoadWanted(g_view.load(std::memory_order_acquire) >= 1 || g_details.load(std::memory_order_acquire));
 		auto stats = sampler->Sample();
 		lock.lock();
 		g_host_stats      = std::move(stats);
@@ -527,35 +532,6 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 	}
 }
 
-void DrawCompact(const Snapshot& shown) {
-	if (!ImGui::BeginTable("##performance", 2, TABLE_FLAGS)) {
-		return;
-	}
-	const auto& host = shown.host;
-	if (shown.max_frame_ms > 0.0) {
-		Row("Worst frame", Fmt("%.1f ms", shown.max_frame_ms), FrameTimeColor(shown.max_frame_ms));
-	}
-	Row("CPU", host.process_cpu_percent
-	               ? Fmt("%.0f%%  of %u threads", *host.process_cpu_percent, host.logical_cores)
-	               : std::string("n/a"));
-	Row("GPU", Percent(host.gpu_percent));
-	GpuActivityRows(shown);
-	CompilationRows(shown);
-	if (shown.device_memory) {
-		Row("GPU memory", Bytes(*shown.device_memory) + " / " + Bytes(shown.device_budget));
-	}
-	TransferRow(shown, "Texture transfers", Counter::TextureUploadBytes,
-	            Counter::TextureDownloadBytes);
-	TransferRow(shown, "Buffer transfers", Counter::BufferUploadBytes,
-	            Counter::BufferDownloadBytes);
-	Row("Emulator RAM", Bytes(host.process_memory));
-	if (host.system_memory_used && host.system_memory_total) {
-		Row("System RAM",
-		    Bytes(*host.system_memory_used) + " / " + Bytes(*host.system_memory_total));
-	}
-	ImGui::EndTable();
-}
-
 void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 	const auto& host = shown.host;
 	if (BeginSection("Frames")) {
@@ -806,6 +782,170 @@ void DrawSystem(const Snapshot& shown) {
 	}
 }
 
+// The running title from param.sfo: its name (the trademark signs dropped, the font may lack them), id and version.
+// Read again until param.sfo has been loaded.
+struct TitleInfo {
+	std::string name;
+	std::string id;
+	std::string version;
+};
+const TitleInfo& Title() {
+	static TitleInfo info;
+	if (!info.id.empty()) {
+		return info;
+	}
+	std::string s;
+	if (Loader::SystemContentParamSfoGetString("TITLE", &s)) {
+		info.name.clear();
+		for (size_t i = 0; i < s.size(); i++) {
+			if (s.compare(i, 3, "\xe2\x84\xa2") == 0 || s.compare(i, 3, "\xe2\x80\x99") == 0) {
+				if (s[i + 2] == '\x99') info.name += '\'';
+				i += 2;
+			} else if (s.compare(i, 2, "\xc2\xae") == 0) {
+				i += 1;
+			} else {
+				info.name += s[i] == '\n' ? ' ' : s[i];
+			}
+		}
+		if (info.name.size() > 48) {
+			size_t at = 45;
+			while (at > 0 && (static_cast<unsigned char>(info.name[at]) & 0xC0u) == 0x80u) at--;
+			info.name = info.name.substr(0, at) + "...";
+		}
+	}
+	Loader::SystemContentParamSfoGetString("APP_VER", &info.version);
+	Loader::SystemContentParamSfoGetString("TITLE_ID", &info.id);
+	return info;
+}
+
+std::string ClockText() {
+	const std::time_t t = std::time(nullptr);
+	std::tm           tm {};
+#if defined(_WIN32)
+	localtime_s(&tm, &t);
+#else
+	localtime_r(&t, &tm);
+#endif
+	char buffer[8];
+	std::strftime(buffer, sizeof(buffer), "%H:%M", &tm);
+	return buffer;
+}
+
+std::string GiB(uint64_t bytes) {
+	return Fmt("%.1f", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+}
+
+// "39.8 FPS  25.1 ms" (and what reaches the display with frame generation), or why there is none.
+void FpsText(const Snapshot& shown) {
+	if (shown.fps > 0.0) {
+		ImGui::TextColored(Color(FrameTimeColor(shown.frame_ms)), "%.1f FPS", shown.fps);
+		ImGui::SameLine();
+		ImGui::TextColored(Color(NEUTRAL), "%.1f ms", shown.frame_ms);
+		if (FrameGen::Enabled() && shown.output_fps > 0.0) {
+			ImGui::SameLine();
+			ImGui::TextColored(Color(NEUTRAL), " %.1f shown (FG)", shown.output_fps);
+		}
+	} else if (shown.stalled_s >= 1.0) {
+		ImGui::TextColored(Color(BAD), "No frames for %.0f s", shown.stalled_s);
+	} else {
+		ImGui::TextDisabled("Waiting for frames");
+	}
+}
+
+// A label in grey and its value, on the line so far.
+void BarItem(const char* label, const std::string& value, std::optional<ImU32> color = std::nullopt) {
+	ImGui::SameLine(0.0f, ImGui::GetFontSize() * 0.9f);
+	ImGui::TextDisabled("%s", label);
+	ImGui::SameLine();
+	if (color) {
+		ImGui::TextColored(Color(*color), "%s", value.c_str());
+	} else {
+		ImGui::TextUnformatted(value.c_str());
+	}
+}
+
+// Level 2: one line.
+void DrawBar(const Snapshot& shown) {
+	const auto& host = shown.host;
+	FpsText(shown);
+	BarItem("CPU", Percent(host.system_cpu_percent) + (host.cpu_temp_c ? Fmt("  %.0f C", *host.cpu_temp_c) : std::string()),
+	        host.system_cpu_percent ? std::optional(LevelColor(*host.system_cpu_percent, 70, 90)) : std::nullopt);
+	BarItem("GPU", Percent(host.gpu_percent) + (host.gpu_clock_mhz ? Fmt("  %.0f MHz", *host.gpu_clock_mhz) : std::string()) +
+	                   (host.gpu_temp_c ? Fmt("  %.0f C", *host.gpu_temp_c) : std::string()),
+	        host.gpu_percent ? std::optional(LevelColor(*host.gpu_percent, 80, 95)) : std::nullopt);
+	if (host.system_memory_used && host.system_memory_total) {
+		BarItem("RAM", GiB(*host.system_memory_used) + " / " + GiB(*host.system_memory_total) + " GB");
+	}
+	BarItem("", ClockText());
+}
+
+// The game and the time, over the compact and full panels.
+void DrawTitle() {
+	const auto& t = Title();
+	ImGui::TextColored(Color(NEUTRAL), "%s", ClockText().c_str());
+	if (!t.name.empty()) {
+		ImGui::SameLine(0.0f, ImGui::GetFontSize() * 0.8f);
+		ImGui::TextUnformatted(t.name.c_str());
+	}
+	if (!t.id.empty()) {
+		ImGui::TextDisabled("%s  v%s", t.id.c_str(), t.version.empty() ? "?" : t.version.c_str());
+	}
+}
+
+// Level 3: the game, FPS with its graph, the machine's load in a few rows.
+void DrawCompact(const Snapshot& shown, float scale) {
+	const auto& host = shown.host;
+	DrawTitle();
+	FpsText(shown);
+	DrawFrameGraph(shown.history, shown.history_count, 300.0f * scale, 46.0f * scale);
+	if (!ImGui::BeginTable("##compact", 2, TABLE_FLAGS)) {
+		return;
+	}
+	if (shown.low_fps > 0.0) {
+		Row("1% low", Fmt("%.1f FPS", shown.low_fps), FrameTimeColor(1000.0 / shown.low_fps));
+	}
+	Row("Worst frame", Fmt("%.1f ms", shown.max_frame_ms), FrameTimeColor(shown.max_frame_ms));
+	Row("CPU", Percent(host.system_cpu_percent) + (host.cpu_temp_c ? Fmt("   %.0f C", *host.cpu_temp_c) : std::string()),
+	    host.system_cpu_percent ? std::optional(LevelColor(*host.system_cpu_percent, 70, 90)) : std::nullopt);
+	Row("GPU",
+	    Percent(host.gpu_percent) + (host.gpu_clock_mhz ? Fmt("   %.0f MHz", *host.gpu_clock_mhz) : std::string()) +
+	        (host.gpu_temp_c ? Fmt("   %.0f C", *host.gpu_temp_c) : std::string()) +
+	        (host.gpu_power_w ? Fmt("   %.0f W", *host.gpu_power_w) : std::string()),
+	    host.gpu_percent ? std::optional(LevelColor(*host.gpu_percent, 80, 95)) : std::nullopt);
+	if (host.system_memory_used && host.system_memory_total) {
+		Row("RAM", GiB(*host.system_memory_used) + " / " + GiB(*host.system_memory_total) + " GB" +
+		               (host.swap_used && *host.swap_used > 0 ? "   swap " + GiB(*host.swap_used) + " GB" : std::string()));
+	}
+	Row("Emulator", Bytes(host.process_memory));
+	ImGui::EndTable();
+}
+
+// Level 4: the compact panel's head, the frames, then every core, the GPU's clock, temperature and power, memory.
+void DrawFull(const Snapshot& shown, float scale) {
+	DrawTitle();
+	FpsText(shown);
+	DrawFrameGraph(shown.history, shown.history_count, 340.0f * scale, 52.0f * scale);
+	if (BeginSection("Frames")) {
+		if (shown.low_fps > 0.0) {
+			Row("1% low", Fmt("%.1f FPS", shown.low_fps), FrameTimeColor(1000.0 / shown.low_fps));
+		}
+		Row("Worst frame", Fmt("%.1f ms", shown.max_frame_ms), FrameTimeColor(shown.max_frame_ms));
+		Row("Hitches (10 s)", Fmt("%zu", shown.recent_hitches), shown.recent_hitches > 0 ? MEDIUM : GOOD);
+		if (shown.guest_width != 0) {
+			Row("Game output", Fmt("%ux%u", shown.guest_width, shown.guest_height));
+		}
+		ImGui::EndTable();
+	}
+	DrawSystem(shown);
+	if (BeginSection("Emulator")) {
+		Row("CPU", shown.host.process_cpu_percent
+		               ? Fmt("%.1f cores", *shown.host.process_cpu_percent * shown.host.logical_cores / 100.0)
+		               : std::string("n/a"));
+		Row("Memory", Bytes(shown.host.process_memory));
+		ImGui::EndTable();
+	}
+}
+
 // KYTY_STATUS_SHM=1 (off by default): the last 256 guest flip intervals in /dev/shm/kyty-status, for a monitor outside
 // the emulator (tools/kyty-screen on the BC-250's USB status panel). One 4 KiB file, replaced by each run and removed
 // at exit; a flip costs one clock read and two stores. Layout v1, little-endian: char magic[8] "KYTYSTAT", u32 version
@@ -905,9 +1045,10 @@ void TogglePerformanceOverlay() noexcept {
 
 void TogglePerformanceOverlayDetails() noexcept {
 	if (Common::DebugCounters::Enabled()) {
-		SetView(g_view.load(std::memory_order_acquire) == 2 ? 1 : 2);
+		g_details.store(!g_details.load(std::memory_order_acquire), std::memory_order_release);
 	} else {
 		SetView(2);
+		g_details.store(true, std::memory_order_release);
 		SetOverlayEnabled(true);
 	}
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
@@ -997,41 +1138,28 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 		Refresh(shown, graphics, now, generation);
 	}
 
-	const float scale = std::clamp(std::min(static_cast<float>(extent.width) / 1920.0f,
-	                                        static_cast<float>(extent.height) / 1080.0f),
-	                               0.75f, 1.5f);
-	ImGui::SetNextWindowPos({static_cast<float>(extent.width) - 12.0f * scale, 12.0f * scale},
-	                        ImGuiCond_Always, {1.0f, 0.0f});
-	ImGui::SetNextWindowBgAlpha(details ? 0.82f : 0.72f);
+	// Sizes for 1080p, scaled with the output height (up to 2x at 4K); the developer panel, three columns wide, stays
+	// within 1.5x.
+	const float scale = std::clamp(static_cast<float>(extent.height) / 1080.0f, 0.75f, details ? 1.5f : 2.0f);
+	const float font  = (details ? 13.0f : view <= 1 ? 17.0f : 15.0f) * scale;
+	ImGui::SetNextWindowPos({static_cast<float>(extent.width) - 16.0f * scale, 16.0f * scale}, ImGuiCond_Always, {1.0f, 0.0f});
+	ImGui::SetNextWindowBgAlpha(details ? 0.82f : 0.70f);
 	constexpr ImGuiWindowFlags FLAGS =
 	    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
 	    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
 	    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus |
 	    ImGuiWindowFlags_AlwaysAutoResize;
-	ImGui::PushFont(nullptr, (details ? 13.0f : 15.0f) * scale);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * scale);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10.0f * scale, 8.0f * scale});
-	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * scale, 2.0f * scale});
-	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {4.0f * scale, 1.0f * scale});
+	ImGui::PushFont(GameMenuFont(), font); // (null: ImGui's own font)
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * scale);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12.0f * scale, (view <= 1 && !details ? 6.0f : 10.0f) * scale});
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * scale, 3.0f * scale});
+	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {6.0f * scale, 1.0f * scale});
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
 	if (ImGui::Begin("##kyty_performance_overlay", nullptr, FLAGS)) {
-		if (shown.fps > 0.0) {
-			ImGui::TextColored(Color(FrameTimeColor(shown.frame_ms)), "%.1f FPS   %.1f ms",
-			                   shown.fps, shown.frame_ms);
-			// Frame generation: the game's frames above, what reaches the display here.
-			if (FrameGen::Enabled() && shown.output_fps > 0.0) {
-				ImGui::SameLine();
-				ImGui::TextColored(Color(NEUTRAL), "  %.1f shown (FG)", shown.output_fps);
-			}
-		} else if (shown.stalled_s >= 1.0) {
-			ImGui::TextColored(Color(BAD), "No frames for %.0f s", shown.stalled_s);
-		} else {
-			ImGui::TextDisabled("Waiting for frames");
-		}
-		DrawFrameGraph(shown.history, shown.history_count, (details ? 330.0f : 260.0f) * scale,
-		               46.0f * scale);
-		if (view == 0) {
-			// FPS and the graph only.
-		} else if (details) {
+		if (details) {
+			DrawTitle();
+			FpsText(shown);
+			DrawFrameGraph(shown.history, shown.history_count, 330.0f * scale, 46.0f * scale);
 			// Three columns keep the detailed panel within a 720p window.
 			if (ImGui::BeginTable("##details", 3, TABLE_FLAGS)) {
 				ImGui::TableNextRow();
@@ -1043,23 +1171,24 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 				DrawMemoryAndIo(shown);
 				ImGui::EndTable();
 			}
-		} else if (view == 3) {
-			DrawSystem(shown);
-		} else {
-			DrawCompact(shown);
-		}
-		if (view != 0) {
 #if defined(__APPLE__)
-			ImGui::TextDisabled(details ? "Cmd+Shift+P compact   Cmd+P hide"
-			                            : "Cmd+Shift+P details   Cmd+P hide");
+			ImGui::TextDisabled("Cmd+Shift+P back   Cmd+P hide");
 #else
-			ImGui::TextDisabled(details ? "Shift+F2 compact   F2 hide" : "Shift+F2 details   F2 hide");
+			ImGui::TextDisabled("Shift+F2 back   F2 hide");
 #endif
+		} else if (view == 0) {
+			FpsText(shown);
+		} else if (view == 1) {
+			DrawBar(shown);
+		} else if (view == 2) {
+			DrawCompact(shown, scale);
+		} else {
+			DrawFull(shown, scale);
 		}
 	}
 	const float bottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
 	ImGui::End();
-	ImGui::PopStyleVar(4);
+	ImGui::PopStyleVar(5);
 	ImGui::PopFont();
 	return bottom;
 }
