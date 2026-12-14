@@ -3,6 +3,7 @@
 # Usage (Steam launch options): kytyps5-run.sh "<game folder or .zar>" [--keep-steam] [--console-language=<0-29>]
 #                                [--addcont-dir=<folder>]
 #        (the launcher's Run): kytyps5-run.sh "<game>" --launcher -- <the emulator's arguments, --game included>
+#        (gamescope-session-plus): kytyps5-run.sh --install-session-wrapper | --remove-session-wrapper
 #
 # --launcher: started from the launcher window. The game gets what a Steam shortcut gives it (the title defaults, the
 # env file, the in-game menu's last choices, the patch file, HLX's setup) with the launcher's own settings (screen,
@@ -49,6 +50,51 @@ START_DIR=$PWD
 mapfile -d '' START_ENV < <(env -0) # the environment as started, for a restart
 HERE=$(cd "$(dirname "$0")" && pwd)
 EMU=$HERE/kyty_emulator
+
+SESSION_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/gamescope-session-plus/sessions.d
+WRAPPER=$HERE/kytyps5-session.sh
+session_client() {
+	local clients
+	clients=$(systemctl --user list-units --state=active --no-legend --plain --full 'gamescope-session-plus@*.service' 2>/dev/null |
+		sed -n 's/^[[:space:]]*gamescope-session-plus@\([a-zA-Z0-9_-][a-zA-Z0-9_.-]*\)\.service[[:space:]].*/\1/p')
+	# With more than one session we cannot tell which display the shortcut belongs to.
+	[ -n "$clients" ] && [[ $clients != *$'\n'* ]] && echo "$clients"
+}
+# Ours by its marker line, not by its bytes: an override from an older KytyPS5-Native still counts
+# as installed, and --install-session-wrapper replaces it with the current one.
+WRAPPER_MARK='# KytyPS5-Native session wrapper: remove with kytyps5-run.sh --remove-session-wrapper'
+wrapper_installed() {
+	[ -f "$SESSION_DIR/$1" ] && [ ! -L "$SESSION_DIR/$1" ] && grep -qxF "$WRAPPER_MARK" "$SESSION_DIR/$1"
+}
+case ${1:-} in
+--install-session-wrapper | --remove-session-wrapper)
+	client=$(session_client) || { echo "Run $1 with one gamescope-session-plus session active." >&2; exit 1; }
+	file=$SESSION_DIR/$client
+	ours=0
+	if [ -e "$file" ] || [ -L "$file" ]; then
+		wrapper_installed "$client" || { echo "Leaving $file alone. It is not a KytyPS5-Native wrapper." >&2; exit 1; }
+		ours=1
+	fi
+	if [ "$1" = --remove-session-wrapper ]; then
+		[ "$ours" = 0 ] || rm -- "$file" || exit 1
+	elif ! cmp -s "$WRAPPER" "$file"; then
+		# Publish the complete override. A new one must not replace a file created while we were
+		# copying it; an update replaces only our own.
+		mkdir -p "$SESSION_DIR" || exit 1
+		tmp=$(mktemp "$SESSION_DIR/.kytyps5.XXXXXX") || exit 1
+		trap 'rm -f "$tmp"' EXIT
+		cp "$WRAPPER" "$tmp" || exit 1
+		if [ "$ours" = 1 ]; then
+			wrapper_installed "$client" && mv -f -- "$tmp" "$file" || exit 1
+		else
+			ln -T "$tmp" "$file" || exit 1
+		fi
+	fi
+	echo "$1 for $client done. Log out of Gaming Mode and back in for the change to take effect."
+	exit 0
+	;;
+esac
+
 GAME=${1:?game folder}
 KEEP_STEAM=0
 LAUNCHER=0
@@ -187,9 +233,32 @@ fi
 
 steam_unit_active() { [ "$(systemctl --user is-active steam-launcher.service 2>/dev/null)" = active ]; }
 
+# An override written since login has not run yet. A later environment.d file may also have
+# replaced STEAMCMD. Only the wrapper that actually started this Steam can keep the display up.
+session_ready() {
+	wrapper_installed "$1" && [ -n "${XDG_RUNTIME_DIR:-}" ] || return 1
+	state=$XDG_RUNTIME_DIR/kytyps5-$1.steam
+	[ -f "$state" ] && read -r boot wrapper child started < "$state" &&
+		[ -n "$boot" ] && [ "$boot" = "$(cat /proc/sys/kernel/random/boot_id)" ] &&
+		[[ $wrapper =~ ^[1-9][0-9]*$ && $child =~ ^[1-9][0-9]*$ && $started =~ ^[1-9][0-9]*$ ]] &&
+		kill -0 "$wrapper" 2>/dev/null && kill -0 "$child" 2>/dev/null
+}
+session_args=()
+can_unload() {
+	local client boot wrapper child started state
+	steam_unit_active && return 0
+	client=$(session_client) || return 1
+	if ! session_ready "$client"; then
+		echo "== $(date) Steam stays loaded. The gamescope-session-plus wrapper for $client is missing or inactive. Run $0 --install-session-wrapper and log out and back in." >> "$LOG"
+		return 1
+	fi
+	session_args=(-E "KYTYPS5_SESSION=$client" -E "XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}"
+		-E "XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}" -E "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR")
+}
+
 # Unloading Steam: the rest runs in a systemd unit of its own, outside Steam's process tree (Steam is
 # stopped by it), and this call returns at once, so Steam sees the shortcut as ended.
-if [ "$KEEP_STEAM" = 0 ] && [ -z "${KYTYPS5_DETACHED:-}" ] && steam_unit_active; then
+if [ "$KEEP_STEAM" = 0 ] && [ -z "${KYTYPS5_DETACHED:-}" ] && can_unload; then
 	unit=kytyps5-$TITLE
 	systemctl --user reset-failed "$unit" 2>/dev/null
 	# The unit takes the lock itself: let it go here.
@@ -201,10 +270,10 @@ if [ "$KEEP_STEAM" = 0 ] && [ -z "${KYTYPS5_DETACHED:-}" ] && steam_unit_active;
 	swap=MemorySwapMax=0
 	[ "${KYTYPS5_SWAP:-0}" = 1 ] && swap=MemorySwapMax=infinity
 	exec systemd-run --user --collect --quiet --unit="$unit" -p "$swap" -E KYTYPS5_DETACHED=1 -E DISPLAY="$DISPLAY" \
-		-E KYTYPS5_ROOT_DISPLAY="$KYTYPS5_ROOT_DISPLAY" -E HOME="$HOME" "$0" "$@"
+		-E KYTYPS5_ROOT_DISPLAY="$KYTYPS5_ROOT_DISPLAY" -E HOME="$HOME" "${session_args[@]}" "$0" "$@"
 fi
 # ~/.config/KytyPS5-Native/env/<title id>: environment variables for this game's Kyty only, a NAME=VALUE a
-# line (# starts a comment). Read here, after the detach above, which passes on only HOME and DISPLAY.
+# line (# starts a comment). Read here, after the detach above, so the game unit gets these settings too.
 if [ -f "$CONFIG/env/$TITLE" ]; then
 	while IFS= read -r line || [ -n "$line" ]; do
 		line=$(printf '%s' "${line%%#*}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
@@ -213,14 +282,47 @@ if [ -f "$CONFIG/env/$TITLE" ]; then
 fi
 
 APPID=${SteamAppId:-${SteamGameId:-0}}
+stop_session_steam() {
+	local client=$1 delay pid boot wrapper child started i
+	[ "$(session_client)" = "$client" ] && session_ready "$client" || return 1
+	pid=$child
+	delay=$((started + 21 - EPOCHSECONDS))
+	[ "$delay" -le 0 ] || sleep "$delay"
+	session_ready "$client" && [ "$child" = "$pid" ] || return 1
+	printf '%s %s %s %s %s\n%s\n%s\n' "$boot" "$$" "$EPOCHSECONDS" "$child" "kytyps5-$TITLE" \
+		"$HERE/kytyps5-decky.py" "$LOG" > "$state.pause.new" && mv "$state.pause.new" "$state.pause" || return 1
+	# Steam can return from -shutdown before the client exits. Wait for the wrapper to take
+	# over, and only signal its own child if Steam does not answer.
+	timeout -k 2 10 steam -shutdown >> "$LOG" 2>&1
+	for ((i=0; i<20; i++)); do
+		[ -e "$state" ] || return 0
+		if [ "$i" = 10 ] && session_ready "$client" && [ "$child" = "$pid" ]; then
+			kill -TERM "$pid" 2>/dev/null
+		fi
+		sleep 1
+	done
+	rm -f "$state.pause"
+	return 1
+}
 # KYTYPS5_SERIES_STEAM_DOWN=1 (with KYTYPS5_DETACHED=1): a test series unloaded Steam once (series-steam.sh) and
 # brings it back itself: show the game as without Steam, but leave Steam and Decky alone here.
 if [ -n "${KYTYPS5_DETACHED:-}" ] && [ -z "${KYTYPS5_SERIES_STEAM_DOWN:-}" ]; then
+	if [ -n "${KYTYPS5_SESSION:-}" ]; then
+		state=$XDG_RUNTIME_DIR/kytyps5-$KYTYPS5_SESSION.steam
+		if [ -z "${KYTYPS5_RESTARTS:-}" ] && ! stop_session_steam "$KYTYPS5_SESSION"; then
+			echo "== $(date) Steam did not stop under the session wrapper. Try again with --keep-steam." >> "$LOG"
+			exit 1
+		fi
+	fi
 	# The plugins come back first, so that Steam's frontend finds them when it connects to Decky. The
 	# timeout keeps a Decky that does not answer from holding Steam back. mangoapp (Steam's performance
 	# overlay) comes back after Steam if it ran when the game started: $SHARE/.mangoapp-was-on, written below,
 	# outlives a restart's exec.
 	restore_steam() {
+		if [ -n "${KYTYPS5_SESSION:-}" ]; then
+			rm -f "$state.pause"
+			return
+		fi
 		systemd-run --user --collect --quiet /bin/sh -c \
 			'timeout 90 python3 "$1" enable >> "$2" 2>&1; systemctl --user unmask --runtime steam-launcher.service; systemctl --user start steam-launcher.service
 			if [ -e "$3" ]; then rm -f "$3"; systemctl --user start gamescope-mangoapp.service; fi' \
@@ -232,13 +334,15 @@ if [ -n "${KYTYPS5_DETACHED:-}" ] && [ -z "${KYTYPS5_SERIES_STEAM_DOWN:-}" ]; th
 	# A restart: Steam, mangoapp and Decky's plugins are down already (the traps above bring them back at the end).
 	if [ -z "${KYTYPS5_RESTARTS:-}" ]; then
 		# Steam stopped while it is still starting hangs in its stop: let it have been up for 20 s first.
-		started=$(systemctl --user show steam-launcher.service -p ActiveEnterTimestampMonotonic --value)
-		if [ "${started:-0}" -gt 0 ]; then
-			up=$(( $(awk '{printf "%d", $1 * 1000000}' /proc/uptime) - started ))
-			[ "$up" -lt 20000000 ] && sleep $(( (20000000 - up) / 1000000 + 1 ))
+		if [ -z "${KYTYPS5_SESSION:-}" ]; then
+			started=$(systemctl --user show steam-launcher.service -p ActiveEnterTimestampMonotonic --value)
+			if [ "${started:-0}" -gt 0 ]; then
+				up=$(( $(awk '{printf "%d", $1 * 1000000}' /proc/uptime) - started ))
+				[ "$up" -lt 20000000 ] && sleep $(( (20000000 - up) / 1000000 + 1 ))
+			fi
+			systemctl --user mask --runtime steam-launcher.service
+			systemctl --user stop steam-launcher.service
 		fi
-		systemctl --user mask --runtime steam-launcher.service
-		systemctl --user stop steam-launcher.service
 		rm -f "$SHARE/.mangoapp-was-on"
 		if systemctl --user is-active -q gamescope-mangoapp.service 2>/dev/null; then
 			touch "$SHARE/.mangoapp-was-on"; systemctl --user stop gamescope-mangoapp.service
@@ -939,6 +1043,9 @@ oom_adj() {
 }
 {
 	echo "== $(date) $GAME"
+	if [ -S /run/kyty-lodhw.sock ] && [ ! -w /run/kyty-lodhw.sock ]; then
+		echo "Cannot access /run/kyty-lodhw.sock. Check membership in the render group and log out and back in."
+	fi
 	oom_adj
 	[ ${#ADDCONT_ARGS[@]} -gt 0 ] && echo "add-ons: ${ADDCONT_ARGS[*]}"
 	if [ ${#PATCH_ARGS[@]} -gt 0 ]; then
