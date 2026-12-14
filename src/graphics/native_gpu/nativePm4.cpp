@@ -6341,7 +6341,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			// range is refused with the rest of the buffer; work dropped that way can hold a counter
 			// the queue waits on (a deadlock, not a slowdown). The PS5's CP runs or skips the wait
 			// with the range, and the writer is another queue Kyty submits as the title does, so the
-			// GPU can wait for the label. KYTY_NATIVE_GPU_COND_WAITS_NATIVE=0 splits as before.
+			// GPU can wait for the label. Opt-in (KYTY_NATIVE_GPU_COND_WAITS_NATIVE=1); unset splits as before.
 			if (m_cond_waits_native && cond.active && plan == LabelOracle::Plan::Split && m_native_waits &&
 			    label_gpu(addr, wide ? 8u : 4u)) {
 				plan = LabelOracle::Plan::Native;
