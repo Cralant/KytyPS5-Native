@@ -3,7 +3,7 @@
 import { callable, toaster } from "@decky/api";
 import { useEffect, useState } from "react";
 import { setMenuGames } from "./menu";
-import { ART_VERSION, Game, languageChanged, needsSync, syncAll } from "./shortcuts";
+import { ART_VERSION, Game, languageChanged, needsSync, syncAll, syncGame } from "./shortcuts";
 import { kytyShortcuts } from "./steamapps";
 
 export interface KernelItem {
@@ -382,6 +382,16 @@ export async function updatePlugin(release: Release) {
   }
   const r = await installPlugin(release.plugin_url!, release.tag);
   toast(r.ok ? "Updated, Decky restarts" : r.log || "failed");
+}
+
+// One game's Steam shortcut, made (or updated, its artwork made again) now: the games list's "Add to Steam".
+// Returns the shortcut's app id.
+export async function addToSteam(titleId: string): Promise<number> {
+  const s = await getState();
+  if (!s.kyty_installed) throw new Error("Kyty is not installed");
+  const g = s.games.find((x) => x.title_id === titleId);
+  if (!g) throw new Error("The game is not in the games folder any more");
+  return syncGame(g, s.runner, s.kyty_dir, true);
 }
 
 let syncRunning = false;
