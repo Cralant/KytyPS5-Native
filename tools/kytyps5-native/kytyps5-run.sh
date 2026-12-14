@@ -69,6 +69,10 @@ wrapper_installed() {
 case ${1:-} in
 --install-session-wrapper | --remove-session-wrapper)
 	client=$(session_client) || { echo "Run $1 with one gamescope-session-plus session active." >&2; exit 1; }
+	if [ "$1" = --install-session-wrapper ] && [ ! -f "$WRAPPER" ]; then
+		echo "$WRAPPER is missing. It ships next to kytyps5-run.sh: reinstall KytyPS5-Native." >&2
+		exit 1
+	fi
 	file=$SESSION_DIR/$client
 	ours=0
 	if [ -e "$file" ] || [ -L "$file" ]; then
@@ -76,7 +80,11 @@ case ${1:-} in
 		ours=1
 	fi
 	if [ "$1" = --remove-session-wrapper ]; then
-		[ "$ours" = 0 ] || rm -- "$file" || exit 1
+		if [ "$ours" = 0 ]; then
+			echo "No KytyPS5-Native session wrapper is installed for $client."
+			exit 0
+		fi
+		rm -- "$file" || exit 1
 	elif ! cmp -s "$WRAPPER" "$file"; then
 		# Publish the complete override. A new one must not replace a file created while we were
 		# copying it; an update replaces only our own.
@@ -241,7 +249,16 @@ session_ready() {
 	[ -f "$state" ] && read -r boot wrapper child started < "$state" &&
 		[ -n "$boot" ] && [ "$boot" = "$(cat /proc/sys/kernel/random/boot_id)" ] &&
 		[[ $wrapper =~ ^[1-9][0-9]*$ && $child =~ ^[1-9][0-9]*$ && $started =~ ^[1-9][0-9]*$ ]] &&
-		kill -0 "$wrapper" 2>/dev/null && kill -0 "$child" 2>/dev/null
+		wrapper_pids "$1"
+}
+# The PIDs in the state file must still be this session's wrapper and the Steam it started: a stale
+# file whose PIDs were reused in the same boot does not count.
+wrapper_pids() {
+	local cmd stat ppid
+	cmd=$(tr '\0' ' ' < "/proc/$wrapper/cmdline" 2>/dev/null) && [[ $cmd = *"sessions.d/$1 "* ]] || return 1
+	stat=$(cat "/proc/$child/stat" 2>/dev/null) || return 1
+	read -r _ ppid _ <<< "${stat##*) }"
+	[ "$ppid" = "$wrapper" ]
 }
 session_args=()
 can_unload() {
@@ -249,9 +266,18 @@ can_unload() {
 	steam_unit_active && return 0
 	client=$(session_client) || return 1
 	if ! session_ready "$client"; then
-		echo "== $(date) Steam stays loaded. The gamescope-session-plus wrapper for $client is missing or inactive. Run $0 --install-session-wrapper and log out and back in." >> "$LOG"
+		if wrapper_installed "$client"; then
+			echo "== $(date) Steam stays loaded. The session wrapper for $client is installed but does not run this Steam yet: log out of Gaming Mode and back in." >> "$LOG"
+		elif systemctl --user cat steam-launcher.service >/dev/null 2>&1; then
+			echo "== $(date) Steam stays loaded. steam-launcher.service is not active." >> "$LOG"
+		else
+			echo "== $(date) Steam stays loaded. No session wrapper for $client. Run $0 --install-session-wrapper and log out and back in." >> "$LOG"
+		fi
 		return 1
 	fi
+	# Ours, but from another release (an AppImage update does not touch the installed copy).
+	cmp -s "$WRAPPER" "$SESSION_DIR/$client" ||
+		echo "== $(date) The installed session wrapper for $client is from another KytyPS5-Native version. Run $0 --install-session-wrapper and log out and back in." >> "$LOG"
 	session_args=(-E "KYTYPS5_SESSION=$client" -E "XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}"
 		-E "XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}" -E "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR")
 }
@@ -294,14 +320,15 @@ stop_session_steam() {
 	# Steam can return from -shutdown before the client exits. Wait for the wrapper to take
 	# over, and only signal its own child if Steam does not answer.
 	timeout -k 2 10 steam -shutdown >> "$LOG" 2>&1
-	for ((i=0; i<20; i++)); do
+	for ((i=0; i<60; i++)); do
 		[ -e "$state" ] || return 0
 		if [ "$i" = 10 ] && session_ready "$client" && [ "$child" = "$pid" ]; then
 			kill -TERM "$pid" 2>/dev/null
 		fi
 		sleep 1
 	done
-	rm -f "$state.pause"
+	# Leave the flag: removing it while Steam may still exit would let the wrapper end the session.
+	# With its owner gone, the wrapper honours it for five minutes and then starts Steam again.
 	return 1
 }
 # KYTYPS5_SERIES_STEAM_DOWN=1 (with KYTYPS5_DETACHED=1): a test series unloaded Steam once (series-steam.sh) and
@@ -310,7 +337,7 @@ if [ -n "${KYTYPS5_DETACHED:-}" ] && [ -z "${KYTYPS5_SERIES_STEAM_DOWN:-}" ]; th
 	if [ -n "${KYTYPS5_SESSION:-}" ]; then
 		state=$XDG_RUNTIME_DIR/kytyps5-$KYTYPS5_SESSION.steam
 		if [ -z "${KYTYPS5_RESTARTS:-}" ] && ! stop_session_steam "$KYTYPS5_SESSION"; then
-			echo "== $(date) Steam did not stop under the session wrapper. Try again with --keep-steam." >> "$LOG"
+			echo "== $(date) Steam did not stop within a minute under the session wrapper. If it quits later, the wrapper starts it again. Try again, or use --keep-steam." >> "$LOG"
 			exit 1
 		fi
 	fi

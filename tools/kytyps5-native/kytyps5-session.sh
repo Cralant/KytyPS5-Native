@@ -51,6 +51,12 @@ while :; do
 		rm -f "$flag"
 		exit "$rc"
 	fi
+	# A launcher whose Steam was slow to quit gives up but leaves its request: a Steam that exits
+	# soon after comes back. Long after, a request whose owner is gone is a leftover: an ordinary quit.
+	if ! kill -0 "$pid" 2>/dev/null && ! (( since <= EPOCHSECONDS && EPOCHSECONDS - since < 300 )); then
+		rm -f "$flag"
+		exit "$rc"
+	fi
 	# SIGKILL leaves no exit trap. Bound the wait to a day even if another process gets the same PID.
 	while [ -f "$flag" ] && kill -0 "$pid" 2>/dev/null && (( since <= EPOCHSECONDS && EPOCHSECONDS - since < 86400 )); do
 		power_requested && exit "$rc"

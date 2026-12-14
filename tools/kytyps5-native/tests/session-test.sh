@@ -47,6 +47,7 @@ echo "systemctl $*" >> "$T/calls"
 case $2 in
 list-units) [ -e "$T/active" ] && echo "gamescope-session-plus@ogui-steam.service loaded active running Gamescope Session Plus" ;;
 is-active) [ "$3" = -q ] && [ "$4" = gamescope-mangoapp.service ] ;;
+cat) [ -e "$T/launcher-unit" ] ;;
 esac
 EOF
 cat > "$T/stub/systemd-run" <<'EOF'
@@ -76,7 +77,11 @@ if [ "$1" = -shutdown ]; then
 	exit 0
 fi
 echo "steam $*" >> "$T/calls"
-trap 'echo TERM >> "$T/calls"; exit 0' TERM
+if [ -e "$T/slow" ]; then
+	trap 'echo TERM >> "$T/calls"' TERM
+else
+	trap 'echo TERM >> "$T/calls"; exit 0' TERM
+fi
 while [ ! -e "$T/quit" ]; do /bin/sleep 0.05; done
 rm "$T/quit"
 exit 17
@@ -145,14 +150,37 @@ echo 0 > "$T/plan"
 check "install requires an active unit" '! "$RUN" --install-session-wrapper >> "$T/out" 2>&1 && [ ! -e "$FILE" ]'
 touch "$T/active"
 launch; finish
-check "missing wrapper explained in the log, game runs with Steam" 'grep -q "Steam stays loaded.*--install-session-wrapper" "$LOG" && grep -q "^game " "$T/calls" && ! grep -q "^systemd-run" "$T/calls"'
+check "missing wrapper explained in the log, game runs with Steam" 'grep -q "Steam stays loaded. No session wrapper.*--install-session-wrapper" "$LOG" && grep -q "^game " "$T/calls" && ! grep -q "^systemd-run" "$T/calls"'
+touch "$T/launcher-unit"
+launch; finish
+check "an inactive steam-launcher.service is named instead of the wrapper" 'grep "Steam stays loaded" "$LOG" | tail -n 1 | grep -q "steam-launcher.service is not active\.$"'
+rm "$T/launcher-unit"
+check "remove with nothing installed says so" '"$RUN" --remove-session-wrapper 2>&1 | grep -q "No KytyPS5-Native session wrapper is installed"'
+mv "$T/bin/kytyps5-session.sh" "$T/session.bak"
+check "install without the wrapper file explains it" '! "$RUN" --install-session-wrapper > "$T/msg" 2>&1 && grep -q "kytyps5-session.sh is missing.*reinstall" "$T/msg"'
+check "and installs nothing" '[ ! -e "$FILE" ]'
+mv "$T/session.bak" "$T/bin/kytyps5-session.sh"
 "$RUN" --install-session-wrapper >> "$T/out" || exit 1
 launch; finish
-check "install alone cannot unload Steam before the next login" '! grep -q "^systemd-run" "$T/calls"'
+check "install alone cannot unload Steam before the next login" '! grep -q "^systemd-run" "$T/calls" && grep "Steam stays loaded" "$LOG" | tail -n 1 | grep -q "installed but does not run this Steam yet"'
 echo "old-boot $$ $EPOCHSECONDS 1 kytyps5-TEST00001" > "$FLAG"
 start_session "steam -override -gamepadui"
 check "new session discards a flag left at reboot" '[ ! -e "$FLAG" ]'
 check "STEAMCMD wins with its arguments" 'grep -qx "steam -override -gamepadui" "$T/calls"'
+# A state file whose PIDs are other processes (reused in the same boot) does not count.
+cp "$STATE" "$T/state.real"
+cp "$T/calls" "$T/calls.real"
+/bin/sleep 30 & other=$!
+read -r boot wrapper child started < "$STATE"
+echo "$boot $other $child $started" > "$STATE"
+: > "$T/calls"; launch; finish
+check "reused wrapper PID is not this session" '! grep -q "^systemd-run" "$T/calls"'
+echo "$boot $wrapper $other $started" > "$STATE"
+: > "$T/calls"; launch; finish
+check "reused Steam PID is not this session" '! grep -q "^systemd-run" "$T/calls"'
+kill "$other"; wait "$other" 2>/dev/null
+cp "$T/state.real" "$STATE"
+cp "$T/calls.real" "$T/calls"
 rm "$T/active"
 launch; finish
 touch "$T/active"
@@ -228,6 +256,38 @@ for reason in timeout previous-boot shutdown reboot; do
 		rm -f "$FLAG" "$T/$reason"
 	fi
 done
+
+echo "== Steam slow to quit"
+: > "$T/calls"
+rm -f "$T/emu" "$T/end"
+echo 0 > "$T/plan"
+touch "$T/stuck" "$T/slow"
+start_session
+launch; finish
+check "launcher gives up but keeps its request" 'grep -q "did not stop within a minute" "$LOG" && [ -e "$FLAG" ] && kill -0 "$session" && ! grep -q "^game " "$T/calls"'
+rm -f "$T/stuck" "$T/slow"
+touch "$T/quit"
+until_true '[ -s "$STATE" ] && [ "$(grep -c "^steam " "$T/calls")" = 2 ]'
+check "a late Steam exit brings Steam back, the session stays" 'kill -0 "$session" && [ ! -e "$FLAG" ]'
+end_session
+: > "$T/calls"
+start_session
+read -r boot wrapper child started < "$STATE"
+/bin/sleep 0 & gone=$!; wait "$gone"
+echo "$boot $gone $((EPOCHSECONDS - 301)) $child kytyps5-TEST00001" > "$FLAG"
+end_session
+check "an old request without its owner is an ordinary quit" '[ "$status" = 17 ] && [ "$(grep -c "^steam " "$T/calls")" = 1 ] && [ ! -e "$FLAG" ]'
+
+echo "== other version"
+echo "# older release" >> "$FILE"
+: > "$T/calls"
+echo 0 > "$T/plan"
+start_session
+launch; finish
+until_true '[ -s "$STATE" ] && [ "$(grep -c "^steam " "$T/calls")" = 2 ]'
+check "an older installed wrapper still works and the log asks to reinstall" 'grep -q "^game " "$T/calls" && grep -q "from another KytyPS5-Native version" "$LOG"'
+end_session
+cp "$SRC/kytyps5-session.sh" "$FILE"
 
 echo "== removal"
 "$RUN" --remove-session-wrapper >> "$T/out"
