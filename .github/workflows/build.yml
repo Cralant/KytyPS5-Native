@@ -215,12 +215,18 @@ jobs:
   appimage:
     name: Build the BC-250 AppImage
     if: github.repository == 'MastaG/KytyPS5-Native'
-    needs: [metadata, linux]
+    needs: [metadata, linux, decky]
     runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download the Decky plugin Kyty ships
+        uses: actions/download-artifact@v4
+        with:
+          name: KytyPS5-Native-Decky-bundle
+          path: _Build/decky
 
       - name: Checkout bc250-emulators (the Steam shortcut syncer)
         uses: actions/checkout@v4
@@ -247,6 +253,7 @@ jobs:
         shell: bash
         env:
           HLX_EXTRAS: _Build/hlx-extras
+          DECKY_BUNDLE: _Build/decky
           UPDATE_INFO: gh-releases-zsync|MastaG|KytyPS5-Native|latest|KytyPS5-Native-x86_64.AppImage.zsync
         run: |
           sudo apt-get update
@@ -375,19 +382,23 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm build
-          out="$RUNNER_TEMP/KytyPS5-Native"
-          mkdir -p "$out/dist"
-          cp plugin.json package.json main.py ../LICENSE ../tools/bc250-lodhw/install-helper.sh "$out/"
-          cp dist/index.js "$out/dist/"
-          # The plugin compares this with the latest release to offer its own update.
-          echo "${{ needs.metadata.outputs.release_tag }}" > "$out/RELEASE"
-          (cd "$RUNNER_TEMP" && zip -qr "$GITHUB_WORKSPACE/KytyPS5-Native-Decky.zip" KytyPS5-Native)
+          # The plugin's files, RELEASE (the plugin compares it with the latest release to offer its own update) and
+          # kyty-bundle.json (the Home menu compares builds by it): the same folder the AppImage ships unpacked.
+          KYTY_DECKY_RELEASE="${{ needs.metadata.outputs.release_tag }}" \
+            ../tools/kytyps5-native/kytyps5-decky-bundle.sh .. "$RUNNER_TEMP/decky"
+          (cd "$RUNNER_TEMP/decky" && zip -qr "$GITHUB_WORKSPACE/KytyPS5-Native-Decky.zip" KytyPS5-Native)
 
       - name: Upload plugin
         uses: actions/upload-artifact@v4
         with:
           name: KytyPS5-Native-Decky
           path: KytyPS5-Native-Decky.zip
+
+      - name: Upload the unpacked plugin (shipped in the AppImage)
+        uses: actions/upload-artifact@v4
+        with:
+          name: KytyPS5-Native-Decky-bundle
+          path: ${{ runner.temp }}/decky
 
   release:
     name: Release KytyPS5-Native

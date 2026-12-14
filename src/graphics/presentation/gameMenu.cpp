@@ -2,6 +2,7 @@
 
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
+#include "graphics/presentation/deckyBundle.h"
 #include "graphics/presentation/exitVideo.h"
 #include "loader/gamePatch.h"
 #include "loader/graphicsSettings.h"
@@ -56,7 +57,8 @@ enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, Picture, Controller
                             Settings,                  // menu V2: the tabbed settings (MenuState::tab)
                             AskRestart,              // menu V2: "Restart now to apply?" (V2AskRestart)
                             Trophies,                  // menu V2: the Trophies page (V2TrophyRows)
-                            PadPick };                 // menu V2: the button picker of a mapping row (V2PickRows)
+                            PadPick,                   // menu V2: the button picker of a mapping row (V2PickRows)
+                            DeckyAsk };                // menu V2: install / restore the Decky plugin, now or after the game
 
 enum MainItem : int {
 	ItemResume,
@@ -108,6 +110,7 @@ struct MenuState {
 	int  tab       = 0;     // menu V2: the Settings page's tab (V2Tab), kept on its Pad and PadMapping pages
 	int  source    = -1;    // PadPick: the mapping row's index into Profiles::kSources
 	int  ret       = 0;     // PadPick: the mapping page's focused row to go back to
+	int  what      = 0;     // DeckyAsk: 0 install the shipped plugin, 1 restore the backup
 };
 
 std::mutex            g_mutex;
@@ -1730,8 +1733,8 @@ int NextStartChanges() {
 // StepPadRow, ...): only how the menu is laid out and walked through is new. Values do not wrap: a side whose step
 // would wrap has no arrow and Left / Right there do nothing. Main: Resume, Settings, Restart game, Exit game; Settings:
 // the tabs (L1 / R1), each a list; a pad's page and its mapping page stay under the Controllers tab.
-enum class V2Tab : int { Graphics, Picture, Game, Controllers, Patches, Count }; // (the overlay mode: a Main page row)
-constexpr const char* kV2TabNames[] = {"Graphics", "Picture", "Game", "Controllers", "Patches"};
+enum class V2Tab : int { Graphics, Picture, Game, Controllers, Patches, System, Count }; // (the overlay mode: a Main page row)
+constexpr const char* kV2TabNames[] = {"Graphics", "Picture", "Game", "Controllers", "Patches", "System"};
 static_assert(std::size(kV2TabNames) == static_cast<size_t>(V2Tab::Count));
 
 struct V2Row {
@@ -1820,6 +1823,7 @@ std::vector<V2Tab> V2Tabs() {
 	if (Loader::GraphicsSettings::Snapshot().active) t.push_back(V2Tab::Game);
 	t.push_back(V2Tab::Controllers);
 	t.push_back(V2Tab::Patches);
+	if (DeckyBundle::Available()) t.push_back(V2Tab::System);
 	return t;
 }
 
@@ -2428,6 +2432,95 @@ void V2TrophyRows(V2Page& p) {
 	}
 }
 
+// ---- the System tab: the Decky plugin Kyty ships (graphics/presentation/deckyBundle.h) ----
+// Shown when Kyty ships the plugin (KYTY_MENU_DECKY_ROW=0 hides it). Cross on a row asks "After the game / Now /
+// Cancel" (Page::DeckyAsk); nothing is installed before that.
+void V2DeckyAsk(int what) {
+	MenuState s;
+	s.page          = Page::DeckyAsk;
+	s.selected      = 0; // After the game
+	s.tab           = static_cast<int>(V2Tab::System);
+	s.what          = what;
+	g_confirm_since = SDL_GetTicksNS();
+	SetState(s);
+}
+
+void V2SystemRows(V2Page& p) {
+	namespace DB     = DeckyBundle;
+	const DB::Status s = DB::Get();
+	const bool       running = s.job == DB::Job::Running;
+	if (s.state != DB::State::NoDecky) {
+		p.header.push_back(s.decky_version.empty() ? std::string("Decky Loader") : "Decky Loader " + s.decky_version);
+	}
+	V2Row r;
+	r.label  = "Decky plugin";
+	r.detail = "installed: " + (s.state == DB::State::NotInstalled || s.state == DB::State::NoDecky ? std::string("none") : s.installed) +
+	           "  \xc2\xb7  shipped: " + s.shipped;
+	switch (s.state) {
+		case DB::State::NoDecky:
+			r.value   = "No Decky";
+			r.enabled = false;
+			r.desc    = "Decky Loader is not installed (~/homebrew). Once it is, the plugin Kyty ships can be installed here.";
+			break;
+		case DB::State::NotInstalled:
+			r.value = "Install";
+			r.desc  = "Kyty ships its Decky plugin (" + s.shipped + "). Cross: install it into Decky Loader.";
+			break;
+		case DB::State::Same:
+			r.value = "Up to date";
+			r.desc  = "The installed plugin is the one this Kyty ships (" + s.shipped + "). Cross: install it again.";
+			break;
+		case DB::State::Older:
+			r.value = "Update";
+			r.desc  = "Installed: " + s.installed + ", this Kyty ships " + s.shipped + ". Cross: update (a copy of the installed one is kept).";
+			break;
+		case DB::State::Newer:
+			r.value = "Newer installed";
+			r.desc  = "The installed plugin (" + s.installed + ") is newer than the one this Kyty ships (" + s.shipped +
+			         "). Cross: replace it anyway (a copy is kept).";
+			break;
+		case DB::State::Differs:
+			r.value = "Differs";
+			r.desc  = "The installed plugin (" + s.installed + ") is not the one this Kyty ships (" + s.shipped +
+			         "): another build, or changed by hand. Cross: replace it (a copy is kept).";
+			break;
+	}
+	if (!s.pending.empty() && r.enabled) r.value = "After the game";
+	if (running) {
+		r.value   = s.job_what == "restore" ? "Restoring\xe2\x80\xa6" : "Installing\xe2\x80\xa6";
+		r.enabled = false;
+		r.desc    = "Decky is installing the plugin.";
+	}
+	if (r.enabled) r.activate = [] { V2DeckyAsk(0); };
+	p.rows.push_back(std::move(r));
+	if (s.has_backup && s.state != DB::State::NoDecky) {
+		V2Row b;
+		b.label   = "Restore previous plugin";
+		b.detail  = "copy of " + s.backup;
+		b.enabled = !running;
+		b.desc    = running ? std::string("Decky is installing the plugin.")
+		                    : "Installs the copy made before the last install (" + s.backup + "). The plugin it replaces becomes the copy.";
+		if (b.enabled) b.activate = [] { V2DeckyAsk(1); };
+		p.rows.push_back(std::move(b));
+	}
+	if (!s.pending.empty() && !running) {
+		V2Row c;
+		c.label    = s.pending == "restore" ? "Cancel the planned restore" : "Cancel the planned install";
+		c.desc     = "Nothing is installed when the game ends.";
+		c.activate = [] { DeckyBundle::CancelRequest(); };
+		p.rows.push_back(std::move(c));
+		p.status.push_back(s.pending == "restore" ? "The previous plugin is restored when the game ends."
+		                                          : "The plugin is installed when the game ends.");
+	}
+	switch (s.job) {
+		case DB::Job::Running: p.status.push_back(s.job_what == "restore" ? "Restoring the previous plugin\xe2\x80\xa6" : "Installing the plugin\xe2\x80\xa6"); break;
+		case DB::Job::Done: p.status.push_back("Decky plugin, " + s.job_time + ": " + s.job_text); break;
+		case DB::Job::Failed: p.warn.push_back("Decky plugin, " + s.job_time + ": " + s.job_text); break;
+		case DB::Job::Stopped: p.warn.emplace_back("The plugin installer stopped before it finished (~/.local/share/KytyPS5-Native/decky-install.log)."); break;
+		case DB::Job::None: break;
+	}
+}
+
 V2Page V2Build(const MenuState& state) {
 	V2Page p;
 	switch (state.page) {
@@ -2457,7 +2550,8 @@ V2Page V2Build(const MenuState& state) {
 				} else if (m == V2Main::Settings) {
 					r.label    = "Settings";
 					r.submenu  = true;
-					r.desc     = "Graphics, picture, in-game settings, controllers, patches.";
+					r.desc     = DeckyBundle::Available() ? "Graphics, picture, in-game settings, controllers, patches, the Decky plugin."
+					                                      : "Graphics, picture, in-game settings, controllers, patches.";
 					r.activate = [] { SetState(V2SettingsState(g_v2_tab)); };
 				} else if (m == V2Main::Trophies) {
 					const auto t = V2TrophiesNow();
@@ -2493,6 +2587,7 @@ V2Page V2Build(const MenuState& state) {
 				case V2Tab::Picture: V2PictureRows(p); break;
 				case V2Tab::Game: V2GameRows(p); break;
 				case V2Tab::Controllers: V2ControllerRows(p, state); break;
+				case V2Tab::System: V2SystemRows(p); break;
 				default: V2PatchRows(p); break;
 			}
 			break;
@@ -2534,6 +2629,40 @@ V2Page V2Build(const MenuState& state) {
 			break;
 		}
 		case Page::Trophies: V2TrophyRows(p); break;
+		case Page::DeckyAsk: {
+			namespace DB     = DeckyBundle;
+			const DB::Status s = DB::Get();
+			const bool restore = state.what == 1;
+			p.card             = true;
+			if (restore) {
+				p.title = "Restore the previous Decky plugin?";
+				p.header.push_back("Installed: " + s.installed + "  \xc2\xb7  restores: " + s.backup);
+			} else {
+				p.title = s.state == DB::State::NotInstalled ? "Install the Decky plugin?"
+				          : s.state == DB::State::Older      ? "Update the Decky plugin?"
+				                                             : "Replace the Decky plugin?";
+				p.header.push_back("Installed: " + (s.state == DB::State::NotInstalled ? std::string("none") : s.installed) +
+				                   "  \xc2\xb7  shipped with Kyty: " + s.shipped);
+			}
+			p.header.emplace_back("Decky Loader installs it. A copy of the installed plugin is kept for Restore.");
+			p.header.emplace_back("After the game: before Steam starts again. Now: the game keeps running.");
+			const char* what = restore ? "restore" : "install";
+			static constexpr const char* kLabels[] = {"After the game", "Now", "Cancel"};
+			for (int i = 0; i < 3; i++) {
+				V2Row r;
+				r.label    = kLabels[i];
+				r.activate = [i, what] {
+					if (i != 2 && SDL_GetTicksNS() - g_confirm_since < kConfirmGuardNs) {
+						return; // (the press that opened it, repeated)
+					}
+					if (i == 0) DeckyBundle::RequestAfterGame(what);
+					if (i == 1) DeckyBundle::StartNow(what);
+					SetState(V2SettingsState(static_cast<int>(V2Tab::System)));
+				};
+				p.rows.push_back(std::move(r));
+			}
+			break;
+		}
 		case Page::AskRestart: {
 			const int n = NextStartChanges();
 			p.title     = "Restart now to apply?";
@@ -2620,6 +2749,7 @@ void V2Back(const MenuState& state) {
 			break;
 		}
 		case Page::PadPick: SetState({Page::PadMapping, state.ret, state.pad, state.all_games, state.tab}); break;
+		case Page::DeckyAsk: SetState(V2SettingsState(static_cast<int>(V2Tab::System))); break;
 		case Page::ConfirmExit: SetState(V2MainState(V2Main::Exit)); break;
 		case Page::ConfirmRestart: SetState(V2MainState(V2Main::Restart)); break;
 		case Page::ConfirmKeep: KeepResolve(false); break;
@@ -3594,7 +3724,7 @@ int TakeGameMenuPadSync() noexcept {
 
 uint64_t GameMenuRevision() noexcept {
 	return g_revision.load(std::memory_order_acquire) + Libs::Controller::PadRouterRevision() +
-	       Profiles::Revision() + Loader::GraphicsSettings::Revision();
+	       Profiles::Revision() + Loader::GraphicsSettings::Revision() + DeckyBundle::Revision();
 }
 
 void DrawGameMenu(vk::Extent2D extent) {

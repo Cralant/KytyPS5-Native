@@ -219,10 +219,12 @@ if [ -n "${KYTYPS5_DETACHED:-}" ] && [ -z "${KYTYPS5_SERIES_STEAM_DOWN:-}" ]; th
 	# The plugins come back first, so that Steam's frontend finds them when it connects to Decky. The
 	# timeout keeps a Decky that does not answer from holding Steam back. mangoapp (Steam's performance
 	# overlay) comes back after Steam if it ran when the game started: $SHARE/.mangoapp-was-on, written below,
-	# outlives a restart's exec.
+	# outlives a restart's exec. The Home menu's "After the game" for the Decky plugin (Settings > System:
+	# $SHARE/decky-install-request) is done before Steam starts, so that Steam loads the new plugin.
 	restore_steam() {
 		systemd-run --user --collect --quiet /bin/sh -c \
-			'timeout 90 python3 "$1" enable >> "$2" 2>&1; systemctl --user unmask --runtime steam-launcher.service; systemctl --user start steam-launcher.service
+			'timeout 90 python3 "$1" enable >> "$2" 2>&1; timeout 240 python3 "$1" install --pending >> "$2" 2>&1
+			systemctl --user unmask --runtime steam-launcher.service; systemctl --user start steam-launcher.service
 			if [ -e "$3" ]; then rm -f "$3"; systemctl --user start gamescope-mangoapp.service; fi' \
 			sh "$HERE/kytyps5-decky.py" "$LOG" "$SHARE/.mangoapp-was-on"
 	}
@@ -1036,4 +1038,9 @@ if [ "$EMU_STATUS" = "$RESTART_STATUS" ]; then
 		fi
 		echo "== $(date) restart failed: $0 could not be started again" >> "$LOG"
 	fi
+fi
+# The Home menu's "After the game" for the Decky plugin (Settings > System) with Steam kept running (--keep-steam,
+# --launcher): done here, the game has ended. With Steam unloaded the EXIT trap does it (restore_steam).
+if [ -z "${KYTYPS5_DETACHED:-}" ] && [ -e "$SHARE/decky-install-request" ]; then
+	timeout 240 python3 "$HERE/kytyps5-decky.py" install --pending >> "$LOG" 2>&1 || true
 fi

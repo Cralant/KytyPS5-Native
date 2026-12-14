@@ -16,14 +16,33 @@ is a comment); a line with * leaves every plugin on, which turns this off. The p
 it. KytyPS5-Native is always left on.
 
 It never fails a launch: any error is printed and the exit status stays 0.
+
+Usage: kytyps5-decky.py install [<plugin folder>] | install --pending | restore | status [<plugin folder>]
+
+Installs the Kyty Decky plugin Kyty ships (decky/KytyPS5-Native next to this script, made by
+kytyps5-decky-bundle.sh), or another unpacked plugin folder, through Decky's own installer: Decky (root) stops the
+old plugin, replaces its folder, sets the owners and starts the new one. The Home menu (Settings > System) runs it.
+Before that the installed plugin is copied to ~/.local/share/KytyPS5-Native/decky-backup/ (the 2 newest copies
+are kept); restore installs the newest copy the same way and removes it. When Steam is running, Decky restarts
+afterwards so that Steam's side menu loads the new plugin; without Steam (a game started by kytyps5-run.sh) Steam
+loads it when it starts again.
+install --pending does what the menu's "After the game" left in ~/.local/share/KytyPS5-Native/decky-install-request
+("install" or "restore"); kytyps5-run.sh runs it when the game has ended, before Steam starts again.
+The last result is one line in ~/.local/share/KytyPS5-Native/decky-install.result ("running <what>", "ok <text>",
+"error <text>"), read by the menu. Install, restore and status exit 1 on an error.
 """
 import asyncio
 import base64
+import fcntl
+import hashlib
 import json
 import os
+import shutil
 import struct
 import sys
+import time
 import urllib.parse
+import zipfile
 
 DECKY = os.environ.get("KYTYPS5_DECKY_URL", "http://127.0.0.1:1337")
 ALWAYS_KEEP = {"KytyPS5-Native"}
@@ -31,9 +50,25 @@ SHARE = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.l
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "KytyPS5-Native")
 STATE = os.path.join(SHARE, "plugins-disabled.json")
 KEEP = os.path.join(CONFIG, "keep-plugins")
+# One of these at a time (Decky takes one websocket client: a second one would cut the first off).
+LOCK = os.path.join(SHARE, "decky.lock")
+
+# The plugin Kyty ships, and where Decky keeps plugins (PluginLoader's PRIVILEGED_PATH on SteamOS, Bazzite, CachyOS).
+PLUGIN_NAME = "KytyPS5-Native"
+BUNDLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "decky", PLUGIN_NAME)
+HOMEBREW = os.environ.get("KYTYPS5_DECKY_HOME") or os.path.expanduser("~/homebrew")
+PLUGINS = os.path.join(HOMEBREW, "plugins")
+BACKUPS = os.path.join(SHARE, "decky-backup")
+BACKUPS_KEPT = 2
+REQUEST = os.path.join(SHARE, "decky-install-request")
+RESULT = os.path.join(SHARE, "decky-install.result")
+# Compared file by file between a plugin folder and the installed one (RELEASE and kyty-bundle.json name the build;
+# a source map or __pycache__ in either is not the plugin).
+SKIP = {"RELEASE", "kyty-bundle.json"}
 
 # Decky's websocket messages (decky_loader/wsrouter.py).
 CALL, REPLY, DISCARD, RECEIVED, ERROR = 0, 1, 2, 3, -1
+EVENT = 5
 
 
 def say(text):
@@ -178,6 +213,7 @@ class Decky:
                 token = (await http_get(host, port, "/auth/token")).strip()
                 self.ws = await WebSocket.connect(host, port, "/ws?" + urllib.parse.urlencode({"auth": token}))
                 self.next_id = 0
+                self.events = []
                 return self
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError) as e:
                 last = e
@@ -195,7 +231,12 @@ class Decky:
         async def answer():
             while True:
                 data = await self.ws.receive_json()
-                # Events Decky emits on its own (plugin loaded, disabled...) are not the answer.
+                # Events Decky emits on its own (plugin loaded, disabled...) are not the answer; they are kept for
+                # wait_event (a few per call, read only by install).
+                if isinstance(data, dict) and data.get("type") == EVENT:
+                    self.events.append(data)
+                    del self.events[:-64]
+                    continue
                 if not isinstance(data, dict) or data.get("id") != call_id or data.get("type") not in (REPLY, DISCARD, ERROR):
                     continue
                 if data["type"] == ERROR:
@@ -204,6 +245,22 @@ class Decky:
                 return data.get("result")
 
         return await asyncio.wait_for(answer(), timeout)
+
+    async def wait_event(self, name, match, timeout):
+        """The arguments of the first event called name for which match(args) is true, seen during a call or after."""
+
+        async def look():
+            while True:
+                for e in self.events:
+                    args = e.get("args") or []
+                    if e.get("event") == name and match(args):
+                        self.events.remove(e)
+                        return args
+                data = await self.ws.receive_json()
+                if isinstance(data, dict) and data.get("type") == EVENT:
+                    self.events.append(data)
+
+        return await asyncio.wait_for(look(), timeout)
 
 
 async def list_plugins(decky):
@@ -288,17 +345,266 @@ async def show():
     say(f"turned off by us: {read_state() or 'none'}")
 
 
+# --- the plugin Kyty ships ------------------------------------------------------------------------------------------
+
+
+def result(text):
+    os.makedirs(SHARE, exist_ok=True)
+    tmp = RESULT + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text.replace("\n", " ") + "\n")
+    os.replace(tmp, RESULT)
+    say(text)
+
+
+def plugin_files(folder):
+    """The plugin's own files in folder, relative (no RELEASE / kyty-bundle.json, source maps, __pycache__)."""
+    files = []
+    for root, dirs, names in os.walk(folder):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for n in names:
+            rel = os.path.relpath(os.path.join(root, n), folder)
+            if rel not in SKIP and not n.endswith((".map", ".pyc")):
+                files.append(rel)
+    return sorted(files)
+
+
+def same_files(src, dst):
+    """Whether every plugin file of src is in dst with the same bytes."""
+    files = plugin_files(src)
+    if not files:
+        return False
+    for rel in files:
+        try:
+            with open(os.path.join(src, rel), "rb") as a, open(os.path.join(dst, rel), "rb") as b:
+                if a.read() != b.read():
+                    return False
+        except OSError:
+            return False
+    return True
+
+
+def build_info(folder):
+    """(release, commit time) of a plugin folder: its kyty-bundle.json, else its RELEASE and 0."""
+    try:
+        with open(os.path.join(folder, "kyty-bundle.json")) as f:
+            j = json.load(f)
+        return str(j.get("release") or ""), int(j.get("time") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    try:
+        with open(os.path.join(folder, "RELEASE")) as f:
+            return f.read().strip(), 0
+    except OSError:
+        return "", 0
+
+
+def plugin_name(folder):
+    try:
+        with open(os.path.join(folder, "plugin.json")) as f:
+            return json.load(f).get("name")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def installed_folder():
+    """The folder Decky has the plugin in (found by the name in its plugin.json, as Decky finds it), or None."""
+    try:
+        names = sorted(os.listdir(PLUGINS))
+    except OSError:
+        return None
+    for n in names:
+        if plugin_name(os.path.join(PLUGINS, n)) == PLUGIN_NAME:
+            return os.path.join(PLUGINS, n)
+    return None
+
+
+def backups():
+    """The backup folders, oldest first (a name starts with the time it was made)."""
+    try:
+        names = sorted(os.listdir(BACKUPS))
+    except OSError:
+        return []
+    return [os.path.join(BACKUPS, n) for n in names if plugin_name(os.path.join(BACKUPS, n)) == PLUGIN_NAME]
+
+
+def back_up(folder):
+    """A copy of the installed plugin in BACKUPS; only the BACKUPS_KEPT newest copies stay."""
+    release = build_info(folder)[0] or "unknown"
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in release)[:64]
+    dst = os.path.join(BACKUPS, time.strftime("%Y%m%d-%H%M%S") + "-" + safe)
+    os.makedirs(BACKUPS, exist_ok=True)
+    shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(folder, dst, ignore=shutil.ignore_patterns("__pycache__", "*.map"))
+    for old in backups()[:-BACKUPS_KEPT]:
+        shutil.rmtree(old, ignore_errors=True)
+    return dst
+
+
+def make_zip(folder, path):
+    """folder zipped under a top folder PLUGIN_NAME, as Decky's installer unpacks it; returns its SHA-256."""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for root, dirs, names in os.walk(folder):
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+            for n in sorted(names):
+                if n.endswith((".map", ".pyc")):
+                    continue
+                full = os.path.join(root, n)
+                z.write(full, os.path.join(PLUGIN_NAME, os.path.relpath(full, folder)))
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def steam_running():
+    """Whether Steam's UI (steamwebhelper, where Decky's frontend lives) runs."""
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/comm") as f:
+                if f.read().strip() == "steamwebhelper":
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+async def install_folder(folder, what):
+    """Installs the plugin in folder through Decky's installer; the text of the result. Raises on an error."""
+    if plugin_name(folder) != PLUGIN_NAME:
+        raise RuntimeError(f"no {PLUGIN_NAME} plugin in {folder}")
+    if not os.path.exists(os.path.join(HOMEBREW, "services", "PluginLoader")):
+        raise RuntimeError(f"Decky Loader is not installed ({HOMEBREW})")
+    release = build_info(folder)[0] or "local"
+    old = installed_folder()
+    z = os.path.join(SHARE, "decky-install.zip")
+    try:
+        async with Decky() as decky:
+            # Decky answers: now the copy. Decky deletes the installed folder first; the copy is what Restore goes back
+            # to. A failed copy stops here.
+            if old and not same_files(folder, old):
+                say(f"backed up {old} to {back_up(old)}")
+            sha = make_zip(folder, z)
+            order = await decky.call("utilities/settings/get", "pluginOrder", [])
+            # 2 UPDATE / 0 INSTALL (browser.py PluginInstallType): only the wording of Decky's question.
+            await decky.call("utilities/install_plugin", "file://" + z, PLUGIN_NAME, release, sha, 2 if old else 0)
+            # Decky asks its frontend to confirm. This script holds Decky's only websocket, so the question comes here;
+            # the Home menu's dialog was the user's yes. Only the request made above (name and release) is answered.
+            args = await decky.wait_event("loader/add_plugin_install_prompt",
+                                          lambda a: len(a) >= 3 and a[0] == PLUGIN_NAME and a[1] == release, 15)
+            # Answered when Decky has stopped the old plugin, unpacked the new one (checking the SHA-256) and started it.
+            await decky.call("utilities/confirm_plugin_install", args[2], timeout=180)
+            # Decky drops a reinstalled plugin from its order (browser.py, uninstall_plugin): put it back where it was.
+            if isinstance(order, list) and PLUGIN_NAME in order:
+                if await decky.call("utilities/settings/get", "pluginOrder", []) != order:
+                    await decky.call("utilities/settings/set", "pluginOrder", order)
+    finally:
+        try:
+            os.remove(z)
+        except OSError:
+            pass
+    new = installed_folder()
+    if not new or not same_files(folder, new):
+        raise RuntimeError("Decky did not install it (journalctl -u plugin_loader)" +
+                           ("; the previous plugin is in the backup: Restore" if old else ""))
+    text = f"{what} {release}"
+    # Steam's side menu still has the old plugin's frontend: the "load it" event came to this script. Decky's own
+    # restart (as after a Decky update) makes Steam load the new one. Without Steam it loads it when Steam starts.
+    if steam_running():
+        try:
+            async with Decky() as decky:
+                await decky.call("updater/do_restart", timeout=10)
+        except Exception as e:  # noqa: BLE001 - the restart may cut the answer off
+            say(f"Decky restart: {e}")
+        text += "; Decky restarted"
+    return text
+
+
+async def install(folder=None):
+    folder = os.path.abspath(folder or BUNDLE)
+    result("running install")
+    try:
+        result("ok " + await install_folder(folder, "installed"))
+        return 0
+    except Exception as e:  # noqa: BLE001 - reported to the menu
+        result(f"error {e}")
+        return 1
+
+
+async def restore():
+    found = backups()
+    if not found:
+        result("error no backup to restore")
+        return 1
+    target = found[-1]
+    result("running restore")
+    try:
+        text = await install_folder(target, "restored")
+    except Exception as e:  # noqa: BLE001 - reported to the menu
+        result(f"error {e}")
+        return 1
+    # Restored: this copy is installed now (the plugin it replaced was backed up, so Restore goes back to it).
+    shutil.rmtree(target, ignore_errors=True)
+    result("ok " + text)
+    return 0
+
+
+async def pending():
+    """What the menu's "After the game" asked for, once (a failing install is not tried again after every game)."""
+    try:
+        with open(REQUEST) as f:
+            what = f.read().strip()
+        os.remove(REQUEST)
+    except OSError:
+        return 0
+    if what == "install":
+        return await install()
+    if what == "restore":
+        return await restore()
+    result(f"error unknown request {what!r}")
+    return 1
+
+
+async def status(folder=None):
+    folder = os.path.abspath(folder or BUNDLE)
+    loader = os.path.join(HOMEBREW, "services", "PluginLoader")
+    say(f"Decky Loader: {'installed' if os.path.exists(loader) else 'not found'} ({HOMEBREW})")
+    br, bt = build_info(folder)
+    say(f"bundled: {br or 'none'} (time {bt}) in {folder}")
+    old = installed_folder()
+    if old:
+        ir, it = build_info(old)
+        say(f"installed: {ir or 'unknown'} (time {it}) in {old}: {'same files' if same_files(folder, old) else 'differs'}")
+    else:
+        say("installed: none")
+    say(f"backups: {', '.join(os.path.basename(b) for b in backups()) or 'none'}")
+    say(f"request: {open(REQUEST).read().strip() if os.path.exists(REQUEST) else 'none'}")
+    return 0
+
+
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else ""
-    work = {"disable": disable, "enable": enable, "list": show}.get(command)
+    arg = sys.argv[2] if len(sys.argv) > 2 else None
+    plugin = {"install": (lambda: pending()) if arg == "--pending" else (lambda: install(arg)),
+              "restore": restore, "status": lambda: status(arg)}.get(command)
+    work = plugin or {"disable": disable, "enable": enable, "list": show}.get(command)
     if work is None:
         print(__doc__)
-        return
-    try:
-        asyncio.run(work())
-    except Exception as e:  # noqa: BLE001 - never fail a launch
-        say(f"{command}: {e}")
+        return 0
+    os.makedirs(SHARE, exist_ok=True)
+    # One at a time: a second websocket would cut the first one off (an install from the menu and the game's end).
+    with open(LOCK, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return asyncio.run(work()) or 0
+        except Exception as e:  # noqa: BLE001 - never fail a launch
+            say(f"{command}: {e}")
+            if plugin:
+                if command != "status":
+                    result(f"error {e}")
+                return 1
+            return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
