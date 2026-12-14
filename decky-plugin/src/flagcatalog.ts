@@ -54,6 +54,7 @@ export const FLAG_TABS: FlagTab[] = [
           f("KYTY_SYNC_FASTPATH", "Lockless sync fast path", "Off", "Event flag waits and semaphores skip the lock while no thread is queued"),
           f("KYTY_EQUEUE_WAKE_ALL", "Wake every event-queue waiter", "Off", "Adding or triggering an event wakes all threads waiting on the queue"),
           f("KYTY_EVENT_FLAG_WAKE_UNLOCKED", "Wake event-flag waiters after unlock", "Off", "Waiters an event-flag Set releases are woken after the flag's lock is left, not under it, so other threads wait less for that lock. A line in ~/.config/KytyPS5-Native/live also changes it while a game runs. Not measured in a game"),
+          f("KYTY_DIRECT_MEMORY_SHRINK_MB", "Shrink game memory (MiB)", "0", "Tells the game this many MiB less direct memory than a PS5 gives, for a game that fills all of it (Demon's Souls) so an upscaler fits. The game may stream less detail. Applies at the next start", nums("512", "1024", "2048")),
           f("KYTY_GUEST_MUTEX_SPIN", "Mutex spin tries", "256", "How often a contended game mutex is tried before the thread sleeps; 0 sleeps at once", nums("0", "64", "1024")),
           f("KYTY_GUEST_MUTEX_STARVE_US", "Mutex starvation limit (us)", "1000", "A thread that has waited this long for a game mutex gets it handed over at the next unlock", nums("250", "4000")),
         ],

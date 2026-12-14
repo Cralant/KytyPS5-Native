@@ -16,6 +16,11 @@ namespace Libs::LibKernel::Memory {
 // is 12,409 MiB against the 12,288 MiB a base console reports (121 MiB short). KYTY_DIRECT_MEMORY_MB
 // raises the arena to an absolute direct-memory size in MiB without touching anything else; when it
 // is unset the plan is exactly the console's.
+//
+// The other way, KYTY_DIRECT_MEMORY_SHRINK_MB (opt-in per title) takes MiB off the direct size the title
+// is told, for a title that sizes its pools from sceKernelGetDirectMemorySize() and touches all of it
+// (Demon's Souls makes about 12.7 GiB resident on a 16 GiB BC-250, leaving no room for an upscaler).
+// It applies after the override and never leaves less than half of the console's direct memory.
 struct GuestMemoryPlan {
 	uint64_t guest_memory = 0; // physical arena: direct + flexible
 	uint64_t direct       = 0; // what sceKernelAllocateDirectMemory can hand out
@@ -24,7 +29,7 @@ struct GuestMemoryPlan {
 
 // The override only ever grows the arena: a smaller value than the console's own is ignored.
 inline GuestMemoryPlan PlanGuestMemory(uint64_t budget, uint64_t cache_size, uint64_t table_overhead,
-                                       uint64_t flexible, uint64_t direct_mib_override) {
+                                       uint64_t flexible, uint64_t direct_mib_override, uint64_t shrink_mib = 0) {
 	GuestMemoryPlan plan;
 	if (budget <= cache_size + table_overhead + flexible) {
 		return plan; // the budget cannot even hold the reservations
@@ -37,6 +42,14 @@ inline GuestMemoryPlan PlanGuestMemory(uint64_t budget, uint64_t cache_size, uin
 			plan.direct       = wanted;
 			plan.guest_memory = wanted + flexible;
 		}
+	}
+	if (shrink_mib != 0) {
+		const uint64_t cut   = shrink_mib * 1024ull * 1024ull;
+		const uint64_t floor = (budget - cache_size - table_overhead - flexible) / 2u;
+		const uint64_t room  = plan.direct > floor ? plan.direct - floor : 0;
+		const uint64_t take  = cut < room ? cut : room;
+		plan.direct -= take;
+		plan.guest_memory -= take;
 	}
 	plan.valid = true;
 	return plan;
