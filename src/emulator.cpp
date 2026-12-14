@@ -88,6 +88,17 @@ static void MountSandboxDirs() {
 	MountOrCreateDir("_DownloadData/" + title_id, "/download0");
 	MountOrCreateDir("_TempData/" + title_id, "/temp0");
 	MountOrCreateDir("_TempData/" + title_id, "/temp");
+
+	// KYTY_DATA_MOUNT=1 (off by default): a writable per-title /data in _Data/<TITLE_ID>, also reachable as
+	// /SYSTEM_ROOT/data, the console's full path for it. GT7's offline patch (gt7patcher offline_mode) writes and
+	// reads its Used/Legend dealership list at /SYSTEM_ROOT/data/gt7offline/shop_catalog_1710.json; without a
+	// mount the open fails and the store shows a loading error. A homebrew /data mount is left as it is.
+	if (const char* v = std::getenv("KYTY_DATA_MOUNT"); v != nullptr && v[0] == '1') {
+		if (Libs::LibKernel::FileSystem::GetRealFilename("/data").empty()) {
+			MountOrCreateDir("_Data/" + title_id, "/data");
+			MountOrCreateDir("_Data/" + title_id, "/SYSTEM_ROOT/data");
+		}
+	}
 }
 
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,
