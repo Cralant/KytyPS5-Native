@@ -3061,20 +3061,17 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 		const float val_room = std::max(avail - V2TextSize(font, f_body, r.label.c_str()).x, avail * 0.5f);
 		const std::string shown = val.empty() ? val : V2Fit(font, f_body, val, val_room);
 		const float val_w    = shown.empty() ? 0.0f : V2TextSize(font, f_body, shown.c_str()).x;
-		// A row with a detail line and a progress bar (a trophy's count): the value on the label's line, the bar under it.
-		const float ly2      = ry + (row_h - f_body - f_small) * 0.5f;
-		const bool  stacked  = r.bar >= 0.0f && !r.detail.empty() && !shown.empty();
+		// A row with a detail line and a progress bar (a trophy's count): the value on the label's line, the bar across
+		// the row under the detail line (label, detail and bar centred together).
+		const bool  has_bar  = r.bar >= 0.0f && !r.detail.empty();
+		const float bar_gap  = 14.0f * s, bar_h = 6.0f * s;
+		const float ly2      = ry + (row_h - f_body - f_small - (has_bar ? bar_gap + bar_h : 0.0f)) * 0.5f;
+		const bool  stacked  = has_bar && !shown.empty();
 		const float val_y    = stacked ? ly2 : vy;
 		const float val_r    = vx;
 		vx -= val_w;
 		if (!shown.empty()) draw->AddText(font, f_body, {vx, val_y}, vcol, shown.c_str());
-		float detail_r = vx - 16.0f * s; // where the detail line ends
-		if (stacked) {
-			const float bw = std::max(val_w, 150.0f * s), by = ly2 + f_body + f_small * 0.5f - 3.0f * s;
-			draw->AddRectFilled({val_r - bw, by}, {val_r, by + 6.0f * s}, IM_COL32(255, 255, 255, 36), 3.0f * s);
-			draw->AddRectFilled({val_r - bw, by}, {val_r - bw + bw * std::clamp(r.bar, 0.0f, 1.0f), by + 6.0f * s}, c_accent, 3.0f * s);
-			detail_r = std::min(detail_r, val_r - bw - 24.0f * s);
-		}
+		const float detail_r = vx - 16.0f * s; // where the detail line ends
 		if (arrows) {
 			vx -= arrow_w;
 			if (r.can_left && r.enabled) draw->AddText(font, f_body, {vx, val_y}, c_value, "<");
@@ -3108,6 +3105,11 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 		if (!r.detail.empty()) {
 			const std::string detail = V2Fit(font, f_small, r.detail, detail_r - lx);
 			draw->AddText(font, f_small, {lx, ly + f_body}, c_grey, detail.c_str());
+		}
+		if (has_bar) {
+			const float bx0 = lx, bx1 = val_r, by = ly2 + f_body + f_small + bar_gap;
+			draw->AddRectFilled({bx0, by}, {bx1, by + bar_h}, IM_COL32(255, 255, 255, 36), 3.0f * s);
+			draw->AddRectFilled({bx0, by}, {bx0 + (bx1 - bx0) * std::clamp(r.bar, 0.0f, 1.0f), by + bar_h}, c_accent, 3.0f * s);
 		}
 	}
 	if (bar) { // scroll bar
