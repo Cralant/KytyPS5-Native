@@ -56,7 +56,7 @@ const GTA_PRESETS: Record<string, string> = {
   ultra_performance: "1280x720 (below PS5)",
 };
 const PRESET_NAMES: Record<string, string> = {
-  dynamic: "Dynamic (the game's own scaling)",
+  dynamic: "Dynamic (as on PS5)",
   dlaa: "DLAA (render at the output size)",
   ultra_quality: "Ultra quality",
   quality: "Quality",
@@ -90,8 +90,8 @@ function dlssName(height: number, target: number): string {
 const OUTPUT_NAMES: Record<string, string> = { "1800": "3200x1800", "1440": "2560x1440", "1080": "1920x1080" };
 const UPSCALER_NAMES: Record<string, string> = {
   game: "Game default",
-  hlx_fsr4: "HLX FSR 4",
-  hlx_fsr4_full: "HLX FSR 4 Full",
+  hlx_fsr4: "HLX FSR 4.1.2 Lite",
+  hlx_fsr4_full: "HLX FSR 4.1.2 Full",
   hlx_dlss_e: "HLX DLSS",
   fsr3: "FSR 3.1 (Kyty)",
 };
@@ -577,7 +577,7 @@ function SettingsTab(props: {
           description={
             "Game: what the game renders on a PS5. Scale: a share of that. Fixed: one height in every mode. " +
             (gt7
-              ? "The game's own size is 3840x2160 (checkerboard); smaller sizes only, the output stays 4K. "
+              ? "The PS5 size is 3840x2160 (checkerboard); smaller sizes only, the output stays 4K. "
               : mode
               ? "Scale: of the Performance mode's 1440p (the Cinematic mode keeps native 4K). Fixed: that height in the " +
                 "Performance and the Cinematic mode. The output stays 4K. "
@@ -585,8 +585,8 @@ function SettingsTab(props: {
               ? "The game's resolution is dynamic (900p to 1296p on a PS5): Fixed sets the upper limit, Scale moves both " +
                 "limits. Above 1296p the game allocates larger render buffers once. "
               : tier
-              ? "Game: the game's own dynamic resolution (up to 1368p in a level on a PS5). Fixed: one render size in every " +
-                "scene (the game's own Fixed Resolution setting). 2160, 1872 and 1368p are the game's own sizes; the sizes " +
+              ? "Game: dynamic resolution as on a PS5 (up to 1368p in a level). Fixed: one render size in every " +
+                "scene (the game's Fixed Resolution setting). 2160, 1872 and 1368p are sizes the game offers; the sizes " +
                 "between them resize one of them when the game starts (in the Home menu: from the next start). "
               : step
               ? "The game's resolution is dynamic within its graphics mode's range: Scale and Fixed hold one step of it, " +
@@ -615,7 +615,7 @@ function SettingsTab(props: {
             label={shown === "scale" ? "Scale" : "Height"}
             description={
               shown === "scale"
-                ? "Of the game's own render size" + (mode ? " in the Performance mode" : table || step ? " in its current graphics mode" : "")
+                ? "Of the game's render size" + (mode ? " in the Performance mode" : table || step ? " in its current graphics mode" : "")
                 : "The render height" + (table || step ? ", at most: the game's mode can render less" : "")
             }
             rgOptions={values}

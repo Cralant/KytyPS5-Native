@@ -3088,10 +3088,10 @@ const char* PresetName(Preset p) {
 const char* UpscalerName(UpscalerKind u) {
 	// The title's own upscaler, whatever it is. What it is shows only where a usable profile says so: its TAA for a
 	// taa_paths_v1 profile, else the FSR3 passes the profile matched. Without a profile Kyty does not know.
-	if (u == UpscalerKind::Hlx) return "HLX FSR 4";
+	if (u == UpscalerKind::Hlx) return "HLX FSR 4.1.2 Lite";
 	if (u == UpscalerKind::HlxDlss) return "HLX DLSS (Model E)";
 	if (u == UpscalerKind::Fsr3) return "FSR 3.1 (Kyty)";
-	if (u == UpscalerKind::HlxFull) return "HLX FSR 4 Full";
+	if (u == UpscalerKind::HlxFull) return "HLX FSR 4.1.2 Full";
 	return !Prof().usable ? "Game default" : Prof().taa ? "Game default (TAA)" : "Game default (FSR3)";
 }
 bool UpscalerAvailable(UpscalerKind u) {

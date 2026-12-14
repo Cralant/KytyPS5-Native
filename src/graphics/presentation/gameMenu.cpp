@@ -257,9 +257,9 @@ std::vector<std::string> OutputChoices() {
 std::string RenderChoiceName(const std::string& p) {
 	if (p.empty()) {
 		const std::string d = RenderDefault();
-		return d.empty() || d == "dynamic" ? std::string("The game's own") : "Title default (" + RenderChoiceName(d) + ")";
+		return d.empty() || d == "dynamic" ? std::string("Game default") : "Title default (" + RenderChoiceName(d) + ")";
 	}
-	if (p == "dynamic") return "The game's own (dynamic)";
+	if (p == "dynamic") return "Dynamic (as on PS5)";
 	for (int i = 1; i < static_cast<int>(std::size(kPresetKeys)); i++) {
 		if (p == kPresetKeys[i]) return NativeUpscaler::PresetName(static_cast<NativeUpscaler::Preset>(i));
 	}
@@ -267,7 +267,7 @@ std::string RenderChoiceName(const std::string& p) {
 }
 
 std::string OutputChoiceName(const std::string& h) {
-	if (h.empty()) return "4K (the game's own)";
+	if (h.empty()) return "4K (as on PS5)";
 	if (h == "1800") return "3200 x 1800";
 	if (h == "1440") return "2560 x 1440";
 	if (h == "1080") return "1920 x 1080";
@@ -545,8 +545,8 @@ std::string RrStatus(const RrView& v) {
 		const auto i   = Loader::RenderModeTable::State();
 		const bool gt7 = i.game == Loader::RenderModeTable::Game::Gt7;
 		if (i.height == 0) {
-			return gt7 ? "This start: the game's own size (3840x2160, checkerboard)"
-			           : "This start: the game's own sizes (Performance 2560x1440, Cinematic 3840x2160)";
+			return gt7 ? "This start: the PS5 size (3840x2160, checkerboard)"
+			           : "This start: the PS5 sizes (Performance 2560x1440, Cinematic 3840x2160)";
 		}
 		return "This start: " + std::to_string(i.width) + "x" + std::to_string(i.height) +
 		       (gt7 ? std::string(" (checkerboard)") :
@@ -678,9 +678,9 @@ std::string UpscalingNote(UpscalingItem item) {
 			return "Not available for this version of the game: its resolution controls were found in 01.019.000.";
 		}
 		if (v.backend == RrBackend::Tier) {
-			return "Game: the game's own dynamic resolution (up to 1368p in a level on a PS5, 1872p and more in menus). Fixed: one "
-			       "render size in every scene (the game's own Fixed Resolution setting). Kept for the next start. 2160, 1872 and "
-			       "1368p are the game's own sizes and change now (the game rebuilds its render targets: a short pause); the sizes "
+			return "Game: dynamic resolution as on a PS5 (up to 1368p in a level, 1872p and more in menus). Fixed: one "
+			       "render size in every scene (the game's Fixed Resolution setting). Kept for the next start. 2160, 1872 and "
+			       "1368p are sizes the game offers and change now (the game rebuilds its render targets: a short pause); the sizes "
 			       "between them resize one of the game's sizes when it starts: from the next start. The output stays 4K.";
 		}
 		if (v.backend == RrBackend::Bounds && v.unavailable) {
@@ -709,7 +709,7 @@ std::string UpscalingNote(UpscalingItem item) {
 			n += "Changes now. The game's resolution is dynamic within its graphics mode's range; Scale and Fixed hold one step of "
 			     "it (Fixed: the mode's nearest height not above the one chosen), and follow a change of mode.";
 		} else if (v.backend == RrBackend::Gta) {
-			n += "Changes now, through the game's own graphics reset (a short pause). Up to " + std::to_string(v.heights.empty() ? 0 : v.heights.front()) +
+			n += "Changes now, through the game's graphics reset (a short pause). Up to " + std::to_string(v.heights.empty() ? 0 : v.heights.front()) +
 			     "p: the game plans its render memory at start.";
 		} else if (v.backend == RrBackend::Table) {
 			n += "The game's resolution is dynamic: the value is an upper limit, and its graphics mode can allow less; Scale follows the "
@@ -1013,9 +1013,9 @@ void SetCheatMessage(std::string message) {
 const char* MonitoringLabel(int mode) {
 	switch (mode) {
 		case 1: return "FPS";
-		case 2: return "Compact";
-		case 3: return "Detailed";
-		case 4: return "Machine";
+		case 2: return "Bar";
+		case 3: return "Compact";
+		case 4: return "Full";
 		default: return "Off";
 	}
 }
@@ -2061,15 +2061,6 @@ void V2PictureRows(V2Page& p) {
 		}
 		p.rows.push_back(std::move(r));
 	}
-	V2Row reset;
-	reset.label    = "Reset all";
-	reset.desc     = "Every value back to neutral.";
-	reset.activate = [] {
-		PostFx::Reset();
-		SaveMenuChoice();
-		g_revision.fetch_add(1, std::memory_order_acq_rel);
-	};
-	p.rows.push_back(std::move(reset));
 }
 
 void V2GameRows(V2Page& p) {
@@ -2088,7 +2079,7 @@ void V2GameRows(V2Page& p) {
 		r.can_left  = true;
 		r.can_right = true;
 		char line[192];
-		std::snprintf(line, sizeof(line), "game's own: %s  ·  now: %s%s%s", v.original_known ? v.formatted_original.c_str() : "?",
+		std::snprintf(line, sizeof(line), "default: %s  ·  now: %s%s%s", v.original_known ? v.formatted_original.c_str() : "?",
 		              v.formatted_effective.c_str(), v.pending_restart ? "  ·  restart" : "", v.overwritten_by_game ? "  ·  game changed" : "");
 		r.detail = line;
 		r.desc   = v.description + (v.apply_mode == Gfx::ApplyMode::Live ? " Live: takes effect with Apply." : " At start: Save, then a restart.");
@@ -2097,7 +2088,7 @@ void V2GameRows(V2Page& p) {
 	}
 	static constexpr const char* kActions[GfxActionCount] = {"Apply (live settings now)", "Save to the settings file", "Give all back to the game"};
 	static constexpr const char* kDescs[GfxActionCount]   = {"The live settings take effect now.", "Written to the game's settings file; 'at start' settings need a restart.",
-                                                           "Every setting back to the game's own value."};
+                                                           "Every setting back to the game's default."};
 	for (int a = 0; a < static_cast<int>(GfxActionCount); a++) {
 		V2Row r;
 		r.label    = kActions[a];
@@ -2329,7 +2320,9 @@ void V2OverlayRows(V2Page& p) {
 	r.value     = MonitoringLabel(mode);
 	r.can_left  = mode > 0;
 	r.can_right = mode < 4;
-	r.desc      = "FPS, Compact, Detailed or Machine: frame times, memory and the GPU, drawn over the game.";
+	r.desc      = "FPS; Bar: one line with CPU, GPU, RAM and the time; Compact: also the game, a frame-time graph and "
+	              "the GPU's clock and temperature; Full: every core, clocks, temperatures, memory. Shift+F2: the emulator's "
+	              "developer counters.";
 	r.step      = [](int d) { StepMonitoring(d); };
 	r.reset     = [] { SetPerformanceOverlayMode(0); g_revision.fetch_add(1, std::memory_order_acq_rel); };
 	p.rows.push_back(std::move(r));
@@ -2411,7 +2404,7 @@ V2Page V2Build(const MenuState& state) {
 				} else if (m == V2Main::Settings) {
 					r.label    = "Settings";
 					r.submenu  = true;
-					r.desc     = "Graphics, picture, the game's own settings, controllers, patches.";
+					r.desc     = "Graphics, picture, in-game settings, controllers, patches.";
 					r.activate = [] { SetState(V2SettingsState(g_v2_tab)); };
 				} else if (m == V2Main::Trophies) {
 					const auto t = V2TrophiesNow();
@@ -2698,6 +2691,19 @@ ImVec2 V2TextSize(ImFont* font, float size, const char* text, float wrap = 0.0f)
 	return font->CalcTextSizeA(size, FLT_MAX, wrap, text);
 }
 
+// The text as it fits in `room`: whole, or cut at a character (UTF-8) and ended with an ellipsis.
+std::string V2Fit(ImFont* font, float size, const std::string& text, float room) {
+	if (V2TextSize(font, size, text.c_str()).x <= room) return text;
+	std::string t = text;
+	while (!t.empty()) {
+		t.pop_back();
+		while (!t.empty() && (static_cast<unsigned char>(t.back()) & 0xC0u) == 0x80u) t.pop_back();
+		while (!t.empty() && t.back() == ' ') t.pop_back();
+		if (V2TextSize(font, size, (t + "\xe2\x80\xa6").c_str()).x <= room) return t + "\xe2\x80\xa6";
+	}
+	return {};
+}
+
 // One button icon on a text line of height `size` whose top is at `at`; returns its width.
 float V2DrawIcon(ImDrawList* draw, ImFont* font, V2Icon icon, ImVec2 at, float size, ImU32 col) {
 	const float  t = std::max(size * 0.085f, 1.5f); // stroke
@@ -2832,12 +2838,12 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	const ImVec2 display(static_cast<float>(extent.width), static_cast<float>(extent.height));
 	const float  s      = std::max(display.y / 2160.0f, 0.3f); // sizes below are for 4K
 	ImFont*      font   = g_menu_font != nullptr ? g_menu_font : ImGui::GetFont();
-	// menu-design.md section 5: body 56 px, headers 72 px, description 48 px at 4K; panel one third wide (at least
-	// 1280 px at 4K) inside the central 90 %.
+	// menu-design.md section 5: body 56 px, headers 72 px, description 48 px at 4K; panel 40 % wide (at least 1536 px
+	// at 4K; one third cut most labels and values short) inside the central 90 %.
 	const float  f_body = 56.0f * s, f_head = 72.0f * s, f_desc = 48.0f * s, f_small = 40.0f * s;
 	const float  x0 = display.x * 0.05f, y0 = display.y * 0.05f;
-	const float  w = std::min(std::max(display.x / 3.0f, 1280.0f * s), display.x * 0.90f), h = display.y * 0.90f;
-	const float  pad = 44.0f * s;
+	const float  w = std::min(std::max(display.x * 0.40f, 1536.0f * s), display.x * 0.90f), h = display.y * 0.90f;
+	const float  pad = 52.0f * s;
 	const ImU32  c_text = IM_COL32(236, 238, 244, 255), c_grey = IM_COL32(160, 166, 180, 255), c_dim = IM_COL32(110, 114, 126, 255);
 	const ImU32  c_value = IM_COL32(170, 205, 255, 255), c_amber = IM_COL32(255, 184, 72, 255), c_accent = IM_COL32(120, 170, 255, 255);
 
@@ -2990,7 +2996,9 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	const float status_y  = desc_y - status_h;
 	const float list_top  = y;
 	const float list_h    = std::max(status_y - list_top, 120.0f * s);
-	const float row_h     = 120.0f * s;
+	// A page with a detail line under its labels (Trophies, the game's settings) gets taller rows.
+	const bool  two_line  = std::any_of(p.rows.begin(), p.rows.end(), [](const V2Row& r) { return !r.detail.empty(); });
+	const float row_h     = (two_line ? 156.0f : 132.0f) * s;
 	const int   visible   = std::max(1, static_cast<int>(list_h / row_h));
 
 	// Scrolling: the focus stays two rows from the edges when the list is longer than the room.
@@ -3029,25 +3037,35 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 			if (r.can_right && r.enabled) draw->AddText(font, f_body, {vx, vy}, c_value, ">");
 			vx -= 18.0f * s;
 		}
-		float val_w = val.empty() ? 0.0f : V2TextSize(font, f_body, val.c_str()).x;
-		// The label keeps at least 45 % of the row; a longer value is cut from its end.
-		const float val_room = std::max(row_w * 0.55f - (left + row_w - vx), 80.0f * s);
-		std::string shown    = val;
-		while (!shown.empty() && val_w > val_room) {
-			shown.pop_back();
-			while (!shown.empty() && (static_cast<unsigned char>(shown.back()) & 0xC0u) == 0x80u) shown.pop_back();
-			val_w = V2TextSize(font, f_body, (shown + "\xe2\x80\xa6").c_str()).x;
-			if (val_w <= val_room) shown += "\xe2\x80\xa6";
-		}
+		// The label keeps its whole width when label and value fit side by side; else the value gets at least half of
+		// the room, and each is cut with an ellipsis.
+		const char* mark     = "\xe2\x86\xbb"; // (anticlockwise arrow: next start, after the label; the values stay aligned)
+		const float mark_w   = r.next ? V2TextSize(font, f_body, mark).x + 16.0f * s : 0.0f;
+		const bool  arrows   = r.step && !(r.submenu && !r.can_left && !r.can_right);
+		const float icon_w   = r.grade > 0 ? std::round(96.0f * s) + 20.0f * s : 0.0f;
+		const float avail    = vx - (left + 8.0f * s + icon_w) - 24.0f * s - mark_w - (arrows ? arrow_w : 0.0f);
+		const float val_room = std::max(avail - V2TextSize(font, f_body, r.label.c_str()).x, avail * 0.5f);
+		const std::string shown = val.empty() ? val : V2Fit(font, f_body, val, val_room);
+		const float val_w    = shown.empty() ? 0.0f : V2TextSize(font, f_body, shown.c_str()).x;
+		// A row with a detail line and a progress bar (a trophy's count): the value on the label's line, the bar under it.
+		const float ly2      = ry + (row_h - f_body - f_small) * 0.5f;
+		const bool  stacked  = r.bar >= 0.0f && !r.detail.empty() && !shown.empty();
+		const float val_y    = stacked ? ly2 : vy;
+		const float val_r    = vx;
 		vx -= val_w;
-		if (!shown.empty()) draw->AddText(font, f_body, {vx, vy}, vcol, shown.c_str());
-		if (r.step && !(r.submenu && !r.can_left && !r.can_right)) {
+		if (!shown.empty()) draw->AddText(font, f_body, {vx, val_y}, vcol, shown.c_str());
+		float detail_r = vx - 16.0f * s; // where the detail line ends
+		if (stacked) {
+			const float bw = std::max(val_w, 150.0f * s), by = ly2 + f_body + f_small * 0.5f - 3.0f * s;
+			draw->AddRectFilled({val_r - bw, by}, {val_r, by + 6.0f * s}, IM_COL32(255, 255, 255, 36), 3.0f * s);
+			draw->AddRectFilled({val_r - bw, by}, {val_r - bw + bw * std::clamp(r.bar, 0.0f, 1.0f), by + 6.0f * s}, c_accent, 3.0f * s);
+			detail_r = std::min(detail_r, val_r - bw - 24.0f * s);
+		}
+		if (arrows) {
 			vx -= arrow_w;
-			if (r.can_left && r.enabled) draw->AddText(font, f_body, {vx, vy}, c_value, "<");
+			if (r.can_left && r.enabled) draw->AddText(font, f_body, {vx, val_y}, c_value, "<");
 		}
 		// Label (and its detail line), cut to the room left of the value.
-		const char* mark   = "\xe2\x86\xbb"; // (anticlockwise arrow: next start, after the label; the values stay aligned)
-		const float mark_w = r.next ? V2TextSize(font, f_desc, mark).x + 16.0f * s : 0.0f;
 		float       lx     = left + 8.0f * s; // where the label starts (after a trophy row's icon)
 		if (r.grade > 0) {
 			static constexpr ImU32 kGrade[] = {IM_COL32(161, 225, 245, 255), IM_COL32(255, 207, 82, 255),
@@ -3067,33 +3085,15 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 			draw->AddRect(i0, i1, (kGrade[r.grade - 1] & 0x00FFFFFFu) | (r.dim ? 0x50000000u : 0xC0000000u), 10.0f * s, 0, 3.0f * s);
 			lx += isz + 20.0f * s;
 		}
-		if (r.bar >= 0.0f) {
-			const float bx0 = lx, bx1 = left + row_w - 8.0f * s, by = ry + row_h - 20.0f * s;
-			draw->AddRectFilled({bx0, by}, {bx1, by + 6.0f * s}, IM_COL32(255, 255, 255, 30), 3.0f * s);
-			draw->AddRectFilled({bx0, by}, {bx0 + (bx1 - bx0) * std::clamp(r.bar, 0.0f, 1.0f), by + 6.0f * s}, c_accent, 3.0f * s);
-		}
-		const float room   = vx - lx - 24.0f * s - mark_w;
-		std::string label = r.label;
-		while (!label.empty() && V2TextSize(font, f_body, label.c_str()).x > room) {
-			label.pop_back();
-			while (!label.empty() && (static_cast<unsigned char>(label.back()) & 0xC0u) == 0x80u) label.pop_back();
-			if (!label.empty() && V2TextSize(font, f_body, (label + "\xe2\x80\xa6").c_str()).x <= room) {
-				label += "\xe2\x80\xa6";
-				break;
-			}
-		}
-		const ImU32 lcol = r.enabled ? c_text : c_dim;
-		const float lw   = V2TextSize(font, f_body, label.c_str()).x;
-		if (r.detail.empty()) {
-			draw->AddText(font, f_body, {lx, vy}, lcol, label.c_str());
-			if (r.next) draw->AddText(font, f_desc, {lx + lw + 16.0f * s, vy + (f_body - f_desc) * 0.5f}, c_grey, mark);
-		} else {
-			const float ly = ry + (row_h - f_body - f_small) * 0.5f;
-			draw->AddText(font, f_body, {lx, ly}, lcol, label.c_str());
-			if (r.next) draw->AddText(font, f_desc, {lx + lw + 16.0f * s, ly + (f_body - f_desc) * 0.5f}, c_grey, mark);
-			draw->PushClipRect({lx, ly + f_body}, {vx - 16.0f * s, ly + f_body + f_small + 4.0f * s}, true);
-			draw->AddText(font, f_small, {lx, ly + f_body}, c_grey, r.detail.c_str());
-			draw->PopClipRect();
+		const std::string label = V2Fit(font, f_body, r.label, vx - lx - 24.0f * s - mark_w);
+		const ImU32       lcol  = r.enabled ? c_text : c_dim;
+		const float       lw    = V2TextSize(font, f_body, label.c_str()).x;
+		const float       ly    = r.detail.empty() ? vy : ly2;
+		draw->AddText(font, f_body, {lx, ly}, lcol, label.c_str());
+		if (r.next) draw->AddText(font, f_body, {lx + lw + 16.0f * s, ly}, lcol, mark);
+		if (!r.detail.empty()) {
+			const std::string detail = V2Fit(font, f_small, r.detail, detail_r - lx);
+			draw->AddText(font, f_small, {lx, ly + f_body}, c_grey, detail.c_str());
 		}
 	}
 	if (bar) { // scroll bar
@@ -3393,6 +3393,10 @@ bool GameMenuV2() noexcept {
 
 void SetGameMenuFont(ImFont* font) noexcept {
 	g_menu_font = font;
+}
+
+ImFont* GameMenuFont() noexcept {
+	return g_menu_font;
 }
 
 int TakeGameMenuPadSync() noexcept {

@@ -1191,7 +1191,7 @@ bool StageStep(const std::string& id, int delta) {
 	if (st->original_known && ValuesEqual(d, st->staged, st->original)) {
 		st->staged_has = false;
 	}
-	s.last_action = std::string("Staged ") + d.label + " = " + (st->staged_has ? Format(d, st->staged) : "game's own") +
+	s.last_action = std::string("Staged ") + d.label + " = " + (st->staged_has ? Format(d, st->staged) : "default") +
 	                " (Apply to use it)";
 	Bump();
 	return true;
