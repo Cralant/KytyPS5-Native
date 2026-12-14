@@ -11,6 +11,7 @@
 #include "loader/renderFixedTier.h"
 #include "loader/renderModeTable.h"
 #include "loader/renderStepTable.h"
+#include "loader/systemContent.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/postFx.h"
 #include "graphics/presentation/videoOut.h"
@@ -1758,6 +1759,7 @@ struct V2Prompt {
 };
 struct V2Page {
 	std::string              title;   // "" none (a Settings tab: the tab bar names it)
+	std::string              clock;   // "" none; the time, right of the title (the main page)
 	std::vector<std::string> header;  // grey lines under the title
 	std::vector<V2Row>       rows;
 	std::vector<std::string> status;  // grey lines under the list (what runs now)
@@ -2388,8 +2390,17 @@ V2Page V2Build(const MenuState& state) {
 	V2Page p;
 	switch (state.page) {
 		case Page::Main:
-			p.title = "KytyPS5-Native";
-			if (const char* b = KytyBuildInfo(); b != nullptr && b[0] != '\0') p.header.emplace_back(b);
+			// The game, its title ID and version, the time; then the emulator's build.
+			if (const auto& t = RunningTitle(); !t.name.empty()) {
+				p.title = t.name;
+				if (!t.id.empty()) p.header.push_back(t.id + "  \xc2\xb7  v" + (t.version.empty() ? std::string("?") : t.version));
+			} else {
+				p.title = "KytyPS5-Native";
+			}
+			p.clock = ClockNow();
+			if (const char* b = KytyBuildInfo(); b != nullptr && b[0] != '\0') {
+				p.header.push_back(p.title == "KytyPS5-Native" ? std::string(b) : "KytyPS5-Native " + std::string(b));
+			}
 			for (const V2Main m: V2MainRows()) {
 				if (m == V2Main::Overlay) { // Left / Right from the first page, as before the rework
 					V2OverlayRows(p);
@@ -2953,7 +2964,10 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 		y += f_small + 20.0f * s;
 	}
 	if (!p.title.empty()) {
-		draw->AddText(font, f_head, {left, y}, c_text, p.title.c_str());
+		const float cw = p.clock.empty() ? 0.0f : V2TextSize(font, f_desc, p.clock.c_str()).x;
+		if (cw > 0.0f) draw->AddText(font, f_desc, {right - cw, y + (f_head - f_desc) * 0.5f}, c_grey, p.clock.c_str());
+		const std::string title = V2Fit(font, f_head, p.title, inner - (cw > 0.0f ? cw + 32.0f * s : 0.0f));
+		draw->AddText(font, f_head, {left, y}, c_text, title.c_str());
 		y += f_head + 14.0f * s;
 	}
 	for (const auto& line: p.header) {
@@ -3397,6 +3411,48 @@ void SetGameMenuFont(ImFont* font) noexcept {
 
 ImFont* GameMenuFont() noexcept {
 	return g_menu_font;
+}
+
+const RunningTitleInfo& RunningTitle() noexcept {
+	static RunningTitleInfo info;
+	if (!info.id.empty()) {
+		return info;
+	}
+	std::string s;
+	if (Loader::SystemContentParamSfoGetString("TITLE", &s)) {
+		info.name.clear();
+		for (size_t i = 0; i < s.size(); i++) {
+			if (s.compare(i, 3, "\xe2\x84\xa2") == 0 || s.compare(i, 3, "\xe2\x80\x99") == 0) { // TM, right quote
+				if (s[i + 2] == '\x99') info.name += '\'';
+				i += 2;
+			} else if (s.compare(i, 2, "\xc2\xae") == 0) { // (R)
+				i += 1;
+			} else {
+				info.name += s[i] == '\n' ? ' ' : s[i];
+			}
+		}
+		if (info.name.size() > 48) {
+			size_t at = 45;
+			while (at > 0 && (static_cast<unsigned char>(info.name[at]) & 0xC0u) == 0x80u) at--;
+			info.name = info.name.substr(0, at) + "...";
+		}
+	}
+	Loader::SystemContentParamSfoGetString("APP_VER", &info.version);
+	Loader::SystemContentParamSfoGetString("TITLE_ID", &info.id);
+	return info;
+}
+
+std::string ClockNow() {
+	const std::time_t t = std::time(nullptr);
+	std::tm           tm {};
+#if defined(_WIN32)
+	localtime_s(&tm, &t);
+#else
+	localtime_r(&t, &tm);
+#endif
+	char buffer[8];
+	std::strftime(buffer, sizeof(buffer), "%H:%M", &tm);
+	return buffer;
 }
 
 int TakeGameMenuPadSync() noexcept {

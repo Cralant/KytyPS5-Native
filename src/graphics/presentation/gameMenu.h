@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 union SDL_Event;
@@ -32,6 +33,16 @@ bool ProcessGameMenuInput(const SDL_Event& event);
 void                   SetGameMenuFont(ImFont* font) noexcept;
 // The menu's font (null before SetGameMenuFont or with menu V1): the performance overlay draws with it too.
 [[nodiscard]] ImFont*  GameMenuFont() noexcept;
+// The running game from param.sfo: its name (the trademark signs dropped, past 48 bytes cut at a character), title
+// ID and version; empty until param.sfo has been loaded (read again until then). Present thread.
+struct RunningTitleInfo {
+	std::string name;
+	std::string id;
+	std::string version;
+};
+[[nodiscard]] const RunningTitleInfo& RunningTitle() noexcept;
+// The local time as HH:MM.
+[[nodiscard]] std::string ClockNow();
 // Present thread: the overlay is to draw a frame although nothing shows (the menu just closed and its trophy icons
 // are still to be released by the backend).
 [[nodiscard]] bool     GameMenuWantsFrame() noexcept;

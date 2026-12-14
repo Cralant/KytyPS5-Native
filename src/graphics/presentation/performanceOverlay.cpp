@@ -9,7 +9,6 @@
 #include "graphics/presentation/window/frameGen.h"
 #include "imgui.h"
 #include "kernel/memory.h"
-#include "loader/systemContent.h"
 
 #include <algorithm>
 #include <array>
@@ -26,7 +25,6 @@
 #include <thread>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -782,53 +780,13 @@ void DrawSystem(const Snapshot& shown) {
 	}
 }
 
-// The running title from param.sfo: its name (the trademark signs dropped, the font may lack them), id and version.
-// Read again until param.sfo has been loaded.
-struct TitleInfo {
-	std::string name;
-	std::string id;
-	std::string version;
-};
+using TitleInfo = RunningTitleInfo;
 const TitleInfo& Title() {
-	static TitleInfo info;
-	if (!info.id.empty()) {
-		return info;
-	}
-	std::string s;
-	if (Loader::SystemContentParamSfoGetString("TITLE", &s)) {
-		info.name.clear();
-		for (size_t i = 0; i < s.size(); i++) {
-			if (s.compare(i, 3, "\xe2\x84\xa2") == 0 || s.compare(i, 3, "\xe2\x80\x99") == 0) {
-				if (s[i + 2] == '\x99') info.name += '\'';
-				i += 2;
-			} else if (s.compare(i, 2, "\xc2\xae") == 0) {
-				i += 1;
-			} else {
-				info.name += s[i] == '\n' ? ' ' : s[i];
-			}
-		}
-		if (info.name.size() > 48) {
-			size_t at = 45;
-			while (at > 0 && (static_cast<unsigned char>(info.name[at]) & 0xC0u) == 0x80u) at--;
-			info.name = info.name.substr(0, at) + "...";
-		}
-	}
-	Loader::SystemContentParamSfoGetString("APP_VER", &info.version);
-	Loader::SystemContentParamSfoGetString("TITLE_ID", &info.id);
-	return info;
+	return RunningTitle();
 }
 
 std::string ClockText() {
-	const std::time_t t = std::time(nullptr);
-	std::tm           tm {};
-#if defined(_WIN32)
-	localtime_s(&tm, &t);
-#else
-	localtime_r(&t, &tm);
-#endif
-	char buffer[8];
-	std::strftime(buffer, sizeof(buffer), "%H:%M", &tm);
-	return buffer;
+	return ClockNow();
 }
 
 std::string GiB(uint64_t bytes) {
