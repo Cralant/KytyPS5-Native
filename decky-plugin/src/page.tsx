@@ -29,7 +29,7 @@ import {
   toast,
   usePlugin,
 } from "./api";
-import { openControllers, openFlags, openGame } from "./routes";
+import { openControllers, openFlags, openGame, openSteamPage } from "./routes";
 import { PcRows } from "./pc";
 import { Action, SetupRows } from "./setup";
 import { setTrophiesInSteam, showTrophies } from "./trophies";
@@ -97,16 +97,19 @@ function GamesTab({ view, state }: { view: PluginView; state: State }) {
         {!state.kyty_installed && <Field label="Install KytyPS5-Native first" description="On the Setup tab" focusable />}
         {state.games.map((g) =>
           inSteam(added[g.title_id] ?? g.appid) ? (
-            <Field
-              key={g.title_id}
-              label={g.name}
-              description={about(g)}
-              focusable
-              highlightOnFocus
-              onActivate={() => openGame(g.title_id)}
-              onClick={() => openGame(g.title_id)}
-            >
-              <FaChevronRight style={{ opacity: 0.5 }} />
+            // In Steam's library: a button opens its Steam page; the arrow opens the game's page here.
+            <Field key={g.title_id} label={g.name} description={about(g)} childrenContainerWidth="max">
+              <Focusable flow-children="horizontal" style={{ display: "flex", gap: "0.5em", justifyContent: "flex-end" }}>
+                <DialogButton
+                  style={{ minWidth: "10em", width: "auto" }}
+                  onClick={() => openSteamPage(added[g.title_id] ?? g.appid)}
+                >
+                  Steam page
+                </DialogButton>
+                <DialogButton style={{ minWidth: "3em", width: "3em", padding: 0 }} onClick={() => openGame(g.title_id)}>
+                  <FaChevronRight />
+                </DialogButton>
+              </Focusable>
             </Field>
           ) : (
             // Not in Steam's library (removed there, or not made yet): a button adds it; the arrow opens the game's page.
