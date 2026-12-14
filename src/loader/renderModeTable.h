@@ -21,6 +21,8 @@ struct Info {
 	int  max_scale = 0;         // the largest Scale offered (Demon's Souls 150, GT7 100)
 	int  width = 0, height = 0; // the render size written at this start (0: the game's own)
 	bool every_mode = false;    // Demon's Souls, Fixed: the Cinematic mode (and the character creator) renders it too
+	int  cin_width = 0, cin_height = 0; // Demon's Souls, Scale below 100 with KYTY_RENDER_SCALE_CINEMATIC=1: the Cinematic
+	                                    // mode's own scaled size (0: Cinematic renders what every_mode says)
 	int  kind = 0, value = 0;   // the choice in effect at this start (RenderResolution::Kind, its value)
 };
 
