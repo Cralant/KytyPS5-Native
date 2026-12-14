@@ -5101,11 +5101,13 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			}
 			const uint64_t addr = (static_cast<uint64_t>(reg(cx, kCbColor0Base + step)) << 8u) |
 			                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt + i) & 0xffu) << 40u);
-			const auto copy = std::find_if(display_copies.begin(), display_copies.end(),
-			                               [&](const DisplayCopy& c) { return c.source == addr && c.meta_size != 0; });
+			// A title can register one buffer under several flip labels (Ghost of Yotei: three times), each a copy of its
+			// own; every copy of the buffer is checked, since a copy registered again (another format) starts without
+			// DCC state while the others still hold it.
+			const auto is_copy = [&](const DisplayCopy& c) { return c.source == addr && c.meta_size != 0; };
 			const uint64_t dcc = (static_cast<uint64_t>(reg(cx, kCbColor0DccBase + step)) << 8u) |
 			                     (static_cast<uint64_t>(reg(cx, kCbColor0DccExt + i) & 0xffu) << 40u);
-			if (addr == 0 || dcc == 0 || copy == display_copies.end()) {
+			if (addr == 0 || dcc == 0 || std::none_of(display_copies.begin(), display_copies.end(), is_copy)) {
 				continue;
 			}
 			const uint32_t attrib3 = reg(cx, kCbColor0Attrib3 + i);
@@ -5119,10 +5121,16 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			const uint32_t dcc6 = (((control >> 2u) & 3u) << 15u) | (((control >> 5u) & 3u) << 17u) | (((attrib3 >> 30u) & 1u) << 19u) |
 			                      (1u << 21u) | (alpha_msb ? 1u << 22u : 0u) | (static_cast<uint32_t>((dcc >> 8u) & 0xffu) << 24u);
 			const uint32_t dcc7 = static_cast<uint32_t>(dcc >> 16u);
-			if (copy->dcc != dcc || copy->dcc6 != dcc6 || copy->dcc7 != dcc7) {
-				copy->dcc  = dcc;
-				copy->dcc6 = dcc6;
-				copy->dcc7 = dcc7;
+			bool learned = false;
+			for (auto& copy: display_copies) {
+				if (is_copy(copy) && (copy.dcc != dcc || copy.dcc6 != dcc6 || copy.dcc7 != dcc7)) {
+					copy.dcc  = dcc;
+					copy.dcc6 = dcc6;
+					copy.dcc7 = dcc7;
+					learned   = true;
+				}
+			}
+			if (learned) {
 				if (m_display_dcc_fn != nullptr) {
 					m_display_dcc_fn(addr, dcc, dcc6, dcc7);
 				}
