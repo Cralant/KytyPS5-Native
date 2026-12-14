@@ -36,10 +36,12 @@ import { setTrophiesInSteam, showTrophies } from "./trophies";
 
 // Under Steam's header, by the size Steam sets for it. A page that scrolls by itself also ends above
 // Steam's footer (the button hints): a row under it could not be scrolled into view. Tabs leave that
-// room on their own.
+// room on their own. Clipped: Tabs slide the next tab in from the right, and R1 pressed inside a tab
+// put the focus on a row still outside the screen, so Steam scrolled its whole window sideways to it.
 export const Screen = ({ children, tabs }: { children: ReactNode; tabs?: boolean }) => (
   <div
     style={{
+      overflow: "clip",
       marginTop: "var(--basicui-header-height, 40px)",
       height: tabs
         ? "calc(100% - var(--basicui-header-height, 40px))"
