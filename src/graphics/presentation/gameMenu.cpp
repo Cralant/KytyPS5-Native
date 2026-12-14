@@ -2845,6 +2845,18 @@ ImTextureData* V2TrophyIcon(int id, int px, int& budget) {
 	return g_icon_slots.back().tex.get();
 }
 
+// A soft drop shadow under a rounded panel: rounded rectangles growing outward and fading, moved down a little. Drawn on
+// the background draw list before the panel (the panel's own window clips anything outside it). No texture: 8 shapes.
+void V2PanelShadow(ImDrawList* draw, ImVec2 a, ImVec2 b, float rounding, float s) {
+	constexpr int kSteps = 8;
+	const float   spread = 36.0f * s, drop = 14.0f * s;
+	for (int i = kSteps; i >= 1; i--) {
+		const float t = static_cast<float>(i) / kSteps, g = spread * t;
+		const int   alpha = static_cast<int>(16.0f * (1.0f - t) + 4.0f);
+		draw->AddRectFilled({a.x - g, a.y - g + drop}, {b.x + g, b.y + g + drop}, IM_COL32(0, 0, 0, alpha), rounding + g);
+	}
+}
+
 void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	const ImVec2 display(static_cast<float>(extent.width), static_cast<float>(extent.height));
 	const float  s      = std::max(display.y / 2160.0f, 0.3f); // sizes below are for 4K
@@ -2875,6 +2887,7 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 		ch += 40.0f * s + bh + cpad;
 		const ImVec2 c0((display.x - cw) * 0.5f, (display.y - ch) * 0.5f);
 		bg->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 150));
+		V2PanelShadow(bg, c0, {c0.x + cw, c0.y + ch}, 28.0f * s, s);
 		bg->AddRectFilled(c0, {c0.x + cw, c0.y + ch}, IM_COL32(22, 25, 33, 248), 28.0f * s);
 		bg->AddRect(c0, {c0.x + cw, c0.y + ch}, IM_COL32(255, 255, 255, 28), 28.0f * s, 0, 2.0f * s);
 		float cy = c0.y + cpad;
@@ -2932,6 +2945,7 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground;
 	ImGui::Begin("##KytyGameMenuV2", nullptr, flags);
 	auto* draw = ImGui::GetWindowDrawList();
+	V2PanelShadow(ImGui::GetBackgroundDrawList(), {x0, y0}, {x0 + w, y0 + h}, 24.0f * s, s);
 	draw->AddRectFilled({x0, y0}, {x0 + w, y0 + h}, IM_COL32(14, 16, 22, 236), 24.0f * s);
 	const float left = x0 + pad, right = x0 + w - pad, inner = right - left;
 	float       y    = y0 + pad * 0.7f;
