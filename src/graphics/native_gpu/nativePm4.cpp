@@ -379,11 +379,12 @@ int LabelWriteBackMode() {
 	const int v = mode.Get();
 	return v == 0 ? 0 : (v == 1 ? 1 : 2);
 }
+bool LabelWriteBack() { return LabelWriteBackMode() != 0; }
 // The write-back bits LabelEventCntl added to `guest_event` that a GPU-waited label can drop: GL2_WB,
 // and GLM_WB unless the guest's own GL2_WB or GLM_INV still needs it (the metadata cache is written
-// back whenever GL2 is, or dropped). `mode`: LabelWriteBackMode() as the buffer's translation read it.
-uint32_t StrippableWriteBack(uint32_t guest_event, uint32_t event, int mode) {
-	if (mode < 2 || event == kFlushEventCntl) {
+// back whenever GL2 is, or dropped).
+uint32_t StrippableWriteBack(uint32_t guest_event, uint32_t event) {
+	if (LabelWriteBackMode() != 2 || event == kFlushEventCntl) {
 		return 0u;
 	}
 	uint32_t strip = event & ~guest_event & kGcrGl2Wb;
@@ -465,10 +466,9 @@ bool EndOfShaderEvent(uint32_t event) {
 	return (type == 0x2fu || type == 0x30u) && ((event >> 8u) & 0xfu) == 6u;
 }
 
-// `write_back`: LabelWriteBackMode() != 0, as the buffer's translation read it.
-uint32_t LabelEventCntl(uint32_t guest_event, bool write_back) {
+uint32_t LabelEventCntl(uint32_t guest_event) {
 	const uint32_t event =
-	    (guest_event & (0x3fu | 0xf00u | kReleaseGcrMask | kReleasePolicy)) | (write_back ? kGcrGlmWb | kGcrGl2Wb : 0u);
+	    (guest_event & (0x3fu | 0xf00u | kReleaseGcrMask | kReleasePolicy)) | (LabelWriteBack() ? kGcrGlmWb | kGcrGl2Wb : 0u);
 	return !FullLabelFlush() && LabelEventOk(event) ? event : kFlushEventCntl;
 }
 
@@ -3826,7 +3826,7 @@ Pm4Translator::SplitHandle::~SplitHandle() = default;
 bool Pm4Translator::TranslateFastDefault() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_NATIVE_GPU_TRANSLATE_FAST");
-		return v != nullptr && v[0] == '1';
+		return v == nullptr || v[0] != '0'; // (bc250) on unless =0
 	}();
 	const int forced = g_translate_fast_override.load(std::memory_order_relaxed);
 	return forced >= 0 ? forced != 0 : on;
@@ -4000,8 +4000,6 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		EmitClockCopy(body, span_pair, m_compute_ring);
 	}
 	Pm4TranslateStats stats;
-	// KYTY_NATIVE_GPU_LABEL_WB once per buffer (SetLabelWriteBackMode overrides it).
-	const int wb_mode = m_label_wb_mode >= 0 ? m_label_wb_mode : LabelWriteBackMode();
 
 	// A scratch copy of the shadow so a refusal mid-DCB does not leave it half-updated.
 	// (Unknown packets are collected in r.unknown_ops and refuse the DCB once the walk is done.)
@@ -5263,11 +5261,11 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 	// set by a SET_BASE of its shader type, so a title's SET_BASEs and the indirect draws and dispatches after them run
 	// as written, and a job's preamble puts both bases back (EmitPreambleState). The multi draws, which no probe covers,
 	// still get the draw base right before them.
-	// KYTY_NATIVE_GPU_TYPED_BASES (SetTypedBases): 1 (unset) also puts its own base back right before every single
+	// KYTY_NATIVE_GPU_TYPED_BASES (SetTypedBases): 1 also puts its own base back right before every single
 	// indirect draw, and before a gfx-ring DISPATCH_INDIRECT once the title has set a compute base, as before the
 	// as-written form (from when a title's compute SET_BASE between its graphics one and its indirect draws was taken
 	// to move those draws onto the dispatch arguments: counts in the billions, a draw that never ends); 0 runs them as
-	// written.
+	// written. On unless =0 (etisare's dev).
 	static const bool typed_bases_env = [] {
 		const char* e = std::getenv("KYTY_NATIVE_GPU_TYPED_BASES");
 		return e == nullptr || e[0] != '0';
@@ -5471,8 +5469,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 	// it) gets them back right behind it, as a flush of its own (late_write_backs). Holds the releases whose wait
 	// is still ahead.
 	// KYTY_NATIVE_GPU_LABEL_AHEAD (SetLabelAhead), from superkeka's dev cde861cd ("labels a wait follows run as
-	// written"): 1 looks the wait up ahead and leaves such a release as written; 0 (unset) gives it the write-backs
-	// and takes them off in the copy once the wait is seen, so labels_ahead stays empty and nothing is sent late.
+	// written"): 1 (off unless =1, etisare's dev) looks the wait up ahead and leaves such a
+	// release as written; 0 gives it the write-backs and takes them off in the copy once the wait is seen, so
+	// labels_ahead stays empty and nothing is sent late.
 	static const bool label_ahead_env = [] {
 		const char* e = std::getenv("KYTY_NATIVE_GPU_LABEL_AHEAD");
 		return e != nullptr && e[0] == '1';
@@ -5545,10 +5544,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 	};
 	// The label's note_write follows, as local_writes' next entry.
 	auto emit_label = [&](uint64_t addr, uint32_t value, uint32_t guest_event) {
-		const uint32_t event = LabelEventCntl(guest_event, wb_mode != 0);
-		const uint32_t strip = StrippableWriteBack(guest_event, event, wb_mode);
+		const uint32_t event = LabelEventCntl(guest_event);
 		EmitRelease32(body, addr, value, m_compute_ring, event);
-		if (strip != 0u) {
+		if (const uint32_t strip = StrippableWriteBack(guest_event, event); strip != 0u) {
 			label_releases.push_back({local_writes.size(), body.size() - 7u, strip});
 		}
 	};
@@ -5641,7 +5639,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			if (a.wait_dw >= at) {
 				return false;
 			}
-			EmitRelease32(body, m_tracker_va + 8, 0u, m_compute_ring, LabelEventCntl(a.event, wb_mode != 0));
+			EmitRelease32(body, m_tracker_va + 8, 0u, m_compute_ring, LabelEventCntl(a.event));
 			seg_effects = true;
 			stats.label_wb_late++;
 			return true;
@@ -7084,12 +7082,12 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						// write-backs LabelEventCntl adds, and they come off again where a wait of the same buffer
 						// shows it is a GPU sync (StrippableWriteBack): Gran Turismo 7 froze without them.
 						if (whole) {
-							const size_t ev    = body.size() - size + 1u;
-							uint32_t     event = body[ev] | (wb_mode != 0 ? kGcrGlmWb | kGcrGl2Wb : 0u);
-							uint32_t     strip = StrippableWriteBack(bptr[0], event, wb_mode);
+							const size_t   ev    = body.size() - size + 1u;
+							const uint32_t event = body[ev] | (LabelWriteBack() ? kGcrGlmWb | kGcrGl2Wb : 0u);
+							const uint32_t strip = StrippableWriteBack(bptr[0], event);
 							// A wait of this buffer just ahead that will take the write-backs off again: the release
-							// stays as the title wrote it (labels_ahead, waited_ahead), with KYTY_NATIVE_GPU_LABEL_AHEAD=1.
-							uint32_t ahead = 0;
+							// stays as the title wrote it (labels_ahead, waited_ahead), unless KYTY_NATIVE_GPU_LABEL_AHEAD=0.
+							uint32_t       ahead = 0;
 							if (label_ahead && strip != 0u && (event & ~strip) == body[ev] && !cond.active && m_native_waits) {
 								ahead = waited_ahead(dw + size, LabelWrite {dst, sel == 1 ? (value & 0xffffffffull) : value, true, true, sel == 2});
 							}
@@ -7125,7 +7123,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					} else if (!cpu_point && (data_sel == 0 || !data_kept) && sel != 5 && as_written) {
 						write_as_written(); // cache actions and the event alone (an interrupt is the tracker's)
 					} else if (!interrupt && !cpu_point && ((bptr[0] >> 12u) & 0x1fffu) != 0) {
-						EmitRelease32(body, m_tracker_va + 8, 0u, m_compute_ring, LabelEventCntl(bptr[0], wb_mode != 0));
+						EmitRelease32(body, m_tracker_va + 8, 0u, m_compute_ring, LabelEventCntl(bptr[0]));
 					}
 					seg_effects = true;
 					if (sel != 0) {
@@ -7160,7 +7158,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						if (!m_compute_queue && size == 8u && int_sel == 1 && data_sel == 0 && LabelEventOk(bptr[0])) {
 							write_as_written(true);
 						} else {
-							EmitRelease32(body, m_tracker_va + 8, 0u, m_compute_ring, LabelEventCntl(bptr[0], wb_mode != 0));
+							EmitRelease32(body, m_tracker_va + 8, 0u, m_compute_ring, LabelEventCntl(bptr[0]));
 							body[body.size() - 6] |= kIntSel2;
 							body.back() = guest_ctx;
 						}
@@ -7185,7 +7183,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					// LabelEventCntl's fallback to the barrier's event. GDS data keeps the guest's event dword.
 					if (m_audit && (bptr[0] & kReleasePolicy) != 0u && !as_written && sel != 5 &&
 					    (cpu_point || data_sel == 3 || (interrupt && !irq_on_gpu) ||
-					     (LabelEventCntl(bptr[0], wb_mode != 0) & kReleasePolicy) != (bptr[0] & kReleasePolicy))) {
+					     (LabelEventCntl(bptr[0]) & kReleasePolicy) != (bptr[0] & kReleasePolicy))) {
 						r.sync.policy_lost[static_cast<size_t>(op == IT_NOP ? AuditSync::ReleaseMarker : AuditSync::Release)]++;
 					}
 				} else if (marker == R_RELEASE_MEM) {

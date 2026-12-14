@@ -1500,8 +1500,6 @@ public:
 	void SetPreambleFromStart(bool on) { m_preamble_from_start = on; }
 	// No preamble at all: the buffer continues the previous one within the same IB (a streamed chunk).
 	void SetNoPreamble(bool on) { m_no_preamble = on; }
-	// KYTY_NATIVE_GPU_LABEL_WB for this translator's buffers (tests); -1, the default, reads the live switch.
-	void SetLabelWriteBackMode(int mode) { m_label_wb_mode = mode; }
 	// KYTY_NATIVE_GPU_LABEL_AHEAD for this translator's buffers (tests): 1 leaves a label release whose added
 	// write-backs a wait just ahead in the same buffer would take off again as the title wrote it, 0 gives it the
 	// write-backs and strips them in the copy; -1, the default, reads the variable.
@@ -1731,7 +1729,6 @@ private:
 	bool                         m_compute_ring   = false;
 	bool                         m_preamble_from_start = false; // SetPreambleFromStart
 	bool                         m_no_preamble         = false; // SetNoPreamble
-	int                          m_label_wb_mode       = -1;    // SetLabelWriteBackMode
 	int                          m_label_ahead         = -1;    // SetLabelAhead
 	Pm4Translator(const Pm4Translator&) = default; // Clone
 	uint32_t                     m_direct_min_dw  = 0;

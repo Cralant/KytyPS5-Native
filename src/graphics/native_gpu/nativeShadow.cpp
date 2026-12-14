@@ -76,14 +76,11 @@
 
 namespace Libs::Graphics::NativeGpu {
 
-// KYTY_FLIP_AHEAD=1 (exactly "1", read once at the first call; unset or anything else: off). The one switch for the
-// pipeline worker's FlipsAhead here and for videoOut.cpp's EopFlipAhead / PrepareAhead (see nativeShadow.h).
+// KYTY_FLIP_AHEAD (live; off by default as in etisare's dev, =1 turns it on). The one switch
+// for the pipeline worker's FlipsAhead here (see nativeShadow.h).
 bool FlipAheadEnabled() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_FLIP_AHEAD");
-		return v != nullptr && v[0] == '1' && v[1] == '\0';
-	}();
-	return on;
+	static const Common::Live::Int on("KYTY_FLIP_AHEAD", 0);
+	return on.Get() != 0;
 }
 
 namespace {
@@ -147,9 +144,9 @@ static bool RewindStreamOn() {
 	static const Common::Live::Int on("KYTY_NATIVE_GPU_REWIND_STREAM", 1);
 	return on.Get() != 0;
 }
-// With KYTY_FLIP_AHEAD=1 (FlipAheadEnabled, read once, off by default on this tree) a flip's copy (and, without frame
+// With KYTY_FLIP_AHEAD (FlipAheadEnabled: live, default 1) a flip's copy (and, without frame
 // generation, its swapchain image) is queued by the pipeline's worker right after the buffer that ends in the flip's
-// release (FlipsAhead); unset: at the flip's interrupt, as before superkeka's 5163fbeb. The worker waits for the GPU
+// release (FlipsAhead); 0: at the flip's interrupt, as before superkeka's 5163fbeb. The worker waits for the GPU
 // thread to queue them (up to 8 ms each): with KYTY_LOG_STREAMING_TIMING=1 (live) the wait is timed and live.log has
 // every 5 s how many, how long the worker waited and the timeouts (MastaG 702aa262).
 static bool FlipAheadStatsOn() {
@@ -239,6 +236,28 @@ static int StreamFlushMs() {
 static int StreamSlotRelease() {
 	static const Common::Live::Int v("KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE", 0);
 	return v.Get();
+}
+// Stream slices (superkeka #62, txjc), live, all 0 = off: with CP shadowing in load mode a streamed DCB's chain ends at a
+// chunk boundary once the chain has taken KYTY_NATIVE_GPU_STREAM_SLICE_DW guest dwords (txjc: 20480), _WORK draws plus
+// 4 x dispatches (240) or _MS ms (4.0, in tenths: _MS10=40), and the next chunk heads a new chain (a gated shadow preamble,
+// ~1-15 us), so a Vulkan present copy or the compositor's frame on the same gfx ring is not held behind a whole 20-35 ms
+// frame. KYTY_NATIVE_GPU_STREAM_SLICE_DW also cuts a guest segment that long. KYTY_NATIVE_GPU_STREAM_YIELD=1: a present
+// (ShadowYieldGfxRing) ends the chain at the next chunk boundary too.
+static uint32_t StreamSliceDw() {
+	static const Common::Live::Int v("KYTY_NATIVE_GPU_STREAM_SLICE_DW", 0);
+	return static_cast<uint32_t>(std::max(0, v.Get()));
+}
+static uint32_t StreamSliceWork() {
+	static const Common::Live::Int v("KYTY_NATIVE_GPU_STREAM_SLICE_WORK", 0);
+	return static_cast<uint32_t>(std::max(0, v.Get()));
+}
+static double StreamSliceMs() {
+	static const Common::Live::Int v("KYTY_NATIVE_GPU_STREAM_SLICE_MS10", 0);
+	return std::max(0, v.Get()) / 10.0;
+}
+static bool StreamYieldOn() {
+	static const Common::Live::Int v("KYTY_NATIVE_GPU_STREAM_YIELD", 0);
+	return v.Get() != 0;
 }
 double                g_rewind_stop_t0 = 0.0;
 std::atomic<uint64_t> g_dcb_guest_dw {0};
@@ -3731,9 +3750,12 @@ public:
 			}
 			if ((m_stream_chunks != 0 || m_stream_fallbacks != 0) && !StreamSliceOn()) {
 				std::fprintf(stderr,
-				             "native shadow: streamed DCB chunks so far: %llu, chains ended early for want of a slot: %llu, "
-				             "%.1f ms waited for the CP to free a trampoline, %llu ended for a slot wait\n",
-				             static_cast<unsigned long long>(m_stream_chunks), static_cast<unsigned long long>(m_stream_fallbacks),
+				             "native shadow: streamed DCB chunks so far: %llu, slices: %llu (%llu for a present), chains ended early "
+				             "for want of a slot: %llu, %.1f ms waited for the CP to free a trampoline, %llu ended for a slot wait\n",
+				             static_cast<unsigned long long>(m_stream_chunks),
+				             static_cast<unsigned long long>(g_stream_slices.load(std::memory_order_relaxed)),
+				             static_cast<unsigned long long>(g_stream_yields.load(std::memory_order_relaxed)),
+				             static_cast<unsigned long long>(m_stream_fallbacks),
 				             m_stream_wait_s * 1e3, static_cast<unsigned long long>(m_stream_breaks));
 			} else if (m_stream_chunks != 0 || m_stream_fallbacks != 0) {
 				std::fprintf(stderr,
@@ -8481,7 +8503,7 @@ private:
 	// whether shadowing is on where the open stream's next part begins.
 	CpShadowMode          m_cp_shadow         = CpShadowMode::Off;
 	std::atomic<bool>     m_cp_shadow_on {false};
-	std::atomic<bool>     m_cp_shadow_load {false};
+	std::atomic<bool>     m_cp_shadow_load {false}; // m_cp_shadow is Load (stream slices need its gated preamble)
 	bool                  m_cp_shadow_decided = false;
 	bool                  m_cp_shadow_waiting = false;
 	bool                  m_cp_foreign_logged = false;
@@ -10238,15 +10260,12 @@ private:
 		FlipsAhead();
 	}
 
-	// KYTY_FLIP_AHEAD=1 (superkeka's dev commit 5163fbeb, "a flip's copies queued right behind its frame"): the flip
+	// KYTY_FLIP_AHEAD (superkeka's dev commit 5163fbeb, "a flip's copies queued right behind its frame"): the flip
 	// interrupts of a batch are collected in m_flip_ahead, a streamed chain that holds one is ended before the next
-	// StreamBegin, and FlipsAhead hands them to the host. The same switch as videoOut.cpp's (FlipAheadEnabled). Off by
-	// default: nothing is collected, so FlipsAhead and the cut before StreamBegin never run and the stream is handled as
-	// before the merge.
-	// Not while frame generation is on (checked per call, so it follows the menu's live switch): a flip copied ahead
-	// is marked done before its copy has run on the GPU, and the copy is ordered behind the native frame only by the
-	// kernel's implicit fence; with frame generation on, players saw artifacts with KYTY_FLIP_AHEAD=1 (2026-12-11,
-	// cause unconfirmed). Such flips take the at-interrupt path, whose completion waits for the copy.
+	// StreamBegin, and FlipsAhead hands them to the host. With the switch off nothing is collected, so FlipsAhead and
+	// the cut before StreamBegin never run.
+	// Not while frame generation is on (from etisare's dev): players saw artifacts with frame generation and flips
+	// ahead on 2026-12-11, cause unconfirmed. Such flips take the at-interrupt path, whose completion waits for the copy.
 	static bool FlipAheadOn() {
 		return FlipAheadEnabled() && NativeUpscaler::FrameGen() == NativeUpscaler::FrameGenMode::Off;
 	}
@@ -10362,6 +10381,11 @@ private:
 			source.push_back(SourcePiece {0, job.size_dw, reinterpret_cast<uint64_t>(job.buffer)});
 		}
 		auto& chunks = m_chunk_bounds; // [begin, end) at packet boundaries
+		// Two ports of superkeka#62's slices, both off by default: this branch's live switches (StreamSliceDw and friends:
+		// `slicing`) and etisare's KYTY_NATIVE_GPU_STREAM_SLICE=1 (`slice`, SplitDcbChunks).
+		// Stream slices (StreamSliceDw): a guest segment that long is cut too.
+		const bool     slicing    = stream && Shadow::Instance().CpShadowLoadActive();
+		const uint32_t slice_dw_n = slicing ? StreamSliceDw() : 0u;
 		if (slice) {
 			const uint32_t max_guest_chunk = Shadow::Instance().CpShadowLoadActive() ? m_slice_dw : 0u;
 			SplitDcbChunks(whole, marks, m_chunk_guest, kGuestChunkMin, m_chunk_dw, max_guest_chunk, &chunks);
@@ -10369,12 +10393,22 @@ private:
 			chunks.clear();
 			uint32_t begin = 0, cond_until = 0;
 			size_t   next_mark = 0;
+			bool     predicated = false;
 			for (uint32_t dw = 0; dw < whole.size();) {
 				const uint32_t header = whole[dw];
 				// The filler NOP (count 0x3fff), which libSceAgc writes too (AgcCbNop of one dword), is one dword.
 				const uint32_t size   = (header >> 30u) != 3u || (header & 0x3fffff00u) == 0x3fff1000u ? 1u : ((header >> 16u) & 0x3fffu) + 2u;
 				if ((header >> 30u) == 3u && ((header >> 8u) & 0xffu) == 0x22u && size >= 5) { // COND_EXEC: EXEC_COUNT dwords follow
 					cond_until = std::max(cond_until, dw + size + (whole[dw + 4] & 0x3fffu));
+				}
+				// (#62, txjc) SET_PREDICATION's state does not carry over into a new CS (a slice, a re-head, CHUNK_STREAM=0): a
+				// predicated range stays in one chunk.
+				if ((header >> 30u) == 3u && ((header >> 8u) & 0xffu) == 0x20u && size >= 3 && dw + size <= whole.size()) {
+					constexpr uint32_t kFlagsMask = 0x00071100u; // PRED_BOOL, HINT, PRED_OP
+					const uint32_t     flags      = size >= 4 && (whole[dw + 1u] & ~kFlagsMask) == 0 && whole[dw + 3u] <= 0xffffu
+					                                    ? whole[dw + 1u]
+					                                    : whole[dw + 2u] & kFlagsMask;
+					predicated = ((flags >> 16u) & 0x7u) != 0; // PRED_OP 0: clear
 				}
 				// WaitUntilSafeForRendering: its label wait, libSceAgc's end marker and the padding stay in one chunk. The
 				// translator leaves the wait to Kyty's command processor only when it sees the padding follow; cut off from
@@ -10386,9 +10420,10 @@ private:
 				while (next_mark < marks.size() && marks[next_mark] < dw) {
 					next_mark++;
 				}
-				const bool at_cut = m_chunk_guest ? next_mark < marks.size() && marks[next_mark] == dw && dw - begin >= kGuestChunkMin
+				const bool at_cut = m_chunk_guest ? (next_mark < marks.size() && marks[next_mark] == dw && dw - begin >= kGuestChunkMin) ||
+				                                        (slice_dw_n != 0 && dw - begin >= slice_dw_n)
 				                                  : dw - begin >= m_chunk_dw;
-				if (at_cut && dw >= cond_until && dw < whole.size()) {
+				if (at_cut && dw >= cond_until && !predicated && dw < whole.size()) {
 					chunks.emplace_back(begin, dw);
 					begin = dw;
 				}
@@ -10458,16 +10493,22 @@ private:
 				}
 			}
 		} stream_end {stream && !keep_open};
+		bool     sliced     = false; // the last chunk ended a slice of this branch's kind (`slicing`)
 		uint64_t slice_dw   = 0;
 		uint32_t slice_work = 0;
-		double   slice_t0   = slice ? NowSecShadow() : 0.0;
-		uint64_t yield_seen = slice ? g_gfx_yield_seq.load(std::memory_order_acquire) : 0;
+		double   slice_t0   = NowSecShadow();
+		uint64_t yield_seen = g_gfx_yield_seq.load(std::memory_order_acquire);
+		bool     slice_head = false; // this chunk heads the chain such a slice began: it gets its preamble
 		for (size_t c = 0; c < chunks.size(); c++) {
-			if (c > 0 && slice && !Shadow::Instance().StreamActive() && queue.empty()) {
-				// The previous slice ended cleanly via StreamFinal(): start a fresh stream head for the
-				// remaining chunks (or let the final chunk run as a standalone CS when !keep_open).
+			if (c > 0 && (sliced || slice) && !Shadow::Instance().StreamActive() && queue.empty()) {
+				// The previous chunk ended a slice (StreamFinal): the rest of the DCB streams in a new chain, or the last
+				// chunk goes as a CS of its own when the DCB's chain is not kept open.
 				if (c + 1 < chunks.size() || keep_open) {
 					Shadow::Instance().StreamBegin();
+				}
+				if (sliced) {
+					sliced     = false;
+					slice_head = true;
 				}
 				slice_dw   = 0;
 				slice_work = 0;
@@ -10486,10 +10527,11 @@ private:
 			// Each chunk's preamble restores the registers as the previous chunk left them: the end state
 			// (what a whole DCB's preamble holds) gave the first draws of a chunk the targets and formats of
 			// its last ones, and GT7's first chunked frame hung with vertex waves stuck exporting.
-			// In a stream the chunks after the head carry on in the same IB: no preamble at all; a new
-			// slice head (StreamState::Head or standalone Off) gets its gated hardware shadow preamble.
-			const bool continues = (c > 0 || cont_stream) && stream &&
+			// In a stream the chunks after the first carry on in the same IB: no preamble at all; a new slice head
+			// (slice_head here, StreamState::Head or a standalone CS with KYTY_NATIVE_GPU_STREAM_SLICE) gets its preamble.
+			const bool continues = (c > 0 || cont_stream) && stream && !slice_head &&
 			                       (slice ? Shadow::Instance().StreamContActive() : Shadow::Instance().StreamActive());
+			slice_head           = false;
 			if (!agr) {
 				Shadow::Instance().SetPreambleFromStart(true);
 				Shadow::Instance().SetNoPreamble(continues);
@@ -10523,28 +10565,38 @@ private:
 			if (compare_this) {
 				dump("chunkcmp_" + std::to_string(c) + ".bin", r.ib);
 			}
-			if (slice) {
-				slice_dw += (ce - cb);
-				slice_work += r.stats.draws + 4u * r.stats.dispatches;
-			}
+			slice_dw += ce - cb;
+			slice_work += r.stats.draws + 4u * r.stats.dispatches;
 			done->tail.insert(done->tail.end(), r.cpu_tail.begin(), r.cpu_tail.end());
 			PushPieces(r, c + 1 == chunks.size() ? done : nullptr, queue);
 			if (c + 1 < chunks.size()) {
-				// Slice the open stream cleanly via StreamFinal() once the current slice hits its
-				// guest-dword, draw/dispatch, or wall-time quantum, or when presentation hints it
-				// needs gfx_0.0.0. Ending via StreamFinal() writes *done and EmitCpShadowOff cleanly
-				// with zero wasted trampolines, and the next chunk reopens with gated hardware LOADs.
-				if (slice && Shadow::Instance().CpShadowLoadActive() && Shadow::Instance().StreamActive()) {
-					const bool yield_now = g_gfx_yield_seq.load(std::memory_order_acquire) != yield_seen;
+				// Stream slices: the chain ends after this chunk (StreamFinal: the flush below ends it cleanly) once the slice
+				// is full or a present asked for the ring. This branch's switches first (not while a flip's release waits
+				// in the chain: FlipsAhead), then etisare's KYTY_NATIVE_GPU_STREAM_SLICE quantum.
+				bool end_slice = false, yield_now = false;
+				if (slicing && m_flip_ahead.empty() && Shadow::Instance().StreamActive()) {
+					const uint32_t sdw = StreamSliceDw(), swork = StreamSliceWork();
+					const double   sms = StreamSliceMs();
+					yield_now = StreamYieldOn() && g_gfx_yield_seq.load(std::memory_order_acquire) != yield_seen;
+					const bool slice_full = (sdw != 0 && slice_dw >= sdw) || (swork != 0 && slice_work >= swork) ||
+					                        (sms > 0.0 && (NowSecShadow() - slice_t0) * 1e3 >= sms);
+					if (yield_now || slice_full) {
+						end_slice = true;
+						sliced    = true;
+					}
+				}
+				if (!end_slice && slice && Shadow::Instance().CpShadowLoadActive() && Shadow::Instance().StreamActive()) {
+					yield_now = g_gfx_yield_seq.load(std::memory_order_acquire) != yield_seen;
 					const bool slice_full = (m_slice_dw != 0 && slice_dw >= m_slice_dw) ||
 					                        (m_slice_work != 0 && slice_work >= m_slice_work) ||
 					                        (m_slice_ms > 0.0 && (NowSecShadow() - slice_t0) * 1e3 >= m_slice_ms);
-					if (yield_now || slice_full) {
-						Shadow::Instance().StreamFinal();
-						g_stream_slices.fetch_add(1, std::memory_order_relaxed);
-						if (yield_now) {
-							g_stream_yields.fetch_add(1, std::memory_order_relaxed);
-						}
+					end_slice = yield_now || slice_full;
+				}
+				if (end_slice) {
+					Shadow::Instance().StreamFinal();
+					g_stream_slices.fetch_add(1, std::memory_order_relaxed);
+					if (yield_now) {
+						g_stream_yields.fetch_add(1, std::memory_order_relaxed);
 					}
 				}
 				// KYTY_NATIVE_GPU_FLUSH_FIRST=1: the chunk goes to the GPU before the compute buffers are translated, not
@@ -11707,14 +11759,12 @@ void ShadowSetTessellationRings(uint64_t tf_ring_base, uint32_t tf_ring_bytes, u
 	SetTessellationRings(tf_ring_base, tf_ring_bytes, param);
 }
 
-void ShadowNoteDcbSubmit() {
-	Shadow::Instance().NoteGuestDcb();
+void ShadowYieldGfxRing() {
+	g_gfx_yield_seq.fetch_add(1, std::memory_order_release);
 }
 
-void ShadowYieldGfxRing() {
-	if (StreamSliceOn()) {
-		g_gfx_yield_seq.fetch_add(1, std::memory_order_release);
-	}
+void ShadowNoteDcbSubmit() {
+	Shadow::Instance().NoteGuestDcb();
 }
 
 // KYTY_FRAME_TIMES=<file> (=1: frametimes.csv in the working directory; unset, empty or 0: off): every flip's time and

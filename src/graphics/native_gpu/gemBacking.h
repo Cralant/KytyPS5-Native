@@ -3081,15 +3081,14 @@ public:
 	// the old range, and that work may be waiting for the very submission asking here: My First Gran
 	// Turismo deadlocked so), the last list is returned. A block promoted meanwhile is listed by the
 	// next submission; always-valid blocks are never listed.
-	// KYTY_NATIVE_GPU_HANDLES_CACHE=1, read once (superkeka#67): the last list is returned while m_handles_gen is
-	// unchanged, without a scan or m_lock, and the contended path may return an empty last list. Unset: every call
-	// scans as before (the generation is still counted, nothing reads it).
+	// KYTY_NATIVE_GPU_HANDLES_CACHE=1 (superkeka#67, txjc; live on this branch, read once on etisare's dev): the last
+	// list is returned while m_handles_gen is unchanged (no block, carve or external buffer came or went), without a
+	// scan or m_lock, and the contended path may return an empty last list. Unset or 0 (erewego: opt-in until it has
+	// more game tests): every call scans as before #67 and the contended path returns only a non-empty list (the
+	// generation is still counted, nothing reads it).
 	static bool HandlesCacheOn() {
-		static const bool on = [] {
-			const char* v = std::getenv("KYTY_NATIVE_GPU_HANDLES_CACHE");
-			return v != nullptr && v[0] == '1';
-		}();
-		return on;
+		static const Common::Live::Int cache("KYTY_NATIVE_GPU_HANDLES_CACHE", 0);
+		return cache.Get() != 0;
 	}
 	[[nodiscard]] std::vector<uint32_t> CreatedHandles() const {
 		const bool cache = HandlesCacheOn();
@@ -5654,8 +5653,8 @@ private:
 	mutable std::vector<uint32_t> m_last_handles;        // CreatedHandles' last list
 	mutable std::atomic<bool>     m_flush_owed {false};          // AfterMap left the flush to the next KFD submission
 	mutable std::atomic<uint64_t> m_kfd_flushed_changes {0};     // KfdFlushedChanges
-	mutable std::atomic<uint64_t> m_handles_gen {1};     // bumped on any resident/carve/external change
-	mutable uint64_t              m_last_handles_gen = 0;
+	mutable std::atomic<uint64_t> m_handles_gen {1};     // bumped on any resident/carve/external change (CreatedHandles)
+	mutable uint64_t              m_last_handles_gen = 0; // under m_handles_mutex: m_handles_gen of m_last_handles
 	mutable std::atomic<uint64_t> m_va_changes {0};      // VaOp calls (FlushKfdTlb)
 	std::vector<std::pair<uint64_t, Bo>> m_retired;         // (VaChanges when moved off, buffer): ReleaseRetired
 	std::atomic<bool>             m_has_retired {false};    // lock-free check for pending m_retired entries

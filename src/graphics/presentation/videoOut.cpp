@@ -1807,20 +1807,11 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	return ahead == nullptr;
 }
 
-// KYTY_FLIP_AHEAD=1: native rendering copies a flip's frame (and draws its swapchain image) when the command buffer
-// that ends in its release has been queued (EopFlipAhead, PrepareAhead), not at the flip's interrupt. Off by
-// default on the bc250 line until measured on its titles; off, each flip is copied at its interrupt as before. Read in
-// one place (NativeGpu::FlipAheadEnabled, nativeShadow.cpp), which the pipeline worker's FlipsAhead reads too.
-static bool FlipAheadEnabled() {
-	return Graphics::NativeGpu::FlipAheadEnabled();
-}
-
+// Flips ahead (EopFlipAhead, PrepareAhead): decided by the pipeline's worker (nativeShadow.cpp: KYTY_FLIP_AHEAD, live,
+// default 0) and, from etisare's dev, never while frame generation is on (see FlipAheadOn there): those flips are copied
+// at their interrupt. The frame's guides are set by Prepare for both paths.
 bool FlipQueue::PrepareAhead(uint32_t ctx, Graphics::CommandBuffer& buffer) {
 	m_ahead_draw = nullptr;
-	if (!FlipAheadEnabled()) {
-		return false;
-	}
-	// Not with frame generation on (see nativeShadow.cpp, FlipAheadOn): the flip is copied at its interrupt instead.
 	if (NativeUpscaler::FrameGen() != NativeUpscaler::FrameGenMode::Off) {
 		return false;
 	}
@@ -1884,6 +1875,7 @@ bool FlipQueue::PrepareAhead(uint32_t ctx, Graphics::CommandBuffer& buffer) {
 	}
 	(void)m_presenter.Renderer().InvalidateMemory(source_info.data.address, source_info.data.size,
 	                                              Graphics::NativeGpu::PrimaryRendering());
+	Graphics::NativeGpu::ShadowYieldGfxRing();
 	auto* frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, false);
 
 	Common::LockGuard lock(m_mutex);
@@ -3413,7 +3405,7 @@ void VideoOutDriver::DrawFlipAhead() {
 }
 
 bool VideoOutDriver::EopFlipAhead(uint32_t ctx) {
-	if (!FlipAheadEnabled() || NativeUpscaler::FrameGen() != NativeUpscaler::FrameGenMode::Off) {
+	if (NativeUpscaler::FrameGen() != NativeUpscaler::FrameGenMode::Off) {
 		return false; // (nothing queued: the pipeline's worker does not wait for the GPU thread)
 	}
 	return m_impl->Renderer().GetGpu().SubmitEopFlipAhead(ctx);

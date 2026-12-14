@@ -92,43 +92,42 @@ public:
 	// Allocates a context and the IB buffer on `drm_fd`. Returns nullptr on failure. With `gem` and
 	// KYTY_NATIVE_GPU_KFD_QUEUES=1 the IB buffer is a KFD buffer, so KFD queues can run IBs from it too.
 	static NativeSubmitter* Create(int drm_fd, GemBacking* gem = nullptr) {
-		// KYTY_NATIVE_GPU_CTX_PRIORITY=low (superkeka#62): native submissions at LOW DRM scheduler priority, so
-		// normal-priority Vulkan present copies (RADV) and high-priority compositor frames (KWin/gamescope) preempt
-		// queued native slices at every CS boundary on drm_sched instead of waiting behind a whole frame.
-		// Unprivileged processes may request <= NORMAL (no CAP_SYS_NICE). =very_low uses VERY_LOW. Unset (or normal):
-		// the context is allocated as before, at NORMAL.
-		int32_t     wanted_prio = 0; // AMDGPU_CTX_PRIORITY_NORMAL
-		const char* prio_name   = "normal";
-		if (const char* v = std::getenv("KYTY_NATIVE_GPU_CTX_PRIORITY"); v != nullptr && v[0] != '\0') {
+		// KYTY_NATIVE_GPU_CTX_PRIORITY=low (superkeka #62, txjc): the title's submissions at the DRM scheduler's low
+		// priority, so a Vulkan present copy or the compositor's frame (normal, high) queued on the same gfx ring goes
+		// first at every job boundary (7.3's drm_sched weighs a low entity's GPU time 8x a normal one's). The hardware
+		// queue stays the normal one (amdgpu_ctx_get_hw_prio), and with it linux-cachyos-bc250 0023's second gfx ring.
+		// =very_low; unset or normal: as before.
+		int32_t     prio      = AMDGPU_CTX_PRIORITY_NORMAL;
+		const char* prio_name = "normal";
+		if (const char* v = std::getenv("KYTY_NATIVE_GPU_CTX_PRIORITY"); v != nullptr) {
 			if (std::strcmp(v, "low") == 0) {
-				wanted_prio = -512; // AMDGPU_CTX_PRIORITY_LOW
-				prio_name   = "low";
+				prio      = AMDGPU_CTX_PRIORITY_LOW;
+				prio_name = "low";
 			} else if (std::strcmp(v, "very_low") == 0) {
-				wanted_prio = -1023; // AMDGPU_CTX_PRIORITY_VERY_LOW
-				prio_name   = "very_low";
+				prio      = AMDGPU_CTX_PRIORITY_VERY_LOW;
+				prio_name = "very_low";
 			}
 		}
 		union drm_amdgpu_ctx ctx;
 		std::memset(&ctx, 0, sizeof(ctx));
 		ctx.in.op       = AMDGPU_CTX_OP_ALLOC_CTX;
-		ctx.in.priority = wanted_prio;
-		if (Ioctl(drm_fd, DRM_IOCTL_AMDGPU_CTX, &ctx) != 0) {
-			bool ok = false;
-			if (wanted_prio != 0) {
-				std::memset(&ctx, 0, sizeof(ctx));
-				ctx.in.op   = AMDGPU_CTX_OP_ALLOC_CTX;
-				wanted_prio = 0;
-				prio_name   = "normal (fallback)";
-				ok          = Ioctl(drm_fd, DRM_IOCTL_AMDGPU_CTX, &ctx) == 0;
-			}
-			if (!ok) {
-				std::fprintf(stderr, "NativeSubmitter: context alloc failed: %s\n", std::strerror(errno));
-				return nullptr;
-			}
+		ctx.in.priority = prio;
+		int r           = Ioctl(drm_fd, DRM_IOCTL_AMDGPU_CTX, &ctx);
+		if (r != 0 && prio != AMDGPU_CTX_PRIORITY_NORMAL) {
+			std::fprintf(stderr, "NativeSubmitter: %s context priority refused (%s), normal instead\n", prio_name,
+			             std::strerror(errno));
+			std::memset(&ctx, 0, sizeof(ctx));
+			ctx.in.op = AMDGPU_CTX_OP_ALLOC_CTX;
+			prio_name = "normal";
+			r         = Ioctl(drm_fd, DRM_IOCTL_AMDGPU_CTX, &ctx);
 		}
-		if (wanted_prio != 0 || std::strcmp(prio_name, "normal") != 0) {
-			std::fprintf(stderr, "NativeSubmitter: DRM context priority %s (%d) (KYTY_NATIVE_GPU_CTX_PRIORITY=low|very_low)\n",
-			             prio_name, wanted_prio);
+		if (r != 0) {
+			std::fprintf(stderr, "NativeSubmitter: context alloc failed: %s\n", std::strerror(errno));
+			return nullptr;
+		}
+		if (std::strcmp(prio_name, "normal") != 0) {
+			std::fprintf(stderr, "NativeSubmitter: the title's GPU context at %s priority (KYTY_NATIVE_GPU_CTX_PRIORITY)\n",
+			             prio_name);
 		}
 
 		auto* self     = new NativeSubmitter();
@@ -981,6 +980,9 @@ public:
 				const bool   by_map = submitting.on && m_gem->KfdFlushedChanges() >= changes;
 				const bool   ok     = by_map || (m_kfd_tlb_flush ? m_kfd_tlb_flush() : m_gem->FlushKfdTlb());
                 m_kfd_va_changes.Acknowledge(changes,ok);
+                if (ok) {
+                    m_kfd_flushed_changes = changes;
+                }
                 if (ok && !m_gem->HasDelayedVaCompletion()) {
                     m_gem->ReleaseRetired(changes);
                 }
@@ -988,11 +990,12 @@ public:
 					std::fprintf(stderr, "NativeSubmitter: KFD TLB flush after GEM_VA changes %s, %.1f ms\n", ok ? "done" : "FAILED",
 					             (NowSec() - tf) * 1e3);
 				}
-			} else if (release_acked && flush && m_gem->HasRetired() && m_kfd_va_changes.Acknowledged() != 0 &&
+			} else if (release_acked && flush && m_gem->HasRetired() && m_kfd_flushed_changes != 0 &&
 			           !m_gem->HasDelayedVaCompletion()) {
-				// No new change to flush, but buffers retired by changes an earlier flush covered are still held: that
-				// flush's ReleaseRetired could not take the lock, or a delayed page-table completion held them back.
-				m_gem->ReleaseRetired(m_kfd_va_changes.Acknowledged());
+				// (#61) Buffers retired by changes an earlier flush covered, which ReleaseRetired could not free then
+				// (m_lock busy): freed at the next submission even when no new mapping changes came in.
+				// Only with KYTY_NATIVE_GPU_RELEASE_ACKED=1 (release_acked above; etisare's dev), for the stale-TLB reason given there.
+				m_gem->ReleaseRetired(m_kfd_flushed_changes);
 			}
 			const double t0 = NowSec();
 			uint64_t     seq = 0;
@@ -1606,9 +1609,8 @@ private:
 	KfdQueue*   m_kfd_relay = nullptr; // CreateKfdRelay
 	uint32_t    m_kfd_rings = 0;                     // ring indexes whose submissions go to KFD queues
 	uint32_t    m_kfd_count = 0;                     // KFD queues created (EnableKfdQueues)
-	// GemBacking::VaChanges at the last KFD TLB flush; Acknowledged(): at the last successful one (what a later
-	// submission frees retired buffers up to).
-	VmFlushGeneration m_kfd_va_changes;
+	VmFlushGeneration m_kfd_va_changes;                // GemBacking::VaChanges at the last KFD TLB flush
+	uint64_t          m_kfd_flushed_changes = 0;       // GemBacking::VaChanges at the last successful KFD TLB flush (#61)
 	uint32_t    m_kfd_tlb_flushes = 0;
 	std::array<uint32_t, kMaxKfdQueues> m_kfd_priority = [] {
 		std::array<uint32_t, kMaxKfdQueues> a {};
@@ -1657,7 +1659,6 @@ private:
 		}
 		return false;
 	}
-
 	// The replay's helper: a process of its own in this address space, so the stop does not stop it. It runs on system
 	// calls and what RunReplay's caller left in memory: no allocation, no locks, no stdio, nothing of the title's memory.
 	struct ReplayHelper {

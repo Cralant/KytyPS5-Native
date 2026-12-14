@@ -879,6 +879,7 @@ void TestTypedBaseElision() {
 	for (bool on: {false, true}) {
 		Pm4Translator t;
 		t.SeedPs5Defaults();
+		t.SetTypedBases(1); // unset is 0 on this branch
 		t.SetTypedBaseElision(on);
 		const auto r = t.Translate(dcb);
 		Check(r.ok && ValidateNativeIb(r.ib, false, nullptr, NativeIbKind::Gfx), "typed-base stream validates");
@@ -906,6 +907,7 @@ void TestTypedBaseElision() {
 	}
 	Pm4Translator t;
 	t.SeedPs5Defaults();
+	t.SetTypedBases(1);
 	t.SetTypedBaseElision(true);
 	std::vector<uint32_t> unsafe;
 	Append(unsafe, 0x11u, {1u, static_cast<uint32_t>(draw), static_cast<uint32_t>(draw >> 32u)}, false);
@@ -1013,7 +1015,7 @@ void TestTypedIndirectBases() {
 	      "a multi indirect draw gets the draw base before it");
 }
 
-// KYTY_NATIVE_GPU_TYPED_BASES=1 (unset): each indirect consumer also gets its own base back right before it.
+// KYTY_NATIVE_GPU_TYPED_BASES=1 (unset is 0 on this branch): each indirect consumer also gets its own base back right before it.
 void TestTypedIndirectBasesReset() {
 	Pm4Translator         t;
 	t.SetTypedBases(1);
@@ -3209,7 +3211,8 @@ void TestLabelWriteBackOnlyForCpu() {
 
 // KYTY_NATIVE_GPU_LABEL_AHEAD=1: the title's own release whose label the same buffer waits on stays as the title
 // wrote it from the start: the wait that takes the added write-backs off again is found ahead, so the packet is never
-// a copy that differs. With 0 (unset) the release gets the write-backs and the copy loses them once the wait is seen.
+// a copy that differs. With 0 the release gets the write-backs and the copy loses them once the wait is seen. (Unset
+// is 1 on this branch, 0 on etisare's dev.)
 void TestWaitedLabelAsWritten() {
 	if (const char* v = std::getenv("KYTY_NATIVE_GPU_LABEL_WB"); v != nullptr && v[0] != '\0') {
 		return;
