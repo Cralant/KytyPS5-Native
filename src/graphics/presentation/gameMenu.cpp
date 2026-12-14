@@ -55,7 +55,8 @@ enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, Picture, Controller
                             ConfirmKeep, ConfirmLeave, // menu V2's keep / revert and leave-page prompts
                             Settings,                  // menu V2: the tabbed settings (MenuState::tab)
                             AskRestart,              // menu V2: "Restart now to apply?" (V2AskRestart)
-                            Trophies };                // menu V2: the Trophies page (V2TrophyRows)
+                            Trophies,                  // menu V2: the Trophies page (V2TrophyRows)
+                            PadPick };                 // menu V2: the button picker of a mapping row (V2PickRows)
 
 enum MainItem : int {
 	ItemResume,
@@ -105,6 +106,8 @@ struct MenuState {
 	int  pad       = -1;    // Pad and PadMapping pages: the pad's SDL joystick id
 	bool all_games = false; // Pad and PadMapping pages: the layer for every game instead of this game's
 	int  tab       = 0;     // menu V2: the Settings page's tab (V2Tab), kept on its Pad and PadMapping pages
+	int  source    = -1;    // PadPick: the mapping row's index into Profiles::kSources
+	int  ret       = 0;     // PadPick: the mapping page's focused row to go back to
 };
 
 std::mutex            g_mutex;
@@ -1772,6 +1775,9 @@ struct V2Page {
 	// A dialog whose rows are buttons side by side in the card (the leave prompt): Left / Right move the focus
 	// (MenuState::selected), Cross presses the focused one, Circle is V2Back.
 	bool                     card = false;
+	// A grid of choices in a card (the button picker): rows are the cells, `grid` columns, row by row. The arrows move
+	// the focus (wrapping within the row / column), Cross takes the focused cell, Circle is V2Back.
+	int                      grid = 0;
 };
 
 // Exit and Restart: Cross confirms only after the dialog has been open 0.4 s (a double press on the Main row must not
@@ -2265,8 +2271,8 @@ void V2MappingRows(V2Page& p, const MenuState& state) {
 	for (const int m: MappingRows(state.pad)) {
 		if (m == kBackRow) continue;
 		V2Row r;
-		r.desc = "Default: the input settings' mapping. L2 / R2 at a percentage: a button gives that pull, a trigger is scaled "
-		         "to it. Saved at once.";
+		r.desc = "Cross: pick from every choice; Left / Right: the next one. Default: the input settings' mapping. L2 / R2 at a "
+		         "percentage: a button gives that pull, a trigger is scaled to it. Saved at once.";
 		if (m == kScopeRow) {
 			r.label     = "Applies to";
 			r.value     = title ? "This game (" + Profiles::Title() + ")" : std::string("All games");
@@ -2291,8 +2297,44 @@ void V2MappingRows(V2Page& p, const MenuState& state) {
 			}
 			r.label = Profiles::kSources[m].label;
 			V2Sides(r, own.empty() ? 0 : TargetIndex(own), Profiles::kTargetCount);
-			r.step = [m](int d) { StepMappingRow(GetState(), m, d); };
+			r.step     = [m](int d) { StepMappingRow(GetState(), m, d); };
+			r.submenu  = true;
+			r.activate = [m, at = own.empty() ? 0 : std::max(TargetIndex(own), 0)] { // Cross: every choice at once
+				MenuState s = GetState();
+				s.page      = Page::PadPick;
+				s.ret       = s.selected;
+				s.source    = m;
+				s.selected  = at;
+				SetState(s);
+			};
 		}
+		p.rows.push_back(std::move(r));
+	}
+}
+
+// The button picker (Cross on a mapping row): Profiles::kTargets as a grid of 4 columns, in the table's order (Default,
+// Nothing, the face buttons, shoulders, L2 / R2 with their pulls, sticks and Options / touchpad, the d-pad), so any
+// choice is at most 2 + 3 presses away instead of up to 23. The current choice is marked; Cross saves and goes back.
+constexpr int kPickColumns = 4;
+void V2PickRows(V2Page& p, const MenuState& state) {
+	const bool title = !state.all_games;
+	if (state.source < 0 || state.source >= Profiles::kSourceCount) return;
+	const char* source = Profiles::kSources[state.source].name;
+	const int   cur    = std::max(TargetIndex(Profiles::TargetIn(state.pad, source, title)), 0);
+	p.title = std::string(Profiles::kSources[state.source].label) + " does";
+	p.header.push_back(title ? "This game (" + Profiles::Title() + ")" : std::string("All games"));
+	p.grid = kPickColumns;
+	for (int i = 0; i < Profiles::kTargetCount; i++) {
+		V2Row r;
+		r.label    = Profiles::kTargets[i].label;
+		r.staged   = i == cur; // (drawn as the current choice)
+		r.activate = [i] {
+			MenuState s = GetState();
+			if (s.source >= 0 && s.source < Profiles::kSourceCount) {
+				Profiles::SetTarget(s.pad, Profiles::kSources[s.source].name, !s.all_games, Profiles::kTargets[i].target);
+			}
+			SetState({Page::PadMapping, s.ret, s.pad, s.all_games, s.tab});
+		};
 		p.rows.push_back(std::move(r));
 	}
 }
@@ -2463,6 +2505,9 @@ V2Page V2Build(const MenuState& state) {
 			p.tabs = true;
 			V2MappingRows(p, state);
 			break;
+		case Page::PadPick:
+			V2PickRows(p, state);
+			break;
 		case Page::ConfirmExit:
 		case Page::ConfirmRestart: {
 			const bool restart = state.page == Page::ConfirmRestart;
@@ -2574,6 +2619,7 @@ void V2Back(const MenuState& state) {
 			SetState(s);
 			break;
 		}
+		case Page::PadPick: SetState({Page::PadMapping, state.ret, state.pad, state.all_games, state.tab}); break;
 		case Page::ConfirmExit: SetState(V2MainState(V2Main::Exit)); break;
 		case Page::ConfirmRestart: SetState(V2MainState(V2Main::Restart)); break;
 		case Page::ConfirmKeep: KeepResolve(false); break;
@@ -2612,6 +2658,31 @@ bool V2Navigate(int up_down, int left_right, bool accept, bool back, bool repeat
 	}
 	if (n == 0) return true;
 	const int sel = std::clamp(state.selected, 0, n - 1);
+	if (p.grid > 0) { // the picker: arrows move in the grid (a new press wraps in its row / column, a held one stops)
+		const int cols = p.grid, rows = (n + cols - 1) / cols, row = sel / cols, col = sel % cols;
+		int       to   = sel;
+		if (left_right != 0) {
+			const int in_row = std::min(cols, n - row * cols);
+			const int c      = col + left_right;
+			if (!repeat || (c >= 0 && c < in_row)) to = row * cols + (c + in_row) % in_row;
+		} else if (up_down != 0) {
+			const int r = row + up_down;
+			if (!repeat || (r >= 0 && r < rows)) {
+				int rr = (r + rows) % rows;
+				if (rr * cols + col >= n) rr = up_down > 0 ? 0 : rr - 1; // a short last row
+				to = rr * cols + col;
+			}
+		} else if (accept && p.rows[static_cast<size_t>(sel)].activate) {
+			p.rows[static_cast<size_t>(sel)].activate();
+			g_revision.fetch_add(1, std::memory_order_acq_rel);
+			return true;
+		}
+		if (to != sel) {
+			state.selected = to;
+			SetState(state);
+		}
+		return true;
+	}
 	if (p.card) { // buttons in a row: Left / Right move the focus (no wrap), Cross presses, Up / Down do nothing
 		if (left_right != 0 && sel + left_right >= 0 && sel + left_right < n) {
 			state.selected = sel + left_right;
@@ -2845,6 +2916,18 @@ ImTextureData* V2TrophyIcon(int id, int px, int& budget) {
 	return g_icon_slots.back().tex.get();
 }
 
+// A soft drop shadow under a rounded panel: rounded rectangles growing outward and fading, moved down a little. Drawn on
+// the background draw list before the panel (the panel's own window clips anything outside it). No texture: 8 shapes.
+void V2PanelShadow(ImDrawList* draw, ImVec2 a, ImVec2 b, float rounding, float s) {
+	constexpr int kSteps = 8;
+	const float   spread = 36.0f * s, drop = 14.0f * s;
+	for (int i = kSteps; i >= 1; i--) {
+		const float t = static_cast<float>(i) / kSteps, g = spread * t;
+		const int   alpha = static_cast<int>(16.0f * (1.0f - t) + 4.0f);
+		draw->AddRectFilled({a.x - g, a.y - g + drop}, {b.x + g, b.y + g + drop}, IM_COL32(0, 0, 0, alpha), rounding + g);
+	}
+}
+
 void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	const ImVec2 display(static_cast<float>(extent.width), static_cast<float>(extent.height));
 	const float  s      = std::max(display.y / 2160.0f, 0.3f); // sizes below are for 4K
@@ -2862,6 +2945,52 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	const int    n   = static_cast<int>(p.rows.size());
 	const int    sel = n > 0 ? std::clamp(state.selected, 0, n - 1) : -1;
 
+	// The button picker: a card over a dim, the title and scope, then the choices as a grid of cells; the focused cell
+	// outlined, the current choice in the value colour with a bar under it.
+	if (p.grid > 0) {
+		auto*       bg    = ImGui::GetBackgroundDrawList();
+		const int   cols  = p.grid, rows = (n + cols - 1) / cols;
+		const float cw    = std::min(2000.0f * s, display.x * 0.9f);
+		const float cpad  = 64.0f * s, gap = 20.0f * s;
+		const float cellw = (cw - 2.0f * cpad - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
+		const float cellh = f_desc * 2.2f;
+		const float ch    = cpad + f_head + 16.0f * s + f_desc + 40.0f * s + static_cast<float>(rows) * (cellh + gap) + 24.0f * s +
+		                 f_small + cpad;
+		const ImVec2 c0((display.x - cw) * 0.5f, (display.y - ch) * 0.5f);
+		bg->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 150));
+		V2PanelShadow(bg, c0, {c0.x + cw, c0.y + ch}, 28.0f * s, s);
+		bg->AddRectFilled(c0, {c0.x + cw, c0.y + ch}, IM_COL32(22, 25, 33, 248), 28.0f * s);
+		bg->AddRect(c0, {c0.x + cw, c0.y + ch}, IM_COL32(255, 255, 255, 28), 28.0f * s, 0, 2.0f * s);
+		float cy = c0.y + cpad;
+		bg->AddText(font, f_head, {c0.x + cpad, cy}, c_text, p.title.c_str());
+		cy += f_head + 16.0f * s;
+		for (const auto& l: p.header) bg->AddText(font, f_desc, {c0.x + cpad, cy}, c_grey, l.c_str());
+		cy += f_desc + 40.0f * s;
+		for (int i = 0; i < n; i++) {
+			const auto& r     = p.rows[static_cast<size_t>(i)];
+			const float x     = c0.x + cpad + static_cast<float>(i % cols) * (cellw + gap);
+			const float y     = cy + static_cast<float>(i / cols) * (cellh + gap);
+			const bool  focus = i == sel;
+			bg->AddRectFilled({x, y}, {x + cellw, y + cellh}, IM_COL32(255, 255, 255, focus ? 64 : 16), 14.0f * s);
+			if (focus) bg->AddRect({x, y}, {x + cellw, y + cellh}, c_text, 14.0f * s, 0, 3.0f * s);
+			const std::string label = V2Fit(font, f_desc, r.label, cellw - 32.0f * s);
+			const ImVec2      ts    = V2TextSize(font, f_desc, label.c_str());
+			bg->AddText(font, f_desc, {x + (cellw - ts.x) * 0.5f, y + (cellh - ts.y) * 0.5f},
+			            r.staged ? c_value : focus ? c_text : c_grey, label.c_str());
+			if (r.staged) {
+				bg->AddRectFilled({x + cellw * 0.3f, y + cellh - 12.0f * s}, {x + cellw * 0.7f, y + cellh - 6.0f * s}, c_accent, 3.0f * s);
+			}
+		}
+		cy += static_cast<float>(rows) * (cellh + gap) + 24.0f * s;
+		float hx = c0.x + cpad;
+		for (const V2Prompt& h: {V2Prompt {V2Icon::Cross, "Select"}, V2Prompt {V2Icon::Circle, "Cancel"}}) {
+			hx += V2DrawIcon(bg, font, h.icon, {hx, cy}, f_small, c_grey) + f_small * 0.3f;
+			bg->AddText(font, f_small, {hx, cy}, c_grey, h.label.c_str());
+			hx += V2TextSize(font, f_small, h.label.c_str()).x + 32.0f * s;
+		}
+		return;
+	}
+
 	// A dialog answered with buttons (Exit, Restart, Keep, Restart now): a card in the middle of the screen over a dim,
 	// the question, its lines, and the answers side by side as button shapes.
 	if (!p.prompts.empty() || p.card) {
@@ -2875,6 +3004,7 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 		ch += 40.0f * s + bh + cpad;
 		const ImVec2 c0((display.x - cw) * 0.5f, (display.y - ch) * 0.5f);
 		bg->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 150));
+		V2PanelShadow(bg, c0, {c0.x + cw, c0.y + ch}, 28.0f * s, s);
 		bg->AddRectFilled(c0, {c0.x + cw, c0.y + ch}, IM_COL32(22, 25, 33, 248), 28.0f * s);
 		bg->AddRect(c0, {c0.x + cw, c0.y + ch}, IM_COL32(255, 255, 255, 28), 28.0f * s, 0, 2.0f * s);
 		float cy = c0.y + cpad;
@@ -2932,6 +3062,7 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground;
 	ImGui::Begin("##KytyGameMenuV2", nullptr, flags);
 	auto* draw = ImGui::GetWindowDrawList();
+	V2PanelShadow(ImGui::GetBackgroundDrawList(), {x0, y0}, {x0 + w, y0 + h}, 24.0f * s, s);
 	draw->AddRectFilled({x0, y0}, {x0 + w, y0 + h}, IM_COL32(14, 16, 22, 236), 24.0f * s);
 	const float left = x0 + pad, right = x0 + w - pad, inner = right - left;
 	float       y    = y0 + pad * 0.7f;
