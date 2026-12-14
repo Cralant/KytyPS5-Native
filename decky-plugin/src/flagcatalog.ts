@@ -365,6 +365,10 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "upscaler_fit",
           },
           {
+            ...f("KYTY_HLX_DEFER_FREE", "Free after the GPU is done", "Off", "When HLX FSR 4, HLX DLSS or FSR 3.1 (Kyty) stops during play (out of memory, a menu switch), its images are freed only once the GPU has finished every frame that still reads them, instead of after a fixed one-second wait. Without it a frame queued behind a slow one can read freed memory and hang the GPU (Demon's Souls, 13 Dec). At most two stopped sets wait, each at most 10 s"),
+            needs: "hlx_defer_free",
+          },
+          {
             ...f("KYTY_HLX_SKIP_GUARD", "Skip list: drop stale lines", "Off", "HLX FSR 4 leaves out a shader set for good once a game ended while that set was being built (HelixSR's HLX_FSR_skip.txt); a slower set then runs (GTA VI: 10.4 instead of 5.0 ms a frame). On: at the game's start, lines written under another vkd3d-proton (d3d12core.dll) than the one in use are dropped, the file kept as a backup first; lines for the one in use stay"),
             needs: "hlx_skip_guard",
           },
