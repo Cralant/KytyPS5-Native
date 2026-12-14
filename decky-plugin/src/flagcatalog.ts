@@ -236,7 +236,8 @@ export const FLAG_TABS: FlagTab[] = [
           f("KYTY_DIRECT_MEMORY_SHRINK_MB", "Shrink game memory (MiB)", "0", "Tells the game this many MiB less direct memory than a PS5 gives, for a game that fills all of it (Demon's Souls) so an upscaler fits. The game may stream less detail. Applies at the next start", [
             ["0", "Off"],
             ["1024", "1024"],
-            ["2048", "2048 (Demon's Souls default)"],
+            ["1536", "1536 (Demon's Souls default)"],
+            ["2048", "2048"],
             ["3072", "3072"],
           ]),
           {
