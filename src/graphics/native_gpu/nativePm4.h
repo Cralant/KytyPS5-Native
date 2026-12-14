@@ -1584,7 +1584,8 @@ public:
 	// backend turns it on (KYTY_NATIVE_GPU_WAITS_VERBATIM=0 leaves it off). Off: EmitNativeWait's form (the title's
 	// function, width and engine for 1..6; a barrier or a hold on the CPU for ALWAYS).
 	void SetWaitsVerbatim(bool on) { m_waits_verbatim = on; }
-	// A guest wait inside a COND_EXEC range that the oracle would split stays on the GPU (default on):
+	// A guest wait inside a COND_EXEC range that the oracle would split stays on the GPU (opt-in,
+	// KYTY_NATIVE_GPU_COND_WAITS_NATIVE=1):
 	// a split ends the stream inside the range and refuses the range with the rest of the buffer, and
 	// the PS5's CP runs or skips the wait with the range. Off: split as before.
 	void SetCondWaitsNative(bool on) { m_cond_waits_native = on; }
@@ -1780,7 +1781,7 @@ private:
 	bool                         m_typed_base_elision = false; // SetTypedBaseElision
 	bool                         m_cp_dma_idle       = true;
 	bool                         m_waits_verbatim    = false;
-	bool                         m_cond_waits_native = true;
+	bool                         m_cond_waits_native = false;
 	bool                         m_gds_dma_sync      = false;
 	uint32_t                     m_write_data_native = 0;
 	bool                         m_collect_refs      = true;

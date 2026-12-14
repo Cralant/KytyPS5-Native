@@ -33,6 +33,7 @@ struct Boundary {
 	std::vector<uint32_t> before;       // PM4 before the gate (pack dispatches)
 	std::vector<uint32_t> after;        // PM4 after the gate (COND_EXEC-guarded unpack); may be empty
 	bool                  skip_dispatch = false; // HLX replaces the title's FSR3: drop the accumulate dispatch itself
+	bool                  reads_later   = false; // (composite route) the title's draw after the boundary reads HLX's output
 };
 
 // Compute SH registers (dword offsets from 0x2c00) the inserted dispatches write. The translator
@@ -142,6 +143,10 @@ void BoundarySubmitted(uint64_t id, int fence_fd);
 // KYTY_NATIVE_UPSCALER_STALL=1 (diagnostic): where the translator writes the GPU clock at a gated boundary's end
 // (`which` 0) and where the frame resumes after the gate (1), to measure the whole stall; 0 when off.
 uint64_t StallStampAddr(uint64_t id, unsigned which);
+// KYTY_HLX_DEFER_FREE=1: where the translator has the GPU write (RELEASE_MEM at end of pipe) the id of the last
+// boundary whose reads of HLX's shared textures are finished, one dword per ring (`compute`); 0 when off. A call
+// records `id` as that ring's latest reader: the helper's imports are freed only after the GPU has written it.
+uint64_t RefDoneAddr(uint64_t id, bool compute);
 
 // ---- Frame generation guides (FSR 3 frame interpolation in Kyty's presenter, window/frameGen.cpp) ----
 // At each verified FSR3 boundary, with any upscaler, the title's own depth and motion vectors are copied
@@ -219,6 +224,24 @@ bool FgHudlessDisplayWanted();
 // slot, as the real frame holds the scene (the profile's 8_8_8_8 repack). Refused (with hudless_skipped logged once)
 // when the target is not what the copy can read. True when emitted.
 bool FgHudlessDisplayCopy(const HudlessDisplay::DisplayTarget& target, std::vector<uint32_t>& ib);
+// HDR with a UI blended into the scene before the composite (taa.hudless.hdr_ui_blend_shader_hashes; the open-world
+// title blends its UI into the scene-referred intermediate with b5196ef7, then 7012ebb0 encodes PQ into the display,
+// so a copy after the composite holds the UI). Frame generation on and the HDR pass in use, no switch of its own:
+// - FgHdrUiSnapshot, before a draw: when `ps` is a listed UI blend and the frame's first, the dispatch copying its
+//   colour target (the scene alone) into one Kyty buffer (writes kTouchedSh; the caller adds the barriers and puts
+//   the title's registers back). The buffer is made once, on its own thread, at the first HDR frame that wants it.
+// - FgHdrReplayDraw, before the HDR composite: user data 0-1 pointed at a copy of the composite's descriptor table
+//   whose T# of that target reads the snapshot. The translator draws the composite once with it, copies the display
+//   as the HUD-less frame (FgHudlessDisplayCopy), restores user data 0-1, and the title's own draw then covers the
+//   display again. The T# is learned at a composite and used from the next frame on.
+bool FgHdrUiSnapshot(uint64_t ps, uint64_t target, uint32_t w, uint32_t h, uint32_t format, bool dcc, std::vector<uint32_t>& ib);
+bool FgHdrReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib);
+// Right after FgHdrUiSnapshot emitted this frame's copy: user data 0-1 pointed at a copy of the UI blend's descriptor
+// table whose UI texture (T# +0x20) is an empty one, and in `cb_base` the snapshot's address for CB_COLOR0. The
+// translator draws the blend once into the snapshot with them (and puts CB_COLOR0 and user data 0-1 back): the blend
+// adds its full-screen dither without any UI (PPSA38500's b5196ef7 dithers every pixel, so a snapshot without it differs
+// from the real frame by one float step in half the pixels, which frame generation takes for UI).
+bool FgHdrUiBlendReplay(const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib, uint64_t* cb_base);
 // Presenter thread: the guide buffer once allocated (a new DMA-BUF fd the caller owns), else -1.
 int  FgBufferFd(uint64_t* size, uint64_t* generation);
 // Presenter, at a flip: the set of boundary `want` (the boundary that flip follows, FgFlipBoundary), held until

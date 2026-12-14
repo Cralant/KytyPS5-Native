@@ -74,7 +74,7 @@ bool Read(uint64_t addr, T* out) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// GTA VI PPSA38500 01.002.001 (eboot sha256 f32c890c...), RVAs in the main executable. From David's fork.
+// PPSA38500 PPSA38500 01.002.001 (eboot sha256 f32c890c...), RVAs in the main executable. From David's fork.
 // ---------------------------------------------------------------------------------------------------------------------
 
 constexpr const char* kTitleId = "PPSA38500";
@@ -1001,14 +1001,14 @@ void Initialize(Program* main_program) {
 		return;
 	}
 	if (!Common::EqualNoCase(title_id, kTitleId) || version != kVersion) {
-		g_state.status = "Off: no graphics settings for " + title_id + " " + version + " (GTA VI " + kVersion + " only)";
+		g_state.status = "Off: no graphics settings for " + title_id + " " + version + " (PPSA38500 " + kVersion + " only)";
 		::printf("[GraphicsSettings] %s\n", g_state.status.c_str());
 		return;
 	}
 	g_state.base = main_program->base_vaddr;
 	g_state.size = main_program->mapped_size;
 	if (!VerifyFingerprints(g_state)) {
-		g_state.status = "Off: GTA VI code fingerprints differ (another build of the executable)";
+		g_state.status = "Off: PPSA38500 code fingerprints differ (another build of the executable)";
 		::printf("[GraphicsSettings] %s\n", g_state.status.c_str());
 		return;
 	}
@@ -1049,7 +1049,7 @@ void Initialize(Program* main_program) {
 	for (const auto& st: g_state.settings) {
 		overrides += st.has_override ? 1 : 0;
 	}
-	::printf("[GraphicsSettings] active for GTA VI, %zu settings, %zu set in %s\n", g_state.settings.size(), overrides,
+	::printf("[GraphicsSettings] active for PPSA38500, %zu settings, %zu set in %s\n", g_state.settings.size(), overrides,
 	         g_state.config_path.c_str());
 	g_active.store(true, std::memory_order_release);
 	g_needs_work.store(true, std::memory_order_release);
@@ -1191,7 +1191,7 @@ bool StageStep(const std::string& id, int delta) {
 	if (st->original_known && ValuesEqual(d, st->staged, st->original)) {
 		st->staged_has = false;
 	}
-	s.last_action = std::string("Staged ") + d.label + " = " + (st->staged_has ? Format(d, st->staged) : "game's own") +
+	s.last_action = std::string("Staged ") + d.label + " = " + (st->staged_has ? Format(d, st->staged) : "default") +
 	                " (Apply to use it)";
 	Bump();
 	return true;

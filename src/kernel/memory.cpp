@@ -1665,13 +1665,15 @@ void Initialize() {
 	// KYTY_DIRECT_MEMORY_MB raises the direct arena past what a console of this mode reports; unset,
 	// the plan is exactly the console's own (see memoryBudget.h for why a title may need more).
 	const auto direct_override = ParseDirectMemoryMiB(std::getenv("KYTY_DIRECT_MEMORY_MB"));
+	// KYTY_DIRECT_MEMORY_SHRINK_MB takes MiB off it (opt-in per title; memoryBudget.h).
+	const auto direct_shrink = ParseDirectMemoryMiB(std::getenv("KYTY_DIRECT_MEMORY_SHRINK_MB"));
 	const auto plan = PlanGuestMemory(memory_budget, RESERVED_CACHE_SIZE, table_overhead,
-	                                  g_flexible_memory_size, direct_override);
+	                                  g_flexible_memory_size, direct_override, direct_shrink);
 	EXIT_IF(!plan.valid);
 	g_guest_memory_size = plan.guest_memory;
-	LOGF("\t flexible memory size = %" PRIu64 " MiB, direct memory size = %" PRIu64 " MiB%s\n",
+	LOGF("\t flexible memory size = %" PRIu64 " MiB, direct memory size = %" PRIu64 " MiB%s%s\n",
 	     g_flexible_memory_size / (1024ull * 1024ull), plan.direct / (1024ull * 1024ull),
-	     direct_override != 0 ? " (KYTY_DIRECT_MEMORY_MB)" : "");
+	     direct_override != 0 ? " (KYTY_DIRECT_MEMORY_MB)" : "", direct_shrink != 0 ? " (KYTY_DIRECT_MEMORY_SHRINK_MB)" : "");
 
 	// The GEM backing also holds program and runtime memory, past the physical memory (ProgramBacking).
 	const char* gem_env = std::getenv("KYTY_NATIVE_GPU_GEM");

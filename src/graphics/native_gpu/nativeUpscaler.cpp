@@ -14,6 +14,7 @@
 #include "graphics/native_gpu/upscaler/upscalerShaders.h"
 #include "graphics/shader/shaderBindings.h"
 #include "kernel/memory.h"
+#include "loader/renderModeTable.h"
 #include "loader/renderResolution.h"
 
 #include <dirent.h>
@@ -242,6 +243,46 @@ const TitleProfile& Prof() {
 	return p;
 }
 
+// KYTY_UPSCALER_RR_COMPOSITE=1 (the title's env file; off by default): a Render resolution choice that the start-only
+// backend wrote (renderModeTable.cpp, Demon's Souls 01.007.000: Fixed, every display mode) counts as a startup render
+// preset for the profile's composite route. That title's TAA writes at its render size (render = output, 1920x1080 at
+// fixed:1080, measured 2026-12-12), so HLX / FSR 3.1 (Kyty) placed at the TAA would upscale nothing; on the composite
+// route they take the post-processed render-size scene at the final composite (upscale_composite) and write the
+// composite's scene at the output size, as PPSA38500's startup presets do. Before this, only a KYTY_RENDER_PRESET_PATCH
+// plan (taa_startup_presets) opened the route. The grid level of the written size (> 0), or -1; decided once, after the
+// executable was patched (LoadSettings), and logged with the reason when it does not apply.
+int RrCompositeLevel() {
+	static const int level = [] {
+		const char* v = std::getenv("KYTY_UPSCALER_RR_COMPOSITE");
+		if (v == nullptr || std::strcmp(v, "1") != 0) return -1;
+		const TitleProfile& P = Prof();
+		const auto          i = Loader::RenderModeTable::State();
+		const char*         why = "";
+		int                 l   = -1;
+		if (!P.usable || !P.taa || P.taa_composite_hash == 0) {
+			why = "the profile has no final composite";
+		} else if (P.taa_startup_presets) {
+			why = "a startup render preset plan decides the render size";
+		} else if (i.status != 1 || i.height <= 0 || i.width <= 0) {
+			why = "the render mode table wrote no render size at this start";
+		} else if (!i.every_mode) {
+			why = "the written size applies to one display mode only (a Fixed choice applies to every mode)";
+		} else if (i.height >= 2160 || (2160 - i.height) % 72 != 0 ||
+		           LevelSize((2160 - i.height) / 72).first != static_cast<uint32_t>(i.width)) {
+			why = "the written size is not a level below 4K";
+		} else {
+			l = (2160 - i.height) / 72;
+		}
+		LogJson("{\"event\":\"rr_composite\",\"level\":%d,\"render\":[%d,%d],\"why\":\"%s\"}", l, i.width, i.height, why);
+		return l;
+	}();
+	return level;
+}
+// The render size is fixed for this start: a startup render preset plan, or the render mode table's (above).
+bool StartupSized() {
+	return Prof().taa_startup_presets || RrCompositeLevel() > 0;
+}
+
 // The title's final composite pass: the SDR one (upscale_composite) or its HDR one (upscale_composite.hdr). Which one
 // runs is the title's choice (its own HDR setting), not only what videoOut told it: the pass that matched decides
 // (g_composite_seen); before any did, what videoOut told the title (NoteTitleHdr). The HDR scene is scene-referred: no
@@ -304,6 +345,7 @@ constexpr uint64_t kTables       = 0x1000; // kSlots * kTablesPerSlot * 64 bytes
 constexpr uint64_t kFlags        = 0x10000; // one dword per slot: 1 = run the unpack
 constexpr uint64_t kFailFlags    = kFlags + 0x100;
 constexpr uint64_t kStamps       = 0x10400; // KYTY_NATIVE_UPSCALER_STALL: two GPU clocks per slot (16 bytes)
+constexpr uint64_t kRefDone      = 0x10800; // KYTY_HLX_DEFER_FREE: per ring (graphics, compute) the last boundary id whose HLX reads ended
 constexpr uint64_t kCodeScale4A0 = 0x11000;
 constexpr uint64_t kCodeClear1   = 0x12000; // clear1.s: HLX's reactive / composition masks for titles without them (TAA)
 constexpr uint64_t kCodeCopy4Scale = 0x12100; // copy4_scale.s: HLX output x the TAA's exposure into the title's output
@@ -422,6 +464,21 @@ uint64_t          g_early_released = 0, g_early_checked = 0, g_early_suspect = 0
 // two networks, and nothing when HLX is not in use.
 pid_t                 g_hlx_pid = 0;
 std::vector<uint64_t> g_hlx_imports;              // KFD handles of the imported shared textures
+// KYTY_HLX_DEFER_FREE=1: a stopped helper's imports wait here until the GPU has passed the last boundary (and composite
+// draw) that reads them; the translator's RELEASE_MEM writes kRefDone. Bounded: at most kDeferredMax sets, each at most
+// kDeferredMaxSec old; past either, or before a new helper imports at the same addresses, the oldest is freed anyway.
+struct DeferredImports {
+	std::vector<uint64_t> handles;
+	uint32_t              ref[2] {}; // the last reader per ring (graphics, compute) when the helper stopped; 0: none
+	double                since = 0;
+};
+constexpr size_t             kDeferredMax    = 2;
+constexpr double             kDeferredMaxSec = 10.0;
+std::mutex                   g_deferred_mutex;
+std::vector<DeferredImports> g_deferred;
+std::atomic<uint32_t>        g_ref_last[2] {}; // the latest boundary id the translator marked, per ring
+bool                         DeferFreeOn();
+void                         ReapDeferredHlx(double wait_s);
 std::atomic<int>      g_hlx_backend {-1};         // the network the running helper serves (-1: none yet)
 std::atomic<bool>     g_hlx_retire {false};       // stop the helper once no HLX frame is in flight
 std::atomic<int>      g_hlx_spawned_full {-1};    // the running helper was given HLX FSR 4 Full's DLL (1) or HLX FSR 4's (0)
@@ -429,7 +486,7 @@ std::atomic<double>   g_hlx_last_release {0.0};   // when the last HLX boundary 
 std::atomic<int64_t>  g_hlx_spawn_time {0};       // when SpawnHlxServer started the running helper (time(), 0: not by us)
 
 // HLX FSR 4's running shader set when HelixSR's skip list made it leave out one it tries first (HlxSkip::Note, e.g.
-// "tier 1 (skip list)": GTA VI 10.4 instead of 5.0 ms a frame), for the menu's status line. Read from HLX_FSR.log next to
+// "tier 1 (skip list)": PPSA38500 10.4 instead of 5.0 ms a frame), for the menu's status line. Read from HLX_FSR.log next to
 // the DLL once per helper start, right after the layout reply (the context exists then, and the log's line with it);
 // a log not yet written for this start (older than the spawn) or without a running tier is looked at again from Status()
 // at most every 3 s, kHlxTierTries times in all. Cleared when the helper stops. Never on the frame path.
@@ -767,6 +824,7 @@ bool ConnectHlx(uint64_t total) {
 			got = true;
 		}
 	}
+	if (got && DeferFreeOn()) ReapDeferredHlx(2.0); // (a stopped helper's imports at these addresses go first)
 	for (unsigned k = 0; k < 6 && got; k++) {
 		const unsigned i = kHlxOrder[k];
 		const auto&    r = g_dev.region[i];
@@ -845,6 +903,8 @@ bool EnsureControl() {
 	std::memcpy(control.cpu + kCodeFgHudless, k_upscaler_fg_hudless, sizeof(k_upscaler_fg_hudless));
 	static_assert(sizeof(k_upscaler_cal_luma) <= 0x200 && kCodeCalLuma + 0x200 <= kCalTables && kCalTables + 0x300 <= kControlSize);
 	std::memcpy(control.cpu + kCodeCalLuma, k_upscaler_cal_luma, sizeof(k_upscaler_cal_luma));
+	*reinterpret_cast<volatile uint32_t*>(control.cpu + kRefDone)      = 0;
+	*reinterpret_cast<volatile uint32_t*>(control.cpu + kRefDone + 4u) = 0;
 	__builtin_ia32_sfence();
 	g_dev.control = control; // (readers test control.cpu, written last below)
 	return true;
@@ -864,7 +924,7 @@ bool InitDevice(const Snapshot& s) {
 	// Performance. RAM is this machine's tightest resource (Yotei leaves ~1 GB of 16 GB). The title's own
 	// dynamic resolution renders up to the output size.
 	const auto level = LevelSize(g_level.load());
-	const bool fixed = level.first != 0 && ((out_w == 3840 && out_h == 2160) || Prof().taa_startup_presets);
+	const bool fixed = level.first != 0 && ((out_w == 3840 && out_h == 2160) || StartupSized());
 	// HLX's output at the chosen output resolution (a fixed preset only: the title's own dynamic resolution renders
 	// up to 4K): its network and its output texture at that size, scaled into the title's 4K output (scale4_a0).
 	const auto target = TargetSize();
@@ -925,7 +985,7 @@ bool InitDevice(const Snapshot& s) {
 		// The composite route: the TAA's output is render-sized, so the target above never applies. HLX's output there is
 		// the composite's scene, whose bicubic stretch takes it to the display: KYTY_UPSCALE_OUTPUT 1440 / 1800 sizes it
 		// (HLX 1080p -> 1440p, the title's composite -> 4K), at the display's aspect ratio. An output equal to the render
-		// height (GTA VI quality 2560x1440 at output 1440) is HLX at 1:1 (anti-aliasing only); an output below the render
+		// height (PPSA38500 quality 2560x1440 at output 1440) is HLX at 1:1 (anti-aliasing only); an output below the render
 		// height is not applied (HLX does not downscale): HLX keeps the 4K output then, and the log says so once.
 		if (fixed && i == kOutput && GetMode() == Mode::Hlx && CompositeRouteWanted()) {
 			const int h = TargetHeight(static_cast<UpscalerKind>(g_upscaler.load()), g_output_h.load());
@@ -947,7 +1007,7 @@ bool InitDevice(const Snapshot& s) {
 		// KYTY_UPSCALER_FIT: the title's own target extent where neither a preset nor the output setting sized the region.
 		// The output keeps the output setting's size (a deliberate scale, scale4_a0); only an extent-sized output can grow.
 		// Not the composite route's output: the TAA's output target is render-sized there, and HLX's output is the
-		// composite's scene at the output setting's height or 4K (GTA VI: fitted, HLX ran 1:1 at the render size).
+		// composite's scene at the output setting's height or 4K (PPSA38500: fitted, HLX ran 1:1 at the render size).
 		const bool composite_out = i == kOutput && fixed && GetMode() == Mode::Hlx && CompositeRouteWanted();
 		if (fit && (r.w == base_w && r.h == base_h) && !(fixed && i != kOutput) && !composite_out) {
 			fit_size(r, s.res[i].t.Width5() + 1u, s.res[i].t.Height5() + 1u, i == kOutput ? need_out : need_in);
@@ -2329,6 +2389,58 @@ bool EarlyRelease(const Snapshot& s) {
 
 // Stops the helper: closes its socket (it exits), unmaps and frees the imported textures, waits for its process
 // to go, and leaves the device to be set up again (a new helper) when HLX is wanted next. Worker thread only.
+bool DeferFreeOn() {
+	static const bool on = HlxEnvOn("KYTY_HLX_DEFER_FREE");
+	return on;
+}
+void FreeImports(const std::vector<uint64_t>& handles) {
+	auto*    gem = Libs::LibKernel::Memory::GetGemBacking();
+	uint32_t gpu = gem != nullptr ? gem->KfdGpuId() : 0;
+	for (const uint64_t h: handles) {
+		kfd_ioctl_unmap_memory_from_gpu_args um {};
+		um.handle               = h;
+		um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&gpu);
+		um.n_devices            = 1;
+		ioctl(KfdFd(), AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um);
+		kfd_ioctl_free_memory_of_gpu_args fr {};
+		fr.handle = h;
+		ioctl(KfdFd(), AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
+	}
+}
+// Has the GPU written (at end of pipe) every ring's last reader id of `d`?
+bool RefsPassed(const DeferredImports& d) {
+	if (g_dev.control.cpu == nullptr) return true;
+	for (unsigned r = 0; r < 2; r++) {
+		const uint32_t done = *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kRefDone + r * 4u);
+		if (d.ref[r] != 0 && static_cast<int32_t>(done - d.ref[r]) < 0) return false;
+	}
+	return true;
+}
+// Frees the deferred sets the GPU is done with, and those past the bound. wait_s > 0 (a new helper is about to import
+// at the same addresses): waits up to wait_s for the GPU, then frees whatever is left.
+void ReapDeferredHlx(double wait_s) {
+	std::lock_guard lock(g_deferred_mutex);
+	const double    t0 = MonoSec();
+	for (;;) {
+		const double now = MonoSec();
+		for (auto it = g_deferred.begin(); it != g_deferred.end();) {
+			const bool passed  = RefsPassed(*it);
+			const bool evicted = !passed && (now - it->since > kDeferredMaxSec || (wait_s > 0 && now - t0 >= wait_s));
+			if (passed || evicted) {
+				FreeImports(it->handles);
+				LogJson("{\"event\":\"hlx_deferred_free\",\"ms\":%.0f,\"evicted\":%d,\"ref\":[%u,%u],\"done\":[%u,%u]}",
+				        (now - it->since) * 1e3, evicted ? 1 : 0, it->ref[0], it->ref[1],
+				        g_dev.control.cpu != nullptr ? *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kRefDone) : 0u,
+				        g_dev.control.cpu != nullptr ? *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kRefDone + 4u) : 0u);
+				it = g_deferred.erase(it);
+			} else {
+				++it;
+			}
+		}
+		if (g_deferred.empty() || wait_s <= 0) return;
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+}
 void TeardownHlx() {
 	if (g_hlx_out_fd >= 0) {
 		close(g_hlx_out_fd);
@@ -2341,17 +2453,32 @@ void TeardownHlx() {
 		close(g_hlx);
 		g_hlx = -1;
 	}
-	auto*    gem = Libs::LibKernel::Memory::GetGemBacking();
-	uint32_t gpu = gem != nullptr ? gem->KfdGpuId() : 0;
-	for (const uint64_t h: g_hlx_imports) {
-		kfd_ioctl_unmap_memory_from_gpu_args um {};
-		um.handle               = h;
-		um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&gpu);
-		um.n_devices            = 1;
-		ioctl(KfdFd(), AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um);
-		kfd_ioctl_free_memory_of_gpu_args fr {};
-		fr.handle = h;
-		ioctl(KfdFd(), AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
+	// Without KYTY_HLX_DEFER_FREE the imports go now (as before). With it they wait until the GPU has passed the last
+	// boundary or composite draw that reads them: work queued behind a held gate can still run after this point.
+	if (DeferFreeOn() && !g_hlx_imports.empty()) {
+		DeferredImports d;
+		d.handles = g_hlx_imports;
+		d.ref[0]  = g_ref_last[0].load();
+		d.ref[1]  = g_ref_last[1].load();
+		d.since   = MonoSec();
+		if (RefsPassed(d)) {
+			FreeImports(d.handles);
+		} else {
+			{
+				std::lock_guard lock(g_deferred_mutex);
+				while (g_deferred.size() >= kDeferredMax) { // the bound: the oldest goes first
+					FreeImports(g_deferred.front().handles);
+					LogJson("{\"event\":\"hlx_deferred_free\",\"ms\":%.0f,\"evicted\":1,\"ref\":[%u,%u],\"why\":\"full\"}",
+					        (MonoSec() - g_deferred.front().since) * 1e3, g_deferred.front().ref[0], g_deferred.front().ref[1]);
+					g_deferred.erase(g_deferred.begin());
+				}
+				g_deferred.push_back(d);
+			}
+			LogJson("{\"event\":\"hlx_deferred\",\"handles\":%zu,\"ref\":[%u,%u],\"done\":[%u,%u]}", d.handles.size(), d.ref[0], d.ref[1],
+			        *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kRefDone), *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kRefDone + 4u));
+		}
+	} else {
+		FreeImports(g_hlx_imports);
 	}
 	g_hlx_imports.clear();
 	g_dev.hlx = {};
@@ -2401,6 +2528,7 @@ void TeardownHlx() {
 // From the worker, between frames: a requested stop happens once no HLX boundary is in flight and the last one's
 // unpack (it reads the shared output right after its release) has long run.
 void MaybeRetireHlx() {
+	if (DeferFreeOn()) ReapDeferredHlx(0);
 	if (!g_hlx_retire.load() || g_dev.state.load(std::memory_order_acquire) != 2) {
 		if (g_hlx_retire.load() && g_dev.state.load() != 1) g_hlx_retire.store(false); // nothing running
 		return;
@@ -2914,7 +3042,7 @@ void LoadSettings() {
 	// KYTY_RENDER_RESOLUTION (the Render resolution rows' choice, the menu file; no line: as before, e.g. Ghost of
 	// Yotei's title-default preset): game = the game's own dynamic resolution; fixed:<H> = the level nearest not above
 	// H; scale:<N> = N percent of the current mode's best size, found by a probe at the first frames (ApplyLevel; the
-	// game's own until then). Mapped tables only; the GTA VI backend reads it itself (runtimeLinker.cpp).
+	// game's own until then). Mapped tables only; the PPSA38500 backend reads it itself (runtimeLinker.cpp).
 	if (Prof().drs) {
 		const char* rr = std::getenv("KYTY_RENDER_RESOLUTION");
 		const auto  c  = RR::Parse(rr);
@@ -2950,7 +3078,11 @@ void LoadSettings() {
 	if (Prof().taa_dynamic_framegen_only && g_framegen.load() == static_cast<int>(FrameGenMode::Fsr3)) {
 		g_framegen = static_cast<int>(FrameGenMode::Fsr3Dynamic);
 	}
-	if (!Prof().drs && !Prof().taa_startup_presets) { // otherwise the title keeps its own dynamic resolution
+	if (const int l = RrCompositeLevel(); l > 0) { // the render mode table's size, whatever a preset line asked
+		g_level  = l;
+		g_preset = PresetOfLevel(l);
+	}
+	if (!Prof().drs && !StartupSized()) { // otherwise the title keeps its own dynamic resolution
 		if (g_level.load() >= 0 || g_preset.load() != static_cast<int>(Preset::Dynamic)) {
 			LogJson("{\"event\":\"settings\",\"preset_ignored\":\"%s\",\"why\":\"render-resolution controller not mapped for this executable\"}",
 			        PresetName(static_cast<Preset>(g_preset.load())));
@@ -3088,10 +3220,10 @@ const char* PresetName(Preset p) {
 const char* UpscalerName(UpscalerKind u) {
 	// The title's own upscaler, whatever it is. What it is shows only where a usable profile says so: its TAA for a
 	// taa_paths_v1 profile, else the FSR3 passes the profile matched. Without a profile Kyty does not know.
-	if (u == UpscalerKind::Hlx) return "HLX FSR 4";
+	if (u == UpscalerKind::Hlx) return "HLX FSR 4.1.2 Lite";
 	if (u == UpscalerKind::HlxDlss) return "HLX DLSS (Model E)";
 	if (u == UpscalerKind::Fsr3) return "FSR 3.1 (Kyty)";
-	if (u == UpscalerKind::HlxFull) return "HLX FSR 4 Full";
+	if (u == UpscalerKind::HlxFull) return "HLX FSR 4.1.2 Full";
 	return !Prof().usable ? "Game default" : Prof().taa ? "Game default (TAA)" : "Game default (FSR3)";
 }
 bool UpscalerAvailable(UpscalerKind u) {
@@ -3108,14 +3240,14 @@ int TargetHeight(UpscalerKind u, int output_h) {
 // Ultra Quality 7 (2944x1656, 1.30x), Quality 10 (2560x1440, 1.5x), Balanced 12 (2304x1296, 1.67x), Performance
 // 15 (1920x1080, 2.0x), Ultra Performance 20 (1280x720, 3.0x). At 1440p: 10, 15, 17 (1664x936), 18, 20, 23.
 int PresetLevelFor(Preset p, int target_h) {
-	if (!Prof().drs && !Prof().taa_startup_presets) return -1;
+	if (!Prof().drs && !StartupSized()) return -1;
 	// A startup render patch fixes the render size against the title's 4K output (the profile's levels: quality 10,
 	// balanced 12, performance 15), whatever HLX's output: measured from KYTY_UPSCALE_OUTPUT's height instead, the
 	// level is not the patched render size and the composite route never runs (performance at 1440 = 1280x720).
 	// KYTY_RENDER_PRESET_SCALED=1: a plan made for HLX's output height (gta-render-preset.py) says which output its render
 	// size is relative to (taa_preset_reference_height, StartupPresetReferenceHeight; 2160 for the shipped plans), and the
 	// level is measured against that: the same grid the generator picked the render size from (dmorazasanchez, 7cd7f8f1e).
-	if (Prof().taa_startup_presets) target_h = Prof().taa_preset_reference_height;
+	if (StartupSized()) target_h = Prof().taa_preset_reference_height; // (2160 without a scaled plan)
 	double ratio = 0;
 	switch (p) {
 		case Preset::Dlaa: ratio = 1.0; break;
@@ -3400,7 +3532,8 @@ void ApplySettings(const Settings& in) {
 		g_up_note.clear();
 	}
 	const int output_h = in.output_h == 1800 || in.output_h == 1440 ? in.output_h : 0;
-	const int level    = in.preset == Preset::Custom ? in.level : PresetLevelFor(in.preset, TargetHeight(in.upscaler, output_h));
+	int       level    = in.preset == Preset::Custom ? in.level : PresetLevelFor(in.preset, TargetHeight(in.upscaler, output_h));
+	if (const int l = RrCompositeLevel(); l > 0) level = l; // (the render mode table's size holds until the next start)
 	if (static_cast<int>(in.upscaler) != g_upscaler.load() && g_dev.state.load(std::memory_order_acquire) == 2 && g_hlx >= 0) {
 		g_hlx_retire.store(true); // the running helper goes: another network gets a fresh one, the title's FSR3 none
 	}
@@ -4244,7 +4377,7 @@ bool DespeckleWanted() {
 	return DespeckleMode() != 0;
 }
 bool CompositeRouteWanted() {
-	return Prof().taa_startup_presets && Prof().taa_composite_hash != 0 && g_level.load() > 0 && GetMode() == Mode::Hlx;
+	return StartupSized() && Prof().taa_composite_hash != 0 && g_level.load() > 0 && GetMode() == Mode::Hlx;
 }
 template <class T>
 void SetField(Snapshot& s, unsigned o, T v) {
@@ -4622,6 +4755,230 @@ bool FgHudlessDisplayCopy(const HudlessDisplay::DisplayTarget& target, std::vect
 		        static_cast<unsigned long long>(target.base), target.width, target.height, target.tile, target.format, target.order);
 	}
 	return emitted;
+}
+
+// ---- HDR HUD-less frame: the composite replayed over a snapshot taken before the UI blend (nativeUpscaler.h) ----
+namespace {
+constexpr uint64_t kHdrSnapTables       = 0xD000; // the snapshot's copy4 tables, one 64-byte table per guide set
+constexpr uint64_t kHdrReplayTables     = 0xD200; // the replayed composite's descriptor table copies, 256 bytes per guide set
+constexpr uint32_t kHdrReplayTableBytes = 0x60;   // what the HDR composite reads from its table: V# +0, T#s +0x10 and +0x30, pointers +0x50/+0x58
+constexpr uint64_t kHdrEmptyUi          = 0xD800; // linear 32x32 RGBA16F of zeros (8 KiB): the UI blend's empty UI
+constexpr uint64_t kHdrBlendTables      = 0xF800; // the UI blend's descriptor table copies, 128 bytes per guide set
+constexpr uint32_t kHdrBlendTableBytes  = 0x60;   // what the UI blend reads from its table: T#s +0 and +0x20, pointers +0x40/+0x48
+static_assert(kEarlyTables + kSlots * 2u * 64u <= kHdrSnapTables && kHdrSnapTables + kFgSets * 64u <= kHdrReplayTables &&
+              kHdrReplayTables + kFgSets * 256u <= kHdrEmptyUi && kHdrEmptyUi + 0x2000u <= kHdrBlendTables &&
+              kHdrBlendTables + kFgSets * 128u <= kFlags && kHdrReplayTableBytes <= 256u && kHdrBlendTableBytes <= 128u);
+struct HdrUi {
+	std::mutex                  mutex;
+	std::map<uint64_t, uint8_t> shaders; // pixel shader address -> 1 a listed UI blend, 0 not (cleared at 4096 entries)
+	std::atomic<int>            state {0}; // the snapshot buffer: 0 none, 1 allocating (own thread), 2 ready, -1 failed
+	KfdBuffer                   buf;
+	uint64_t                    base = 0, bytes = 0; // its 64 KiB-aligned start and the bytes usable from there
+	uint64_t                    cb_id = 0, cb_base = 0; // the frame of the last first UI blend, and that blend's colour target
+	uint32_t                    cb_w = 0, cb_h = 0;
+	ShaderTextureResource       learned {}; // the composite's T# that reads that target (from an earlier frame's composite)
+	bool                        have_learned = false;
+	uint64_t                    snap_id = 0; // the frame whose snapshot was emitted, and the T# it copied
+	ShaderTextureResource       snap_src {};
+	unsigned                    next_snap = 0, next_replay = 0, next_blend = 0, learned_count = 0;
+	bool                        empty_ui = false; // kHdrEmptyUi written
+} g_hdr_ui;
+bool HdrUiConfigured() {
+	return !Prof().taa_hl_hashes_hdr_ui.empty() && !Prof().taa_hl_hashes_hdr.empty();
+}
+// (g_hdr_ui.mutex held)
+bool HdrUiBlendShader(uint64_t ps) {
+	auto it = g_hdr_ui.shaders.find(ps);
+	if (it == g_hdr_ui.shaders.end()) {
+		const uint64_t hash = CodeHash64(ps);
+		if (hash == 0) return false; // (unreadable now: asked again at its next draw)
+		const auto& v = Prof().taa_hl_hashes_hdr_ui;
+		if (g_hdr_ui.shaders.size() >= 4096) g_hdr_ui.shaders.clear();
+		it = g_hdr_ui.shaders.emplace(ps, std::find(v.begin(), v.end(), hash) != v.end() ? 1 : 0).first;
+		if (it->second != 0) {
+			LogJson("{\"event\":\"hdr_ui_blend\",\"address\":\"0x%llx\",\"hash\":\"0x%016llx\"}", static_cast<unsigned long long>(ps),
+			        static_cast<unsigned long long>(hash));
+		}
+	}
+	return it->second != 0;
+}
+// `t` onto the snapshot: same layout, the title's tile swizzle bits (address bits 8-15) kept, so the copy writing it and
+// the replay reading it address it alike.
+ShaderTextureResource HdrUiRebased(const ShaderTextureResource& t) {
+	ShaderTextureResource r  = t;
+	const uint64_t        va = g_hdr_ui.base | (t.Base40() & 0xff00u);
+	r.fields[0]              = static_cast<uint32_t>(va >> 8u);
+	r.fields[1]              = (t.fields[1] & ~0xffu) | (static_cast<uint32_t>(va >> 40u) & 0xffu);
+	return r;
+}
+// A 32-bit target in any tile mode with blocks of up to 64 KiB (128x128 texels at 4 bytes), mip 0 only.
+uint64_t HdrUiBytes(uint32_t w, uint32_t h) {
+	return ((static_cast<uint64_t>(w) + 255u) & ~255ull) * ((static_cast<uint64_t>(h) + 255u) & ~255ull) * 4u;
+}
+// The copy's own view of `t`: DST_SEL X,Y,Z,W = R,G,B,A, so the bits move as they are whatever the title's swizzle.
+ShaderTextureResource HdrUiIdentity(const ShaderTextureResource& t) {
+	ShaderTextureResource r = t;
+	r.fields[3]             = (t.fields[3] & ~0xfffu) | 4u | (5u << 3u) | (6u << 6u) | (7u << 9u);
+	return r;
+}
+} // namespace
+
+bool FgHdrUiSnapshot(uint64_t ps, uint64_t target, uint32_t w, uint32_t h, uint32_t format, bool dcc, std::vector<uint32_t>& ib) {
+	if (ps == 0 || target == 0 || !HdrUiConfigured() || !CompositeHdr() || !FgHudlessDisplayWanted()) return false;
+	const uint64_t id = g_fg_translated.load(std::memory_order_acquire);
+	if (id == 0) return false;
+	std::lock_guard lock(g_hdr_ui.mutex);
+	if (!HdrUiBlendShader(ps) || g_hdr_ui.cb_id == id) return false; // (the frame's first UI blend only)
+	g_hdr_ui.cb_id   = id;
+	g_hdr_ui.cb_base = target;
+	g_hdr_ui.cb_w    = w;
+	g_hdr_ui.cb_h    = h;
+	// CB formats 4-10 hold 32 bits a texel (32, 16_16, 10_11_11, 11_11_10, 10_10_10_2, 2_10_10_10, 8_8_8_8): HdrUiBytes' bound.
+	if (dcc || format < 4u || format > 10u) {
+		static std::atomic<unsigned> told {0};
+		if (told.fetch_add(1) < 2) {
+			LogJson("{\"event\":\"hdr_ui_skipped\",\"why\":\"UI blend target not a 32-bit target without DCC\",\"format\":%u,\"dcc\":%u}",
+			        format, dcc ? 1u : 0u);
+		}
+		return false;
+	}
+	const ShaderTextureResource& t = g_hdr_ui.learned;
+	if (!g_hdr_ui.have_learned || t.Base40() != target || t.Width5() + 1u != w || t.Height5() + 1u != h) return false;
+	const uint64_t need = HdrUiBytes(w, h);
+	const int      st   = g_hdr_ui.state.load(std::memory_order_acquire);
+	if (st == 0) {
+		// One buffer for the process, sized for the first target: a larger target later is refused, not reallocated.
+		g_hdr_ui.state.store(1, std::memory_order_release);
+		std::thread([need] {
+			const bool ok = g_hdr_ui.buf.Create(need + 0x10000u, false);
+			if (ok) {
+				g_hdr_ui.base  = (g_hdr_ui.buf.va + 0xffffu) & ~0xffffull;
+				g_hdr_ui.bytes = need;
+			}
+			LogJson("{\"event\":\"hdr_ui_snapshot_buffer\",\"bytes\":%llu,\"ok\":%u}", static_cast<unsigned long long>(need + 0x10000u),
+			        ok ? 1u : 0u);
+			g_hdr_ui.state.store(ok ? 2 : -1, std::memory_order_release);
+		}).detach();
+		return false;
+	}
+	if (st != 2 || need > g_hdr_ui.bytes) return false;
+	const uint64_t tab = kHdrSnapTables + (g_hdr_ui.next_snap++ % kFgSets) * 64u;
+	WriteCopyTable(tab, HdrUiIdentity(t), HdrUiIdentity(HdrUiRebased(t)));
+	Region r {};
+	r.pitch = w;
+	EmitDispatch(ib, kCodeCopy4, tab, r, w, h, false);
+	g_hdr_ui.snap_id  = id;
+	g_hdr_ui.snap_src = t;
+	static std::atomic<unsigned> logged {0};
+	if (logged.fetch_add(1) < 2) {
+		LogJson("{\"event\":\"hdr_ui_snapshot\",\"boundary\":%llu,\"target\":\"0x%llx\",\"size\":[%u,%u],\"format\":%u,\"snapshot\":\"0x%llx\"}",
+		        static_cast<unsigned long long>(id), static_cast<unsigned long long>(target), w, h, format,
+		        static_cast<unsigned long long>(g_hdr_ui.base));
+	}
+	return true;
+}
+
+bool FgHdrUiBlendReplay(const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib, uint64_t* cb_base) {
+	if ((have & 3u) != 3u || cb_base == nullptr || !HdrUiConfigured()) return false;
+	const uint64_t id    = g_fg_translated.load(std::memory_order_acquire);
+	const uint64_t table = (static_cast<uint64_t>(ud[0]) | (static_cast<uint64_t>(ud[1]) << 32u)) & 0xffffffffffffull;
+	uint32_t       words[kHdrBlendTableBytes / 4u] {};
+	if (id == 0 || table < 0x10000 || TryRead(table, words, sizeof(words)) != sizeof(words)) return false;
+	std::lock_guard lock(g_hdr_ui.mutex);
+	if (g_hdr_ui.snap_id != id || g_hdr_ui.state.load(std::memory_order_acquire) != 2) return false;
+	ShaderTextureResource ui {};
+	std::memcpy(ui.fields, words + 8, 32);
+	if (ui.IsNull()) {
+		static std::atomic<unsigned> told {0};
+		if (told.fetch_add(1) < 2) LogJson("{\"event\":\"hdr_ui_skipped\",\"why\":\"UI blend has no UI texture at +0x20\"}");
+		return false;
+	}
+	if (!g_hdr_ui.empty_ui) {
+		std::memset(g_dev.control.cpu + kHdrEmptyUi, 0, 0x2000);
+		g_hdr_ui.empty_ui = true;
+	}
+	// The empty UI: a private linear 32x32 16_16_16_16_FLOAT texture of zeros (colour 0, alpha 0: nothing blended but the
+	// pass's own dither); the title's sampler, noise texture and constants stay.
+	const uint64_t zero = g_dev.control.va + kHdrEmptyUi;
+	uint32_t       t[8] {};
+	t[0] = static_cast<uint32_t>(zero >> 8u);
+	t[1] = static_cast<uint32_t>(zero >> 40u) | (71u << 20u) | (3u << 30u);
+	t[2] = (31u >> 2u) | (31u << 14u);
+	t[3] = 4u | (5u << 3u) | (6u << 6u) | (7u << 9u) | (9u << 28u);
+	const uint64_t tab = kHdrBlendTables + (g_hdr_ui.next_blend++ % kFgSets) * 128u;
+	auto*          p   = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + tab);
+	for (unsigned i = 0; i < kHdrBlendTableBytes / 4u; i++) p[i] = words[i];
+	for (unsigned i = 0; i < 8; i++) p[8 + i] = t[i];
+	const uint64_t va = g_dev.control.va + tab;
+	ib.push_back(Pkt3(0x76, 3, false)); // SET_SH_REG SPI_SHADER_USER_DATA_PS_0..1
+	ib.push_back(0x00Cu);
+	ib.push_back(static_cast<uint32_t>(va));
+	ib.push_back(static_cast<uint32_t>(va >> 32u));
+	*cb_base = HdrUiRebased(g_hdr_ui.snap_src).Base40();
+	static std::atomic<unsigned> logged {0};
+	if (logged.fetch_add(1) < 2) {
+		LogJson("{\"event\":\"hdr_ui_blend_replay\",\"boundary\":%llu,\"table\":\"0x%llx\",\"ui_format\":%u,\"target\":\"0x%llx\"}",
+		        static_cast<unsigned long long>(id), static_cast<unsigned long long>(table), static_cast<unsigned>(ui.Format()),
+		        static_cast<unsigned long long>(*cb_base));
+	}
+	return true;
+}
+
+bool FgHdrReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib) {
+	if (ps == 0 || (have & 3u) != 3u || !HdrUiConfigured() || !CompositeHdr() || !FgHudlessDisplayWanted()) return false;
+	const uint64_t id = g_fg_translated.load(std::memory_order_acquire);
+	if (id == 0 || g_fg.hl_last.load(std::memory_order_relaxed) == id) return false;
+	const uint64_t table = (static_cast<uint64_t>(ud[0]) | (static_cast<uint64_t>(ud[1]) << 32u)) & 0xffffffffffffull;
+	uint32_t       words[kHdrReplayTableBytes / 4u] {};
+	if (table < 0x10000 || TryRead(table, words, sizeof(words)) != sizeof(words)) return false;
+	std::lock_guard lock(g_hdr_ui.mutex);
+	if (g_hdr_ui.cb_id != id || g_hdr_ui.cb_base == 0) return false; // (no UI blend before it this frame)
+	int                   at = -1;
+	ShaderTextureResource t {};
+	for (uint32_t off = 0; off + 32u <= sizeof(words); off += 16u) {
+		ShaderTextureResource c {};
+		std::memcpy(c.fields, reinterpret_cast<const uint8_t*>(words) + off, 32);
+		if (c.Base40() == g_hdr_ui.cb_base && Plain2D(c) && c.LastLevel() == 0 && c.Width5() + 1u == g_hdr_ui.cb_w &&
+		    c.Height5() + 1u == g_hdr_ui.cb_h) {
+			at = static_cast<int>(off);
+			t  = c;
+			break;
+		}
+	}
+	if (at < 0) {
+		static std::atomic<unsigned> told {0};
+		if (told.fetch_add(1) < 2) {
+			LogJson("{\"event\":\"hdr_ui_skipped\",\"why\":\"no plain 2D T# in the composite's table reads the UI blend's target\","
+			        "\"target\":\"0x%llx\",\"table\":\"0x%llx\"}",
+			        static_cast<unsigned long long>(g_hdr_ui.cb_base), static_cast<unsigned long long>(table));
+		}
+		return false;
+	}
+	if (!g_hdr_ui.have_learned || std::memcmp(g_hdr_ui.learned.fields, t.fields, 32) != 0) {
+		g_hdr_ui.learned      = t;
+		g_hdr_ui.have_learned = true;
+		if (g_hdr_ui.learned_count++ < 4) {
+			LogJson("{\"event\":\"hdr_ui_learned\",\"offset\":%d,\"base\":\"0x%llx\",\"format\":%u,\"size\":[%u,%u]}", at,
+			        static_cast<unsigned long long>(t.Base40()), static_cast<unsigned>(t.Format()), t.Width5() + 1u, t.Height5() + 1u);
+		}
+	}
+	if (g_hdr_ui.snap_id != id || std::memcmp(g_hdr_ui.snap_src.fields, t.fields, 32) != 0) return false;
+	const uint64_t tab = kHdrReplayTables + (g_hdr_ui.next_replay++ % kFgSets) * 256u;
+	auto*          p   = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + tab);
+	for (unsigned i = 0; i < kHdrReplayTableBytes / 4u; i++) p[i] = words[i];
+	const ShaderTextureResource r = HdrUiRebased(t);
+	for (unsigned i = 0; i < 8; i++) p[at / 4 + i] = r.fields[i];
+	const uint64_t va = g_dev.control.va + tab;
+	ib.push_back(Pkt3(0x76, 3, false)); // SET_SH_REG SPI_SHADER_USER_DATA_PS_0..1
+	ib.push_back(0x00Cu);
+	ib.push_back(static_cast<uint32_t>(va));
+	ib.push_back(static_cast<uint32_t>(va >> 32u));
+	static std::atomic<unsigned> logged {0};
+	if (logged.fetch_add(1) < 2) {
+		LogJson("{\"event\":\"hdr_ui_replay\",\"boundary\":%llu,\"table\":\"0x%llx\",\"offset\":%d}", static_cast<unsigned long long>(id),
+		        static_cast<unsigned long long>(table), at);
+	}
+	return true;
 }
 
 namespace {
@@ -5444,6 +5801,13 @@ bool Decide(Snapshot& s) {
 }
 } // namespace
 
+uint64_t RefDoneAddr(uint64_t id, bool compute) {
+	if (!DeferFreeOn() || g_dev.control.cpu == nullptr || id == 0) return 0;
+	auto&    last = g_ref_last[compute ? 1 : 0];
+	uint32_t cur  = last.load();
+	while (static_cast<int32_t>(static_cast<uint32_t>(id) - cur) > 0 && !last.compare_exchange_weak(cur, static_cast<uint32_t>(id))) {}
+	return g_dev.control.va + kRefDone + (compute ? 4u : 0u);
+}
 uint64_t StallStampAddr(uint64_t id, unsigned which) {
 	if (!StallWanted() || g_dev.control.cpu == nullptr) return 0;
 	return g_dev.control.va + kStamps + (id % kSlots) * 16u + which * 8u;
@@ -5810,7 +6174,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	// Each full-screen pixel shader seen here (key: its shader address word, as CodeHash64 takes it) -> -1 not a
 	// composite, 0 the SDR pass, 1 the HDR pass. Bounded: shader addresses change as a title loads and unloads code, so
 	// past kMaxShaders entries the map is cleared and each shader is classified again at its next draw (one CodeHash64).
-	// A title draws far fewer distinct full-screen shaders (about 200 on GTA VI).
+	// A title draws far fewer distinct full-screen shaders (about 200 on PPSA38500).
 	constexpr size_t               kMaxShaders = 4096;
 	static std::map<uint64_t, int> shaders;
 	int variant = -1;
@@ -5838,7 +6202,13 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		        CompositeSceneFormat(), g_layout_hdr.load());
 	}
 	// (Matched before HLX runs: its start waits for the first one, DeviceReady, so its colour flags fit the pass.)
-	if (!RuntimeVerified() || Calibrating() || g_dev.state.load() != 2 || cu + 1u >= 16u || ((ud_have >> cu) & 3u) != 3u) return false;
+	// Only while the helper is up: after a failed frame (g_hlx_healthy), a retire, or the teardown that unmaps its
+	// textures, the composite keeps the title's scene. Demon's Souls 2026-12-12 13:46 (FSR 3.1 (Kyty) failed for memory
+	// at fixed:1080): the composite kept sampling HLX's unmapped output (GPU page faults at its address), then the gfx
+	// ring timed out. (After the variant is recorded above: PPSA38500's helper start waits for it.)
+	if (!RuntimeVerified() || Calibrating() || g_dev.state.load() != 2 || !g_hlx_healthy.load() || g_hlx_retire.load() || cu + 1u >= 16u ||
+	    ((ud_have >> cu) & 3u) != 3u)
+		return false;
 	if (g_layout_hdr.load() >= 0 && g_layout_hdr.load() != variant) {
 		static std::atomic<unsigned> noted {0};
 		if (noted.fetch_add(1) < 2) LogJson("{\"event\":\"composite_variant_changed\",\"pass\":\"%s\"}", variant == 1 ? "hdr" : "sdr");
@@ -5922,7 +6292,8 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		if (!g_composite_taa) return false;
 		// Only the composite of a frame whose TAA the route replaced: a frame that kept the title's TAA (its capture
 		// failed, or the route was not ready) shows the title's own image, never HLX over another frame's inputs.
-		if (P.taa_composite_table && (g_composite_armed == 0 || g_composite_taa->id != g_composite_armed)) return false;
+		// (Every composite kind: scene_ui_bicubic_v1 (Demon's Souls) took this check's way too only for table titles before.)
+		if (g_composite_armed == 0 || g_composite_taa->id != g_composite_armed) return false;
 		g_composite_armed = 0;
 		frame = *g_composite_taa;
 		if (g_early_guides != 0 && g_early_guides == g_composite_taa->id) { // the TAA pass's copies, not the reused memory
@@ -5955,6 +6326,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		g_pending.push_back(std::make_shared<Snapshot>(frame));
 	}
 	if (!TakeBoundary(packet, ps, false, out)) return false;
+	out->reads_later = true;
 	const float output_dimensions[4] = {static_cast<float>(g_dev.region[kOutput].w), static_cast<float>(g_dev.region[kOutput].h),
 	                                    1.0f / g_dev.region[kOutput].w, 1.0f / g_dev.region[kOutput].h};
 	uint32_t bits[4];
@@ -6421,6 +6793,9 @@ bool CompositeDrawCount(uint32_t) {
 bool TakeComposite(uint64_t, uint64_t, const uint32_t*, uint32_t, Boundary*, uint64_t*) {
 	return false;
 }
+uint64_t RefDoneAddr(uint64_t, bool) {
+	return 0;
+}
 bool SkipFsr3Dispatch(uint64_t) {
 	return false;
 }
@@ -6512,6 +6887,9 @@ bool FgHudlessShaderMatch(uint64_t) { return false; }
 void NoteKeepTaaShader(uint64_t, bool) {}
 bool FgHudlessReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHudlessReplayCopy(uint64_t, uint32_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }
+bool FgHdrUiSnapshot(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, bool, std::vector<uint32_t>&) { return false; }
+bool FgHdrReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) { return false; }
+bool FgHdrUiBlendReplay(const uint32_t*, uint32_t, std::vector<uint32_t>&, uint64_t*) { return false; }
 bool FgHudlessDisplayWanted() {
 	return false;
 }

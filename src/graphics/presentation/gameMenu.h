@@ -3,9 +3,15 @@
 
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
 
 union SDL_Event;
+struct ImFont;
+struct ImTextureData;
 
 namespace Libs::Graphics {
 
@@ -18,7 +24,31 @@ namespace Libs::Graphics {
 bool ProcessGameMenuInput(const SDL_Event& event);
 
 [[nodiscard]] bool     GameMenuOpen() noexcept;
+// menu V2, window thread, after ProcessGameMenuInput: 1 the menu has just opened (the game is to see every pad at
+// rest), 2 it has just closed (the game is to see the sticks and triggers as they are now), 0 nothing to do. Once each.
+[[nodiscard]] int      TakeGameMenuPadSync() noexcept;
 [[nodiscard]] uint64_t GameMenuRevision() noexcept;
+// menu V2 is on (the default; read once). The overlay then loads the menu's font and hands it over (null: ImGui's own font).
+[[nodiscard]] bool     GameMenuV2() noexcept;
+void                   SetGameMenuFont(ImFont* font) noexcept;
+// The menu's font (null before SetGameMenuFont or with menu V1): the performance overlay draws with it too.
+[[nodiscard]] ImFont*  GameMenuFont() noexcept;
+// The running game from param.sfo: its name (the trademark signs dropped, past 48 bytes cut at a character), title
+// ID and version; empty until param.sfo has been loaded (read again until then). Present thread.
+struct RunningTitleInfo {
+	std::string name;
+	std::string id;
+	std::string version;
+};
+[[nodiscard]] const RunningTitleInfo& RunningTitle() noexcept;
+// The local time as HH:MM.
+[[nodiscard]] std::string ClockNow();
+// Present thread: the overlay is to draw a frame although nothing shows (the menu just closed and its trophy icons
+// are still to be released by the backend).
+[[nodiscard]] bool     GameMenuWantsFrame() noexcept;
+// Present thread, inside the ImGui frame: a PNG decoded and shrunk to px x px (area average), registered with ImGui
+// as a user texture; null when it cannot be decoded. Shared by the menu's trophy list and the trophy popup.
+[[nodiscard]] std::unique_ptr<ImTextureData> DecodeMenuIcon(const std::vector<std::byte>& png, int px);
 
 // Present thread, between ImGui::NewFrame() and ImGui::Render().
 void DrawGameMenu(vk::Extent2D extent);

@@ -129,6 +129,7 @@ constexpr uint32_t kCbColorStride    = 0xF;
 constexpr uint32_t kCbColor0View     = 0x31B;
 constexpr uint32_t kCbColor0Info     = 0x31C;
 constexpr uint32_t kCbDccEnable      = 1u << 28u; // CB_COLORn_INFO.DCC_ENABLE
+constexpr uint32_t kCbBlend0Control  = 0x1E0;     // CB_BLEND0_CONTROL (bit 30 ENABLE)
 constexpr uint32_t kCbColor0Attrib   = 0x31D;
 constexpr uint32_t kCbColor0Attrib3  = 0x3B8;
 constexpr uint32_t kCbColor0Cmask    = 0x31F;
@@ -6338,7 +6339,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			// range is refused with the rest of the buffer; work dropped that way can hold a counter
 			// the queue waits on (a deadlock, not a slowdown). The PS5's CP runs or skips the wait
 			// with the range, and the writer is another queue Kyty submits as the title does, so the
-			// GPU can wait for the label. KYTY_NATIVE_GPU_COND_WAITS_NATIVE=0 splits as before.
+			// GPU can wait for the label. Opt-in (KYTY_NATIVE_GPU_COND_WAITS_NATIVE=1); unset splits as before.
 			if (m_cond_waits_native && cond.active && plan == LabelOracle::Plan::Split && m_native_waits &&
 			    label_gpu(addr, wide ? 8u : 4u)) {
 				plan = LabelOracle::Plan::Native;
@@ -6513,6 +6514,14 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
 			body.push_back((4u << 8u) | 7u);
 			emit_barrier_raw(true);
+		}
+		// KYTY_HLX_DEFER_FREE: at end of pipe, the boundary's reads of HLX's textures are done (a composite boundary: only
+		// the previous frame's, its own draw marks it after).
+		if (upscaler.gate != 0) {
+			const uint64_t mark_id = upscaler.reads_later ? upscaler.id - 1u : upscaler.id;
+			if (const uint64_t ref = NativeUpscaler::RefDoneAddr(mark_id, m_compute_ring); ref != 0) {
+				EmitRelease32(body, ref, static_cast<uint32_t>(mark_id), m_compute_ring);
+			}
 		}
 		// The title's own values for every SH register the inserted dispatches wrote.
 		for (const uint32_t off: NativeUpscaler::kTouchedSh) {
@@ -8371,6 +8380,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				uint64_t composite_ud = 0;
 				uint32_t composite_user = 0;
+				uint64_t composite_id = 0;
 				const uint64_t raster_ps = (static_cast<uint64_t>(reg(sh, 0x008)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009) & 0xffu) << 40u);
                 // Native 4K uses a raster postprocess consumer instead of the lower-resolution compute pass.
                 if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaRasterConsumerMatch(raster_ps)) {
@@ -8418,6 +8428,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 							if (base != 0) NativeUpscaler::FgNoteDisplayWrite(base);
 						}
 						emit_upscaler_boundary(composite);
+						composite_id   = composite.id;
 						composite_user = NativeUpscaler::CompositeUserData(); // (DeS 0, the open-world title 2)
 						EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, static_cast<uint32_t>(composite_ud), false);
 						EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, static_cast<uint32_t>(composite_ud >> 32u), false);
@@ -8453,6 +8464,91 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 							const uint64_t base = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) | (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u);
 							if (NativeUpscaler::FgHudlessReplayCopy(base, w, h, tile, replay)) {
 								body.insert(body.end(), replay.begin(), replay.end());
+								emit_barrier_raw(true);
+								for (const uint32_t off: NativeUpscaler::kTouchedSh) {
+									const auto* v = sh.Find(off);
+									EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
+								}
+							}
+						}
+					}
+				}
+#endif
+#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+				// HDR HUD-less frame where the UI is blended into the scene before the composite (nativeUpscaler.h,
+				// FgHdrUiSnapshot): the UI blend's target copied before the blend; at the HDR composite, the composite drawn
+				// once over that copy and the display copied as the HUD-less frame, then the title's composite (full screen,
+				// no blending) draws over the display again.
+				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && bptr[0] == 3 &&
+				    NativeUpscaler::FgHudlessDisplayWanted()) {
+					const uint32_t info = reg(cx, kCbColor0Info), a2 = reg(cx, kCbColor0Attrib2), a3 = reg(cx, kCbColor0Attrib3);
+					const uint64_t cb0  = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
+					                     (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u);
+					const uint32_t cw = ((a2 >> 14u) & 0x3fffu) + 1u, ch = (a2 & 0x3fffu) + 1u;
+					std::vector<uint32_t> hdr_ins;
+					if (reg(cx, kCbColor0View) == 0 &&
+					    NativeUpscaler::FgHdrUiSnapshot(raster_ps, cb0, cw, ch, (info >> 2u) & 0x1fu, (info & kCbDccEnable) != 0, hdr_ins)) {
+						emit_barrier_raw(true); // the scene's colour writes visible to the copy's image reads
+						body.insert(body.end(), hdr_ins.begin(), hdr_ins.end());
+						body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
+						body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH: the copy done before the blend writes its target
+						emit_barrier_raw(true);
+						for (const uint32_t off: NativeUpscaler::kTouchedSh) {
+							const auto* v = sh.Find(off);
+							EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
+						}
+						// The blend once more, into the snapshot with an empty UI: its dither (every pixel) lands there too, so
+						// the HUD-less frame differs from the real one only by the UI. CB_COLOR0 keeps the title's layout (no
+						// fast clear, FMASK or DCC on this target: no metadata of the title's surface is touched).
+						uint32_t ud[16] {}, have = 0;
+						for (uint32_t i = 0; i < 16; ++i) {
+							if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { ud[i] = *v; have |= 1u << i; }
+						}
+						std::vector<uint32_t> blend;
+						uint64_t              snap_cb = 0;
+						if ((info & ((1u << 13u) | (1u << 14u) | kCbDccEnable)) == 0 &&
+						    NativeUpscaler::FgHdrUiBlendReplay(ud, have, blend, &snap_cb) && snap_cb != 0) {
+							const uint32_t base_reg = reg(cx, kCbColor0Base), ext_reg = reg(cx, kCbColor0BaseExt);
+							body.insert(body.end(), blend.begin(), blend.end());
+							EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0Base, PatchContext(kCbColor0Base, static_cast<uint32_t>(snap_cb >> 8u)), false);
+							EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0BaseExt,
+							        PatchContext(kCbColor0BaseExt, (ext_reg & ~0xffu) | (static_cast<uint32_t>(snap_cb >> 40u) & 0xffu)), false);
+							body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
+							EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0Base, PatchContext(kCbColor0Base, base_reg), false);
+							EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0BaseExt, PatchContext(kCbColor0BaseExt, ext_reg), false);
+							for (uint32_t i = 0; i < 2; ++i) EmitSet(body, IT_SET_SH_REG, 0x00Cu + i, PatchSh(0x00Cu + i, ud[i]), false);
+						}
+					} else if (NativeUpscaler::FgHudlessShaderMatch(raster_ps)) {
+						NativeUpscaler::HudlessDisplay::DisplayTarget target {};
+						target.base    = cb0;
+						target.width   = cw;
+						target.height  = ch;
+						target.tile    = (a3 >> 14u) & 31u;
+						target.format  = (info >> 2u) & 0x1fu;
+						target.order   = (info >> 11u) & 0x3u;
+						target.samples = ((reg(cx, kCbColor0Attrib) >> 12u) & 0x7u) + 1u;
+						target.dcc     = (info & kCbDccEnable) != 0;
+						target.view    = reg(cx, kCbColor0View) != 0;
+						uint32_t ud[16] {}, have = 0;
+						for (uint32_t i = 0; i < 16; ++i) {
+							if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { ud[i] = *v; have |= 1u << i; }
+						}
+						const bool blend = (reg(cx, kCbBlend0Control) & (1u << 30u)) != 0;
+						if (blend) {
+							if (static std::atomic<unsigned> told {0}; told.fetch_add(1) < 2) {
+								std::fprintf(stderr, "[native upscaler] {\"event\":\"hdr_ui_skipped\",\"why\":\"HDR composite blends\"}\n");
+							}
+						} else if (NativeUpscaler::FgNoteDisplayWrite(target.base) && NativeUpscaler::FgHdrReplayDraw(raster_ps, ud, have, hdr_ins)) {
+							emit_barrier_raw(true); // the snapshot's colour writes (the blend replay) visible to the composite's reads
+							body.insert(body.end(), hdr_ins.begin(), hdr_ins.end());
+							body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
+							for (uint32_t i = 0; i < 2; ++i) EmitSet(body, IT_SET_SH_REG, 0x00Cu + i, PatchSh(0x00Cu + i, ud[i]), false);
+							std::vector<uint32_t> copy;
+							if (NativeUpscaler::FgHudlessDisplayCopy(target, copy)) {
+								emit_barrier_raw(true); // the replay's colour writes visible to the copy's image reads
+								body.insert(body.end(), copy.begin(), copy.end());
+								body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
+								body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH: the copy's reads done before the title's draw
 								emit_barrier_raw(true);
 								for (const uint32_t off: NativeUpscaler::kTouchedSh) {
 									const auto* v = sh.Find(off);
@@ -8513,6 +8609,10 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				if (composite_ud != 0) {
 					EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, PatchSh(0x00Cu + composite_user, reg(sh, 0x00Cu + composite_user)), false);
 					EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, PatchSh(0x00Du + composite_user, reg(sh, 0x00Du + composite_user)), false);
+					// KYTY_HLX_DEFER_FREE: at end of pipe, the composite draw that sampled HLX's output has finished.
+					if (const uint64_t ref = NativeUpscaler::RefDoneAddr(composite_id, m_compute_ring); ref != 0) {
+						EmitRelease32(body, ref, static_cast<uint32_t>(composite_id), m_compute_ring);
+					}
 				}
 #endif
 				stats.draws++;
