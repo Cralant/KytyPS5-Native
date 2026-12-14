@@ -52,6 +52,13 @@ cp -r "$src/beta/title-defaults" "$src/beta/title-profiles" "$src/beta/astro-tem
 mkdir -p "$app/program/tools"
 cp -r "$src/tools/upscaler-scan" "$app/program/tools/"
 rm -rf "$app/program/tools/upscaler-scan/tests"
+# The Decky plugin Kyty ships, which the Home menu (Settings > System) installs into Decky: DECKY_BUNDLE=<folder
+# holding KytyPS5-Native/>, made by tools/kytyps5-native/kytyps5-decky-bundle.sh. Without it the tab does not show.
+if [ -n "${DECKY_BUNDLE:-}" ]; then
+	test -f "$DECKY_BUNDLE/KytyPS5-Native/plugin.json" || { echo "missing KytyPS5-Native in $DECKY_BUNDLE" >&2; exit 1; }
+	mkdir -p "$app/program/decky"
+	cp -r "$DECKY_BUNDLE/KytyPS5-Native" "$app/program/decky/"
+fi
 find "$app/program" -name __pycache__ -prune -exec rm -rf {} +
 install -m755 "$sync" "$app/program/kytyps5-steam-sync"
 install -m644 "$src/LICENSE" "$app/program/LICENSE"
