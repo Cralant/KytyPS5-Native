@@ -51,7 +51,7 @@
 //      graphics block down between submissions; GFXOFF cost ASTRO BOT five times the late frames. The
 //      helper holds one request while any client asks and drops it when the last one disconnects. When the last
 //      holder (a title) has gone, the page cache is dropped and memory compacted a few seconds later
-//      (MemCleanup; KYTY_LODHW_DROP_CACHES=0 turns that off). While a holder is connected, the evdev touch pad node
+//      (MemCleanup, once Steam is back; KYTY_LODHW_DROP_CACHES=0 turns that off). While a holder is connected, the evdev touch pad node
 //      of every DualSense, DualSense Edge and DualShock 4 is grabbed, so the compositor moves no cursor with it
 //      over the title (PadGrab; KYTY_LODHW_PAD_GRAB=0 turns that off).
 //   op 17 | vmid << 8, size = pasid: every wave of gfx-hub VMID `vmid` (1-7) killed, as the PS5 kernel ends a hung
@@ -63,6 +63,7 @@
 // Build: cc -O2 -pthread -o kyty-lodhw kyty-lodhw.c. Run as root: kyty-lodhw [socket path] [socket group gid]
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
@@ -174,7 +175,14 @@ static int GfxoffRequest(uint32_t allow) {
 // compact_memory 1). A title leaves gigabytes of its files in the page cache, and the next one asks for ~12 GiB of
 // GTT faster than reclaim frees that cache: ASTRO BOT started right after another title was OOM-killed and only
 // came up on the second try. KYTY_LODHW_DROP_CACHES=0 in the service's environment turns it off.
-static const unsigned  kMemSettleSec = 3;
+// The cleanup waits for Steam: it runs once Steam's UI (a steamwebhelper process) has been up for kSteamSettleSec,
+// or after kSteamWaitSec without Steam. A compaction while Steam was down (the run script unloads it for the title)
+// left Steam, at its next start, ignoring the Steam Controller (2026) until its Steam button was pressed: 9 of 9 starts
+// after one, 0 of 5 without, and a compaction with Steam running did not (2026-12-14, ISSUES.md). The cause inside
+// Steam is not known. KYTY_LODHW_CLEANUP_WAIT_STEAM=0 runs it kMemSettleSec after the title, as before.
+static const unsigned  kMemSettleSec   = 3;
+static const unsigned  kSteamSettleSec = 20;
+static const unsigned  kSteamWaitSec   = 180;
 static pthread_mutex_t g_mem = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t        g_mem_gen; // the latest departure; an older cleanup thread stands down
 
@@ -210,18 +218,65 @@ static double MemNow(void) {
 	return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-static void* MemCleanup(void* arg) {
-	const uint64_t  gen    = (uint64_t)(uintptr_t)arg;
-	struct timespec settle = {(time_t)kMemSettleSec, 0};
-	nanosleep(&settle, NULL); // the title's GPU buffers are freed after its process has gone
+// A process named steamwebhelper (Steam's UI) runs.
+static int SteamUiRunning(void) {
+	DIR* d = opendir("/proc");
+	if (d == NULL) {
+		return 0;
+	}
+	int            found = 0;
+	struct dirent* e;
+	while (!found && (e = readdir(d)) != NULL) {
+		if (e->d_name[0] < '1' || e->d_name[0] > '9') {
+			continue;
+		}
+		char path[16 + sizeof(e->d_name)];
+		snprintf(path, sizeof(path), "/proc/%s/comm", e->d_name);
+		FILE* f = fopen(path, "re");
+		if (f == NULL) {
+			continue;
+		}
+		char comm[32] = {0};
+		if (fgets(comm, sizeof(comm), f) != NULL) {
+			found = strncmp(comm, "steamwebhelper", 14) == 0;
+		}
+		fclose(f);
+	}
+	closedir(d);
+	return found;
+}
+
+// A title is running again, or a later departure does the cleanup.
+static int MemCleanupStale(uint64_t gen) {
 	pthread_mutex_lock(&g_hw);
 	const int back = g_gfxoff_holders != 0;
 	pthread_mutex_unlock(&g_hw);
 	pthread_mutex_lock(&g_mem);
 	const int stale = gen != g_mem_gen;
 	pthread_mutex_unlock(&g_mem);
-	if (back || stale) {
-		return NULL; // a title is running again, or a later departure does it
+	return back || stale;
+}
+
+static void* MemCleanup(void* arg) {
+	const uint64_t  gen    = (uint64_t)(uintptr_t)arg;
+	struct timespec settle = {(time_t)kMemSettleSec, 0};
+	nanosleep(&settle, NULL); // the title's GPU buffers are freed after its process has gone
+	if (MemCleanupStale(gen)) {
+		return NULL;
+	}
+	const char* w = getenv("KYTY_LODHW_CLEANUP_WAIT_STEAM");
+	if (w == NULL || w[0] != '0') {
+		unsigned up = 0, waited = 0;
+		for (; waited < kSteamWaitSec && up < kSteamSettleSec; waited++) {
+			struct timespec one = {1, 0};
+			nanosleep(&one, NULL);
+			if (MemCleanupStale(gen)) {
+				return NULL;
+			}
+			up = SteamUiRunning() ? up + 1 : 0;
+		}
+		fprintf(stderr, "kyty-lodhw: after the title: %s after %u s\n",
+		        up >= kSteamSettleSec ? "Steam's UI is up, cleaning up" : "no Steam UI, cleaning up anyway", waited + kMemSettleSec);
 	}
 	const long   before = MemAvailableMiB();
 	const double t0     = MemNow();
