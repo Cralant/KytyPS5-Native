@@ -6258,11 +6258,14 @@ void TestCondExecRecount() {
 	cond_exec(past, 100);
 	past.insert(past.end(), after.begin(), after.end());
 	Check(!t.Translate(past).ok, "a range past the buffer refuses");
-	std::vector<uint32_t> split; // a wait no write satisfies: the IB would be cut inside the range
+	std::vector<uint32_t> split; // a wait no write satisfies: with the rule off the IB is cut inside the range
 	cond_exec(split, 7);
 	AppendWait(split, wait_b, 1);
 	split.insert(split.end(), after.begin(), after.end());
-	Check(!t.Translate(split).ok, "a segment cut inside the range refuses");
+	t.SetCondWaitsNative(false);
+	Check(!t.Translate(split).ok, "a segment cut inside the range refuses with the COND_EXEC rule off");
+	t.SetCondWaitsNative(true);
+	Check(t.Translate(split).ok, "a wait inside the range stays on the GPU");
 }
 
 // A title's COND_EXEC over a draw with its own context (as a title writes it with libSceAgc): a push then clear, the draw's
