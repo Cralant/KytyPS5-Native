@@ -33,6 +33,7 @@ struct Boundary {
 	std::vector<uint32_t> before;       // PM4 before the gate (pack dispatches)
 	std::vector<uint32_t> after;        // PM4 after the gate (COND_EXEC-guarded unpack); may be empty
 	bool                  skip_dispatch = false; // HLX replaces the title's FSR3: drop the accumulate dispatch itself
+	bool                  reads_later   = false; // (composite route) the title's draw after the boundary reads HLX's output
 };
 
 // Compute SH registers (dword offsets from 0x2c00) the inserted dispatches write. The translator
@@ -142,6 +143,10 @@ void BoundarySubmitted(uint64_t id, int fence_fd);
 // KYTY_NATIVE_UPSCALER_STALL=1 (diagnostic): where the translator writes the GPU clock at a gated boundary's end
 // (`which` 0) and where the frame resumes after the gate (1), to measure the whole stall; 0 when off.
 uint64_t StallStampAddr(uint64_t id, unsigned which);
+// KYTY_HLX_DEFER_FREE=1: where the translator has the GPU write (RELEASE_MEM at end of pipe) the id of the last
+// boundary whose reads of HLX's shared textures are finished, one dword per ring (`compute`); 0 when off. A call
+// records `id` as that ring's latest reader: the helper's imports are freed only after the GPU has written it.
+uint64_t RefDoneAddr(uint64_t id, bool compute);
 
 // ---- Frame generation guides (FSR 3 frame interpolation in Kyty's presenter, window/frameGen.cpp) ----
 // At each verified FSR3 boundary, with any upscaler, the title's own depth and motion vectors are copied

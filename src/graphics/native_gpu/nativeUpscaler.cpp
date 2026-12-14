@@ -345,6 +345,7 @@ constexpr uint64_t kTables       = 0x1000; // kSlots * kTablesPerSlot * 64 bytes
 constexpr uint64_t kFlags        = 0x10000; // one dword per slot: 1 = run the unpack
 constexpr uint64_t kFailFlags    = kFlags + 0x100;
 constexpr uint64_t kStamps       = 0x10400; // KYTY_NATIVE_UPSCALER_STALL: two GPU clocks per slot (16 bytes)
+constexpr uint64_t kRefDone      = 0x10800; // KYTY_HLX_DEFER_FREE: per ring (graphics, compute) the last boundary id whose HLX reads ended
 constexpr uint64_t kCodeScale4A0 = 0x11000;
 constexpr uint64_t kCodeClear1   = 0x12000; // clear1.s: HLX's reactive / composition masks for titles without them (TAA)
 constexpr uint64_t kCodeCopy4Scale = 0x12100; // copy4_scale.s: HLX output x the TAA's exposure into the title's output
@@ -463,6 +464,21 @@ uint64_t          g_early_released = 0, g_early_checked = 0, g_early_suspect = 0
 // two networks, and nothing when HLX is not in use.
 pid_t                 g_hlx_pid = 0;
 std::vector<uint64_t> g_hlx_imports;              // KFD handles of the imported shared textures
+// KYTY_HLX_DEFER_FREE=1: a stopped helper's imports wait here until the GPU has passed the last boundary (and composite
+// draw) that reads them; the translator's RELEASE_MEM writes kRefDone. Bounded: at most kDeferredMax sets, each at most
+// kDeferredMaxSec old; past either, or before a new helper imports at the same addresses, the oldest is freed anyway.
+struct DeferredImports {
+	std::vector<uint64_t> handles;
+	uint32_t              ref[2] {}; // the last reader per ring (graphics, compute) when the helper stopped; 0: none
+	double                since = 0;
+};
+constexpr size_t             kDeferredMax    = 2;
+constexpr double             kDeferredMaxSec = 10.0;
+std::mutex                   g_deferred_mutex;
+std::vector<DeferredImports> g_deferred;
+std::atomic<uint32_t>        g_ref_last[2] {}; // the latest boundary id the translator marked, per ring
+bool                         DeferFreeOn();
+void                         ReapDeferredHlx(double wait_s);
 std::atomic<int>      g_hlx_backend {-1};         // the network the running helper serves (-1: none yet)
 std::atomic<bool>     g_hlx_retire {false};       // stop the helper once no HLX frame is in flight
 std::atomic<int>      g_hlx_spawned_full {-1};    // the running helper was given HLX FSR 4 Full's DLL (1) or HLX FSR 4's (0)
@@ -808,6 +824,7 @@ bool ConnectHlx(uint64_t total) {
 			got = true;
 		}
 	}
+	if (got && DeferFreeOn()) ReapDeferredHlx(2.0); // (a stopped helper's imports at these addresses go first)
 	for (unsigned k = 0; k < 6 && got; k++) {
 		const unsigned i = kHlxOrder[k];
 		const auto&    r = g_dev.region[i];
@@ -886,6 +903,8 @@ bool EnsureControl() {
 	std::memcpy(control.cpu + kCodeFgHudless, k_upscaler_fg_hudless, sizeof(k_upscaler_fg_hudless));
 	static_assert(sizeof(k_upscaler_cal_luma) <= 0x200 && kCodeCalLuma + 0x200 <= kCalTables && kCalTables + 0x300 <= kControlSize);
 	std::memcpy(control.cpu + kCodeCalLuma, k_upscaler_cal_luma, sizeof(k_upscaler_cal_luma));
+	*reinterpret_cast<volatile uint32_t*>(control.cpu + kRefDone)      = 0;
+	*reinterpret_cast<volatile uint32_t*>(control.cpu + kRefDone + 4u) = 0;
 	__builtin_ia32_sfence();
 	g_dev.control = control; // (readers test control.cpu, written last below)
 	return true;
@@ -2370,6 +2389,58 @@ bool EarlyRelease(const Snapshot& s) {
 
 // Stops the helper: closes its socket (it exits), unmaps and frees the imported textures, waits for its process
 // to go, and leaves the device to be set up again (a new helper) when HLX is wanted next. Worker thread only.
+bool DeferFreeOn() {
+	static const bool on = HlxEnvOn("KYTY_HLX_DEFER_FREE");
+	return on;
+}
+void FreeImports(const std::vector<uint64_t>& handles) {
+	auto*    gem = Libs::LibKernel::Memory::GetGemBacking();
+	uint32_t gpu = gem != nullptr ? gem->KfdGpuId() : 0;
+	for (const uint64_t h: handles) {
+		kfd_ioctl_unmap_memory_from_gpu_args um {};
+		um.handle               = h;
+		um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&gpu);
+		um.n_devices            = 1;
+		ioctl(KfdFd(), AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um);
+		kfd_ioctl_free_memory_of_gpu_args fr {};
+		fr.handle = h;
+		ioctl(KfdFd(), AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
+	}
+}
+// Has the GPU written (at end of pipe) every ring's last reader id of `d`?
+bool RefsPassed(const DeferredImports& d) {
+	if (g_dev.control.cpu == nullptr) return true;
+	for (unsigned r = 0; r < 2; r++) {
+		const uint32_t done = *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kRefDone + r * 4u);
+		if (d.ref[r] != 0 && static_cast<int32_t>(done - d.ref[r]) < 0) return false;
+	}
+	return true;
+}
+// Frees the deferred sets the GPU is done with, and those past the bound. wait_s > 0 (a new helper is about to import
+// at the same addresses): waits up to wait_s for the GPU, then frees whatever is left.
+void ReapDeferredHlx(double wait_s) {
+	std::lock_guard lock(g_deferred_mutex);
+	const double    t0 = MonoSec();
+	for (;;) {
+		const double now = MonoSec();
+		for (auto it = g_deferred.begin(); it != g_deferred.end();) {
+			const bool passed  = RefsPassed(*it);
+			const bool evicted = !passed && (now - it->since > kDeferredMaxSec || (wait_s > 0 && now - t0 >= wait_s));
+			if (passed || evicted) {
+				FreeImports(it->handles);
+				LogJson("{\"event\":\"hlx_deferred_free\",\"ms\":%.0f,\"evicted\":%d,\"ref\":[%u,%u],\"done\":[%u,%u]}",
+				        (now - it->since) * 1e3, evicted ? 1 : 0, it->ref[0], it->ref[1],
+				        g_dev.control.cpu != nullptr ? *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kRefDone) : 0u,
+				        g_dev.control.cpu != nullptr ? *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kRefDone + 4u) : 0u);
+				it = g_deferred.erase(it);
+			} else {
+				++it;
+			}
+		}
+		if (g_deferred.empty() || wait_s <= 0) return;
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+}
 void TeardownHlx() {
 	if (g_hlx_out_fd >= 0) {
 		close(g_hlx_out_fd);
@@ -2382,17 +2453,32 @@ void TeardownHlx() {
 		close(g_hlx);
 		g_hlx = -1;
 	}
-	auto*    gem = Libs::LibKernel::Memory::GetGemBacking();
-	uint32_t gpu = gem != nullptr ? gem->KfdGpuId() : 0;
-	for (const uint64_t h: g_hlx_imports) {
-		kfd_ioctl_unmap_memory_from_gpu_args um {};
-		um.handle               = h;
-		um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&gpu);
-		um.n_devices            = 1;
-		ioctl(KfdFd(), AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um);
-		kfd_ioctl_free_memory_of_gpu_args fr {};
-		fr.handle = h;
-		ioctl(KfdFd(), AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
+	// Without KYTY_HLX_DEFER_FREE the imports go now (as before). With it they wait until the GPU has passed the last
+	// boundary or composite draw that reads them: work queued behind a held gate can still run after this point.
+	if (DeferFreeOn() && !g_hlx_imports.empty()) {
+		DeferredImports d;
+		d.handles = g_hlx_imports;
+		d.ref[0]  = g_ref_last[0].load();
+		d.ref[1]  = g_ref_last[1].load();
+		d.since   = MonoSec();
+		if (RefsPassed(d)) {
+			FreeImports(d.handles);
+		} else {
+			{
+				std::lock_guard lock(g_deferred_mutex);
+				while (g_deferred.size() >= kDeferredMax) { // the bound: the oldest goes first
+					FreeImports(g_deferred.front().handles);
+					LogJson("{\"event\":\"hlx_deferred_free\",\"ms\":%.0f,\"evicted\":1,\"ref\":[%u,%u],\"why\":\"full\"}",
+					        (MonoSec() - g_deferred.front().since) * 1e3, g_deferred.front().ref[0], g_deferred.front().ref[1]);
+					g_deferred.erase(g_deferred.begin());
+				}
+				g_deferred.push_back(d);
+			}
+			LogJson("{\"event\":\"hlx_deferred\",\"handles\":%zu,\"ref\":[%u,%u],\"done\":[%u,%u]}", d.handles.size(), d.ref[0], d.ref[1],
+			        *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kRefDone), *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kRefDone + 4u));
+		}
+	} else {
+		FreeImports(g_hlx_imports);
 	}
 	g_hlx_imports.clear();
 	g_dev.hlx = {};
@@ -2442,6 +2528,7 @@ void TeardownHlx() {
 // From the worker, between frames: a requested stop happens once no HLX boundary is in flight and the last one's
 // unpack (it reads the shared output right after its release) has long run.
 void MaybeRetireHlx() {
+	if (DeferFreeOn()) ReapDeferredHlx(0);
 	if (!g_hlx_retire.load() || g_dev.state.load(std::memory_order_acquire) != 2) {
 		if (g_hlx_retire.load() && g_dev.state.load() != 1) g_hlx_retire.store(false); // nothing running
 		return;
@@ -5714,6 +5801,13 @@ bool Decide(Snapshot& s) {
 }
 } // namespace
 
+uint64_t RefDoneAddr(uint64_t id, bool compute) {
+	if (!DeferFreeOn() || g_dev.control.cpu == nullptr || id == 0) return 0;
+	auto&    last = g_ref_last[compute ? 1 : 0];
+	uint32_t cur  = last.load();
+	while (static_cast<int32_t>(static_cast<uint32_t>(id) - cur) > 0 && !last.compare_exchange_weak(cur, static_cast<uint32_t>(id))) {}
+	return g_dev.control.va + kRefDone + (compute ? 4u : 0u);
+}
 uint64_t StallStampAddr(uint64_t id, unsigned which) {
 	if (!StallWanted() || g_dev.control.cpu == nullptr) return 0;
 	return g_dev.control.va + kStamps + (id % kSlots) * 16u + which * 8u;
@@ -6232,6 +6326,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		g_pending.push_back(std::make_shared<Snapshot>(frame));
 	}
 	if (!TakeBoundary(packet, ps, false, out)) return false;
+	out->reads_later = true;
 	const float output_dimensions[4] = {static_cast<float>(g_dev.region[kOutput].w), static_cast<float>(g_dev.region[kOutput].h),
 	                                    1.0f / g_dev.region[kOutput].w, 1.0f / g_dev.region[kOutput].h};
 	uint32_t bits[4];
@@ -6697,6 +6792,9 @@ bool CompositeDrawCount(uint32_t) {
 }
 bool TakeComposite(uint64_t, uint64_t, const uint32_t*, uint32_t, Boundary*, uint64_t*) {
 	return false;
+}
+uint64_t RefDoneAddr(uint64_t, bool) {
+	return 0;
 }
 bool SkipFsr3Dispatch(uint64_t) {
 	return false;

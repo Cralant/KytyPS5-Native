@@ -6517,6 +6517,14 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			body.push_back((4u << 8u) | 7u);
 			emit_barrier_raw(true);
 		}
+		// KYTY_HLX_DEFER_FREE: at end of pipe, the boundary's reads of HLX's textures are done (a composite boundary: only
+		// the previous frame's, its own draw marks it after).
+		if (upscaler.gate != 0) {
+			const uint64_t mark_id = upscaler.reads_later ? upscaler.id - 1u : upscaler.id;
+			if (const uint64_t ref = NativeUpscaler::RefDoneAddr(mark_id, m_compute_ring); ref != 0) {
+				EmitRelease32(body, ref, static_cast<uint32_t>(mark_id), m_compute_ring);
+			}
+		}
 		// The title's own values for every SH register the inserted dispatches wrote.
 		for (const uint32_t off: NativeUpscaler::kTouchedSh) {
 			const uint32_t* v = sh.Find(off);
@@ -8374,6 +8382,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				uint64_t composite_ud = 0;
 				uint32_t composite_user = 0;
+				uint64_t composite_id = 0;
 				const uint64_t raster_ps = (static_cast<uint64_t>(reg(sh, 0x008)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009) & 0xffu) << 40u);
                 // Native 4K uses a raster postprocess consumer instead of the lower-resolution compute pass.
                 if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaRasterConsumerMatch(raster_ps)) {
@@ -8421,6 +8430,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 							if (base != 0) NativeUpscaler::FgNoteDisplayWrite(base);
 						}
 						emit_upscaler_boundary(composite);
+						composite_id   = composite.id;
 						composite_user = NativeUpscaler::CompositeUserData(); // (DeS 0, the open-world title 2)
 						EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, static_cast<uint32_t>(composite_ud), false);
 						EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, static_cast<uint32_t>(composite_ud >> 32u), false);
@@ -8601,6 +8611,10 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				if (composite_ud != 0) {
 					EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, PatchSh(0x00Cu + composite_user, reg(sh, 0x00Cu + composite_user)), false);
 					EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, PatchSh(0x00Du + composite_user, reg(sh, 0x00Du + composite_user)), false);
+					// KYTY_HLX_DEFER_FREE: at end of pipe, the composite draw that sampled HLX's output has finished.
+					if (const uint64_t ref = NativeUpscaler::RefDoneAddr(composite_id, m_compute_ring); ref != 0) {
+						EmitRelease32(body, ref, static_cast<uint32_t>(composite_id), m_compute_ring);
+					}
 				}
 #endif
 				stats.draws++;
