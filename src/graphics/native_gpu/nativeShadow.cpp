@@ -7705,6 +7705,7 @@ private:
 				t->SetAtomicOps(atomics);
 				t->SetMemSemaphore(semaphore);
 				t->SetCondExec(cond_exec);
+				t->SetCondWaitsNative(on("KYTY_NATIVE_GPU_COND_WAITS_NATIVE", true));
 				t->SetCondState(on("KYTY_NATIVE_GPU_COND_STATE", true));
 				t->SetMultiInst(multi_inst);
 			}
