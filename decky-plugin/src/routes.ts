@@ -25,6 +25,12 @@ export const openFlags = (titleId = "") => {
   Navigation.CloseSideMenus();
 };
 
+// A game's page in Steam's library (its Kyty shortcut).
+export const openSteamPage = (appid: number) => {
+  Navigation.Navigate(`/library/app/${appid}`);
+  Navigation.CloseSideMenus();
+};
+
 export const openGame = (titleId: string) => {
   Navigation.Navigate(`${PAGE}/game/${titleId}`);
   Navigation.CloseSideMenus();
