@@ -58,7 +58,9 @@ constexpr uint32_t kArraysOff[4][5] = {{1600, 1920, 2560, 3840, 2688},
                                        {1920, 1920, 3840, 3840, 3840},
                                        {1080, 1080, 2160, 2160, 2160}};
 // GT7
-constexpr uint64_t kGt7Size      = 0x107d96c; // imul eax, r14d, imm32 (1920); imul ecx, r14d, imm32 (1080)
+// 0x107d96c in the notes is the console address (image at 0x400000, as patch files use); the image-relative
+// address is 0xc7d96c (eboot file offset 0xc9dc5c, segment 0). Found by huntyh.
+constexpr uint64_t kGt7Size      = 0xc7d96c; // imul eax, r14d, imm32 (1920); imul ecx, r14d, imm32 (1080)
 constexpr uint8_t  kGt7SizeOff[] = {0x41, 0x69, 0xc6, 0x80, 0x07, 0x00, 0x00, 0x41, 0x69, 0xce, 0x38, 0x04, 0x00, 0x00};
 
 std::mutex g_mutex;
