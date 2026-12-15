@@ -783,7 +783,8 @@ if not E.get('KYTY_UPSCALER_PROFILE'):
 # takes no AMDGPU_VM_EXPLICIT_SYNC on mappings. Deferred page-table updates and streamed DCBs count on it:
 # without it the GPU reads pages whose updates are still pending (page faults) or the stream stalls, exit 70 (#22).
 # Set here, before title-defaults, so they lose to nothing but the env file.
-if os.path.isdir('/sys/module/amdgpu/parameters') and not os.path.exists('/sys/module/amdgpu/parameters/bc250_va_defer_tlb_flush'):
+stock_kernel = os.path.isdir('/sys/module/amdgpu/parameters') and not os.path.exists('/sys/module/amdgpu/parameters/bc250_va_defer_tlb_flush')
+if stock_kernel:
     print('kytyps5-run: this kernel has no BC-250 page-table patches; mapping calls wait for their updates and DCBs are not streamed '
           '(KYTY_NATIVE_GPU_VA_DEFER=0, KYTY_NATIVE_GPU_CHUNK=off; the env file overrides them)', file=sys.stderr)
     for k, v in (('KYTY_NATIVE_GPU_VA_DEFER', '0'), ('KYTY_NATIVE_GPU_CHUNK', 'off')): export(k, v)
@@ -802,6 +803,10 @@ if isinstance(defaults, dict):
         for k, v in (defaults.get('env_16cpu') or {}).items(): export(k, v)
     elif defaults.get('env_16cpu'):
         print('kytyps5-run: %d CPUs, title defaults for 16 CPUs left out (%s)' % (ncpu, ', '.join(defaults['env_16cpu'])), file=sys.stderr)
+    # env_stock_kernel: only on a kernel without the BC-250 page-table patches (stock_kernel above), where DCBs are not
+    # streamed; e.g. fixed-size chunks for a title whose compute waits behind whole graphics buffers there.
+    if stock_kernel:
+        for k, v in (defaults.get('env_stock_kernel') or {}).items(): export(k, v)
     # PPSA26344's profile is built into Kyty (nativeUpscaler.cpp Profiles::BuiltinYotei), with no file to find.
     if E.get('KYTY_UPSCALER_PROFILE') or title == 'PPSA26344':
         up = defaults.get('upscaler', '')
