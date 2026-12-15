@@ -1144,22 +1144,8 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
         // only execute FG data preparation passes when reset wasnt triggered
         if (bExecutePreparationPasses)
         {
-            // clear estimated depth resources
-            {
-                FfxGpuJobDescription clearJob = {FFX_GPU_JOB_CLEAR_FLOAT};
-
-                const bool bInverted =
-                    (contextPrivate->contextDescription.flags & FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED) == FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED;
-                const float clearDepthValue[]{bInverted ? 0.f : 1.f, bInverted ? 0.f : 1.f, bInverted ? 0.f : 1.f, bInverted ? 0.f : 1.f};
-                memcpy(clearJob.clearJobDescriptor.color, clearDepthValue, 4 * sizeof(float));
-
-                wcscpy_s(clearJob.jobLabel, L"Clear Reconstructed Depth Interpolated Frame");
-                clearJob.clearJobDescriptor.target =
-                    contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME];
-                contextPrivate->contextDescription.backendInterface.fpScheduleGpuJob(&contextPrivate->contextDescription.backendInterface, &clearJob);
-            }
-
-            scheduleDispatch(contextPrivate, &contextPrivate->pipelineFiReconstructPreviousDepth, renderDispatchSizeX, renderDispatchSizeY);
+            // Kyty: ReconstructedDepthInterpolatedFrame clear is fused into SETUP, and
+            // ReconstructPreviousDepth LDS scatter is fused into GAME_MOTION_VECTOR_FIELD.
             scheduleDispatch(contextPrivate, &contextPrivate->pipelineFiGameMotionVectorField, renderDispatchSizeX, renderDispatchSizeY);
 
             scheduleDispatchGameVectorFieldInpaintingPyramid();

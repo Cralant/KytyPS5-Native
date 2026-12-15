@@ -237,11 +237,7 @@ void StoreOpticalFlowInput(FfxInt32x2 iPxPos, FfxUInt32 fLuma)
 #if defined(FFX_OPTICALFLOW_BIND_SRV_OPTICAL_FLOW_INPUT)
 FfxUInt32 LoadOpticalFlowInput(FfxInt32x2 iPxPos)
 {
-#if FFX_OPTICALFLOW_USE_MSAD4_INSTRUCTION == 1
-    return max(1, texelFetch(r_optical_flow_input, iPxPos, 0).x);
-#else
-    return texelFetch(r_optical_flow_input, iPxPos, 0).x;
-#endif
+    return max(1u, texelFetch(r_optical_flow_input, iPxPos, 0).x);
 }
 #endif
 
@@ -255,11 +251,7 @@ FfxUInt32 LoadRwOpticalFlowInput(FfxInt32x2 iPxPos)
 #if defined(FFX_OPTICALFLOW_BIND_SRV_OPTICAL_FLOW_PREVIOUS_INPUT)
 FfxUInt32 LoadOpticalFlowPreviousInput(FfxInt32x2 iPxPos)
 {
-#if FFX_OPTICALFLOW_USE_MSAD4_INSTRUCTION == 1
-    return max(1, texelFetch(r_optical_flow_previous_input, iPxPos, 0).x);
-#else
-    return texelFetch(r_optical_flow_previous_input, iPxPos, 0).x;
-#endif
+    return max(1u, texelFetch(r_optical_flow_previous_input, iPxPos, 0).x);
 }
 #endif
 
