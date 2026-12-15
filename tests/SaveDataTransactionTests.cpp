@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 std::string                                  g_test_title = "PPSA00001";
@@ -324,6 +326,82 @@ void TestOpenWorldRealSavePaths() {
 	CHECK(NoTransactionsLeft());
 }
 
+// Unreadable files make a copy fail the way a full or failing disk does; root reads them anyway, so skip there.
+bool CanBlockReads() { return ::geteuid() != 0; }
+bool HasBackupEnd() {
+	return std::any_of(g_save_data_events.begin(), g_save_data_events.end(),
+	                   [](const SaveDataEvent& e) { return e.type == SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP_END; });
+}
+fs::path TransactionOriginal() {
+	for (const auto& m: g_transaction_mounts) {
+		if (m.has_value()) return m->directory;
+	}
+	return {};
+}
+
+// Unmount with COMMIT whose publication fails: the save stays as it was, the title is told, and no backup "finished".
+void TestUmountCommitFailureIsReported() {
+	if (!CanBlockReads()) return;
+	SaveDataMountResult m {};
+	CHECK(Mount("UFAIL", kCreate, 0, &m) == OK);
+	std::ofstream(Host(m) / "data") << "old";
+	CHECK(SaveDataUmount2(kUmountDefault, &m.mount_point) == OK);
+	const int32_t r = SaveDataCreateTransactionResource(0);
+	CHECK(Mount("UFAIL", kCreate2, r, &m) == OK && m.mount_status == 0);
+	CHECK(Prepare(m, r) == OK);
+	std::ofstream(Host(m) / "data") << "new";
+	std::ofstream(Host(m) / "locked") << "x";
+	CHECK(::chmod((Host(m) / "locked").c_str(), 0) == 0);
+	g_save_data_events.clear();
+	CHECK(SaveDataUmount2(kUmountCommit | SAVE_DATA_UMOUNT_MODE_BACKUP_ASYNC, &m.mount_point) != OK);
+	CHECK(!HasBackupEnd());
+	CHECK(Mount("UFAIL", kRdonly, -1, &m) == OK && Read(Host(m) / "data") == "old");
+	CHECK(SaveDataUmount2(kUmountDefault, &m.mount_point) == OK);
+	CHECK(Delete("UFAIL") == OK);
+	CHECK(SaveDataDeleteTransactionResource(r) == OK);
+	CHECK(NoTransactionsLeft());
+	// The same unmount that succeeds still reports the finished backup.
+	const int32_t r2 = SaveDataCreateTransactionResource(0);
+	CHECK(Mount("UOK", kCreate2, r2, &m) == OK);
+	CHECK(Prepare(m, r2) == OK);
+	std::ofstream(Host(m) / "data") << "v";
+	g_save_data_events.clear();
+	CHECK(SaveDataUmount2(kUmountCommit | SAVE_DATA_UMOUNT_MODE_BACKUP_ASYNC, &m.mount_point) == OK);
+	CHECK(HasBackupEnd());
+	CHECK(Delete("UOK") == OK);
+	CHECK(SaveDataDeleteTransactionResource(r2) == OK);
+}
+
+// A Cancel that cannot copy the save back leaves the private copy holding what is left of it: it must not be prepared
+// again (and so cannot be published over the save) until a Cancel restores it.
+void TestFailedRestoreCannotBePublished() {
+	if (!CanBlockReads()) return;
+	SaveDataMountResult m {};
+	CHECK(Mount("RFAIL", kCreate, 0, &m) == OK);
+	std::ofstream(Host(m) / "data") << "old";
+	CHECK(SaveDataUmount2(kUmountDefault, &m.mount_point) == OK);
+	const int32_t r = SaveDataCreateTransactionResource(0);
+	CHECK(Mount("RFAIL", kCreate2, r, &m) == OK && m.mount_status == 0);
+	CHECK(Prepare(m, r) == OK);
+	const auto original = TransactionOriginal();
+	CHECK(!original.empty());
+	std::ofstream(original / "locked") << "x";
+	CHECK(::chmod((original / "locked").c_str(), 0) == 0);
+	CHECK(SaveDataCancel(r) == OK);
+	CHECK(Prepare(m, r) != OK);
+	CHECK(Commit(r) == OK); // nothing is prepared: nothing is published
+	CHECK(Read(original / "data") == "old");
+	CHECK(::chmod((original / "locked").c_str(), 0600) == 0);
+	CHECK(SaveDataCancel(r) == OK);
+	CHECK(Read(Host(m) / "data") == "old");
+	CHECK(Prepare(m, r) == OK);
+	CHECK(SaveDataUmount2(kUmountCancel, &m.mount_point) == OK);
+	fs::remove(original / "locked");
+	CHECK(Delete("RFAIL") == OK);
+	CHECK(SaveDataDeleteTransactionResource(r) == OK);
+	CHECK(NoTransactionsLeft());
+}
+
 void TestInitializePreservesOtherCopies() {
 	fs::create_directories(StageRoot() / "7" / "OTHER" / "sce_sys");
 	CHECK(SaveDataInitialize3(nullptr) == OK);
@@ -351,11 +429,13 @@ int main() {
 	TestCancelLeavesOtherResource();
 	TestFailedCopyKeepsSaving();
 	TestOpenWorldRealSavePaths();
-	TestInitializePreservesOtherCopies();
+	TestUmountCommitFailureIsReported();
+	TestFailedRestoreCannotBePublished();
+	TestInitializePreservesOtherCopies(); // leaves a foreign private copy behind on purpose: keep it last
 	CHECK(SaveDataTerminate() == OK);
 	fs::current_path(previous);
 	fs::remove_all(temp);
 	Config::Shutdown();
-	std::printf("SaveDataTransactionTests: 13 tests passed\n");
+	std::printf("SaveDataTransactionTests: 15 tests passed\n");
 	return 0;
 }

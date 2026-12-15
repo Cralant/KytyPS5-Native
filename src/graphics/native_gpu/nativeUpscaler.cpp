@@ -671,6 +671,9 @@ bool ImportTexture(int fd, uint64_t va, uint64_t size, uint32_t format, uint32_t
 	m.n_devices            = 1;
 	if (ioctl(kfd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &m) != 0) {
 		LogJson("{\"event\":\"error\",\"what\":\"kfd map imported\",\"errno\":%d}", errno);
+		kfd_ioctl_free_memory_of_gpu_args fr {};
+		fr.handle = a.handle;
+		ioctl(kfd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
 		return false;
 	}
 	g_hlx_imports.push_back(a.handle);
@@ -769,13 +772,41 @@ std::string SpawnHlxServer() {
 	return r == 0 ? sock : std::string();
 }
 
+void FreeImports(const std::vector<uint64_t>& handles);
+
 bool ConnectHlx(uint64_t total) {
 	g_server_state = 1;
+	int s          = -1;
+	auto cleanup   = [&]() {
+		if (s >= 0) {
+			close(s);
+			s = -1;
+		}
+		if (g_hlx_out_fd >= 0) {
+			close(g_hlx_out_fd);
+			g_hlx_out_fd = -1;
+		}
+		if (!g_hlx_imports.empty()) {
+			FreeImports(g_hlx_imports);
+			g_hlx_imports.clear();
+		}
+		g_dev.hlx = {};
+		if (g_upscaler.load() == static_cast<int>(UpscalerKind::Fsr3)) {
+			Fsr3::Join(5.0);
+		}
+		if (g_hlx_pid > 0) {
+			int status = 0;
+			if (waitpid(g_hlx_pid, &status, WNOHANG) == 0) {
+				kill(g_hlx_pid, SIGKILL);
+				waitpid(g_hlx_pid, &status, 0);
+			}
+			g_hlx_pid = 0;
+		}
+	};
 	struct Result {
 		bool ok = false;
 		~Result() { g_server_state = ok ? 2 : -1; }
 	} result;
-	int s = -1;
 	if (g_upscaler.load() == static_cast<int>(UpscalerKind::Fsr3)) {
 		// FSR 3.1 (Kyty): the in-process server, the same protocol over a socketpair.
 		s = Fsr3::Start([](const char* line) { LogJson("%s", line); });
@@ -803,7 +834,7 @@ bool ConnectHlx(uint64_t total) {
 			if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(100));
 		}
 		if (!ok) {
-			close(s);
+			cleanup();
 			return false;
 		}
 	}
@@ -834,7 +865,7 @@ bool ConnectHlx(uint64_t total) {
 		l.r[k]        = {r.offset, r.w, r.h, r.pitch, r.format, r.bpp, 0};
 	}
 	if (send(s, &l, sizeof(l), MSG_NOSIGNAL) != sizeof(l)) {
-		close(s);
+		cleanup();
 		return false;
 	}
 	WireLayoutReply rep {};
@@ -870,7 +901,7 @@ bool ConnectHlx(uint64_t total) {
 		if (fd >= 0) close(fd); // KFD holds its own reference
 	}
 	if (!got) {
-		close(s);
+		cleanup();
 		return false;
 	}
 	timeval tv {0, 500000}; // a frame the server cannot finish in 0.5 s keeps the title's FSR3 output
@@ -943,6 +974,7 @@ bool InitDevice(const Snapshot& s) {
 	if (g_dev.ok) {
 		return true;
 	}
+	g_fit_out_extent.store(false);
 	if (!EnsureControl()) {
 		return false;
 	}
@@ -2548,6 +2580,7 @@ void TeardownHlx() {
 	g_hlx_spawned_full.store(-1);
 	HlxTierStop();
 	g_dev.ok = false;
+	g_fit_out_extent.store(false);
 	g_server_state.store(0);
 	g_hlx_retire.store(false);
 	g_dev.state.store(0, std::memory_order_release); // set up again (a new helper) when HLX is wanted next
@@ -2817,7 +2850,7 @@ void Worker() {
 		}
 		if (mode == Mode::Hlx) {
 			static double   sum_rt = 0, sum_gpu = 0, sum_hlx = 0, max_rt = 0;
-			static unsigned n = 0, failures = 0;
+			static unsigned n = 0, win_n = 0, failures = 0;
 			const double    t0 = MonoSec();
 			WireFrame       f  = build_wire_frame(*s, kFrameMagic);
 			WireDone        d {};
@@ -2892,6 +2925,7 @@ void Worker() {
 				g_hlx_backend.store(static_cast<int>(f.backend));
 				g_last_hlx_ms = d.gpu_ms_hlx;
 				n++;
+				win_n++;
 				sum_rt += rt;
 				sum_gpu += d.gpu_ms_total;
 				sum_hlx += d.gpu_ms_hlx;
@@ -2899,14 +2933,14 @@ void Worker() {
 			} else {
 				failures++;
 			}
-			if (!ok || n % 300 == 1) {
+			if (!ok || n == 1 || win_n >= 300) {
 				LogJson("{\"event\":\"hlx\",\"invocation\":%llu,\"ok\":%d,\"frames\":%u,\"failures\":%u,\"roundtrip_ms_mean\":%.3f,"
 				        "\"roundtrip_ms_max\":%.3f,\"gpu_ms_total_mean\":%.3f,\"gpu_ms_hlx_mean\":%.3f,\"render\":[%u,%u],\"output\":[%u,%u]}",
-				        static_cast<unsigned long long>(s->id), ok ? 1 : 0, n, failures, n ? sum_rt / n : 0.0, max_rt,
-				        n ? sum_gpu / n : 0.0, n ? sum_hlx / n : 0.0, f.rw, f.rh, f.ow, f.oh);
-				if (n % 300 == 1) {
+				        static_cast<unsigned long long>(s->id), ok ? 1 : 0, win_n, failures, win_n ? sum_rt / win_n : 0.0, max_rt,
+				        win_n ? sum_gpu / win_n : 0.0, win_n ? sum_hlx / win_n : 0.0, f.rw, f.rh, f.ow, f.oh);
+				if (ok) {
 					sum_rt = sum_gpu = sum_hlx = max_rt = 0;
-					n                                  = 1;
+					win_n                               = 0;
 				}
 			}
 			if (!ok) {
