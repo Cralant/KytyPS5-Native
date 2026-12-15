@@ -20,7 +20,7 @@ namespace TextToSpeech2 {
 // none of them writes to guest memory.
 //
 // Two values can be overridden for experiments, read once on first use:
-//   KYTY_TTS2_STATUS_RET=<n>   GetSpeechStatus value after a Speak (default 1)
+//   KYTY_TTS2_STATUS_RET=<n>   GetSpeechStatus value after a Speak (default OK, as the old stub)
 //   KYTY_TTS2_SPEAK_RET=<n>    Speak value (default OK)
 static std::atomic<uint32_t> s_speak_requested {0};
 static std::atomic<uint64_t> s_status_calls {0};
@@ -31,7 +31,7 @@ static int EnvInt(const char* name, int fallback) {
 }
 
 static int StatusReturnValue() {
-	static const int value = EnvInt("KYTY_TTS2_STATUS_RET", 1);
+	static const int value = EnvInt("KYTY_TTS2_STATUS_RET", OK);
 	return value;
 }
 
