@@ -799,7 +799,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 				if (msg_fd >= 0) close(msg_fd);
 				prepared = false;
 				Done bad {kDoneMagic, -1, msg.g.id, last_gpu, last_hlx, 0, 0};
-				send(conn, &bad, sizeof(bad), MSG_NOSIGNAL);
+				send(conn, &bad, kDoneSent, MSG_NOSIGNAL);
 				continue;
 			}
 			prepared = false;
@@ -817,7 +817,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 			if (!prepared || msg.g.id != prep_id) {
 				prepared = false;
 				Done bad {kDoneMagic, -1, msg.g.id, last_gpu, last_hlx, 0, 0};
-				send(conn, &bad, sizeof(bad), MSG_NOSIGNAL);
+				send(conn, &bad, kDoneSent, MSG_NOSIGNAL);
 				continue;
 			}
 			prepared = false;
