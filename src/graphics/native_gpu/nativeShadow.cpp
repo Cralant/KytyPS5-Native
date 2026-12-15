@@ -5546,6 +5546,16 @@ public:
 				kill_off = true;
 				return;
 			}
+			// KYTY_NATIVE_GPU_WATCH_SQKILL_KFD=1 (off by default): a fault of a compute queue (KFD VMIDs 8-15) hangs that
+			// queue's waves, not the gfx ones, and killing the gfx VMID left it stuck until amdgpu's own reset (Demon's
+			// Souls, 2026-12-14: fault in VMID 8, VMID 1 killed, comp ring timeout, about 2 minutes). With the switch the
+			// faulting VMID's waves are killed first; the helper checks that the VMID is our PASID's and refuses a KFD
+			// VMID unless it was built with KYTY_LODHW_SQKILL_KFD. The gfx kill follows as before.
+			if (m_watch_sqkill_kfd && m_watch_fault_status.load(std::memory_order_relaxed) != 0 && fault >= 8 && fault <= 15 && kills == 0) {
+				const int rk = m_watch_hw.SqKill(fault, m_watch_pasid);
+				std::fprintf(stderr, "native watch: L2: waves of the faulting compute VMID %u %s (%d) at %.0f ms\n", fault,
+				             rk == 0 ? "killed" : "not killed", rk, (now - t0) * 1e3);
+			}
 			const int r = m_watch_hw.SqKill(vmid, m_watch_pasid);
 			kills++;
 			t_kill = now;
@@ -5855,6 +5865,7 @@ public:
 	//   KYTY_NATIVE_GPU_WATCH_L1_MS       300: L1's time before L2
 	//   KYTY_NATIVE_GPU_WATCH_FAULT       exit (default) | log
 	//   KYTY_NATIVE_GPU_WATCH_SQKILL      1 (default) | 0: L2 through the helper's op 17, if it has it
+	//   KYTY_NATIVE_GPU_WATCH_SQKILL_KFD  0 (default) | 1: a compute fault's own VMID (8-15) is killed before the gfx one
 	//   KYTY_NATIVE_GPU_WATCH_HOOK        0 | 1: KYTY_NATIVE_GPU_HANG_HOOK in the watchdog's path (it eats the deadline)
 	//   KYTY_NATIVE_GPU_WATCH_EXIT_CODE   70 (EX_SOFTWARE)
 	//   KYTY_NATIVE_GPU_STREAM_MAX_MS     amdgpu's gfx timeout less 2 s (half of one of 4 s or less; 0: no bound)
@@ -5890,6 +5901,7 @@ public:
 		m_watch_l1_ms         = ms("KYTY_NATIVE_GPU_WATCH_L1_MS", 300.0);
 		m_watch_fault_exit    = !EnvIs("KYTY_NATIVE_GPU_WATCH_FAULT", "log");
 		m_watch_sqkill        = !EnvIs("KYTY_NATIVE_GPU_WATCH_SQKILL", "0");
+		m_watch_sqkill_kfd    = EnvIs("KYTY_NATIVE_GPU_WATCH_SQKILL_KFD", "1");
 		m_watch_hook          = EnvIs("KYTY_NATIVE_GPU_WATCH_HOOK", "1");
 		BlackboxStartup(m_watch_hook); // KYTY_BLACKBOX / KYTY_BLACKBOX_COREFILTER; off: two getenv once
 		m_watch_exit_code     = static_cast<int>(ms("KYTY_NATIVE_GPU_WATCH_EXIT_CODE", 70.0));
@@ -8797,6 +8809,7 @@ private:
 	double                m_watch_l1_ms      = 300.0;
 	bool                  m_watch_fault_exit = true;
 	bool                  m_watch_sqkill     = false;
+	bool                  m_watch_sqkill_kfd = false; // KYTY_NATIVE_GPU_WATCH_SQKILL_KFD=1
 	bool                  m_watch_hook       = false;
 	int                   m_watch_exit_code  = 70;
 	bool                  m_on_hang_exit     = true;
