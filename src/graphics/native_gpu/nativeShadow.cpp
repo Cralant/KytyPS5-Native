@@ -6696,9 +6696,10 @@ private:
 			// KYTY_NATIVE_GPU_VA_DEFER: the kernel orders this CS after every page-table update issued so far, not the
 			// chunks the chain takes on later.
 			m_stream_head_va = VaDeferredNow();
-            // Capture before the CS ioctl: a concurrent mapping after the sample
+            // Capture before the CS ioctl (and before handles): a concurrent mapping or new BO after the sample
             // causes a conservative chain break instead of being missed.
-            m_stream_head_generation = m_gem->VaChanges();
+            m_stream_head_generation   = m_gem->VaChanges();
+			const uint64_t handles_gen = m_gem->ListedHandlesGen();
 			SubmitBufferLocked(batch, 0, true); // it chains on: the job ends where the stream does
 			if (m_disabled || m_last_seq == before) {
 				m_stream = StreamState::Off; // the CS never ran: no CP waits for the trampoline
@@ -6708,7 +6709,7 @@ private:
 			m_stream_head_seq = m_last_seq;
 			NoteStream('H', n, m_last_seq, 0);
 			VaJournal::StreamHead(n, m_last_seq, m_stream_head_generation);
-			m_stream_handles  = m_gem->CreatedHandles().size();
+			m_stream_handles_gen = handles_gen;
 			m_stream_pending  = n;
 			m_stream          = StreamState::Cont;
 			m_stream_head_t   = NowSecShadow();
@@ -6789,9 +6790,21 @@ private:
 			}
 			return;
 		}
-		// A buffer created since the head CS is not in its BO list: end the chain there.
-		const bool handles_changed = m_gem->CreatedHandles().size() != m_stream_handles;
-		const bool end             = m_stream_final || m_disabled || handles_changed || m_end_at_boundary;
+		// A buffer created since the head CS is not in its BO list: end the open chain before this chunk
+		// so `batch` runs in a fresh CS whose BO list includes the new buffer.
+		const bool handles_changed = m_gem->ListedHandlesGen() != m_stream_handles_gen;
+		if (handles_changed) {
+			PublishStreamLocked(m_stream_pending, 0, 0);
+			m_stream       = StreamState::Off;
+			m_cp_stream_on = false;
+			m_stream_breaks++;
+			m_stream_handle_ends++;
+			if (!ReheadLocked(batch)) {
+				SubmitBufferLocked(batch, 0);
+			}
+			return;
+		}
+		const bool end = m_stream_final || m_disabled || m_end_at_boundary;
 		std::vector<uint32_t> ib;
 		AppendStreamDoneLocked(ib, m_stream_pending); // also in an empty chunk, or PublishStreamLocked would wait for it
 		const size_t done_dw = ib.size();
@@ -6863,15 +6876,6 @@ private:
 			m_stream      = StreamState::Off;
 			m_cp_stream_on = false;
 			m_watch_stream_open.store(false, std::memory_order_release);
-			// A chain ended for a buffer its head did not list: the next chunk heads a new one, which lists it
-			// (KYTY_NATIVE_GPU_STREAM_REHEAD).
-			if (handles_changed && !m_stream_final && !m_disabled) {
-				m_stream_handle_ends++;
-				if (ReheadPossibleLocked()) {
-					m_stream = StreamState::Head;
-					m_stream_reheads++;
-				}
-			}
 		} else {
 			m_stream_counter = next;
 			m_stream_pending = next;
@@ -8486,7 +8490,7 @@ private:
 	uint32_t    m_stream_counter    = 0;      // the last value the CP has been or will be told to wait for
 	uint32_t    m_stream_pending    = 0;      // the trampoline the CP waits for now
 	uint64_t    m_stream_head_seq   = 0;
-	size_t      m_stream_handles    = 0;
+	uint64_t    m_stream_handles_gen = 0;
 	uint64_t    m_stream_chunks     = 0;
 	uint64_t    m_stream_fallbacks  = 0;
 	double      m_stream_wait_s     = 0.0;    // spent waiting for the CP to free a trampoline

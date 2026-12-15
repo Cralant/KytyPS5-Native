@@ -3,10 +3,14 @@
 // kernel settings are used.
 #include "graphics/native_gpu/gemBacking.h"
 
+#include <cerrno>
 #include <cstdlib>
 #include <chrono>
 #include <cstdarg>
 #include <future>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 using namespace std::chrono_literals;
 using Libs::Graphics::NativeGpu::GemBacking;
@@ -16,6 +20,8 @@ static auto fence_release = release_fence.get_future();
 static std::atomic<bool> block_fence{false};
 static std::atomic<unsigned> fence_calls{0};
 static std::atomic<uint64_t> fence_point{0}; // the point the last wait asked for
+static std::mutex bo_sizes_mutex;
+static std::unordered_map<uint32_t, uint64_t> bo_sizes;
 
 extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
   va_list args;
@@ -31,8 +37,51 @@ extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
       fence_release.wait();
     }
   } else if (request == DRM_IOCTL_AMDGPU_GEM_USERPTR) {
-    static uint32_t handle = 100;
-    static_cast<drm_amdgpu_gem_userptr *>(argument)->handle = handle++;
+    static std::atomic<uint32_t> handle{100};
+    static_cast<drm_amdgpu_gem_userptr *>(argument)->handle =
+        handle.fetch_add(1, std::memory_order_relaxed);
+  } else if (request == DRM_IOCTL_AMDGPU_GEM_CREATE) {
+    auto *c = static_cast<union drm_amdgpu_gem_create *>(argument);
+    const uint64_t bo_size = c->in.bo_size;
+    static std::atomic<uint32_t> gem_handle{1000};
+    const uint32_t h = gem_handle.fetch_add(1, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(bo_sizes_mutex);
+      bo_sizes[h] = bo_size;
+    }
+    c->out.handle = h;
+  } else if (request == DRM_IOCTL_AMDGPU_GEM_MMAP) {
+    static_cast<union drm_amdgpu_gem_mmap *>(argument)->out.addr_ptr = 0;
+  } else if (request == DRM_IOCTL_AMDGPU_GEM_OP) {
+    auto *op = static_cast<struct drm_amdgpu_gem_op *>(argument);
+    if (op->op == AMDGPU_GEM_OP_GET_GEM_CREATE_INFO) {
+      auto *info = reinterpret_cast<struct drm_amdgpu_gem_create_in *>(
+          static_cast<uintptr_t>(op->value));
+      info->domains = AMDGPU_GEM_DOMAIN_VRAM;
+      info->domain_flags = AMDGPU_GEM_CREATE_EXPLICIT_SYNC;
+    }
+  } else if (request == DRM_IOCTL_PRIME_HANDLE_TO_FD) {
+    auto *p = static_cast<struct drm_prime_handle *>(argument);
+    uint64_t bo_size = GemBacking::BlockSize();
+    {
+      std::lock_guard<std::mutex> lk(bo_sizes_mutex);
+      if (const auto it = bo_sizes.find(p->handle); it != bo_sizes.end()) {
+        bo_size = it->second;
+      }
+    }
+    const int fd = ::memfd_create("mock-prime-bo", MFD_CLOEXEC);
+    if (fd < 0 || ::ftruncate(fd, static_cast<off_t>(bo_size)) != 0) {
+      if (fd >= 0) {
+        ::close(fd);
+      }
+      errno = ENOMEM;
+      return -1;
+    }
+    p->fd = fd;
+  } else if (request == DRM_IOCTL_GEM_CLOSE) {
+    const auto *c = static_cast<struct drm_gem_close *>(argument);
+    std::lock_guard<std::mutex> lk(bo_sizes_mutex);
+    bo_sizes.erase(c->handle);
   }
   return 0;
 }
@@ -47,6 +96,15 @@ static void Check(bool ok, const char *message) {
 namespace Libs::Graphics::NativeGpu {
 struct GemBackingMappingTest {
   static uint64_t VaPoint(const GemBacking &g) { return g.m_va_point; }
+  static bool PromoteBlock(GemBacking &g, uint64_t index,
+                           bool exportable = false) {
+    std::lock_guard<TimedMutex> lock(g.m_lock);
+    return g.PromoteBlockUnlocked(index, exportable);
+  }
+  static bool DemoteBlock(GemBacking &g, uint64_t index) {
+    std::lock_guard<TimedMutex> lock(g.m_lock);
+    return g.DemoteBlockUnlocked(index);
+  }
   // A mapping call whose VaSync settles when it leaves (a promotion, a carve, an
   // aperture change): one page-table update, no publication after it.
   static uint64_t CallSettlingAtEnd(GemBacking &g) {
@@ -58,11 +116,21 @@ struct GemBackingMappingTest {
   static std::unique_ptr<GemBacking> Make() {
     std::unique_ptr<GemBacking> g(new GemBacking);
     g->m_size = GemBacking::BlockSize();
+    g->m_drm_fd = ::memfd_create("mock-drm-mapping-sync", MFD_CLOEXEC);
+    Check(g->m_drm_fd >= 0 && ::ftruncate(g->m_drm_fd, g->m_size) == 0,
+          "mock drm backing");
     g->m_mem_fd = ::memfd_create("mapping-sync-test", MFD_CLOEXEC);
     Check(g->m_mem_fd >= 0 && ::ftruncate(g->m_mem_fd, g->m_size) == 0,
           "memfd backing");
+    void *alias = ::mmap(nullptr, g->m_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                         g->m_mem_fd, 0);
+    Check(alias != MAP_FAILED, "alias backing");
+    g->m_alias = static_cast<uint8_t *>(alias);
     g->m_blocks.resize(1);
     g->m_blocks[0].size = g->m_size;
+    g->m_block_resident = std::make_unique<std::atomic<uint8_t>[]>(1);
+    g->m_block_resident_count = 1;
+    g->m_block_resident[0].store(0, std::memory_order_relaxed);
     g->m_va_syncobj = 1; // all DRM calls are intercepted by __wrap_ioctl
     return g;
   }
@@ -172,5 +240,132 @@ int main() {
   }
   gem.reset();
   ::munmap(reservation, 0x8000);
+
+  // ListedHandlesGen() tracks mutations to the BO set returned by CreatedHandles()
+  // lock-free: external DRM userptrs, non-always_valid blocks, and carves bump it
+  // (including across count-preserving partial unbinds / replacements), while
+  // always_valid block promotions and demotions do not.
+  {
+    using Libs::Graphics::NativeGpu::GemBackingMappingTest;
+    auto gem_handles = GemBackingMappingTest::Make();
+    void *ext_res = ::mmap(nullptr, 0x6000, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Check(ext_res != MAP_FAILED, "reserve external test range");
+    const auto ext_base = reinterpret_cast<uint64_t>(ext_res);
+
+    uint64_t listed_gen = gem_handles->ListedHandlesGen();
+    const size_t base_count = gem_handles->CreatedHandles().size();
+    Check(gem_handles->BindExternal(ext_base, 0x4000, true),
+          "BindExternal DRM userptr");
+    Check(gem_handles->ListedHandlesGen() > listed_gen,
+          "BindExternal increments ListedHandlesGen");
+    Check(gem_handles->CreatedHandles().size() == base_count + 1,
+          "BindExternal adds one listed handle");
+
+    // Partial tail unbind closes the old handle and re-registers a single tail
+    // handle, keeping CreatedHandles().size() equal (ABA) while changing the handle.
+    listed_gen = gem_handles->ListedHandlesGen();
+    const size_t count_before_aba = gem_handles->CreatedHandles().size();
+    Check(gem_handles->UnbindExternal(ext_base, 0x1000),
+          "partial UnbindExternal leaving one tail");
+    Check(gem_handles->CreatedHandles().size() == count_before_aba,
+          "partial UnbindExternal keeps handle count unchanged (ABA)");
+    Check(gem_handles->ListedHandlesGen() > listed_gen,
+          "partial UnbindExternal increments ListedHandlesGen despite equal count");
+
+    // Full replacement of the surviving range also preserves handle count (ABA).
+    listed_gen = gem_handles->ListedHandlesGen();
+    Check(gem_handles->BindExternal(ext_base + 0x1000, 0x3000, false),
+          "replacement BindExternal over surviving range");
+    Check(gem_handles->CreatedHandles().size() == count_before_aba,
+          "replacement BindExternal keeps handle count unchanged (ABA)");
+    Check(gem_handles->ListedHandlesGen() > listed_gen,
+          "replacement BindExternal increments ListedHandlesGen despite equal count");
+
+    // Middle partial unbind splits into two tails.
+    listed_gen = gem_handles->ListedHandlesGen();
+    Check(gem_handles->UnbindExternal(ext_base + 0x2000, 0x1000),
+          "middle partial UnbindExternal");
+    Check(gem_handles->CreatedHandles().size() == count_before_aba + 1,
+          "middle UnbindExternal splits into two listed handles");
+    Check(gem_handles->ListedHandlesGen() > listed_gen,
+          "middle UnbindExternal increments ListedHandlesGen");
+
+    listed_gen = gem_handles->ListedHandlesGen();
+    Check(gem_handles->UnbindExternal(ext_base, 0x6000),
+          "cleanup UnbindExternal");
+    Check(gem_handles->CreatedHandles().size() == base_count,
+          "cleanup UnbindExternal restores handle count");
+    Check(gem_handles->ListedHandlesGen() > listed_gen,
+          "cleanup UnbindExternal increments ListedHandlesGen");
+
+    // Always-valid block toggle (promotion + DemoteBlockIfUnused + DemoteBlockUnlocked)
+    // must NOT bump ListedHandlesGen(); non-always-valid block and carve MUST.
+    Check(GemBacking::AlwaysValidWanted(), "AlwaysValidWanted must be enabled");
+    listed_gen = gem_handles->ListedHandlesGen();
+    Check(GemBackingMappingTest::PromoteBlock(*gem_handles, 0, false),
+          "promote always_valid block");
+    Check(gem_handles->IsBlockResident(0), "block 0 resident after promotion");
+    Check(gem_handles->ListedHandlesGen() == listed_gen,
+          "always_valid promotion must not bump ListedHandlesGen");
+    Check(gem_handles->DemoteBlockIfUnused(0),
+          "DemoteBlockIfUnused on always_valid block");
+    Check(!gem_handles->IsBlockResident(0), "block 0 demoted");
+    Check(gem_handles->ListedHandlesGen() == listed_gen,
+          "DemoteBlockIfUnused must not bump ListedHandlesGen");
+
+    Check(GemBackingMappingTest::PromoteBlock(*gem_handles, 0, false),
+          "re-promote always_valid block");
+    Check(gem_handles->ListedHandlesGen() == listed_gen,
+          "re-promotion of always_valid block leaves ListedHandlesGen unchanged");
+    Check(GemBackingMappingTest::DemoteBlock(*gem_handles, 0),
+          "DemoteBlockUnlocked on always_valid block");
+    Check(gem_handles->ListedHandlesGen() == listed_gen,
+          "DemoteBlockUnlocked of always_valid block leaves ListedHandlesGen unchanged");
+
+    // Fresh non-always_valid promotion and demotion bump ListedHandlesGen.
+    listed_gen = gem_handles->ListedHandlesGen();
+    Check(GemBackingMappingTest::PromoteBlock(*gem_handles, 0, true),
+          "promote non-always_valid block");
+    Check(gem_handles->ListedHandlesGen() > listed_gen,
+          "non-always_valid promotion bumps ListedHandlesGen");
+    listed_gen = gem_handles->ListedHandlesGen();
+    Check(GemBackingMappingTest::DemoteBlock(*gem_handles, 0),
+          "demote non-always_valid block");
+    Check(gem_handles->ListedHandlesGen() > listed_gen,
+          "non-always_valid demotion bumps ListedHandlesGen");
+
+    // Exportable move of a resident always_valid block bumps ListedHandlesGen.
+    listed_gen = gem_handles->ListedHandlesGen();
+    Check(GemBackingMappingTest::PromoteBlock(*gem_handles, 0, false),
+          "promote always_valid block before export move");
+    Check(gem_handles->ListedHandlesGen() == listed_gen,
+          "always_valid promotion leaves ListedHandlesGen unchanged");
+    Check(GemBackingMappingTest::PromoteBlock(*gem_handles, 0, true),
+          "move always_valid block to exportable");
+    Check(gem_handles->ListedHandlesGen() > listed_gen,
+          "exportable move of always_valid block bumps ListedHandlesGen");
+    listed_gen = gem_handles->ListedHandlesGen();
+    Check(GemBackingMappingTest::DemoteBlock(*gem_handles, 0),
+          "demote exported block before carve");
+    Check(gem_handles->ListedHandlesGen() > listed_gen,
+          "demote exported block bumps ListedHandlesGen");
+
+    // CarveGuestRange bumps ListedHandlesGen.
+    Check(gem_handles->MapView(ext_base, 0x2000, 0, PROT_READ | PROT_WRITE),
+          "MapView for CarveGuestRange");
+    Check(GemBackingMappingTest::PromoteBlock(*gem_handles, 0, false),
+          "promote block before carve");
+    listed_gen = gem_handles->ListedHandlesGen();
+    GemBacking::CarveInfo carve{};
+    Check(gem_handles->CarveGuestRange(ext_base, 0x2000, &carve),
+          "CarveGuestRange");
+    Check(gem_handles->ListedHandlesGen() > listed_gen,
+          "CarveGuestRange bumps ListedHandlesGen");
+
+    gem_handles.reset();
+    ::munmap(ext_res, 0x6000);
+  }
+
   std::puts("NativeGpuMappingSyncTests: passed (mock DRM; no GPU used)");
 }
