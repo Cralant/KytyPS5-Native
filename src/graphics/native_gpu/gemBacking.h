@@ -3137,9 +3137,13 @@ public:
 		GemLockSite gem_lock_site(__func__);
 		std::unique_lock<TimedMutex> lock(m_lock, std::try_to_lock);
 		if (!lock.owns_lock()) {
-			std::lock_guard<std::mutex> last(m_handles_mutex);
-			if (cache ? m_last_handles_gen != 0 : !m_last_handles.empty()) {
-				return m_last_handles;
+			// Release m_handles_mutex before waiting for m_lock: the holder of m_lock takes
+			// m_handles_mutex below to publish its list, so waiting with both would deadlock.
+			{
+				std::lock_guard<std::mutex> last(m_handles_mutex);
+				if (cache ? m_last_handles_gen != 0 : !m_last_handles.empty()) {
+					return m_last_handles;
+				}
 			}
 			lock.lock();
 		}
