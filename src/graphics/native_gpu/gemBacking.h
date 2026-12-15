@@ -4552,7 +4552,9 @@ private:
 			um.handle               = bo.kfd_handle;
 			um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&m_kfd_gpu);
 			um.n_devices            = 1;
-			KfdIoctl(AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um);
+			if (KfdIoctl(AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um) == 0) {
+				m_va_issued.fetch_add(1, std::memory_order_release);
+			}
 			struct kfd_ioctl_free_memory_of_gpu_args fr {};
 			fr.handle = bo.kfd_handle;
 			KfdIoctl(AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
@@ -5199,6 +5201,7 @@ private:
 			}
 			m_external.emplace(vaddr, External {vaddr + size, 0, gpu_write, a.handle});
 			m_handles_gen.fetch_add(1, std::memory_order_release);
+			m_va_issued.fetch_add(1, std::memory_order_release);
 			pending.push_back({vaddr, vaddr + size, gpu_write});
 			return true;
 		}
@@ -5626,7 +5629,9 @@ private:
 			um.handle               = ext.kfd_handle;
 			um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&m_kfd_gpu);
 			um.n_devices            = 1;
-			KfdIoctl(AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um);
+			if (KfdIoctl(AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um) == 0) {
+				m_va_issued.fetch_add(1, std::memory_order_release);
+			}
 			struct kfd_ioctl_free_memory_of_gpu_args fr {};
 			fr.handle = ext.kfd_handle;
 			KfdIoctl(AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
