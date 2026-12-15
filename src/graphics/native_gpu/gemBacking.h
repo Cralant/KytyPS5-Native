@@ -2890,10 +2890,14 @@ public:
 		const int r = Ioctl(DRM_IOCTL_AMDGPU_VM, &vm);
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		const auto ns = static_cast<uint64_t>(std::max<int64_t>(0, (t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)));
-		if (r == -EINVAL && m_live_flush.load(std::memory_order_relaxed) == 0) {
-			// An amdgpu without the op refuses its number.
-			m_live_flush.store(-1, std::memory_order_relaxed);
-			std::fprintf(stderr, "GemBacking: the kernel has no AMDGPU_VM_OP_BC250_FLUSH (live VM flush): streams end at page-table updates\n");
+		if (r == -EOPNOTSUPP || ((r == -EINVAL || r == -ENOTTY) && m_live_flush.load(std::memory_order_relaxed) == 0)) {
+			// 0036-bc250-vm-live-flush returns -EOPNOTSUPP when amdgpu.bc250_vm_flush=0 or on non-BC-250
+			// GPUs, and older kernels without the op return -EINVAL or -ENOTTY. Latch -1 once for the
+			// rest of the process (even if amdgpu.bc250_vm_flush is later re-enabled via sysfs) while
+			// keeping transient -ETIMEDOUT and -EBUSY unlatched.
+			if (m_live_flush.exchange(-1, std::memory_order_relaxed) >= 0) {
+				std::fprintf(stderr, "GemBacking: live VM flush unavailable (%s): streams end at page-table updates\n", std::strerror(-r));
+			}
 			return -EOPNOTSUPP;
 		}
 		const uint64_t flags = r == 0 ? vm.out.flags : 0;
