@@ -293,6 +293,9 @@ struct SaveDataTransactionMount {
 	int32_t               resource = -1;
 	std::filesystem::path directory;
 	bool                  prepared = false;
+	// sceSaveDataCancel could not copy the save back over the private copy: the copy holds whatever was left of it
+	// (nothing, at worst), so it must not be prepared or published until a Cancel restores it.
+	bool restore_failed = false;
 };
 
 static std::map<std::filesystem::path, SaveDataMemory> g_save_data_memory;
@@ -1219,25 +1222,31 @@ int KYTY_SYSV_ABI SaveDataUmount2(uint32_t mode, const SaveDataMountPoint* mount
 		return SAVE_DATA_ERROR_NOT_FOUND;
 	}
 
-	if ((mode & SAVE_DATA_UMOUNT_MODE_BACKUP_ASYNC) != 0) {
-		queue_save_data_event(SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP_END, 0, nullptr, nullptr);
-	}
 	const auto directory = g_mount_slots.Directory(static_cast<size_t>(slot));
 	auto&      transaction = g_transaction_mounts[static_cast<size_t>(slot)];
 	// (bc250) UMOUNT_MODE_COMMIT publishes this mount's prepared update, as sceSaveDataCommit would (a failed
 	// commit keeps the save as it was and still unmounts).
 	sd_trace("umount %s mode 0x%x: %s\n", point.c_str(), mode,
 	         !transaction.has_value() ? "in place" : transaction->prepared ? "private copy, prepared" : "private copy, not prepared");
+	int commit_status = OK;
 	if (transaction.has_value() && (mode & SAVE_DATA_UMOUNT_MODE_COMMIT) != 0 && (mode & SAVE_DATA_UMOUNT_MODE_CANCEL) == 0 &&
 	    transaction->prepared && g_transaction_resources.contains(transaction->resource)) {
-		const int committed = commit_slots({static_cast<size_t>(slot)});
-		sd_trace("  -> committed on unmount, status 0x%x\n", static_cast<uint32_t>(committed));
+		commit_status = commit_slots({static_cast<size_t>(slot)});
+		sd_trace("  -> committed on unmount, status 0x%x\n", static_cast<uint32_t>(commit_status));
 	}
 	LibKernel::FileSystem::Umount(point);
 	g_mount_slots.Release(static_cast<size_t>(slot));
 	if (transaction.has_value()) {
 		remove_transaction_stage(directory);
 		transaction.reset();
+	}
+	if (commit_status != OK) {
+		// The save is as it was before the transaction (a failed commit keeps it), but the update the title asked for
+		// was not published: it must hear that, and no backup finished.
+		return commit_status;
+	}
+	if ((mode & SAVE_DATA_UMOUNT_MODE_BACKUP_ASYNC) != 0) {
+		queue_save_data_event(SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP_END, 0, nullptr, nullptr);
 	}
 
 	return OK;
@@ -1272,6 +1281,13 @@ int KYTY_SYSV_ABI SaveDataPrepare(const SaveDataMountPoint*   mount_point,
 		sd_trace("prepare %s resource %d: REFUSED (mount's resource %d)\n", mount_point->data, param->resource,
 		         transaction->resource);
 		return SAVE_DATA_ERROR_PARAMETER;
+	}
+	if (transaction->restore_failed) {
+		// The private copy is not the save any more (a Cancel could not restore it): publishing it would replace the
+		// save with whatever is left of it.
+		sd_trace("prepare %s resource %d: REFUSED (the copy was not restored by the last cancel)\n", mount_point->data,
+		         param->resource);
+		return SAVE_DATA_ERROR_INTERNAL;
 	}
 	transaction->prepared = true;
 	sd_trace("prepare %s resource %d\n", mount_point->data, param->resource);
@@ -1333,7 +1349,10 @@ int KYTY_SYSV_ABI SaveDataCancel(int32_t resource) {
 		} else {
 			std::filesystem::remove_all(stage, error);
 			if (copy_directory(mount->directory, stage) != OK) {
-				std::filesystem::create_directories(stage, error); // (the mount stays usable; a commit would publish it empty)
+				std::filesystem::create_directories(stage, error); // (the mount stays usable, but it is not prepared again)
+				mount->restore_failed = true;
+			} else {
+				mount->restore_failed = false;
 			}
 		}
 		mount->prepared = false;
