@@ -7,6 +7,7 @@
 #include "graphics/native_gpu/nativeBlackbox.h"
 #include "graphics/native_gpu/nativeJobsAhead.h"
 #include "graphics/native_gpu/nativePm4.h"
+#include "graphics/native_gpu/nativeStreamFlush.h"
 #include "graphics/native_gpu/nativeSubmit.h" // KYTY_GEM_BACKING_SUPPORTED + NativeSubmitter
 #include "graphics/native_gpu/nativeWatch.h"
 #include "graphics/native_gpu/shaderPatcher.h"
@@ -4697,7 +4698,8 @@ public:
 	// GPU, or the chain is older than `max_s`.
 	bool StreamCloseWanted(double max_s) {
 		std::lock_guard<std::mutex> lock(m_mutex);
-		return m_stream != StreamState::Off && (m_stream_hold || NowSecShadow() - m_stream_head_t > max_s);
+		const double bound = m_stream_max_s > 0.0 ? std::min(max_s, m_stream_max_s) : max_s;
+		return m_stream != StreamState::Off && (m_stream_hold || NowSecShadow() - m_stream_head_t > bound);
 	}
 	// The freeze bench (control socket "freeze [N] [nolabels] [paced[=M]]"): the gfx jobs of one frame, from the worker's round end
 	// after one flip to the round end after the next, are noted as they go to the kernel (NativeSubmitter::ReplayFrame).
@@ -6672,14 +6674,21 @@ private:
 		const uint64_t generation = m_gem->VaChanges();
 		const uint64_t deferred   = VaDeferredNow();
 		const uint64_t issued     = m_gem->VaIssued();
-		if (pre_head && issued == m_live_flush_issued) {
-			return false; // no update since the last one
+		if (pre_head) {
+			if (issued == m_live_flush_issued) {
+				return false; // no update since the last one
+			}
+		} else if (m_live_flush_issued != 0 && issued == m_live_flush_issued && deferred <= m_live_flush_deferred) {
+			m_stream_head_generation = generation;
+			m_stream_head_va         = std::max(m_stream_head_va, deferred);
+			return true;
 		}
 		if (m_gem->LiveVmFlush(static_cast<uint32_t>(std::max(1, StreamFlushMs()))) != 0) {
 			(pre_head ? m_stream_prehead_fails : m_stream_live_fails)++;
 			return false;
 		}
-		m_live_flush_issued = issued;
+		m_live_flush_issued   = issued;
+		m_live_flush_deferred = std::max(m_live_flush_deferred, deferred);
 		if (pre_head) {
 			m_stream_preheads++;
 		} else {
@@ -6783,9 +6792,10 @@ private:
 			// KYTY_NATIVE_GPU_VA_DEFER: the kernel orders this CS after every page-table update issued so far, not the
 			// chunks the chain takes on later.
 			m_stream_head_va = VaDeferredNow();
-            // Capture before the CS ioctl: a concurrent mapping after the sample
+            // Capture before the CS ioctl (and before handles): a concurrent mapping or new BO after the sample
             // causes a conservative chain break instead of being missed.
-            m_stream_head_generation = m_gem->VaChanges();
+            m_stream_head_generation   = m_gem->VaChanges();
+			const uint64_t handles_gen = m_gem->ListedHandlesGen();
 			SubmitBufferLocked(batch, 0, true); // it chains on: the job ends where the stream does
 			if (m_disabled || m_last_seq == before) {
 				m_stream = StreamState::Off; // the CS never ran: no CP waits for the trampoline
@@ -6795,7 +6805,7 @@ private:
 			m_stream_head_seq = m_last_seq;
 			NoteStream('H', n, m_last_seq, 0);
 			VaJournal::StreamHead(n, m_last_seq, m_stream_head_generation);
-			m_stream_handles  = m_gem->CreatedHandles().size();
+			m_stream_handles_gen = handles_gen;
 			m_stream_pending  = n;
 			m_stream          = StreamState::Cont;
 			m_stream_head_t   = NowSecShadow();
@@ -6813,72 +6823,86 @@ private:
         const uint64_t generation=m_gem->VaChanges();
         const bool changed=renew_on_remap && generation!=m_stream_head_generation;
 		const bool deferred = (m_acb_rings ? m_jobs_va_gfx : m_jobs_va_all).load(std::memory_order_acquire) > m_stream_head_va;
+		const bool closing         = m_stream_final || m_disabled || m_end_at_boundary;
+		const bool aged            = m_stream_max_s > 0.0 && !m_stream_final && NowSecShadow() - m_stream_head_t > m_stream_max_s;
+		const bool empty           = batch.empty();
+		const bool in_fence        = !empty && m_submitter->GfxInFencePending(SlotTarget(0).ring);
+		const bool va_stale        = !empty && !in_fence && (changed || deferred) && !StreamLiveFlushLocked(false);
+		const bool handles_changed = !empty && m_gem->ListedHandlesGen() != m_stream_handles_gen;
 		ReportStreamLocked();
-		// KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH: the kernel makes those updates visible to the head's running job instead, and
-		// the chain goes on (a last chunk too, which used to ride on the head without them).
-		// KYTY_HLX_EARLY_RELEASE (SetGfxInFence): a part appended to the open chain would run without the kernel's wait for
-		// the HLX helper's job; the chain ends and the part goes as a CS, which waits (as for a deferred update).
-		const bool in_fence = m_submitter->GfxInFencePending(SlotTarget(0).ring);
-		if (in_fence) {
-			PublishStreamLocked(m_stream_pending, 0, 0);
-			m_stream       = StreamState::Off;
-			m_cp_stream_on = false;
-			m_stream_breaks++;
-			m_stream_in_fence_breaks++;
-			if (m_stream_in_fence_breaks <= 2 || m_stream_in_fence_breaks % 3000 == 0) {
-				std::fprintf(stderr, "native shadow: stream chain ended at chunk %u for the HLX helper's fence (KYTY_HLX_EARLY_RELEASE, %llu so far)\n",
-				             m_stream_pending, static_cast<unsigned long long>(m_stream_in_fence_breaks));
-			}
-			SubmitBufferLocked(batch, 0);
-			return;
-		}
-		if ((changed || deferred) && !StreamLiveFlushLocked(false) && !m_stream_final) {
-			PublishStreamLocked(m_stream_pending, 0, 0);
-			m_stream       = StreamState::Off;
-			m_cp_stream_on = false;
-			m_stream_breaks++;
-            VaJournal::StreamBreak(m_stream_pending,
-                (changed ? 1u : 0u) | (deferred ? 2u : 0u),
-                m_stream_head_generation, generation);
-            if(changed) {
-                ++m_stream_generation_breaks;
-                if(m_stream_generation_breaks==1 || m_stream_generation_breaks%1000==0)
-                    std::fprintf(stderr,"[stream-vm-renew] count=%llu old=%llu now=%llu\n",
-                        (unsigned long long)m_stream_generation_breaks,
-                        (unsigned long long)m_stream_head_generation,(unsigned long long)generation);
-            }
-			if (m_va_stream_breaks++ < 4 || m_va_stream_breaks % 1000 == 0) {
-				std::fprintf(stderr, "native shadow: stream chain ended at chunk %u for a page-table update the title's mapping left "
-				                     "for later (%llu so far)\n",
-				             m_stream_pending, static_cast<unsigned long long>(m_va_stream_breaks));
-			}
-			if (!ReheadLocked(batch)) {
+		const StreamContAction action = DecideStreamContFlush({empty, closing, aged, in_fence, va_stale, handles_changed});
+		switch (action) {
+			case StreamContAction::Skip:
+				return;
+			case StreamContAction::BreakInFence:
+				PublishStreamLocked(m_stream_pending, 0, 0);
+				m_stream       = StreamState::Off;
+				m_cp_stream_on = false;
+				m_stream_breaks++;
+				m_stream_in_fence_breaks++;
+				if (m_stream_in_fence_breaks <= 2 || m_stream_in_fence_breaks % 3000 == 0) {
+					std::fprintf(stderr, "native shadow: stream chain ended at chunk %u for the HLX helper's fence (KYTY_HLX_EARLY_RELEASE, %llu so far)\n",
+					             m_stream_pending, static_cast<unsigned long long>(m_stream_in_fence_breaks));
+				}
 				SubmitBufferLocked(batch, 0);
-			}
-			return;
+				return;
+			case StreamContAction::BreakVa:
+				PublishStreamLocked(m_stream_pending, 0, 0);
+				m_stream       = StreamState::Off;
+				m_cp_stream_on = false;
+				m_stream_breaks++;
+				VaJournal::StreamBreak(m_stream_pending, (changed ? 1u : 0u) | (deferred ? 2u : 0u), m_stream_head_generation, generation);
+				if (changed) {
+					++m_stream_generation_breaks;
+					if (m_stream_generation_breaks == 1 || m_stream_generation_breaks % 1000 == 0) {
+						std::fprintf(stderr, "[stream-vm-renew] count=%llu old=%llu now=%llu\n",
+						             static_cast<unsigned long long>(m_stream_generation_breaks),
+						             static_cast<unsigned long long>(m_stream_head_generation), static_cast<unsigned long long>(generation));
+					}
+				}
+				if (m_va_stream_breaks++ < 4 || m_va_stream_breaks % 1000 == 0) {
+					std::fprintf(stderr, "native shadow: stream chain ended at chunk %u for a page-table update the title's mapping left "
+					                     "for later (%llu so far)\n",
+					             m_stream_pending, static_cast<unsigned long long>(m_va_stream_breaks));
+				}
+				if (!ReheadLocked(batch)) {
+					SubmitBufferLocked(batch, 0);
+				}
+				return;
+			case StreamContAction::BreakAge:
+				PublishStreamLocked(m_stream_pending, 0, 0);
+				m_stream       = StreamState::Off;
+				m_cp_stream_on = false;
+				m_stream_breaks++;
+				if (m_stream_age_breaks++ < 4) {
+					std::fprintf(stderr, "native shadow: stream head older than %.0f ms (KYTY_NATIVE_GPU_STREAM_MAX_MS): chain ended at chunk %u, "
+					                     "the rest goes as CSs\n",
+					             m_stream_max_s * 1e3, m_stream_pending);
+				}
+				if (!ReheadLocked(batch)) {
+					SubmitBufferLocked(batch, 0);
+				}
+				return;
+			case StreamContAction::BreakHandles:
+				PublishStreamLocked(m_stream_pending, 0, 0);
+				m_stream       = StreamState::Off;
+				m_cp_stream_on = false;
+				m_stream_breaks++;
+				m_stream_handle_ends++;
+				if (!ReheadLocked(batch)) {
+					SubmitBufferLocked(batch, 0);
+				}
+				return;
+			case StreamContAction::EmitClosingChunk:
+				if (!closing) {
+					m_stream_breaks++;
+					m_stream_age_breaks++;
+				}
+				break;
+			case StreamContAction::NormalChunk:
+				break;
 		}
-		// KYTY_NATIVE_GPU_STREAM_MAX_MS: amdgpu times the head's CS, not the progress inside it, so a legal long stream
-		// (a level load chained chunk after chunk) would be reset as a hang. Past the bound the chain ends here, at a chunk
-		// boundary, as before a blocking slot wait (SetBeforeBlockingWait), and this chunk goes as a CS of its own with
-		// its resume in front (CpShadowBatch::Front); the DCB's later chunks follow as CSs, the next DCB streams again.
-		if (m_stream_max_s > 0.0 && !m_stream_final && NowSecShadow() - m_stream_head_t > m_stream_max_s) {
-			PublishStreamLocked(m_stream_pending, 0, 0);
-			m_stream       = StreamState::Off;
-			m_cp_stream_on = false;
-			m_stream_breaks++;
-			if (m_stream_age_breaks++ < 4) {
-				std::fprintf(stderr, "native shadow: stream head older than %.0f ms (KYTY_NATIVE_GPU_STREAM_MAX_MS): chain ended at chunk %u, "
-				                     "the rest goes as CSs\n",
-				             m_stream_max_s * 1e3, m_stream_pending);
-			}
-			if (!ReheadLocked(batch)) {
-				SubmitBufferLocked(batch, 0);
-			}
-			return;
-		}
-		// A buffer created since the head CS is not in its BO list: end the chain there.
-		const bool handles_changed = m_gem->CreatedHandles().size() != m_stream_handles;
-		const bool end             = m_stream_final || m_disabled || handles_changed || m_end_at_boundary;
+		const bool end = (action == StreamContAction::EmitClosingChunk) || closing;
 		std::vector<uint32_t> ib;
 		AppendStreamDoneLocked(ib, m_stream_pending); // also in an empty chunk, or PublishStreamLocked would wait for it
 		const size_t done_dw = ib.size();
@@ -6915,7 +6939,8 @@ private:
 			// No free slot (or too long for one): end the chain and send this part as a CS of its own,
 			// which the ring runs after the head's. CP shadowing's front for a CS is SubmitBufferLocked's.
 			PublishStreamLocked(m_stream_pending, 0, 0);
-			m_stream = StreamState::Off;
+			m_stream       = StreamState::Off;
+			m_cp_stream_on = false;
 			batch.assign(ib.begin(), ib.begin() + static_cast<std::ptrdiff_t>(done_dw));
 			batch.insert(batch.end(), ib.begin() + static_cast<std::ptrdiff_t>(content_from), ib.begin() + static_cast<std::ptrdiff_t>(content));
 			m_stream_fallbacks++;
@@ -6950,15 +6975,6 @@ private:
 			m_stream      = StreamState::Off;
 			m_cp_stream_on = false;
 			m_watch_stream_open.store(false, std::memory_order_release);
-			// A chain ended for a buffer its head did not list: the next chunk heads a new one, which lists it
-			// (KYTY_NATIVE_GPU_STREAM_REHEAD).
-			if (handles_changed && !m_stream_final && !m_disabled) {
-				m_stream_handle_ends++;
-				if (ReheadPossibleLocked()) {
-					m_stream = StreamState::Head;
-					m_stream_reheads++;
-				}
-			}
 		} else {
 			m_stream_counter = next;
 			m_stream_pending = next;
@@ -8577,7 +8593,7 @@ private:
 	uint32_t    m_stream_counter    = 0;      // the last value the CP has been or will be told to wait for
 	uint32_t    m_stream_pending    = 0;      // the trampoline the CP waits for now
 	uint64_t    m_stream_head_seq   = 0;
-	size_t      m_stream_handles    = 0;
+	uint64_t    m_stream_handles_gen = 0;
 	uint64_t    m_stream_chunks     = 0;
 	uint64_t    m_stream_fallbacks  = 0;
 	double      m_stream_wait_s     = 0.0;    // spent waiting for the CP to free a trampoline
@@ -8589,7 +8605,7 @@ private:
 	// last good flush; and the report's own clock and marks.
 	uint64_t    m_stream_heads = 0, m_gfx_jobs = 0, m_stream_block_breaks = 0, m_stream_handle_ends = 0, m_stream_idle_breaks = 0;
 	uint64_t    m_stream_reheads = 0, m_stream_live_continues = 0, m_stream_live_fails = 0, m_stream_preheads = 0;
-	uint64_t    m_stream_prehead_fails = 0, m_live_flush_issued = 0;
+	uint64_t    m_stream_prehead_fails = 0, m_live_flush_issued = 0, m_live_flush_deferred = 0;
 	static constexpr size_t kStreamReportValues = 14;
 	uint64_t    m_stream_report_mark[kStreamReportValues] {};
 	double      m_stream_report_t = 0.0;
@@ -10016,9 +10032,7 @@ private:
 				}
 				m_round.swap(round);
 			}
-			bool round_work = false;
 			while (!m_round.empty()) {
-				round_work = true;
 				// Out of the deque first: TranslateComputeAhead takes jobs from the middle of it.
 				Job job = std::move(m_round.front());
 				m_round.pop_front();
@@ -10112,7 +10126,10 @@ private:
 			}
 			// A streamed DCB's chain must end even when the last pump added nothing: the CP waits for it. A chain kept
 			// open on a REWIND (KYTY_NATIVE_GPU_REWIND_STREAM) gets no empty chunk on every look at the REWIND.
-			if (Shadow::Instance().StreamActive() && (round_work || Shadow::Instance().StreamFinalPending() || !m_rewind_rest)) {
+			if (Shadow::Instance().StreamActive() && (Shadow::Instance().StreamFinalPending() || !m_rewind_rest)) {
+				if (!m_rewind_rest) {
+					Shadow::Instance().StreamFinal();
+				}
 				Shadow::Instance().FlushBatch();
 				m_batch++;
 				m_last_cs.store(Shadow::Instance().TakeLastSeq(), std::memory_order_release);
@@ -10677,8 +10694,7 @@ private:
 			// its last ones, and GT7's first chunked frame hung with vertex waves stuck exporting.
 			// In a stream the chunks after the first carry on in the same IB: no preamble at all; a new slice head
 			// (slice_head here, StreamState::Head or a standalone CS with KYTY_NATIVE_GPU_STREAM_SLICE) gets its preamble.
-			const bool continues = (c > 0 || cont_stream) && stream && !slice_head &&
-			                       (slice ? Shadow::Instance().StreamContActive() : Shadow::Instance().StreamActive());
+			const bool continues = (c > 0 || cont_stream) && stream && !slice_head && Shadow::Instance().StreamContActive();
 			slice_head           = false;
 			if (!agr) {
 				Shadow::Instance().SetPreambleFromStart(true);

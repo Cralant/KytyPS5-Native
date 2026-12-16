@@ -52,6 +52,8 @@ esac
 EOF
 cat > "$T/stub/systemd-run" <<'EOF'
 #!/bin/bash
+# The user manager has no copy of the socket name on gamescope-session-plus.
+unset GAMESCOPE_WAYLAND_DISPLAY ENABLE_GAMESCOPE_WSI
 echo "systemd-run $*" >> "$T/calls"
 while [[ $1 = -* ]]; do
 	case $1 in
@@ -103,9 +105,14 @@ cat > "$T/stub/python3" <<'EOF'
 case $1 in *kytyps5-decky.py) echo "decky $2" >> "$T/calls" ;; esac
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$T/stub/flock"
-cp "$T/stub/flock" "$T/stub/xprop"
+cat > "$T/stub/xprop" <<'EOF'
+#!/bin/bash
+[[ $* = "-root GAMESCOPE_DISPLAY_HDR_ENABLED" ]] && echo "GAMESCOPE_DISPLAY_HDR_ENABLED = 1"
+exit 0
+EOF
 cat > "$T/bin/kyty_emulator" <<'EOF'
 #!/bin/bash
+echo "${GAMESCOPE_WAYLAND_DISPLAY:-} ${ENABLE_GAMESCOPE_WSI:-} $*" > "$T/hdr"
 echo "game ${KYTY_GAMESCOPE_APPID:-}" >> "$T/calls"
 case $(cat "$T/plan") in
 restart) echo 0 > "$T/plan"; exit 75 ;;
@@ -190,8 +197,10 @@ check "inactive session, --keep-steam and --launcher skip the detach" '! grep -q
 end_session
 check "ordinary quit returns the client status without restarting" '[ "$status" = 17 ] && [ "$(grep -c "^steam " "$T/calls")" = 1 ]'
 
+export GAMESCOPE_WAYLAND_DISPLAY=gamescope-7
 for plan in 0 139 overlay term killed restart; do
 	echo "== $plan"
+	rm -f "$T/hdr"
 	: > "$T/calls"
 	rm -f "$T/emu" "$T/end" "$T/stuck"
 	case $plan in
@@ -219,6 +228,9 @@ for plan in 0 139 overlay term killed restart; do
 	fi
 	check "Steam returns once, flag cleared" '[ ! -e "$FLAG" ] && [ "$(grep -c "^steam -gamepadui$" "$T/calls")" = 2 ]'
 	check "OpenGamepadUI keeps its options and runs once" '[ "$(grep -c "^overlay --overlay-mode --steam-input -- /bin/bash " "$T/calls")" = 1 ]'
+	if [ "$plan" = 0 ]; then
+		check "detached HDR launch uses Steam's gamescope socket without an environment file" 'grep -q "^gamescope-7 1 .* --hdr " "$T/hdr"'
+	fi
 	check "user unit, swap limit and no steam-launcher stop" '
 		grep -q "^systemd-run --user .*--unit=kytyps5-TEST00001 -p MemorySwapMax=0 " "$T/calls" &&
 		! grep -q "mask\|stop steam-launcher" "$T/calls"'

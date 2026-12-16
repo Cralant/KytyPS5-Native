@@ -2368,10 +2368,14 @@ public:
 		for (const auto& g: gpu) {
 			VaReplace(m_dummy.handle, g[0], g[1], start + g[1], g[2]);
 		}
+		const bool was_listed = !block.bo.always_valid;
 		RetireBoUnlocked(block.bo);
 		block.bo       = Bo {};
 		block.resident = false;
 		m_handles_gen.fetch_add(1, std::memory_order_release);
+		if (was_listed) {
+			m_listed_handles_gen.fetch_add(1, std::memory_order_release);
+		}
 		if (index < m_block_resident_count) {
 			m_block_resident[index].store(0, std::memory_order_release); // (#61's AMM placement reads it lock-free)
 		}
@@ -2886,10 +2890,14 @@ public:
 		const int r = Ioctl(DRM_IOCTL_AMDGPU_VM, &vm);
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		const auto ns = static_cast<uint64_t>(std::max<int64_t>(0, (t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)));
-		if (r == -EINVAL && m_live_flush.load(std::memory_order_relaxed) == 0) {
-			// An amdgpu without the op refuses its number.
-			m_live_flush.store(-1, std::memory_order_relaxed);
-			std::fprintf(stderr, "GemBacking: the kernel has no AMDGPU_VM_OP_BC250_FLUSH (live VM flush): streams end at page-table updates\n");
+		if (r == -EOPNOTSUPP || ((r == -EINVAL || r == -ENOTTY) && m_live_flush.load(std::memory_order_relaxed) == 0)) {
+			// 0036-bc250-vm-live-flush returns -EOPNOTSUPP when amdgpu.bc250_vm_flush=0 or on non-BC-250
+			// GPUs, and older kernels without the op return -EINVAL or -ENOTTY. Latch -1 once for the
+			// rest of the process (even if amdgpu.bc250_vm_flush is later re-enabled via sysfs) while
+			// keeping transient -ETIMEDOUT and -EBUSY unlatched.
+			if (m_live_flush.exchange(-1, std::memory_order_relaxed) >= 0) {
+				std::fprintf(stderr, "GemBacking: live VM flush unavailable (%s): streams end at page-table updates\n", std::strerror(-r));
+			}
 			return -EOPNOTSUPP;
 		}
 		const uint64_t flags = r == 0 ? vm.out.flags : 0;
@@ -3125,6 +3133,10 @@ public:
 		static const Common::Live::Int cache("KYTY_NATIVE_GPU_HANDLES_CACHE", 0);
 		return cache.Get() != 0;
 	}
+	// Lock-free generation counter bumped whenever the BO set returned by CreatedHandles() changes:
+	// non-always-valid blocks, carves, and DRM userptr external ranges. Always-valid blocks and KFD
+	// userptrs (handle == 0) are excluded because CreatedHandles() omits them.
+	[[nodiscard]] uint64_t ListedHandlesGen() const { return m_listed_handles_gen.load(std::memory_order_acquire); }
 	[[nodiscard]] std::vector<uint32_t> CreatedHandles() const {
 		const bool cache = HandlesCacheOn();
 		if (cache) {
@@ -3365,6 +3377,7 @@ public:
 		MarkVaStale(); // KFD queues may hold translations to the block buffers: flushed before the next KFD submission
 		m_carves[b] = Carve {bo, size, true};
 		m_handles_gen.fetch_add(1, std::memory_order_release);
+		m_listed_handles_gen.fetch_add(1, std::memory_order_release);
 		m_carved_bytes += size;
 		uint64_t usable = 0;
 		uint64_t used   = 0;
@@ -4547,7 +4560,9 @@ private:
 			um.handle               = bo.kfd_handle;
 			um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&m_kfd_gpu);
 			um.n_devices            = 1;
-			KfdIoctl(AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um);
+			if (KfdIoctl(AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um) == 0) {
+				m_va_issued.fetch_add(1, std::memory_order_release);
+			}
 			struct kfd_ioctl_free_memory_of_gpu_args fr {};
 			fr.handle = bo.kfd_handle;
 			KfdIoctl(AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
@@ -5062,9 +5077,13 @@ private:
 		if (from_cpu != nullptr) {
 			MarkVaStale(); // the GPU mappings moved from a buffer the GPU used
 			::munmap(from_cpu, block.size);
+			const bool old_listed = !block.bo.always_valid;
 			RetireBoUnlocked(block.bo);
 			block.bo = bo;
 			m_handles_gen.fetch_add(1, std::memory_order_release);
+			if (old_listed || !bo.always_valid) {
+				m_listed_handles_gen.fetch_add(1, std::memory_order_release);
+			}
 			std::fprintf(stderr, "GemBacking: block %llu moved to an exportable buffer\n", static_cast<unsigned long long>(index));
 			return true;
 		}
@@ -5073,6 +5092,9 @@ private:
 		block.bo       = bo;
 		block.resident = true;
 		m_handles_gen.fetch_add(1, std::memory_order_release);
+		if (!bo.always_valid) {
+			m_listed_handles_gen.fetch_add(1, std::memory_order_release);
+		}
 		if (index < m_block_resident_count) {
 			m_block_resident[index].store(1, std::memory_order_release);
 		}
@@ -5187,6 +5209,7 @@ private:
 			}
 			m_external.emplace(vaddr, External {vaddr + size, 0, gpu_write, a.handle});
 			m_handles_gen.fetch_add(1, std::memory_order_release);
+			m_va_issued.fetch_add(1, std::memory_order_release);
 			pending.push_back({vaddr, vaddr + size, gpu_write});
 			return true;
 		}
@@ -5218,6 +5241,7 @@ private:
 		}
 		m_external.emplace(vaddr, External {vaddr + size, u.handle, gpu_write});
 		m_handles_gen.fetch_add(1, std::memory_order_release);
+		m_listed_handles_gen.fetch_add(1, std::memory_order_release);
 		pending.push_back({vaddr, vaddr + size, gpu_write, VmCompletionWanted() && m_va_syncobj ? m_va_point : 0});
 		return true;
 	}
@@ -5571,9 +5595,13 @@ private:
 				// CloseExternal frees the entire old buffer, including any surviving tails.
 				// Invalidate it before that operation; publish re-registered tails with the caller.
 				m_mapping_index.Erase(GpuMappingIndex::Kind::External, it->first, it->second.end);
+				const bool was_listed = it->second.handle != 0;
 				overlapping.emplace_back(it->first, it->second);
 				it = m_external.erase(it);
 				m_handles_gen.fetch_add(1, std::memory_order_release);
+				if (was_listed) {
+					m_listed_handles_gen.fetch_add(1, std::memory_order_release);
+				}
 			} else {
 				++it;
 			}
@@ -5609,7 +5637,9 @@ private:
 			um.handle               = ext.kfd_handle;
 			um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&m_kfd_gpu);
 			um.n_devices            = 1;
-			KfdIoctl(AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um);
+			if (KfdIoctl(AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um) == 0) {
+				m_va_issued.fetch_add(1, std::memory_order_release);
+			}
 			struct kfd_ioctl_free_memory_of_gpu_args fr {};
 			fr.handle = ext.kfd_handle;
 			KfdIoctl(AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
@@ -5693,6 +5723,7 @@ private:
 	mutable std::atomic<bool>     m_flush_owed {false};          // AfterMap left the flush to the next KFD submission
 	mutable std::atomic<uint64_t> m_kfd_flushed_changes {0};     // KfdFlushedChanges
 	mutable std::atomic<uint64_t> m_handles_gen {1};     // bumped on any resident/carve/external change (CreatedHandles)
+	mutable std::atomic<uint64_t> m_listed_handles_gen {0}; // bumped only when CreatedHandles() output set changes
 	mutable uint64_t              m_last_handles_gen = 0; // under m_handles_mutex: m_handles_gen of m_last_handles
 	mutable std::atomic<uint64_t> m_va_changes {0};      // VaOp calls (FlushKfdTlb)
 	std::vector<std::pair<uint64_t, Bo>> m_retired;         // (VaChanges when moved off, buffer): ReleaseRetired
