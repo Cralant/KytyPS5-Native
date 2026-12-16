@@ -285,6 +285,7 @@ export const FLAG_TABS: FlagTab[] = [
           ]),
           f("KYTY_AVPLAYER_TRIM", "Trim memory after a video", "On", "Returns freed memory after a video stops; holds allocator locks 1-11 ms"),
           f("KYTY_AVPLAYER_STATS", "Video statistics", "On", "One statistics line per video in the log"),
+          f("KYTY_AVPLAYER_LOOP_TIMESTAMPS", "Loop time stamps", "On", "Video time stamps keep counting when a video loops; Off starts them again at 0 (Silent Hill: The Short Message's menu ran out of memory with Off)"),
         ],
       },
     ],

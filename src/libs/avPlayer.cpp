@@ -997,6 +997,22 @@ public:
 		FillCommon(id, &out->type, &out->duration, nullptr, &out->details);
 		return 0;
 	}
+	// A looping player's frames carry time stamps that keep counting across the loop (stream time + the loop's offset,
+	// the clock AvPlayerCurrentTime already reports) instead of starting again at 0. A title that turns the player's
+	// timing off (AvPlayerSetAvSyncMode 1) paces itself by these stamps: Silent Hill: The Short Message took frames
+	// without end at its menu video's loop (2,000 a second, each mapping memory) until its memory ran out.
+	// KYTY_AVPLAYER_LOOP_TIMESTAMPS=0: stream time as before. Before a video's first loop both are the same.
+	static bool LoopTimestampsOn() {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_AVPLAYER_LOOP_TIMESTAMPS");
+			const bool  r = v == nullptr || v[0] != '0';
+			if (!r) {
+				::printf("AvPlayer: frame time stamps start again at 0 after a loop (KYTY_AVPLAYER_LOOP_TIMESTAMPS=0)\n");
+			}
+			return r;
+		}();
+		return on;
+	}
 	bool Video(AvPlayerFrameInfoEx* out) {
 		if (out == nullptr) {
 			return false;
@@ -1024,6 +1040,9 @@ public:
 		}
 		current_video = std::move(*frame);
 		*out          = current_video->info;
+		if (LoopTimestampsOn()) {
+			out->time_stamp += current_video->timestamp_offset;
+		}
 		if (Video::StatsOn()) {
 			const bool timed = !deliver_seek_frame && sync_mode == 0;
 			const auto due   = current_video->info.time_stamp + current_video->timestamp_offset;
@@ -1054,7 +1073,7 @@ public:
 		current_audio = std::move(*frame);
 		std::memset(out, 0, sizeof(*out));
 		out->data                        = current_audio->info.data;
-		out->time_stamp                  = current_audio->info.time_stamp;
+		out->time_stamp                  = current_audio->info.time_stamp + (LoopTimestampsOn() ? current_audio->timestamp_offset : 0);
 		out->details.audio.channel_count = current_audio->info.details.audio.channel_count;
 		out->details.audio.sample_rate   = current_audio->info.details.audio.sample_rate;
 		out->details.audio.size          = current_audio->info.details.audio.size;
