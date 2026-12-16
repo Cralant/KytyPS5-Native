@@ -18,6 +18,7 @@ it. KytyPS5-Native is always left on.
 It never fails a launch: any error is printed and the exit status stays 0.
 
 Usage: kytyps5-decky.py install [<plugin folder>] | install --pending | restore | status [<plugin folder>]
+       | auto [<plugin folder>]
 
 Installs the Kyty Decky plugin Kyty ships (decky/KytyPS5-Native next to this script, made by
 kytyps5-decky-bundle.sh), or another unpacked plugin folder, through Decky's own installer: Decky (root) stops the
@@ -30,6 +31,10 @@ install --pending does what the menu's "After the game" left in ~/.local/share/K
 ("install" or "restore"); kytyps5-run.sh runs it when the game has ended, before Steam starts again.
 The last result is one line in ~/.local/share/KytyPS5-Native/decky-install.result ("running <what>", "ok <text>",
 "error <text>"), read by the menu. Install, restore and status exit 1 on an error.
+auto (run by a distribution package after it installs or updates Kyty) installs the shipped plugin when Decky Loader
+is installed and the plugin is not, or when the installed one is an older build of Kyty's own (its kyty-bundle.json
+time is earlier). A newer build, or one without a build time or changed by hand, is left alone, as is everything
+while a game runs; the Home menu (Settings > System) installs the shipped one then.
 """
 import asyncio
 import base64
@@ -39,6 +44,7 @@ import json
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -531,6 +537,47 @@ async def install(folder=None):
         return 1
 
 
+def game_running():
+    """A Kyty game of this user runs: auto leaves the plugin alone then (an install restarts Decky)."""
+    try:
+        return subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "kyty_emulator"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
+async def auto(folder=None):
+    folder = os.path.abspath(folder or BUNDLE)
+    if plugin_name(folder) != PLUGIN_NAME:
+        say(f"auto: no shipped plugin in {folder}")
+        return 0
+    if not os.path.exists(os.path.join(HOMEBREW, "services", "PluginLoader")):
+        say("auto: Decky Loader is not installed, nothing to do")
+        return 0
+    br, bt = build_info(folder)
+    old = installed_folder()
+    if old:
+        if same_files(folder, old):
+            say(f"auto: the plugin is up to date ({br or 'unknown'})")
+            return 0
+        ir, it = build_info(old)
+        if not it or not bt or it >= bt:
+            say(f"auto: the installed plugin ({ir or 'unknown'}) is newer or changed by hand, left alone "
+                "(Kyty's Home menu, Settings > System, installs the shipped one)")
+            return 0
+    if game_running():
+        say("auto: a game is running, the plugin is left alone (Kyty's Home menu, Settings > System, installs it)")
+        return 0
+    say(f"auto: {'updating' if old else 'installing'} the Decky plugin ({br or 'unknown'})")
+    r = await install(folder)
+    try:
+        with open(RESULT) as f:
+            say("auto: " + f.read().strip())
+    except OSError:
+        pass
+    return r
+
+
 async def restore():
     found = backups()
     if not found:
@@ -586,7 +633,7 @@ def main():
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     arg = sys.argv[2] if len(sys.argv) > 2 else None
     plugin = {"install": (lambda: pending()) if arg == "--pending" else (lambda: install(arg)),
-              "restore": restore, "status": lambda: status(arg)}.get(command)
+              "restore": restore, "status": lambda: status(arg), "auto": lambda: auto(arg)}.get(command)
     work = plugin or {"disable": disable, "enable": enable, "list": show}.get(command)
     if work is None:
         print(__doc__)
@@ -600,7 +647,7 @@ def main():
         except Exception as e:  # noqa: BLE001 - never fail a launch
             say(f"{command}: {e}")
             if plugin:
-                if command != "status":
+                if command not in ("status", "auto"):
                     result(f"error {e}")
                 return 1
             return 0
