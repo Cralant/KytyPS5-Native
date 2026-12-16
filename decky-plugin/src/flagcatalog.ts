@@ -213,6 +213,13 @@ export const FLAG_TABS: FlagTab[] = [
           f("KYTY_AMPR_SINGLE_POLLER", "Single poller", "Off", "One waiting worker polls, the others sleep"),
           f("KYTY_AMPR_OWNER_LOOKUP", "Resolve buffer owners", "Off", "Map commands are matched to the command buffer that owns the buffer"),
           f("KYTY_APR_DIRECT", "Direct reads", "Off", "Game data read with O_DIRECT, bypassing the page cache"),
+          f("KYTY_APR_LOOKAHEAD", "Read look-ahead", "Off", "More game-data reads in flight at once, so slow storage overlaps them. 2 cut SAROS's startup slow frames by about 20 % from a USB drive; other titles not checked", [
+            ["1", "Past completion writes"],
+            ["2", "Also next submissions"],
+            ["3", "Also past met waits"],
+            ["0", "Off"],
+          ]),
+          f("KYTY_APR_WORKERS", "Read threads", "8", "Threads that run game-data reads", nums("4", "12", "16")),
           f("KYTY_AMM_APR_ORDER", "Ordered map and read", "On", "Overlapping maps and reads wait for each other. Off on Wolverine (black screen otherwise)"),
         ],
       },
