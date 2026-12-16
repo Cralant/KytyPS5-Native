@@ -462,9 +462,9 @@ public:
 		return on;
 	}
 
-	// Batch page-table update waits across multi-op mapping batches (KYTY_AMM_VA_BATCH=1; off by default, etisare's dev:
-	// "off until measured: with KYTY_NATIVE_GPU_VA_DEFER the title's mapping calls wait for nothing already, so only the
-	// calls that still wait, carves and VA_DEFER=0, would share a wait").
+	// Batch page-table update waits across multi-op mapping batches (KYTY_AMM_VA_BATCH=1; dev has it on by default, the
+	// bc250 line keeps it off until measured: with KYTY_NATIVE_GPU_VA_DEFER the title's mapping calls wait for nothing
+	// already, so only the calls that still wait, carves and VA_DEFER=0, would share a wait).
 	static bool VaBatchSyncWanted() {
 		static const bool on = [] {
 			const char* v = std::getenv("KYTY_AMM_VA_BATCH");
@@ -1022,8 +1022,8 @@ public:
 
 	// ---------------------------------------------------------------------------------------------------------------------
 	// (bc250) KYTY_AMM_WINMAP: direct memory in the extended (AMM) guest range through DRM_IOCTL_AMDGPU_BC250_WINMAP
-	// windows (gemWinMap.h; linux-cachyos-bc250 patch 0044). Off by default on this branch (1: CPU and GPU sides; 2: GPU
-	// side only; unset or 0: off; etisare's dev has it on by default), read once; a title's defaults turn it on. A kernel without the ioctl answers QUERY with an error, "[amm-winmap] off: QUERY failed"
+	// windows (gemWinMap.h; linux-cachyos-bc250 patch 0044). On by default (unset or 1: CPU and GPU sides; 2: GPU side
+	// only; 0: off), read once. A kernel without the ioctl answers QUERY with an error, "[amm-winmap] off: QUERY failed"
 	// is logged and everything maps as before. With a kernel that has the ioctl, the range gets windows at startup
 	// (EnableWindows, over the PROT_NONE placeholder: MAP_FIXED replaces it in one step). Then, inside a window:
 	//  - a view's CPU piece of an always-valid GTT block is a queued MAP (SKIP_GPU) instead of mmap+mremap+munmap; an
@@ -1044,7 +1044,7 @@ public:
 		static const int mode = [] {
 			const char* v = std::getenv("KYTY_AMM_WINMAP");
 			if (v == nullptr || v[0] == '\0') {
-				return 0; // (bc250) opt-in: a title's defaults turn it on (beta/title-defaults)
+				return 1; // the default: on where the kernel has the ioctl
 			}
 			if (v[0] == '0') {
 				return 0;
@@ -3960,7 +3960,7 @@ private:
 	// compute rings see the mapping as the PS5's do; KFD user queues bypass that ordering, hence their wait. Without
 	// AMDGPU_VM_EXPLICIT_SYNC an update itself waits for every CS job of the VM, so the call waited for the GPU's
 	// frame (2-27 ms, hundreds of times a second while the open-world title streams) on the title's thread, under the backing lock.
-	// Inside a DeferVaSync scope (KYTY_AMM_VA_BATCH, from #61; on by default on this branch) the calls only note their last point and whether all of them
+	// Inside a DeferVaSync scope (KYTY_AMM_VA_BATCH=1, from #61; off by default) the calls only note their last point and whether all of them
 	// may defer; the scope's end settles them once (SettleVa), after the backing lock: one wait, or one flush after
 	// mapping changes, for a whole batch of AMM mappings. An explicit Finish() mid-call, before more work under the lock
 	// (publishing a range as ready), still settles at once.

@@ -1225,7 +1225,7 @@ static int ConvertGuestSockaddr(const void* addr, uint32_t addrlen, sockaddr_sto
 static bool OfflineIsolated() {
 	static const bool isolate = [] {
 		const char* v = std::getenv("KYTY_NET_OFFLINE_ISOLATE");
-		return v != nullptr && v[0] == '1'; // opt-in (etisare's dev)
+		return v != nullptr && v[0] == '1';
 	}();
 	return isolate && !Config::IsNetworkConnected();
 }

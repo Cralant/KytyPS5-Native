@@ -1604,8 +1604,9 @@ static void GuestRtKeepHostThreadsOff() {
 static bool GuestRtOn() {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_THREAD_RT");
-		// Opt-in: with the host's real-time throttling off, a title's job workers spinning at real time on their own
-		// CPUs left the kernel's workers none (page-table updates waited 50+ ms, stutters, then the whole machine hung).
+		// Opt-in with KYTY_THREAD_RT=1 (superkeka's dev, 611075af): with the host's real-time throttling off, a title's
+		// job workers spinning at real time on their own CPUs left the kernel's workers none (page-table updates waited
+		// 50+ ms, stutters, then the whole machine hung).
 		bool        rt = v != nullptr && v[0] == '1';
 		if (!rt && GuestLayoutMode() == 0) {
 			return false;

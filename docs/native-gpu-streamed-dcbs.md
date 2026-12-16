@@ -122,8 +122,8 @@ CS and so missing from its BO list), the chain is ended there and the rest goes 
 | | |
 |---|---|
 | `KYTY_NATIVE_GPU_CHUNK=guest\|off` | cut at the title's segments (default in primary mode) or not at all |
-| `KYTY_NATIVE_GPU_CHUNK_DW=N` | cut every N dwords instead |
-| `KYTY_NATIVE_GPU_CHUNK_STREAM=0` | a CS per chunk, each with a preamble, instead of the stream |
+| `KYTY_NATIVE_GPU_CHUNK_DW=N` | cut every N dwords instead (title default Gran Turismo 7: 16384) |
+| `KYTY_NATIVE_GPU_CHUNK_STREAM=0` | a CS per chunk, each with a preamble, instead of the stream (title default Gran Turismo 7) |
 | `KYTY_NATIVE_GPU_ACB_AHEAD=0` | the title's compute buffers wait for the rest of the DCB instead of being translated between its chunks |
 | `KYTY_NATIVE_GPU_ACB_THREAD=1` | a separate thread translates the title's compute buffers (off by default: the DCB worker translates them between chunks) |
 | `KYTY_NATIVE_GPU_CHUNK_COMPARE=1` | dumps the first chunked DCB translated whole and in chunks to `KYTY_NATIVE_GPU_DUMP_DIR` |

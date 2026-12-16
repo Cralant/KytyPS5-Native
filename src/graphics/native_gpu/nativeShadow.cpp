@@ -398,6 +398,7 @@ thread_local uint64_t t_trace_job = 0; // the submission the worker is translati
 // KYTY_NATIVE_GPU_FLIP_TRACE=gpu: when the guest submitted the buffer the worker is translating, and when the worker took it.
 thread_local double t_trace_enqueued = 0.0;
 thread_local double t_trace_picked   = 0.0;
+thread_local double t_trace_started  = 0.0; // FLIP_TRACE=gpu: when LabelPipeline::Translate began this job (G0)
 // KYTY_NATIVE_GPU_VA_DEFER: set while a LabelPipeline job (stamped with its page-table point when the guest submitted it)
 // is translated; Shadow::Submit stamps any other submission with the point when it runs.
 thread_local bool t_va_job = false;
@@ -1790,8 +1791,10 @@ public:
 			NoteJobVa(VaDeferredNow(), !acb); // not one of LabelPipeline's jobs: the guest's thread submits it now
 		}
 		const double                t_enter = NowSecShadow();
+		const auto                  work_submit = TimeWork(5);
 		std::lock_guard<std::mutex> lock(m_mutex);
 		const double                t_locked = NowSecShadow();
+		NoteWork(t_enter, t_locked, 6);
 		m_wait_lock_s += t_locked - t_enter;
 		struct BusyScope {
 			double& total;
@@ -1907,11 +1910,15 @@ public:
 		const double       t_core      = NowSecShadow();
 		const uint64_t     spans_from  = m_translator.GpuSpansNext();
 		Pm4TranslateResult result      = pre != nullptr ? std::move(pre->result) : tr.Translate(dcb);
+		if (m_trace_gpu && pre == nullptr) {
+			NoteWork(t_core, NowSecShadow(), 0);
+		}
 		if (m_trace_gpu && !acb) {
 			const double t_done = NowSecShadow();
 			for (uint64_t sp = spans_from; sp < m_translator.GpuSpansNext(); sp++) {
 				m_span_times[sp % kGpuTimesPairs] = SpanTimes {t_trace_enqueued != 0 ? t_trace_enqueued : t_core,
-				                                               t_trace_picked != 0 ? t_trace_picked : t_core, t_done, 0.0, 0.0, 0.0};
+				                                               t_trace_picked != 0 ? t_trace_picked : t_core, t_done, 0.0, 0.0, 0.0,
+				                                               t_trace_started != 0 ? t_trace_started : t_core, t_core};
 			}
 		}
 		if (result.injected) {
@@ -2428,12 +2435,16 @@ public:
 		}
 		std::span<const uint32_t> ib = wrapped;
 		SetStage(Stage::Gpu, frame);
+		const double            t_ioctl = NowSecShadow();
 		NativeSubmitter::Result r = m_submitter->Submit(ib, handles, m_timeout_sec);
 		// ENOENT: a buffer in the list was closed meanwhile (another guest thread unmapped an external
 		// range between CreatedHandles and the ioctl). Take a fresh list and try again.
 		for (int retry = 0; !r.submitted && r.err == -ENOENT && retry < 3; retry++) {
 			handles = m_gem->CreatedHandles();
 			r       = m_submitter->Submit(ib, handles, m_timeout_sec);
+		}
+		if (m_trace_gpu) {
+			NoteWork(t_ioctl, NowSecShadow(), 1);
 		}
 		SetStage(Stage::Idle, frame);
 		if (m_trace_gpu && r.submitted && !acb) {
@@ -3061,6 +3072,10 @@ public:
 		// started on the GPU before its ioctl returned by over 1 ms (the clock mapping is off).
 		static uint64_t prev_end = 0;
 		double         gap[7] = {0, 0, 0, 0, 0, 0, 0};
+		double         gx[3]  = {0, 0, 0}; // the translate stage: behind the round's earlier jobs, behind this job's earlier chunks, own walk
+		// The time a buffer waited for the worker, by what the worker side was doing (innermost first): translation
+		// walk, CS ioctl, Shadow lock wait, flatten, pump, rest of Submit, rest of the job, asleep, none of these.
+		double         gwk[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
 		uint32_t       clock_bad = 0;
 		static uint64_t gap_long = 0; // gfx gaps over 50 ms, not split (printed every 600 flips)
 		const double   clock_off = m_trace_gpu ? GpuClockOffset() : 0.0;
@@ -3073,12 +3088,76 @@ public:
 			// A stamp never taken (0) adds nothing: the time goes to the next stage that was stamped.
 			const double marks[6] = {st.guest, st.picked, st.translated, st.appended, st.flushing, st.submitted != 0 ? st.submitted : g1};
 			double       at       = g0;
+			double       wait_lo = 0, wait_hi = 0; // the part of this gap the buffer spent waiting for the worker
 			for (int k = 0; k < 6; k++) {
 				const double upto = std::min(g1, std::max(at, marks[k]));
 				gap[k] += (upto - at) * 1e3;
+				if (k == 1 && upto > at) {
+					wait_lo = at;
+					wait_hi = upto;
+				}
+				if (k == 2 && upto > at) {
+					// G0: the translate stage split at the job's start and the piece's translation start.
+					const double sub[3] = {st.started != 0 ? st.started : at, st.core != 0 ? st.core : at, upto};
+					double       x      = at;
+					for (int j = 0; j < 3; j++) {
+						const double y = std::min(upto, std::max(x, sub[j]));
+						gx[j] += (y - x) * 1e3;
+						if (j < 2 && y > x) {
+							wait_lo = wait_hi > wait_lo ? wait_lo : x;
+							wait_hi = y;
+						}
+						x = y;
+					}
+				}
 				at = upto;
 			}
 			gap[6] += (g1 - at) * 1e3;
+			if (wait_hi > wait_lo && m_work_on.load(std::memory_order_relaxed)) {
+				// Kind -> column, in priority order (a moment inside several intervals counts for the first).
+				static constexpr int kPrio[8] = {1, 0, 7, 4, 3, 5, 2, 6}; // kind -> rank: 1 ioctl 0 walk 6 lock 4 flat 3 pump 5 submit 7 job 2 sleep
+				struct Cl { double lo, hi; int rank; };
+				Cl     cl[64];
+				size_t ncl = 0;
+				{
+					std::lock_guard<std::mutex> lock(m_work_mutex);
+					const uint64_t n_iv = std::min<uint64_t>(m_work_iv_n, kWorkIvs);
+					for (uint64_t i = 0; i < n_iv && ncl < 64; i++) {
+						const WorkIv& w = m_work_iv[(m_work_iv_n - 1 - i) % kWorkIvs];
+						if (w.b < wait_lo - 0.005) {
+							break; // appended at their end; cross-thread disorder is far below 5 ms
+						}
+						const double lo = std::max(w.a, wait_lo), hi = std::min(w.b, wait_hi);
+						if (hi > lo && w.kind < 8) {
+							cl[ncl++] = Cl {lo, hi, kPrio[w.kind]};
+						}
+					}
+				}
+				// rank -> column: 0 walk, 1 ioctl, 2 lock, 3 flatten, 4 pump, 5 submit, 6 job, 7 sleep
+				static constexpr int kCol[8] = {1, 0, 2, 3, 4, 5, 6, 7};
+				double cuts[130];
+				size_t nc = 0;
+				cuts[nc++] = wait_lo;
+				cuts[nc++] = wait_hi;
+				for (size_t i = 0; i < ncl; i++) {
+					cuts[nc++] = cl[i].lo;
+					cuts[nc++] = cl[i].hi;
+				}
+				std::sort(cuts, cuts + nc);
+				for (size_t c = 0; c + 1 < nc; c++) {
+					const double x = cuts[c], y = cuts[c + 1];
+					if (y <= x) {
+						continue;
+					}
+					int best = 99;
+					for (size_t i = 0; i < ncl; i++) {
+						if (cl[i].lo <= x && cl[i].hi >= y && cl[i].rank < best) {
+							best = cl[i].rank;
+						}
+					}
+					gwk[best == 99 ? 8 : kCol[best]] += (y - x) * 1e3;
+				}
+			}
 		};
 		// The gfx ring's waits by the pass each closes (the targets bound at the wait, what the DCB did since its
 		// previous wait), printed with the writers.
@@ -3489,10 +3568,12 @@ public:
 			                "stalls_4ms,minflt,majflt,nvcsw,nivcsw,guest_dcb_ago_ms,irq_timeouts,dcb_latency_ms,game_gap_ms,acb_gap_ms,acb_latency_max_ms,"
 			                "acb_gpu_ms,acb_buffers,acb_run_ms,acb_beside_gfx_ms,acb_in_gfx_waits_ms,acb_gfx_idle_ms,acb_wait_ms,"
 			                "acb_waits,gfx_run_ms,gfx_title_wait_ms,gfx_after_wait_ms,"
-			                "idle_game_ms,idle_queue_ms,idle_translate_ms,idle_post_ms,idle_pump_ms,idle_flush_ms,idle_kernel_ms,clock_bad\n");
+			                "idle_game_ms,idle_queue_ms,idle_translate_ms,idle_post_ms,idle_pump_ms,idle_flush_ms,idle_kernel_ms,clock_bad,"
+			                "idle_round_ms,idle_chunks_ms,idle_own_ms,idle_wait_xlate_ms,idle_wait_ioctl_ms,idle_wait_lock_ms,"
+			                "idle_wait_flatten_ms,idle_wait_pump_ms,idle_wait_submit_ms,idle_wait_job_ms,idle_wait_sleep_ms,idle_wait_other_ms\n");
 		} else {
 			std::fprintf(f, "%llu,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,%.1f,%llu,%.1f,%llu,%llu,%llu,%.2f,%u,%.2f,%u,%.2f,%.2f,%llu,%ld,%ld,%ld,%ld,%.2f,%llu,%.2f,%.2f,%.2f,%.2f,"
-			             "%.2f,%u,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%.2f,%.2f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%u\n",
+			             "%.2f,%u,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%.2f,%.2f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
 			             static_cast<unsigned long long>(flip), now, (now - prev.t) * 1e3, cur.translate_ms - prev.translate_ms,
 			             (cur.busy_s - prev.busy_s) * 1e3, (cur.gpu_s - prev.gpu_s) * 1e3, present_s * 1e3,
 			             static_cast<unsigned long long>(cur.dcbs - prev.dcbs), (cur.dcb_dw - prev.dcb_dw) / 1e3,
@@ -3505,7 +3586,8 @@ public:
 			             m_trace_dcb_latency.load(std::memory_order_relaxed) * 1e3, m_trace_game_gap.load(std::memory_order_relaxed) * 1e3,
 			             m_trace_acb_gap.load(std::memory_order_relaxed) * 1e3, m_trace_acb_latency_max.exchange(0.0) * 1e3, acb_ms,
 			             acb_spans, acb_run_ms, acb_beside, acb_in_waits, acb_alone, acb_wait_ms, acb_waits, gfx_run_ms,
-			             title_wait_us * 1e-3, after_us * 1e-3, gap[0], gap[1], gap[2], gap[3], gap[4], gap[5], gap[6], clock_bad);
+			             title_wait_us * 1e-3, after_us * 1e-3, gap[0], gap[1], gap[2], gap[3], gap[4], gap[5], gap[6], clock_bad,
+			             gx[0], gx[1], gx[2], gwk[0], gwk[1], gwk[2], gwk[3], gwk[4], gwk[5], gwk[6], gwk[7], gwk[8]);
 			if ((flip & 63u) == 0) {
 				std::fflush(f);
 			}
@@ -4042,6 +4124,11 @@ public:
 			m_trace_gpu = true;
 			m_wait_dcb_time.assign(kGpuTimesPairs, 0.0);
 			m_span_times.assign(kGpuTimesPairs, SpanTimes {});
+			{
+				std::lock_guard<std::mutex> lock(m_work_mutex);
+				m_work_iv.assign(kWorkIvs, WorkIv {});
+			}
+			m_work_on.store(true, std::memory_order_release);
 		}
 		// Direct runs: DCB stretches passed on as written run from the title's buffer as IB2s
 		// (Pm4Translator::SetDirectRuns), as the PS5's CP runs the title's own buffer. An IB2 costs the CP
@@ -6941,6 +7028,7 @@ private:
 				m_span_cpu[m_span_sub_next % kGpuTimesPairs].second = t;
 			}
 		}
+		const double            t_ioctl = NowSecShadow();
 		NativeSubmitter::Result r       = m_submitter->Submit(batch, handles, m_timeout_sec, target);
 		if (!m_hang_dump.empty() && r.submitted && slot < kTrackerSlots) {
 			// Older submissions on the gfx ring are large and a hang there is caught early; a hung compute
@@ -6954,6 +7042,9 @@ private:
 		for (int retry = 0; !r.submitted && r.err == -ENOENT && retry < 3; retry++) {
 			handles = m_gem->CreatedHandles();
 			r       = m_submitter->Submit(batch, handles, m_timeout_sec, target);
+		}
+		if (m_trace_gpu) {
+			NoteWork(t_ioctl, NowSecShadow(), 1);
 		}
 		batch.clear();
 		if (m_trace_gpu && r.submitted && target.ip_type == AMDGPU_HW_IP_GFX) {
@@ -9122,7 +9213,45 @@ private:
 	std::vector<double>                       m_wait_dcb_time;
 	// Per gfx GPU clock pair (FLIP_TRACE=gpu): the guest's submission, the worker taking it, the translation done, the CS
 	// ioctl done; FlipTrace splits the gfx ring's idle time between buffers by which of these came last.
-	struct SpanTimes { double guest = 0, picked = 0, translated = 0, appended = 0, flushing = 0, submitted = 0; };
+	// started: the worker began this job (the round's earlier jobs were done); core: this piece's translation began
+	// (the job's earlier chunks, their flushes and the Shadow lock were behind it). Both between picked and translated.
+	struct SpanTimes { double guest = 0, picked = 0, translated = 0, appended = 0, flushing = 0, submitted = 0, started = 0, core = 0; };
+	// What the threads translating and submitting were doing (FLIP_TRACE=gpu, under m_mutex): translations (kind 0)
+	// and CS ioctls (kind 1), CPU clock, in order of their end. Bounded ring; FlipTrace reads it back to split the
+	// idle while a buffer waited for the worker.
+	// Kinds: 0 translation walk, 1 CS ioctl, 2 worker asleep, 3 pump, 4 flatten (chunked path), 5 whole Shadow::Submit,
+	// 6 waiting for Shadow's lock in Submit, 7 the whole job (LabelPipeline::Translate). Lock order: m_mutex, then
+	// m_work_mutex; nothing takes m_mutex while holding m_work_mutex.
+	struct WorkIv { double a = 0, b = 0; uint32_t kind = 0; };
+	static constexpr size_t kWorkIvs = 32768;
+	std::vector<WorkIv>                       m_work_iv;
+	uint64_t                                  m_work_iv_n = 0;
+	std::mutex                                m_work_mutex;
+	std::atomic<bool>                         m_work_on {false};
+
+public:
+	void NoteWork(double a, double b, uint32_t kind) {
+		if (m_work_on.load(std::memory_order_relaxed)) {
+			std::lock_guard<std::mutex> lock(m_work_mutex);
+			m_work_iv[m_work_iv_n++ % kWorkIvs] = WorkIv {a, b, kind};
+		}
+	}
+	struct WorkScope {
+		Shadow*  s;
+		double   a;
+		uint32_t kind;
+		~WorkScope() {
+			if (s != nullptr) {
+				s->NoteWork(a, NowSecShadow(), kind);
+			}
+		}
+	};
+	[[nodiscard]] WorkScope TimeWork(uint32_t kind) {
+		const bool on = m_work_on.load(std::memory_order_relaxed);
+		return WorkScope {on ? this : nullptr, on ? NowSecShadow() : 0.0, kind};
+	}
+
+private:
 	std::vector<SpanTimes>                    m_span_times;
 	uint64_t                                  m_span_submit_from = 0, m_span_append_from = 0, m_span_flush_from = 0;
 	uint64_t                                  m_wait_stamped = 0;
@@ -9858,6 +9987,7 @@ private:
 					static const Common::Live::Int poll_us("KYTY_NATIVE_GPU_REWIND_POLL_US", 2000);
 					const auto poll = std::chrono::microseconds(std::max(20, poll_us.Get()));
 					const bool open = m_rewind_rest && m_rewind_rest->continues;
+					const auto work_sleep = Shadow::Instance().TimeWork(2);
 					m_cv.wait_for(lock, open ? std::chrono::microseconds(100) : m_rewind_rest ? poll : std::chrono::microseconds(2000),
 					              [this] { return !m_jobs.empty() || m_wake || !m_acb_done.empty(); });
 					if (open && Shadow::Instance().StreamCloseWanted(0.5)) {
@@ -9867,6 +9997,7 @@ private:
 					}
 					m_wake = false;
 				} else {
+					const auto work_sleep = Shadow::Instance().TimeWork(2);
 					m_cv.wait(lock, [this] { return !m_jobs.empty() || !m_acb_done.empty(); });
 				}
 				m_round.swap(m_jobs);
@@ -10032,6 +10163,8 @@ private:
 		} trace_scope {std::exchange(t_trace_job, job.trace)};
 		t_trace_enqueued = job.enqueued;
 		t_trace_picked   = picked;
+		t_trace_started  = NowSecShadow();
+		const auto work_job = Shadow::Instance().TimeWork(7);
 		Shadow::Instance().NoteJobVa(job.va, !IsGuestComputeQueue(job.queue));
 		const VaJobScope va_scope;
 		struct StopScope {
@@ -10267,6 +10400,7 @@ private:
 					return;
 				}
 				if (m_acb_done.empty()) {
+					const auto work_sleep = Shadow::Instance().TimeWork(2);
 					m_cv.wait_for(lock, std::chrono::milliseconds(2), [&] { return handed() || !m_acb_done.empty(); });
 				}
 			}
@@ -10398,6 +10532,7 @@ private:
 			prep->buffer = nullptr; // used up: nothing takes it again
 		} else {
 			RewindReleaseScope release;
+			const auto         work_flatten = Shadow::Instance().TimeWork(4);
 			flattened = FlattenIndirectBuffers(whole, &flat, &why, &source, &marks);
 		}
 		if (flattened) {
@@ -10828,6 +10963,7 @@ private:
 
 	// Emits what is ready, queue by queue, until nothing more is.
 	void Pump() {
+		const auto work_pump = Shadow::Instance().TimeWork(3);
 		for (bool progress = true; progress;) {
 			progress = false;
 			for (auto& [queue, pieces]: m_pending) {

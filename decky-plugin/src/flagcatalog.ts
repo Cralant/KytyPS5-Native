@@ -94,7 +94,7 @@ export const FLAG_TABS: FlagTab[] = [
         title: "Memory mapping",
         flags: [
           {
-            ...f("KYTY_AMM_WINMAP", "Batched memory mapping (BC-250 kernel)", "Off", "The game's streamed memory (AMM) is mapped in batches through the BC-250 kernel's window map: one CPU and one GPU page-table update per mapping call instead of one per piece. Needs the BC-250 window-map kernel (linux-cachyos-bc250 patches 0043/0044); does nothing on other kernels. Measured on GTA VI only", [
+            ...f("KYTY_AMM_WINMAP", "Batched memory mapping (BC-250 kernel)", "On", "The game's streamed memory (AMM) is mapped in batches through the BC-250 kernel's window map: one CPU and one GPU page-table update per mapping call instead of one per piece. Needs the BC-250 window-map kernel (linux-cachyos-bc250 patches 0043/0044); does nothing on other kernels. Measured on PPSA38500 only", [
               ["1", "On"],
               ["0", "Off"],
               ["2", "GPU side only"],
@@ -161,7 +161,7 @@ export const FLAG_TABS: FlagTab[] = [
           ]),
           f("KYTY_AGC_EVENT_DATA_PACKED", "Packed interrupt event data", "Off", "Interrupt event data carries the context id in its upper half"),
           f("KYTY_GPU_DRAIN_IN_SUBMIT_WAIT", "Work while waiting for a flip slot", "Off", "The GPU thread runs queued host commands while it waits"),
-          f("KYTY_NATIVE_GPU_ACB_CUS_PER_SH", "Async compute CU cap", "Off", "Experiment: the game's asynchronous compute runs on at most this many CUs of each shader array, graphics keeps all; 6 is a factory 24-CU BC-250's share. For the GTA VI async compute question, not a setting", nums("4", "6", "8")),
+          f("KYTY_NATIVE_GPU_ACB_CUS_PER_SH", "Async compute CU cap", "Off", "Experiment: the game's asynchronous compute runs on at most this many CUs of each shader array, graphics keeps all; 6 is a factory 24-CU BC-250's share. For the PPSA38500 async compute question, not a setting", nums("4", "6", "8")),
           {
             ...f("KYTY_NATIVE_GPU_STOP_SKIP_KFD", "Compute queue teardown at stop", "Skip after a stall", "When a game stops, Kyty destroys its compute queues; after a GPU stall that is left to process exit, because a teardown then frees a queue twice and takes the kernel down. Always skip / Never skip override that", [
               ["1", "Always skip"],
@@ -285,6 +285,7 @@ export const FLAG_TABS: FlagTab[] = [
           ]),
           f("KYTY_AVPLAYER_TRIM", "Trim memory after a video", "On", "Returns freed memory after a video stops; holds allocator locks 1-11 ms"),
           f("KYTY_AVPLAYER_STATS", "Video statistics", "On", "One statistics line per video in the log"),
+          f("KYTY_AVPLAYER_LOOP_TIMESTAMPS", "Loop time stamps", "On", "Video time stamps keep counting when a video loops; Off starts them again at 0 (Silent Hill: The Short Message's menu ran out of memory with Off)"),
         ],
       },
     ],
@@ -352,7 +353,7 @@ export const FLAG_TABS: FlagTab[] = [
           f("KYTY_UPSCALER_KEEP_TAA_HASHES", "Keep TAA for listed shaders", "Off", "Keeps the game's TAA briefly while a post shader named in the profile runs"),
           f("KYTY_UPSCALER_COMPOSITE_KEEP_TAA", "Keep TAA on the composite route", "Off", "Keeps the game's TAA every frame on the composite route"),
           {
-            ...f("KYTY_LIVE_RENDER_SCALE", "Live render scale (GTA VI 01.002.001)", "Off", "On (GTA VI's title default): the Render resolution rows (Game / Scale / Fixed) of the Home menu and the game's page change GTA VI's render resolution, in the Home menu while it runs (the game's own TAA only; up to 2560x1440, what its render memory plan takes at 4K). Other games and versions: no effect", [
+            ...f("KYTY_LIVE_RENDER_SCALE", "Live render scale (PPSA38500 01.002.001)", "Off", "On (PPSA38500's title default): the Render resolution rows (Game / Scale / Fixed) of the Home menu and the game's page change PPSA38500's render resolution, in the Home menu while it runs (the game's own TAA only; up to 2560x1440, what its render memory plan takes at 4K). Other games and versions: no effect", [
               ["menu", "On"],
               ["0", "Off"],
             ]),
@@ -386,7 +387,7 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "cinematic_scale",
           },
           {
-            ...f("KYTY_HLX_SKIP_GUARD", "Skip list: drop stale lines", "Off", "HLX FSR 4 leaves out a shader set for good once a game ended while that set was being built (HelixSR's HLX_FSR_skip.txt); a slower set then runs (GTA VI: 10.4 instead of 5.0 ms a frame). On: at the game's start, lines written under another vkd3d-proton (d3d12core.dll) than the one in use are dropped, the file kept as a backup first; lines for the one in use stay"),
+            ...f("KYTY_HLX_SKIP_GUARD", "Skip list: drop stale lines", "Off", "HLX FSR 4 leaves out a shader set for good once a game ended while that set was being built (HelixSR's HLX_FSR_skip.txt); a slower set then runs (PPSA38500: 10.4 instead of 5.0 ms a frame). On: at the game's start, lines written under another vkd3d-proton (d3d12core.dll) than the one in use are dropped, the file kept as a backup first; lines for the one in use stay"),
             needs: "hlx_skip_guard",
           },
           {

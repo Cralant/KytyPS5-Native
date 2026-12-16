@@ -62,11 +62,10 @@ struct Presenter::Frame {
 	void Clear(CommandBuffer& command, const vk::ClearColorValue& color);
 };
 
-// KYTY_FRAMEPOOL_GROW (from superkeka's dev, e642d23b, txjc #58): Acquire takes the free frame whose presentation
+// KYTY_FRAMEPOOL_GROW=1 (from superkeka's dev, e642d23b, txjc #58): Acquire takes the free frame whose presentation
 // is the oldest, and while that presentation is still on the GPU it allocates another frame (up to kGrowCap in the
-// pool) instead of waiting for it. KYTY_FRAMEPOOL_GROW=0: Acquire takes the first compatible free frame and waits for
-// its presentation, and the pool grows only when no frame is free.
-// Off by default (etisare's dev); KYTY_FRAMEPOOL_GROW=1 turns it on.
+// pool) instead of waiting for it. Off by default on the bc250 line until measured on its titles; off, Acquire takes
+// the first compatible free frame and waits for its presentation, and the pool grows only when no frame is free.
 static bool FramePoolGrowEnabled() {
 	static const bool enabled = [] {
 		const char* v = std::getenv("KYTY_FRAMEPOOL_GROW");

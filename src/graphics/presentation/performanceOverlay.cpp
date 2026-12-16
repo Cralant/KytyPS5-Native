@@ -9,6 +9,7 @@
 #include "graphics/presentation/window/frameGen.h"
 #include "imgui.h"
 #include "kernel/memory.h"
+#include "loader/systemContent.h"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <mutex>
 #include <optional>
@@ -937,8 +939,10 @@ void DrawFull(const Snapshot& shown, float scale) {
 // the emulator (tools/kyty-screen on the BC-250's USB status panel). One 4 KiB file, replaced by each run and removed
 // at exit; a flip costs one clock read and two stores. Layout v1, little-endian: char magic[8] "KYTYSTAT", u32 version
 // (1), u32 pid, u64 count (stored after its slot, release), u64 last flip in CLOCK_MONOTONIC ns, u32 ring (256), u32 0,
-// float interval_ms[256]; interval_ms[(count - 1) % 256] is the newest interval. A reader checks pid against the
-// running emulator (a crashed run leaves a stale file behind).
+// float interval_ms[256]; interval_ms[(count - 1) % 256] is the newest interval; then (offset 1064) char title_id[16]
+// and char title_name[128], NUL-terminated UTF-8 from the game's param.json (TITLE_ID, TITLE), written once when the
+// file is made. The version stays 1: these bytes were zero before, so a reader takes an empty name as "not given".
+// A reader checks pid against the running emulator (a crashed run leaves a stale file behind).
 struct StatusShm {
 	char     magic[8];
 	uint32_t version;
@@ -948,8 +952,11 @@ struct StatusShm {
 	uint32_t ring;
 	uint32_t pad;
 	float    interval_ms[256];
+	char     title_id[16];
+	char     title_name[128];
 };
 static_assert(sizeof(StatusShm) <= 4096);
+static_assert(offsetof(StatusShm, title_id) == 1064);
 
 constexpr const char* kStatusShmPath = "/dev/shm/kyty-status";
 
@@ -976,6 +983,22 @@ StatusShm* StatusShmOpen() {
 		s->version = 1;
 		s->pid     = static_cast<uint32_t>(::getpid());
 		s->ring    = 256;
+		// The game's param.json is loaded before its first flip; a missing value leaves the field empty, a long name is
+		// cut at a UTF-8 character boundary.
+		auto put = [](const char* key, char* out, size_t size) {
+			std::string v;
+			size_t      n = 0;
+			if (Loader::SystemContentParamSfoGetString(key, &v)) {
+				n = std::min(v.size(), size - 1);
+				while (n > 0 && n < v.size() && (static_cast<unsigned char>(v[n]) & 0xc0u) == 0x80u) {
+					n--;
+				}
+				std::memcpy(out, v.data(), n);
+			}
+			out[n] = 0;
+		};
+		put("TITLE_ID", s->title_id, sizeof(s->title_id));
+		put("TITLE", s->title_name, sizeof(s->title_name));
 		std::memcpy(s->magic, "KYTYSTAT", 8);
 		std::atexit([] { ::unlink(kStatusShmPath); });
 		std::fprintf(stderr, "status shm: flip intervals in %s\n", kStatusShmPath);
