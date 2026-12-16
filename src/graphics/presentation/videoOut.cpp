@@ -742,8 +742,9 @@ static void SetOutputModeLocked(VideoOutConfig& cfg, uint64_t mode) {
 	}
 }
 
-// KYTY_VBLANK_HIGH_RATE=always: every title gets the configured rate, as before; otherwise a configured 119 Hz or more
-// only reaches a title that asked for it.
+// KYTY_VBLANK_HIGH_RATE=always: with a rate set by hand (--vblank-frequency), every title gets it, as before;
+// otherwise a configured 119 Hz or more only reaches a title that asked for it. With the display's rate (no rate set)
+// it does nothing (Vrr::HighRateAlwaysApplies).
 static bool HighRateAlways() {
 	static const bool always = [] {
 		const char* v = std::getenv("KYTY_VBLANK_HIGH_RATE");
@@ -759,7 +760,8 @@ static uint32_t OutputHzNow() {
 }
 
 static uint32_t TitleVblankHzNow() {
-	return Vrr::TitleVblankHz(OutputHzNow(), g_high_rate_ports.load(std::memory_order_relaxed) > 0, HighRateAlways());
+	return Vrr::TitleVblankHz(OutputHzNow(), g_high_rate_ports.load(std::memory_order_relaxed) > 0,
+	                          Vrr::HighRateAlwaysApplies(HighRateAlways(), Config::VblankFrequencyAuto()));
 }
 
 // The timing of VRR vblanks now: the output mode's period and the display's highest refresh.
@@ -1271,7 +1273,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 				std::fprintf(stderr, "video out: %u vblanks a second (output at %u Hz, %s%s)\n", hz_now, output,
 				             automatic ? "from the display" : "as set",
 				             output < Vrr::HIGH_RATE_HZ ? ""
-				             : HighRateAlways()       ? "; KYTY_VBLANK_HIGH_RATE=always"
+				             : Vrr::HighRateAlwaysApplies(HighRateAlways(), automatic) ? "; KYTY_VBLANK_HIGH_RATE=always"
 				             : hz_now == output       ? "; the title asked for the high-rate output mode"
 				                                      : "; the title has not asked for a high-rate output mode");
 			}

@@ -176,7 +176,7 @@ export const FLAG_TABS: FlagTab[] = [
         flags: [
           f("KYTY_FLIP_AHEAD", "Flip ahead", "Off", "A flip's copy is queued right behind its frame. Effect not measured"),
           f("KYTY_VBLANK_LEAD_MS", "Vblank lead (ms)", "0", "How early the game hears of the next vblank", nums("0", "2", "4", "6")),
-          f("KYTY_VBLANK_HIGH_RATE", "120 Hz for every game", "Only games that ask", "A refresh rate of 119 Hz or more reaches every game, as before; by default only a game that asks for the PS5's 120 Hz mode gets it, the rest 60", [
+          f("KYTY_VBLANK_HIGH_RATE", "120 Hz for every game", "Only games that ask", "A refresh rate of 119 Hz or more set by hand (Refresh rate) reaches every game, as before (with the display's own rate it does nothing); by default only a game that asks for the PS5's 120 Hz mode gets it, the rest 60", [
             ["always", "Every game"],
           ]),
           f("KYTY_NATIVE_GPU_EXPORT_EXPLICIT_SYNC", "Explicit sync on display buffers", "Off", "Buffers the presenter imports skip the kernel's implicit fences. Ignored with flip ahead; risk of a torn or stale image. Not measured"),

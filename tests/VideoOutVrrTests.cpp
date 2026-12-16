@@ -53,6 +53,15 @@ void TestTitleVblankHz() {
 	// Together: a 120 Hz display, nothing configured, a title that did not ask gets 60, one that asked 120.
 	Check(Vrr::TitleVblankHz(Vrr::OutputHz(60, true, 120), false, false) == 60, "auto, title did not ask");
 	Check(Vrr::TitleVblankHz(Vrr::OutputHz(60, true, 120), true, false) == 120, "auto, title asked");
+	// KYTY_VBLANK_HIGH_RATE=always only with a rate set by hand: with the display's 120 Hz a title that did not ask
+	// still gets 60 (bc250-emulators #11), with 120 set by hand it gets 120 as before.
+	Check(!Vrr::HighRateAlwaysApplies(true, true), "always does nothing with the display's rate");
+	Check(Vrr::HighRateAlwaysApplies(true, false), "always applies to a rate set by hand");
+	Check(!Vrr::HighRateAlwaysApplies(false, false), "not set: no");
+	Check(Vrr::TitleVblankHz(Vrr::OutputHz(60, true, 120), false, Vrr::HighRateAlwaysApplies(true, true)) == 60,
+	      "auto + always, title did not ask: 60");
+	Check(Vrr::TitleVblankHz(Vrr::OutputHz(120, false, 120), false, Vrr::HighRateAlwaysApplies(true, false)) == 120,
+	      "120 set by hand + always: 120");
 	// A title capped at 30 (flip rate 1) on a 120 Hz output it did not ask for stays at 30, not 60.
 	const auto t = Vrr::MakeTiming(Vrr::TitleVblankHz(120, false, false), 120);
 	Check(Near(Vrr::FlipDue(0.0, 1, t), 2.0 / 60.0), "flip rate 1 is 30 a second without the high rate");
