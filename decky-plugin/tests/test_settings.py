@@ -238,7 +238,7 @@ class Launch(unittest.TestCase):
         # (no HLX output sizes with startup render patches and no final composite in the profile)
         self.assertEqual((s["preset_supported"], s["presets"], s["outputs_hlx"], s["outputs_game"]),
                          (True, ["dlaa", "balanced"], [], []))
-        # With the profile's final composite (GTA VI): HLX output sizes only with a wrapper that sizes them there.
+        # With the profile's final composite (PPSA38500): HLX output sizes only with a wrapper that sizes them there.
         gp = {"schema": "kyty-upscaler-profile", "game": {"title_id": "PPSA00001", "version": "01.002.001"},
               "runtime": {"adapter": "taa_static_v1", "taa": {"startup_render_presets": {"patch": "P-render-<preset>.json"},
                                                               "upscale_composite": {"shader_hash": "ff9ad6962ce37a33"}}}}
@@ -484,11 +484,11 @@ class Launch(unittest.TestCase):
         self.addCleanup(setattr, main, "_game_running", running)
         ids, main._ids = main._ids, lambda: (os.getuid(), os.getgid())
         self.addCleanup(setattr, main, "_ids", ids)
-        # GTA VI 01.002.001 with its live render scale on (title defaults): the "gta" backend; not with an older Kyty
+        # PPSA38500 01.002.001 with its live render scale on (title defaults): the "live" backend; not with an older Kyty
         # or wrapper, nor with KYTY_LIVE_RENDER_SCALE=0 in the env file, nor for another version or title.
         self.put("kyty/title-defaults/PPSA38500.json", {"env": {"KYTY_LIVE_RENDER_SCALE": "menu"}})
         s = main._launch_settings("PPSA38500", "01.002.001")
-        self.assertEqual((s["rr_backend"], s["rr_supported"], s["rr"]), ("gta", False, "default"))
+        self.assertEqual((s["rr_backend"], s["rr_supported"], s["rr"]), ("live", False, "default"))
         with open(emu, "wb") as f:
             f.write(b"\0" + main.RENDER_RES_MARK + b"%s: %s\0")
         self.assertFalse(main._launch_settings("PPSA38500", "01.002.001")["rr_supported"])  # older wrapper

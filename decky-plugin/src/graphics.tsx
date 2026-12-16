@@ -1,4 +1,4 @@
-// GTA VI's graphics settings: David Mora Sanchez's (dmorazasanchez) graphics-settings engine, ported to Kyty. On
+// PPSA38500's graphics settings: David Mora Sanchez's (dmorazasanchez) graphics-settings engine, ported to Kyty. On
 // for the game as in Kyty (its default file, or the one KYTY_GRAPHICS_SETTINGS names; off only with
 // KYTY_GRAPHICS_SETTINGS=0): each setting is the game's own value unless the file sets one. Kyty reports the last run
 // in <file>.status.json for a named file; the in-game Home menu changes the live ones at once and rewrites the file.

@@ -307,7 +307,7 @@ std::string OutputChoiceName(const std::string& h) {
 // No line (the title default) shows as what it is: the game's own size for PPSA38500 and Wolverine, Ghost of Yotei's
 // title-default preset as a Fixed height. A title with no backend has no such rows.
 namespace RR = RenderResolution;
-enum class RrBackend : uint8_t { None, Gta, Table, Step, Mode, Bounds, Tier };
+enum class RrBackend : uint8_t { None, Live, Table, Step, Mode, Bounds, Tier };
 void SaveMenuChoice();
 
 // ---- menu V2: Apply rows (menu-design.md, section 3) ----
@@ -354,7 +354,7 @@ Staged StagedNow() {
 // (next start) is gone for PPSA38500 with it: Game is the size the game started with, its render preset patch's when one
 // was applied.
 RrBackend RrWhich() {
-	if (Loader::LiveRenderScale::Active()) return RrBackend::Gta;
+	if (Loader::LiveRenderScale::Active()) return RrBackend::Live;
 	if (Loader::RenderStepTable::State().status != 0) return RrBackend::Step;
 	if (Loader::RenderModeTable::State().status != 0) return RrBackend::Mode;
 	if (Loader::RenderDrsBounds::State().status != 0) return RrBackend::Bounds;
@@ -368,7 +368,7 @@ bool TableAt4k() {
 }
 
 bool RrLive(RrBackend b) {
-	return b == RrBackend::Gta || b == RrBackend::Step || b == RrBackend::Bounds || b == RrBackend::Tier ||
+	return b == RrBackend::Live || b == RrBackend::Step || b == RrBackend::Bounds || b == RrBackend::Tier ||
 	       (b == RrBackend::Table && NativeUpscaler::CurrentSettings().upscaler == NativeUpscaler::UpscalerKind::Game && TableAt4k());
 }
 
@@ -408,7 +408,7 @@ RrView RrViewNow() {
 	RrView v;
 	v.backend = RrWhich();
 	v.live    = RrLive(v.backend);
-	if (v.backend == RrBackend::Gta) {
+	if (v.backend == RrBackend::Live) {
 		v.output_h = v.target_h = GtaOutputHeight();
 		v.game     = Live::GameScale();
 		v.max      = Live::MaxScale();
@@ -496,7 +496,7 @@ RrShown RrDisplayChoice(const RrView& v) {
 
 // The render height a choice comes to (0: not known yet: Scale before the mode's best size was seen).
 int RrHeight(const RrView& v, const RR::Choice& c) {
-	if (v.backend == RrBackend::Gta) return RR::HeightOf(RR::ScaleFor(c, v.game, v.max, v.output_h), v.output_h);
+	if (v.backend == RrBackend::Live) return RR::HeightOf(RR::ScaleFor(c, v.game, v.max, v.output_h), v.output_h);
 	if (v.backend == RrBackend::Step) return v.mode_known || c.kind == RR::Kind::Fixed ? RR::StepHeight(RR::StepFor(c, v.steps)) : 0;
 	if (v.backend == RrBackend::Mode) return RR::ModeTableHeight(c, v.ps5_h);
 	if (v.backend == RrBackend::Tier) return c.kind == RR::Kind::Fixed ? c.value : 0;
@@ -526,7 +526,7 @@ std::string RrValueText(const RrView& v, const RrShown& s) {
 
 std::string RrStatus(const RrView& v) {
 	namespace Live = Loader::LiveRenderScale;
-	if (v.backend == RrBackend::Gta) {
+	if (v.backend == RrBackend::Live) {
 		std::string st = RR::StatusLine("", v.ps5_h, false, 0, 0, static_cast<int>(Live::RenderSize().second));
 		return Live::Busy() ? st + " \xc2\xb7 applying" : st;
 	}
@@ -574,7 +574,7 @@ std::string RrStatus(const RrView& v) {
 
 // Applies a choice now where the backend is live (Game: the game's own size; a table's Scale after a probe).
 void RrApply(const RrView& v, const RR::Choice& c) {
-	if (v.backend == RrBackend::Gta) {
+	if (v.backend == RrBackend::Live) {
 		Loader::LiveRenderScale::Request(static_cast<float>(RR::ScaleFor(c, v.game, v.max, v.output_h)));
 	} else if (v.backend == RrBackend::Table) {
 		NativeUpscaler::RenderResolutionSet(static_cast<int>(c.kind), c.value, v.live);
@@ -602,7 +602,7 @@ void StepRenderResolution(UpscalingItem item, int step) {
 		to.kind = RR::StepKind(s.c.kind, step);
 		if (to.kind == RR::Kind::Scale && v.scales.empty()) to.kind = RR::StepKind(to.kind, step); // (Astro Bot: Fixed only)
 		int now_h = 0, now_pct = 100;
-		if (v.backend == RrBackend::Gta) {
+		if (v.backend == RrBackend::Live) {
 			now_h   = RR::HeightOf(Live::Scale(), v.output_h);
 			now_pct = v.game > 0 ? static_cast<int>(std::lround(Live::Scale() / v.game * 100.0)) : 100;
 		} else if (v.backend == RrBackend::Step || v.backend == RrBackend::Mode || v.backend == RrBackend::Bounds ||
@@ -715,7 +715,7 @@ std::string UpscalingNote(UpscalingItem item) {
 		if (v.backend == RrBackend::Step) {
 			n += "Changes now. The game's resolution is dynamic within its graphics mode's range; Scale and Fixed hold one step of "
 			     "it (Fixed: the mode's nearest height not above the one chosen), and follow a change of mode.";
-		} else if (v.backend == RrBackend::Gta) {
+		} else if (v.backend == RrBackend::Live) {
 			n += "Changes now, through the game's graphics reset (a short pause). Up to " + std::to_string(v.heights.empty() ? 0 : v.heights.front()) +
 			     "p: the game plans its render memory at start.";
 		} else if (v.backend == RrBackend::Table) {
@@ -4048,7 +4048,7 @@ void DrawGameMenu(vk::Extent2D extent) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.28f, 1.0f)); // amber
             const std::string next_preset = NextStartChoice().preset;
             // (PPSA38500 with the live scale: the Render resolution rows set the size now, with every upscaler)
-            if (const int restart = RrWhich() == RrBackend::Gta ? 0 : RenderSizeRestart(); restart == 1) {
+            if (const int restart = RrWhich() == RrBackend::Live ? 0 : RenderSizeRestart(); restart == 1) {
                 ImGui::TextWrapped("This start began with HLX's %s render size; the game's own size comes back at the next start "
                                    "(Main page: Restart game).",
                                    PresetName(s.preset));

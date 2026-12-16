@@ -3307,7 +3307,7 @@ int PresetLevelFor(Preset p, int target_h) {
 	// A startup render patch fixes the render size against the title's 4K output (the profile's levels: quality 10,
 	// balanced 12, performance 15), whatever HLX's output: measured from KYTY_UPSCALE_OUTPUT's height instead, the
 	// level is not the patched render size and the composite route never runs (performance at 1440 = 1280x720).
-	// KYTY_RENDER_PRESET_SCALED=1: a plan made for HLX's output height (gta-render-preset.py) says which output its render
+	// KYTY_RENDER_PRESET_SCALED=1: a plan made for HLX's output height (ppsa38500-render-preset.py) says which output its render
 	// size is relative to (taa_preset_reference_height, StartupPresetReferenceHeight; 2160 for the shipped plans), and the
 	// level is measured against that: the same grid the generator picked the render size from (dmorazasanchez, 7cd7f8f1e).
 	if (StartupSized()) target_h = Prof().taa_preset_reference_height; // (2160 without a scaled plan)

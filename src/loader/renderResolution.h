@@ -16,7 +16,7 @@
 //   fixed:<H>   a render height of H lines at the current output, in every mode (kFixedHeights)
 //   no line     the title default (Default): as before this choice existed
 // A game with dynamic resolution (DRS) takes the value as an upper limit: its mode can allow less.
-// Backends: GTA VI 01.002.001's live render scale (runtimeLinker.cpp, loader/liveRenderScale.h) and Ghost of Yotei's
+// Backends: PPSA38500 01.002.001's live render scale (runtimeLinker.cpp, loader/liveRenderScale.h) and Ghost of Yotei's
 // mapped resolution table (nativeUpscaler.cpp). Pure logic here, shared by the menu, the backends and the unit test.
 namespace RenderResolution {
 
@@ -30,7 +30,7 @@ struct Choice {
 	bool operator!=(const Choice& o) const { return !(*this == o); }
 };
 
-// Percent of the game's own size, largest first. Above 100 only where the game's memory plan allows it (GTA VI with
+// Percent of the game's own size, largest first. Above 100 only where the game's memory plan allows it (PPSA38500 with
 // its ultra-quality budget patch); a DRS title's mode caps it at 100 anyway.
 constexpr int kScaleSteps[] = {150, 115, 100, 90, 85, 80, 75, 67, 60, 50};
 // Render heights, largest first. All are levels of Ghost of Yotei's 128x72 grid (2160 - 72 * level): 0, 5, 7, 10, 12,
@@ -128,7 +128,7 @@ inline int Snap(const std::vector<int>& list, int value) {
 }
 
 // Right (step > 0): the next larger value; Left: the next smaller one. No wrap: a step is one change of the game's
-// render size (a reset in GTA VI). A value not in the list steps from where it would be.
+// render size (a reset in PPSA38500). A value not in the list steps from where it would be.
 inline int StepValue(const std::vector<int>& list, int value, int step) {
 	if (list.empty()) return value;
 	if (step > 0) {
@@ -234,7 +234,7 @@ inline int StepOfLevel(const StepMode& m, int level) {
 	return m.base + i;
 }
 
-// ---- A continuous scale (GTA VI: render size = output * scale, scale in [0.2, 1]) ----
+// ---- A continuous scale (PPSA38500: render size = output * scale, scale in [0.2, 1]) ----
 // The scale for a choice: Scale is a percent of the game's start scale, Fixed a height at `output_h`; Game and Default
 // the game's start scale. Kept inside [0.2, max_scale].
 inline double ScaleFor(const Choice& c, double game_scale, double max_scale, int output_h) {

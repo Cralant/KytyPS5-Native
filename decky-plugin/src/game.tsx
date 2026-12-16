@@ -46,8 +46,8 @@ import { GraphicsTab } from "./graphics";
 import { PictureTab } from "./picture";
 import { openFlags } from "./routes";
 
-// GTA VI's render presets by size (quality is its PS5 size); other titles' by name.
-const GTA_PRESETS: Record<string, string> = {
+// PPSA38500's render presets by size (quality is its PS5 size); other titles' by name.
+const PPSA38500_PRESETS: Record<string, string> = {
   dlaa: "3840x2160 (native 4K, above PS5)",
   ultra_quality: "2944x1656 (above PS5)",
   quality: "2560x1440 (as on PS5)",
@@ -127,7 +127,7 @@ const CSS = `
 
 type TabId = "settings" | "graphics" | "controllers" | "patches" | "addons" | "about";
 // Settings first, then its graphics as the Home menu's Graphics page has them (upscaling rows, post-processing with a
-// Kyty that has it, GTA VI's graphics settings with a Kyty that has that engine), its controls, then what some games
+// Kyty that has it, PPSA38500's graphics settings with a Kyty that has that engine), its controls, then what some games
 // have: patches, add-ons.
 const TABS: TabId[] = ["settings", "graphics", "controllers", "patches", "addons", "about"];
 // The present modes offered, the first Kyty's default: [the word Kyty takes, its name here].
@@ -516,7 +516,7 @@ function SettingsTab(props: {
       ? `. The game's env file sets ${key}=${game.env_sets[key]}, which wins over this`
       : "";
   // The Render resolution rows (Game / Scale / Fixed and its value), as in the Home menu, for the next start, with every
-  // upscaler (GTA VI's live scale too: its render preset row is gone with them, as in the Home menu).
+  // upscaler (PPSA38500's live scale too: its render preset row is gone with them, as in the Home menu).
   const upNext = game.upscaler === "default" ? game.upscaler_default : game.upscaler;
   const rrShown = game.rr_supported;
   const rrRows = () => {
@@ -540,7 +540,7 @@ function SettingsTab(props: {
           : game.rr.startsWith("fixed:")
             ? ["fixed", Number(game.rr.slice(6))]
             : ["default", 0];
-    // No line: the title default as what it is (Ghost of Yotei's preset as a height; GTA VI: the game's own size).
+    // No line: the title default as what it is (Ghost of Yotei's preset as a height; PPSA38500: the game's own size).
     const defHeight = table ? TABLE_PRESET_HEIGHTS[game.rr_default] || 0 : 0;
     const shown = kind === "default" ? (defHeight ? "fixed" : "game") : kind;
     // HLX's target: its output height when set below 4K (Ghost of Yotei), else 4K. Heights above it are not offered.
@@ -550,10 +550,10 @@ function SettingsTab(props: {
       const dlss = hlx && !step ? dlssName(h, target) : "";
       return `${game.rr_drs ? "up to " : ""}${h}p${h === game.rr_ps5 ? " (PS5)" : ""}${dlss ? ` · ${dlss}` : ""}`;
     };
-    // GTA VI: a share of its own 2560x1440; Ghost of Yotei: of its current mode's best size, which only the running
+    // PPSA38500: a share of its own 2560x1440; Ghost of Yotei: of its current mode's best size, which only the running
     // game shows (its Home menu gives the height).
     const scaleLabel = (p: number) =>
-      game.rr_backend === "gta"
+      game.rr_backend === "live"
         ? `${p} % · ${Math.round((game.rr_ps5 * p) / 100)}p`
         : mode
         ? `${p} % · ${Math.round((game.rr_ps5 * p) / 100 / 8) * 8}p`
@@ -626,16 +626,16 @@ function SettingsTab(props: {
       </>
     );
   };
-  // GTA VI (a profile with render presets): the size the game renders at. The game default (2560x1440, as on a base
+  // PPSA38500 (a profile with render presets): the size the game renders at. The game default (2560x1440, as on a base
   // PS5) is the default and writes nothing; a lower one is the player's choice, never a default.
   const renderRow = () => {
     if (rrShown) return rrRows();
     if (game.preset_supported) {
       const up = game.upscaler === "default" ? game.upscaler_default : game.upscaler;
       const hlx = up.startsWith("hlx_") || up === "fsr3"; // an upscaler of Kyty's: HLX's or FSR 3.1
-      const gta = game.title_id === "PPSA38500";
+      const p38500 = game.title_id === "PPSA38500";
       const yotei = game.title_id === "PPSA26344";
-      const name = (p: string) => (gta && GTA_PRESETS[p]) || PRESET_NAMES[p] || p;
+      const name = (p: string) => (p38500 && PPSA38500_PRESETS[p]) || PRESET_NAMES[p] || p;
       // Without HLX a profile's quality is the game's own size, the default row itself: listed only when the menu
       // file holds it. Ghost of Yotei's default is its title default (its table takes a preset with either upscaler).
       const presets = game.presets.filter((p) => p !== "quality" || hlx || yotei || game.preset === "quality");
@@ -646,8 +646,8 @@ function SettingsTab(props: {
           label:
             yotei || hlx
               ? `Default (${name(yotei ? game.preset_default : fixedDefault)})`
-              : gta
-                ? `${GTA_PRESETS.quality} (game default)`
+              : p38500
+                ? `${PPSA38500_PRESETS.quality} (game default)`
                 : "Game default (as on PS5)",
         },
         ...presets.map((p) => ({ data: p, label: name(p) })),
@@ -658,7 +658,7 @@ function SettingsTab(props: {
         <DropdownItem
           label="Render resolution"
           description={
-            (gta
+            (p38500
               ? "The size the game renders at before it is shown. The game default is 2560x1440, the same as on a base PS5. " +
                 (presets.includes("dlaa") ? "3840x2160 and 2944x1656 render above it: a sharper picture at a lower frame rate. " : "")
               : "The size the game renders at before it is upscaled. Presets above the game's default give a sharper " +

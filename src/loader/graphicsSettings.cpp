@@ -1044,7 +1044,7 @@ void Initialize(Program* main_program) {
 	ApplyRestartSettings(g_state);
 	g_state.active         = true;
 	g_state.commit_pending = std::any_of(g_state.settings.begin(), g_state.settings.end(), [](const Setting& st) { return st.dirty; });
-	g_state.status         = "Grand Theft Auto VI (" + std::string(kTitleId) + " " + kVersion + ")";
+	g_state.status         = std::string(kTitleId) + " " + kVersion;
 	size_t overrides       = 0;
 	for (const auto& st: g_state.settings) {
 		overrides += st.has_override ? 1 : 0;
@@ -1131,7 +1131,7 @@ MenuSnapshot Snapshot() {
 	std::scoped_lock lock(g_mutex);
 	MenuSnapshot     snap;
 	snap.active              = g_state.active;
-	snap.game_name           = g_state.active ? "Grand Theft Auto VI" : "";
+	snap.game_name           = g_state.active ? "PPSA38500" : "";
 	snap.status_message      = g_state.status;
 	snap.last_action_message = g_state.last_action;
 	for (const auto& st: g_state.settings) {

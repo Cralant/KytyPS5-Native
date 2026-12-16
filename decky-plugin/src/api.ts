@@ -135,10 +135,10 @@ export interface GameInfo {
   postfx: Record<string, string>;
   postfx_env: Record<string, string>;
   postfx_lut: boolean;
-  // GTA VI graphics settings: that title, with a Kyty that has the engine.
+  // PPSA38500 graphics settings: that title, with a Kyty that has the engine.
   graphics_supported: boolean;
   // The Render resolution rows (Game / Scale / Fixed), KYTY_RENDER_RESOLUTION in the menu file: the title's backend
-  // ("gta": GTA VI 01.002.001 with its live render scale, the game's own TAA; "table": Ghost of Yotei's mapped table;
+  // ("live": PPSA38500 01.002.001 with its live render scale, the game's own TAA; "table": Ghost of Yotei's mapped table;
   // "": none), whether the Kyty and wrapper in use take it, the menu file's value ("default": none, the title default;
   // else game | scale:<percent> | fixed:<height>), the steps offered, the game's own height where known (0: not
   // without the game running), whether the value is an upper limit (dynamic resolution), Yotei's title-default preset.
@@ -235,7 +235,7 @@ export const findAddons = callable<[titleId: string], Result>("find_addons");
 export const setPresentMode = callable<[titleId: string, mode: string], Result>("set_present_mode");
 export const setVblank = callable<[titleId: string, rate: string], Result>("set_vblank");
 export const setUpscaler = callable<[titleId: string, upscaler: string], Result>("set_upscaler");
-// GTA VI graphics settings (David Mora Sanchez's engine).
+// PPSA38500 graphics settings (David Mora Sanchez's engine).
 export interface GfxDef {
   id: string;
   group: string;
