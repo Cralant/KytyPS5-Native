@@ -280,6 +280,10 @@ can_unload() {
 		echo "== $(date) The installed session wrapper for $client is from another KytyPS5-Native version. Run $0 --install-session-wrapper and log out and back in." >> "$LOG"
 	session_args=(-E "KYTYPS5_SESSION=$client" -E "XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}"
 		-E "XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}" -E "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR")
+	# gamescope-session-plus can give Steam the HDR socket name without writing gamescope-environment.
+	if [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ]; then
+		session_args+=(-E "GAMESCOPE_WAYLAND_DISPLAY=$GAMESCOPE_WAYLAND_DISPLAY")
+	fi
 }
 
 # Unloading Steam: the rest runs in a systemd unit of its own, outside Steam's process tree (Steam is
@@ -463,8 +467,7 @@ off) hdr_want=0 ;;
 esac
 if [ "$hdr_want" = 1 ] &&
 	[ "$(DISPLAY=$ROOT_DISPLAY xprop -root GAMESCOPE_DISPLAY_HDR_ENABLED 2>/dev/null | awk '{print $NF}')" = 1 ]; then
-	# The layer talks to gamescope over its own Wayland socket: Steam gives a game its name, this
-	# unit (Steam stopped) reads it where gamescope-session leaves its environment.
+	# Fall back to the session file if Steam did not supply the Wayland socket name.
 	: "${GAMESCOPE_WAYLAND_DISPLAY:=$(sed -n 's/^GAMESCOPE_WAYLAND_DISPLAY=//p' \
 		"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/gamescope-environment" 2>/dev/null)}"
 	if [ -n "$GAMESCOPE_WAYLAND_DISPLAY" ]; then
