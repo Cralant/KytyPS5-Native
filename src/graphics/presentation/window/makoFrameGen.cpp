@@ -56,6 +56,25 @@ bool Selected() {
 	return selected;
 }
 
+int PaceMode() {
+	static const int mode = [] {
+		const char* v = std::getenv("KYTY_MAKO_FG_PACE");
+		const int   m = v == nullptr || v[0] == '\0' ? 2 : v[0] == '0' ? 0 : v[0] == '1' ? 1 : 2;
+		if (Selected()) {
+			static const char* const what[] = {"the real frame at the next tick or flip",
+			                                   "the real frame half an interval after the generated one is done",
+			                                   "the real frame midway between the generated one and the next one's predicted time"};
+			std::fprintf(stderr, "[MAKO FG] pacing: KYTY_MAKO_FG_PACE=%d (%s)\n", m, what[m]);
+		}
+		return m;
+	}();
+	return mode;
+}
+
+bool Paced() {
+	return PaceMode() != 0;
+}
+
 #if defined(__linux__)
 
 namespace {

@@ -28,6 +28,13 @@ namespace Libs::Graphics::MakoFrameGen {
 
 // KYTY_FRAMEGEN=mako (read once). Device creation asks for VK_KHR_external_semaphore_fd only then.
 [[nodiscard]] bool Selected();
+// KYTY_MAKO_FG_PACE not 0 (see PaceMode): with VRR, the real frame is shown at its own time after the generated one
+// went ahead of it, between flips. 0: as FSR 3's 2x, the real frame waits for the next tick (with VRR: the next flip,
+// just before the next generated frame, so it stays one refresh and the generated one the rest).
+[[nodiscard]] bool Paced();
+// KYTY_MAKO_FG_PACE: 0 off, 1 half an interval after the generated frame is done, 2 (default) the midpoint between
+// it and the next generated frame's predicted time.
+[[nodiscard]] int PaceMode();
 
 struct FrameRef {
 	vk::ImageView view   = nullptr;
