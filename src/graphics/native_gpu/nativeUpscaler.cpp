@@ -18,6 +18,7 @@
 #include "kernel/memory.h"
 #include "loader/renderModeTable.h"
 #include "loader/renderResolution.h"
+#include "loader/pssrUnlock.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -6475,10 +6476,17 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 
 // ---- PSSR packets on the native path (upscaler/pssrBridge.h, KYTY_NATIVE_PSSR) ------------------------------------
 // From dmorazasanchez's KytyPS5-Native-beta: 30ebf8c8f (the note, probe and linear modes) and 68c0ce0f5 (hlx-hdr). His
-// image-probe jitter sequence in the log line is not ported (it needs his live-resize guard).
+// image-probe jitter sequence in the log line is not ported (it needs his live-resize guard). The base-console path
+// (KYTY_PSSR_BASE=1, loader/pssrUnlock.h) is his d1deec7bd..856cb568a route with the changes described there.
 namespace {
 PssrBridge::Mode PssrMode() {
-	static const PssrBridge::Mode m = PssrBridge::ParseMode(std::getenv("KYTY_NATIVE_PSSR"));
+	// KYTY_PSSR_BASE=1 without KYTY_NATIVE_PSSR: hlx-hdr (the base-console path exists for it; probe or linear when set).
+	static const PssrBridge::Mode m = [] {
+		const char* v    = std::getenv("KYTY_NATIVE_PSSR");
+		const char* base = std::getenv("KYTY_PSSR_BASE");
+		if ((v == nullptr || *v == '\0') && base != nullptr && std::strcmp(base, "1") == 0) return PssrBridge::Mode::HlxHdr;
+		return PssrBridge::ParseMode(v);
+	}();
 	return m;
 }
 // GTA VI PPSA38500 01.002.001 with its verified TAA profile (the title HlxContract and the helper layout were checked on).
@@ -6491,10 +6499,12 @@ bool PssrTitle() {
 	}();
 	return matches;
 }
-// KYTY_NATIVE_PSSR=hlx-hdr in Pro mode on GTA VI: the PSSR packets are the upscaler route; the TAA and composite routes stay
-// off for the session (decided before any TAA work can be armed). This switch never turns Pro mode on (--trinity does).
+// KYTY_NATIVE_PSSR=hlx-hdr on GTA VI, in Pro mode or on the base-console PSSR path (KYTY_PSSR_BASE, installed by the
+// loader before guest entry): the PSSR packets are the upscaler route; the TAA and composite routes stay off for the
+// session (decided before any TAA work can be armed). This switch never turns Pro mode on (--trinity does).
 bool PssrSession() {
-	return PssrMode() == PssrBridge::Mode::HlxHdr && Loader::SystemContentIsTrinityMode() && PssrTitle();
+	return PssrMode() == PssrBridge::Mode::HlxHdr &&
+	       (Loader::SystemContentIsTrinityMode() || Loader::PssrUnlock::Enabled()) && PssrTitle();
 }
 struct PssrState {
 	std::mutex          m;
@@ -6531,7 +6541,7 @@ const char* QueuePssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs:
 	}
 	auto s        = std::make_shared<Snapshot>();
 	s->id         = id;
-	s->source_id  = seq;
+	s->source_id  = e.dispatch_id != 0 ? e.dispatch_id : seq; // (libPsml's dispatch serial on the base-console path)
 	s->packet     = packet;
 	s->shader     = kPssrShaderKey;
 	s->stage      = kPssrStage;
@@ -6593,7 +6603,8 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 	Pssr::Extension        e {};
 	bool                   has_ext = false;
 	const bool             parsed  = Pssr::ParsePacket(body, count, &r, &e, &has_ext);
-	const PssrBridge::Verdict v    = PssrBridge::Assess(parsed, r, has_ext ? &e : nullptr, compute_ring, cond_exec, barrier);
+	const PssrBridge::Verdict v    = PssrBridge::Assess(parsed, r, has_ext ? &e : nullptr, compute_ring, cond_exec, barrier, {},
+	                                                         Loader::PssrUnlock::Enabled());
 	const bool                temporal = mode == PssrBridge::Mode::HlxHdr;
 	std::lock_guard lock(g_pssr.m);
 	const uint64_t  seq = ++g_pssr.seen;

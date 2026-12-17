@@ -34,6 +34,9 @@
 #include "loader/renderFixedTier.h"
 #include "loader/renderModeTable.h"
 #include "loader/renderStepTable.h"
+#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__) && defined(__x86_64__)
+#include "loader/pssrUnlockInstall.h" // KYTY_PSSR_BASE: PSSR on the base console (GTA VI 01.002.001)
+#endif
 #include "loader/symbolDatabase.h"
 #include "loader/x64InstructionEmulator.h"
 
@@ -262,6 +265,12 @@ void LiveScaleWorker(uint64_t base) {
 void LiveRenderScaleSetup(const Program* program) {
 	const char* v = std::getenv("KYTY_LIVE_RENDER_SCALE");
 	if (v == nullptr || *v == '\0' || std::strcmp(v, "0") == 0 || program == nullptr) return;
+#if defined(__linux__) && defined(__x86_64__)
+	if (PssrUnlock::Enabled()) { // (the PSSR path has its own render-scale load; the TAA scaler's setter is not used)
+		::printf("live render scale: off, the base-console PSSR path (KYTY_PSSR_BASE) sets the render size at start\n");
+		return;
+	}
+#endif
 	std::vector<std::pair<double, float>> steps;
 	char*       end  = nullptr;
 	const bool  menu = std::strncmp(v, "menu", 4) == 0;
@@ -1915,6 +1924,13 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 		}
 		GamePatch::Clear(); // these writes are all within the module; no live cheats or code caves to retain
 	}
+#if defined(__linux__) && defined(__x86_64__)
+	// KYTY_PSSR_BASE=1: before any other change to the code it checks (a render preset patch comes first and is checked
+	// against); refuses with a logged reason and leaves the title as it is, stops only on a failed flush after writing.
+	if (!PssrUnlock::Install(m_programs.empty() ? nullptr : m_programs.front())) {
+		EXIT("PSSR base-console path: instruction cache flush failed after the code was changed\n");
+	}
+#endif
 	LiveRenderScaleSetup(m_programs.empty() ? nullptr : m_programs.front()); // KYTY_LIVE_RENDER_SCALE ("menu" in PPSA38500's title defaults)
 	if (!m_programs.empty()) { // Wolverine 01.001.005's Render resolution rows (renderStepTable.cpp; checks its bytes)
 		RenderStepTable::Setup(m_programs.front()->base_vaddr, m_programs.front()->base_size);

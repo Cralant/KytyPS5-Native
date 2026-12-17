@@ -105,7 +105,9 @@ struct Extension {
 	uint32_t context_width;  // the context's output size
 	uint32_t context_height;
 	uint32_t context_generation; // Kyty-owned serial, distinguishes a reused mfsr2 context slot (0 in older v2 packets)
-	uint32_t reserved[6];
+	uint32_t dispatch_id; // HLE sequence, distinct from the tracker id and video flip number
+	uint32_t title_reset; // before the first-dispatch reset is added
+	uint32_t reserved[4];
 };
 constexpr uint32_t ExtensionDwords = sizeof(Extension) / sizeof(uint32_t);
 static_assert(sizeof(Extension) == 160);
