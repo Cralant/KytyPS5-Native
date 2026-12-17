@@ -408,6 +408,26 @@ export const FLAG_TABS: FlagTab[] = [
         ],
       },
       {
+        title: "PS5 Pro mode (PSSR)",
+        flags: [
+          {
+            ...f("KYTYPS5_TRINITY", "PS5 Pro mode", "Off", "Experimental, set per game: the game starts as on a PS5 Pro (--trinity) if it supports it (the game's log says \"Trinity support=yes\"). Pro mode uses more memory (Kyty adds 1216 MiB to the game's) and GPU time, and no game has been checked in it on this machine yet. On the native GPU path the game's PSSR upscale is only written with the PSSR row below", [
+              ["1", "On"],
+              ["0", "Off"],
+            ]),
+            needs: "trinity",
+          },
+          {
+            ...f("KYTY_NATIVE_PSSR", "PSSR on the native GPU", "Off", "In Pro mode the game hands its upscale to PSSR (the PS5 Pro's upscaler); without this row nothing writes PSSR's picture on the native GPU path. Log: one line per kind of PSSR call with its inputs. Spatial: also a bicubic upscale of the game's picture into PSSR's output. HLX: GTA VI 01.002.001 only, the game's own colour, depth, motion vectors and jitter go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1 (Kyty)); calls it cannot take get the spatial upscale. From David's fork", [
+              ["probe", "Log"],
+              ["linear", "Spatial"],
+              ["hlx-hdr", "HLX"],
+            ]),
+            needs: "native_pssr",
+          },
+        ],
+      },
+      {
         title: "HLX helper",
         flags: [
           {

@@ -761,6 +761,8 @@ struct TrackerPoint {
 		           // flips have released by the time the GPU gets here, for the padding copy whose token is `ctx`
 		           // (SetWaitFlipMarks)
 		UpscalerBoundary, // experimental native upscaler: the inserted pack has run (NativeUpscaler::GpuComplete, `addr` = id)
+		UpscalerOutput,   // KYTY_NATIVE_PSSR=hlx-hdr: the unpack after the gate (the last GPU read of HLX's output) has run
+		                  // (NativeUpscaler::OutputComplete, `addr` = id)
 	};
 	Kind                  kind     = Kind::End;
 	uint32_t              dw       = 0; // the point's 32-bit sequence value in the IB (patched before submission)
