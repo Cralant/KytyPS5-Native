@@ -1364,7 +1364,7 @@ Swapchain::Status Swapchain::Present() {
 // (after the system overlay's preparation), after it. Each record's 3 timestamps are read without waiting 16 records
 // later; every 600 job-1 records the p50/p90 of each part, and the time on the GPU from the end of job 1 to the start of
 // job 2, go to stderr. A fixed pool of 2 x 32 records x 3 timestamps; nothing else changes.
-// KYTY_PRESENT_TILED_IMPORT=1 (read once; off by default; needs VK_EXT_image_drm_format_modifier, enabled at device
+// KYTY_PRESENT_TILED_IMPORT=1 (read once; on by default since 2026-12-17, =0 off; needs VK_EXT_image_drm_format_modifier, enabled at device
 // creation only with this switch): native primary mode, a flip's display buffer in the PS5's render-target layout
 // (TileMode::kRenderTarget, 4 bytes a pixel, single dma-buf piece, no compression or colour transform) is imported as
 // a Vulkan image with the matching DRM format modifier (AMD GFX10 SW_64KB_R_X, PIPE_XOR_BITS 4, no DCC: the one
@@ -1374,7 +1374,7 @@ Swapchain::Status Swapchain::Present() {
 // and destroyed once the GPU is past its last use (scheduler deferral).
 static bool PresentTiledImport() {
 	static const bool on = [] {
-		const char* v = std::getenv("KYTY_PRESENT_TILED_IMPORT");
+		const char* v = Libs::Graphics::NativeGpu::PresentTiledImportSetting();
 		return v != nullptr && v[0] == '1' && v[1] == '\0';
 	}();
 	return on;
@@ -1568,7 +1568,7 @@ static TiledImports& GetTiledImports() {
 // thread compares them byte for byte once the GPU is done and logs one line. One comparison in flight, at most
 // kMaxCompares a session; imports cached (kMax, least recently used evicted after the GPU is past it). What is shown
 // does not change. The first failure turns it off for the session.
-// KYTY_PRESENT_DCC_IMPORT (opt-in, off by default; needs the side RADV with patch 0008 and RADV_BC250_KYTY_DCC_IMPORT=1,
+// KYTY_PRESENT_DCC_IMPORT (=3 by default since 2026-12-17, =0 off; needs the side RADV with patch 0008 and RADV_BC250_KYTY_DCC_IMPORT=1,
 // the DIRECT_DETILE path, native primary rendering with GEM backing): a flip of a DCC display buffer (presented from
 // its plain copy, DisplayCopyMode 2) is shown by importing the title's buffer with its learned DCC (DccCompare's
 // import, cached, carved into VRAM like the compare's) and copying it into the frame. =1: shown so, and from the
@@ -1577,7 +1577,7 @@ static TiledImports& GetTiledImports() {
 // measurements): the same carve and import, the plain copy shown and the pass kept. Anything else: off.
 static int PresentDccImport() {
 	static const int mode = [] {
-		const char* v = std::getenv("KYTY_PRESENT_DCC_IMPORT");
+		const char* v = Libs::Graphics::NativeGpu::PresentDccImportSetting();
 		// =3: as 1 (NativeGpu::DccImportFreesPlain gives the plain buffers' RAM back as well).
 		return v != nullptr && v[0] >= '1' && v[0] <= '3' && v[1] == '\0' ? (v[0] == '3' ? 1 : v[0] - '0') : 0;
 	}();

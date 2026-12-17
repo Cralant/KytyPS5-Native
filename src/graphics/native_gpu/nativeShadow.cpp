@@ -12030,9 +12030,19 @@ bool ShadowDisplayDccOf(uint64_t plain, NativeDisplayDcc* out) {
 	return DisplayCopyMode() != 0 && Shadow::Instance().DisplayDccOf(plain, out);
 }
 
+const char* PresentTiledImportSetting() {
+	const char* v = std::getenv("KYTY_PRESENT_TILED_IMPORT");
+	return v != nullptr && v[0] != '\0' ? v : "1";
+}
+
+const char* PresentDccImportSetting() {
+	const char* v = std::getenv("KYTY_PRESENT_DCC_IMPORT");
+	return v != nullptr && v[0] != '\0' ? v : "3";
+}
+
 bool DccImportFreesPlain() {
 	static const bool env = [] {
-		const char* i = std::getenv("KYTY_PRESENT_DCC_IMPORT");
+		const char* i = PresentDccImportSetting();
 		return i != nullptr && i[0] == '3' && i[1] == '\0';
 	}();
 	return env && DccCompareCarveWanted();
@@ -12121,7 +12131,7 @@ bool ShadowCarveDisplayBuffer(uint64_t addr, uint64_t size, NativeDisplayBuffer*
 
 bool TiledImportCarveWanted() {
 	static const bool on = [] {
-		const char* v = std::getenv("KYTY_PRESENT_TILED_IMPORT");
+		const char* v = PresentTiledImportSetting();
 		// "1": carve and import; "carve" (diagnostic): carve only, the presenter keeps its other paths.
 		return v != nullptr && ((v[0] == '1' && v[1] == '\0') || std::strcmp(v, "carve") == 0) && KYTY_GEM_BACKING_SUPPORTED &&
 		       EnvOn("KYTY_NATIVE_GPU_GEM") &&
@@ -12142,7 +12152,7 @@ void SetDccImportDriverOffered(bool offered) {
 
 // After SetDccImportDriverOffered (DccCompareCarveWanted reads what it set).
 void SetDccDecompressDriverOffered(bool offered) {
-	const char* i   = std::getenv("KYTY_PRESENT_DCC_IMPORT");
+	const char* i   = PresentDccImportSetting();
 	const bool  env = i != nullptr && (i[0] == '1' || i[0] == '3') && i[1] == '\0';
 	SetDisplayDccDecompressImport(env && offered && DccCompareCarveWanted());
 }
@@ -12150,7 +12160,7 @@ void SetDccDecompressDriverOffered(bool offered) {
 bool DccCompareCarveWanted() {
 	static const bool env = [] {
 		const char* v = std::getenv("KYTY_PRESENT_DCC_COMPARE");
-		const char* i = std::getenv("KYTY_PRESENT_DCC_IMPORT");
+		const char* i = PresentDccImportSetting();
 		return ((v != nullptr && v[0] >= '1' && v[0] <= '9') || (i != nullptr && i[0] >= '1' && i[0] <= '3' && i[1] == '\0')) &&
 		       KYTY_GEM_BACKING_SUPPORTED && EnvOn("KYTY_NATIVE_GPU_GEM") &&
 		       EnvOn("KYTY_NATIVE_GPU_PRIMARY") && !EnvOn("KYTY_NATIVE_GPU_NULL");
