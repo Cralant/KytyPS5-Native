@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
@@ -726,6 +727,35 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	vk::Device device = nullptr;
 	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),
 	                     "vkCreateDevice");
+#if defined(__linux__)
+	// KYTY_PRESENT_DCC_IMPORT / KYTY_PRESENT_DCC_COMPARE: the registration carve (videoOut.cpp) and the whole-block plain
+	// copies only pay off when this driver offers the DCC import modifier (RADV with patch 0008 and
+	// RADV_BC250_KYTY_DCC_IMPORT=1). Checked once here, before any title registers a display buffer; the presenter still
+	// checks the exact format per buffer (swapchain.cpp, DccCompare::Listed).
+	{
+		constexpr uint64_t kDccImportModifier = 0x020000000091bb02ull;
+		bool               offered            = false;
+		if (graphics.drm_modifier_import_enabled) {
+			const auto need = vk::FormatFeatureFlagBits::eDisjoint | vk::FormatFeatureFlagBits::eTransferSrc;
+			for (const auto format: {vk::Format::eA2B10G10R10UnormPack32, vk::Format::eA2R10G10B10UnormPack32,
+			                         vk::Format::eB8G8R8A8Unorm, vk::Format::eR8G8B8A8Unorm}) {
+				vk::DrmFormatModifierPropertiesListEXT list {};
+				vk::FormatProperties2                  props {};
+				props.pNext = &list;
+				physical_device.getFormatProperties2(format, &props);
+				std::vector<vk::DrmFormatModifierPropertiesEXT> mods(list.drmFormatModifierCount);
+				list.pDrmFormatModifierProperties = mods.data();
+				physical_device.getFormatProperties2(format, &props);
+				for (const auto& m: mods) {
+					offered = offered || (m.drmFormatModifier == kDccImportModifier && m.drmFormatModifierPlaneCount == 2 &&
+					                      (m.drmFormatModifierTilingFeatures & need) == need);
+				}
+			}
+			std::fprintf(stderr, "presenter: DCC import modifier %s by the driver\n", offered ? "offered" : "not offered");
+		}
+		Libs::Graphics::NativeGpu::SetDccImportDriverOffered(offered);
+	}
+#endif
 	return device;
 }
 

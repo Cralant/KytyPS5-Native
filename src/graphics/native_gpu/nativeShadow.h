@@ -161,6 +161,9 @@ struct NativeDisplayDcc {
 bool ShadowDisplayDccOf(uint64_t plain, NativeDisplayDcc* out);
 // KYTY_PRESENT_DCC_COMPARE set (with the native GEM primary path): DCC display buffers are carved at registration.
 bool DccCompareCarveWanted();
+// The presenter's device offers the DCC import modifier (vulkanWindow.cpp, once after device creation). Until it is set,
+// and when it is false, DccCompareCarveWanted is false: no carve and no whole-block plain copies.
+void SetDccImportDriverOffered(bool offered);
 // KYTY_PRESENT_DCC_IMPORT: the presenter showed the buffer whose plain copy is `plain` through its DCC import with
 // metadata `dcc` (ok), or could not (!ok, the copy pass comes back). True when that changed the buffer's state.
 bool ShadowDisplayImported(uint64_t plain, uint64_t dcc, bool ok);
