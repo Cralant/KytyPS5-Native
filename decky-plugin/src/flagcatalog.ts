@@ -148,6 +148,10 @@ export const FLAG_TABS: FlagTab[] = [
           f("KYTY_NATIVE_GPU_STREAM_SLICE_DW", "Slice size (dwords)", "20480", "Bound of one slice; acts only with \"Slice open streams\" on; 0 removes this bound", nums("10240", "40960", "0")),
           f("KYTY_NATIVE_GPU_STREAM_SLICE_WORK", "Slice work items", "240", "Draws and dispatches in one slice; acts only with \"Slice open streams\" on; 0 removes this bound", nums("120", "480", "0")),
           f("KYTY_NATIVE_GPU_STREAM_SLICE_MS", "Slice time (ms)", "4", "Time one slice may span; acts only with \"Slice open streams\" on; 0 removes this bound", nums("2", "8", "0")),
+          {
+            ...f("KYTY_NATIVE_GPU_STREAM_GUARDS", "Stream guards", "Off", "A stream trampoline the GPU still uses when its wait times out ends the GPU path instead of being overwritten (which has hung the graphics ring), and stream restarts happen only while the CP shadow restores the CP state. From David's fork"),
+            needs: "stream_guards",
+          },
           f("KYTY_NATIVE_GPU_REWIND_RELEASE", "End stream before rewind waits", "Off", "Ends the open stream before inlining sleeps on a rewind wait"),
           f("KYTY_NATIVE_GPU_PICK_CURSOR", "Rotating slot cursor", "Off", "Submission slots are searched from a rotating start"),
           f("KYTY_NATIVE_GPU_SPIN_PACER", "GPU spin pacer", "Keep", "Leaves out a game's GPU frame-pacer dispatch. Wolverine skips it", [
@@ -240,6 +244,10 @@ export const FLAG_TABS: FlagTab[] = [
             ["0", "Off"],
           ]),
           f("KYTY_APR_WORKERS", "Read threads", "8", "Threads that run game-data reads", nums("4", "12", "16")),
+          {
+            ...f("KYTY_ZAR_DONTNEED", "Drop .zar page cache", "Off", "For a .zar of 256 MiB or more, the kernel drops the file's page cache after every 64 MiB read, so the archive keeps less RAM beside the game; re-reads come from the disk again. Not measured on its own. From David's fork"),
+            needs: "zar_dontneed",
+          },
           f("KYTY_AMM_APR_ORDER", "Ordered map and read", "On", "Overlapping maps and reads wait for each other. Off on Wolverine (black screen otherwise)"),
         ],
       },
