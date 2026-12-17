@@ -54,6 +54,9 @@ HLX_VULKAN_MARK = b"HLX_SERVER backend vulkan"
 # A kyty_emulator whose KYTY_LIVE_RENDER_SCALE takes "menu" (PPSA38500's backend of the Home menu's Render resolution rows)
 # logs this.
 LIVE_SCALE_MARK = b"live render scale: menu row"
+# A kyty_emulator whose live render scale hands its requests to the render loop's frame check (KYTY_LIVE_RENDER_SCALE_SYNC)
+# names the switch's off value in a log line.
+LIVE_SCALE_SYNC_MARK = b"KYTY_LIVE_RENDER_SCALE_SYNC=0"
 # The Render resolution rows (Game / Scale / Fixed), here and in the Home menu: KYTY_RENDER_RESOLUTION in the menu file,
 # "game", "scale:<percent>" or "fixed:<height>"; no line: the title default. A kyty_emulator that reads it logs the first
 # bytes; a wrapper that passes it on from the menu file names the second among the menu file's keys. Backends: PPSA38500
@@ -108,6 +111,7 @@ CINEMATIC_SCALE_MARK = b"would scale it too"
 PRESENT_DIRECT_DETILE_MARK = b"presenter: KYTY_PRESENT_DIRECT_DETILE: "
 VRR_ANCHOR_MARK = b"counted from their due time (KYTY_VRR_ANCHOR="
 PRESENT_TILED_IMPORT_MARK = b"presenter: KYTY_PRESENT_TILED_IMPORT: "
+PRESENT_IMPORT_GTT_MARK = b"presenter: KYTY_PRESENT_IMPORT_GTT=1: "
 # The DCC import row needs a Kyty whose carve waits for a driver that offers the modifier (8123a3af8): older
 # builds carve the DCC buffers on any driver.
 PRESENT_DCC_IMPORT_MARK = b"the presenter's driver does not offer the DCC import modifier"
@@ -1781,6 +1785,7 @@ def _flags(tid):
         # KYTY_HLX_SKIP_RETRY (hlx_skip_retry); KYTYPS5_OOM_ADJ (kytyps5-run.sh oom_adj).
         "supports": {"hlx_vulkan": _binary_has(HLX_HELPER, HLX_VULKAN_MARK),
                      "live_render_scale": _binary_has(_emulator(), LIVE_SCALE_MARK),
+                     "live_render_scale_sync": _binary_has(_emulator(), LIVE_SCALE_SYNC_MARK),
                      "amm_winmap": _binary_has(_emulator(), AMM_WINMAP_MARK),
                      "dmem_winmap": _binary_has(_emulator(), DMEM_WINMAP_MARK),
                      "status_shm": _binary_has(_emulator(), STATUS_SHM_MARK),
@@ -1792,6 +1797,7 @@ def _flags(tid):
                      "vrr_anchor": _binary_has(_emulator(), VRR_ANCHOR_MARK),
                      "present_tiled_import": _binary_has(_emulator(), PRESENT_TILED_IMPORT_MARK),
                      "present_dcc_import": _binary_has(_emulator(), PRESENT_DCC_IMPORT_MARK),
+                     "present_import_gtt": _binary_has(_emulator(), PRESENT_IMPORT_GTT_MARK),
                      "stop_skip_kfd": _binary_has(_emulator(), STOP_SKIP_KFD_MARK),
                      "menu_legacy": _binary_has(_emulator(), MENU_LEGACY_MARK),
                      "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK),

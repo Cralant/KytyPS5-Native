@@ -196,6 +196,12 @@ bool DccImportFreesPlain();
 void ShadowTakeReleasedDmabufs(std::vector<uint64_t>& out);
 // GEM backing's block size (16 MiB unless KYTY_NATIVE_GPU_BLOCK_MIB).
 uint64_t ShadowGemBlockSize();
+// KYTY_PRESENT_TILED_IMPORT and KYTY_PRESENT_DCC_IMPORT as every reader sees them: the variable's value, or the code
+// default when it is unset or empty. Defaults since 2026-12-17: tiled import "1" (on), DCC import "3" (on, plain
+// copies given back); "0" (or any value the readers do not know) turns a switch off. The DCC import needs a driver
+// that offers the modifier (patched RADV, RADV_BC250_KYTY_DCC_IMPORT=1); without one it does nothing.
+const char* PresentTiledImportSetting();
+const char* PresentDccImportSetting();
 // The GEM backing offset of guest address `vaddr` (false when it is not in the backing).
 bool ShadowBackingOffsetOf(uint64_t vaddr, uint64_t* offset);
 
@@ -221,7 +227,7 @@ struct NativeDisplayBuffer {
 // Vulkan), when DirectPresentWanted() is false or the carve is refused. Never takes the native path's lock
 // and never waits for the GPU; takes tens of milliseconds.
 bool ShadowCarveDisplayBuffer(uint64_t addr, uint64_t size, NativeDisplayBuffer* out);
-// KYTY_PRESENT_TILED_IMPORT=1 (read once; off by default): a display buffer being registered that direct presentation
+// KYTY_PRESENT_TILED_IMPORT=1 (read once; on by default since 2026-12-17, =0 off): a display buffer being registered that direct presentation
 // did not carve is carved the same way (GemBacking::CarveGuestRange: one VRAM buffer at the same guest addresses,
 // within KYTY_DIRECT_PRESENT_VRAM_MIB), so the presenter can import it as one tiled Vulkan image (swapchain.cpp,
 // TiledImports). Needs GEM + primary mode. False when off or refused; the buffer then stays as it was.
