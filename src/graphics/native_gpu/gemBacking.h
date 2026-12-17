@@ -4427,7 +4427,17 @@ private:
 		c.in.domains         = AMDGPU_GEM_DOMAIN_VRAM;
 		// VRAM_CONTIGUOUS is the kernel's own flag: GEM_CREATE refuses it from userspace (EINVAL). The display's pin
 		// places the buffer where scan-out needs it.
-		const uint64_t wants = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED | AMDGPU_GEM_CREATE_EXPLICIT_SYNC;
+		// KYTY_CARVE_IMPLICIT_SYNC=1 (diagnostic, exactly "1"): the buffer is made without EXPLICIT_SYNC, so CS jobs listing
+		// it are ordered by the kernel's implicit sync as the GTT blocks are. Measures what the flag does to frame pacing.
+		static const bool implicit = [] {
+			const char* v  = std::getenv("KYTY_CARVE_IMPLICIT_SYNC");
+			const bool  on = v != nullptr && v[0] == '1' && v[1] == '\0';
+			if (on) {
+				std::fprintf(stderr, "GemBacking: KYTY_CARVE_IMPLICIT_SYNC=1: carved and scan-out buffers are implicit sync\n");
+			}
+			return on;
+		}();
+		const uint64_t wants = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED | (implicit ? 0u : AMDGPU_GEM_CREATE_EXPLICIT_SYNC);
 		c.in.domain_flags    = wants;
 		int r                = Ioctl(DRM_IOCTL_AMDGPU_GEM_CREATE, &c); // the kernel zeroes `c.in` and returns `c.out`
 		if (r != 0) {
@@ -4448,7 +4458,7 @@ private:
 		op.op                = AMDGPU_GEM_OP_GET_GEM_CREATE_INFO;
 		op.value             = reinterpret_cast<uintptr_t>(&created);
 		if ((r = Ioctl(DRM_IOCTL_AMDGPU_GEM_OP, &op)) != 0 || (created.domains & AMDGPU_GEM_DOMAIN_VRAM) == 0 ||
-		    (created.domain_flags & AMDGPU_GEM_CREATE_EXPLICIT_SYNC) == 0) {
+		    (!implicit && (created.domain_flags & AMDGPU_GEM_CREATE_EXPLICIT_SYNC) == 0)) {
 			std::fprintf(stderr, "GemBacking: VRAM scan-out buffer of %llu KiB not available (domains 0x%llx, flags 0x%llx%s%s); the "
 			                     "display buffer stays in GTT\n",
 			             static_cast<unsigned long long>(size >> 10u), static_cast<unsigned long long>(created.domains),

@@ -1,6 +1,7 @@
 #include "common/liveFlags.h"
 #include "graphics/native_gpu/nativePm4.h"
 #include "graphics/native_gpu/nativePassCapture.h"
+#include "graphics/native_gpu/nativeTimestampLog.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 
 #include <ctime>
@@ -7056,6 +7057,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 								EmitTimestampRelease(body, dst, m_compute_ring);
 							}
 							note_write({dst, 0, false, true, true});
+							if (NativeTimestampLog::Active()) {
+								NativeTimestampLog::Note(dst, m_compute_ring); // KYTY_NATIVE_GPU_TS_LOG (diagnostic)
+							}
 							stats.timestamps_native++;
 							stats.labels_native++;
 							seg_effects = true;
@@ -8203,6 +8207,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				}
 				if (clock) {
 					stats.timestamps_native++;
+					if (NativeTimestampLog::Active()) {
+						NativeTimestampLog::Note(dst, m_compute_ring); // KYTY_NATIVE_GPU_TS_LOG (diagnostic)
+					}
 				}
 				stats.labels_native++;
 				seg_effects = true;

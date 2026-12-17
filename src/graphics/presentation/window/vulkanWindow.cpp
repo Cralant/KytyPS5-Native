@@ -417,6 +417,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		add(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
 		add(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
 		graphics.dma_buf_import_enabled = true;
+		// KYTY_PRESENT_TILED_IMPORT=1: display buffers imported as tiled images (swapchain.cpp, PresentTiledImport).
+		if (const char* v = std::getenv("KYTY_PRESENT_TILED_IMPORT"); v != nullptr && v[0] == '1' && v[1] == '\0') {
+			graphics.drm_modifier_import_enabled = add(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+		}
 	}
 #endif
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);

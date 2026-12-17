@@ -1,6 +1,7 @@
 #include "common/liveFlags.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/nativePassCapture.h"
+#include "graphics/native_gpu/nativeTimestampLog.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 
 #include "graphics/native_gpu/nativeAcbNullGate.h"
@@ -282,7 +283,7 @@ bool EnvOn(const char* name) {
 }
 
 // Diagnostic. KYTY_NATIVE_GPU_SUBMIT_TRACE=path: one line per guest submission (E: time, id, queue, buffers of each
-// kind still unfinished), per translated buffer (X: id, kind, draws, draws whose pixel shader or compute shader is in
+// kind still unfinished, the submitting thread's name), per translated buffer (X: id, kind, draws, draws whose pixel shader or compute shader is in
 // KYTY_NATIVE_GPU_TRACE_PS=0xADDR,..., the first draw's shader) and per finished buffer (D: time, id).
 // KYTY_NATIVE_GPU_SUBMIT_SYNC=1: a graphics buffer's submission returns once it and every buffer submitted before it
 // are finished (at most KYTY_NATIVE_GPU_SUBMIT_SYNC_MS later, 50 by default: a buffer may wait for something the
@@ -305,8 +306,10 @@ public:
 		m_pending.emplace(id, acb);
 		(acb ? m_open_acb : m_open_dcb)++;
 		if (m_file != nullptr) {
-			std::fprintf(m_file, "E %.6f %llu %x %u %u %u\n", NowSecShadow(), static_cast<unsigned long long>(id), queue, size_dw,
-			             m_open_dcb, m_open_acb);
+			char name[32] = "?";
+			pthread_getname_np(pthread_self(), name, sizeof(name));
+			std::fprintf(m_file, "E %.6f %llu %x %u %u %u %s\n", NowSecShadow(), static_cast<unsigned long long>(id), queue, size_dw,
+			             m_open_dcb, m_open_acb, name);
 		}
 		return id;
 	}
@@ -9539,6 +9542,7 @@ public:
 		std::lock_guard<std::mutex> lock(m_mutex);
 		Job job {buffer, size_dw, queue, std::move(then), NowSecShadow()};
 		job.trace = trace;
+		job.tslog = buffer != nullptr ? NativeTimestampLog::NewBuffer() : 0;
 		job.va    = Shadow::Instance().VaDeferredNow(); // on the guest's thread, as it submits
 		if (m_acb_thread && buffer != nullptr && IsGuestComputeQueue(queue)) {
 			job.gate = m_acb_gate.EnqueueCompute();
@@ -9722,6 +9726,7 @@ private:
 		double          enqueued;
 		uint64_t        gate  = 0; // m_acb_gate's stamp, with the ACB thread: compute buffers and Kyty's own submissions
 		uint64_t        trace = 0; // SubmitTrace's id
+		uint64_t        tslog = 0; // KYTY_NATIVE_GPU_TS_LOG's buffer id (diagnostic; 0 when off)
 		uint64_t        va    = 0; // KYTY_NATIVE_GPU_VA_DEFER: the latest deferred page-table point when the guest submitted it
 		std::shared_ptr<Prep> prep; // KYTY_NATIVE_GPU_PREP_THREAD: its first steps, for this exact buffer
 		const uint32_t* flatten_stop = nullptr; // RewindStop::deep: the job ends there, down its chain
@@ -9742,6 +9747,7 @@ private:
 		bool                  acb      = false; // a guest ACB
 		int                   joins    = 1;     // the queues it is in: Finish runs it once the last one reaches it
 		uint64_t              trace    = 0;     // SubmitTrace's id
+		uint64_t              tslog    = 0;     // KYTY_NATIVE_GPU_TS_LOG's buffer id (diagnostic)
 	};
 	// KYTY_NATIVE_GPU_CHUNK_DW=N: graphics buffers longer than N dwords go to the GPU in chunks of about N
 	// (TranslateChunks) instead of at the title's segments.
@@ -10161,6 +10167,10 @@ private:
 			uint64_t outer;
 			~TraceScope() { t_trace_job = outer; }
 		} trace_scope {std::exchange(t_trace_job, job.trace)};
+		struct TsScope {
+			~TsScope() { NativeTimestampLog::SetCurrent(0); }
+		} ts_scope;
+		NativeTimestampLog::SetCurrent(job.tslog);
 		t_trace_enqueued = job.enqueued;
 		t_trace_picked   = picked;
 		t_trace_started  = NowSecShadow();
@@ -10173,6 +10183,7 @@ private:
 		} stop_scope {job.flatten_stop};
 		auto done      = std::make_shared<Done>();
 		done->trace    = job.trace;
+		done->tslog    = job.tslog;
 		done->then     = std::move(job.then);
 		done->buffer   = job.buffer;
 		done->size_dw  = job.size_dw;
@@ -10342,7 +10353,12 @@ private:
 		const double now = NowSecShadow();
 		auto         done = std::make_shared<Done>();
 		done->trace       = job.trace;
+		done->tslog       = job.tslog;
 		t_trace_job       = job.trace;
+		NativeTimestampLog::SetCurrent(job.tslog);
+		struct TsScope {
+			~TsScope() { NativeTimestampLog::SetCurrent(0); }
+		} ts_scope;
 		done->then        = std::move(job.then);
 		done->buffer      = job.buffer;
 		done->size_dw     = job.size_dw;
@@ -11595,6 +11611,7 @@ private:
 		if (--done.joins > 0) {
 			return;
 		}
+		NativeTimestampLog::BufferDone(done.tslog); // KYTY_NATIVE_GPU_TS_LOG (diagnostic): the GPU has passed its end
 		SubmitTrace::Instance().Done(done.trace);
 		const double start = NowSecShadow();
 		if (done.whole) {
@@ -11895,6 +11912,35 @@ bool ShadowCarveDisplayBuffer(uint64_t addr, uint64_t size, NativeDisplayBuffer*
 	(void)addr;
 	(void)size;
 	(void)out;
+	return false;
+#endif
+}
+
+bool TiledImportCarveWanted() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PRESENT_TILED_IMPORT");
+		// "1": carve and import; "carve" (diagnostic): carve only, the presenter keeps its other paths.
+		return v != nullptr && ((v[0] == '1' && v[1] == '\0') || std::strcmp(v, "carve") == 0) && KYTY_GEM_BACKING_SUPPORTED &&
+		       EnvOn("KYTY_NATIVE_GPU_GEM") &&
+		       EnvOn("KYTY_NATIVE_GPU_PRIMARY") && !EnvOn("KYTY_NATIVE_GPU_NULL");
+	}();
+	return on;
+}
+
+bool ShadowCarveForTiledImport(uint64_t addr, uint64_t size) {
+#if KYTY_GEM_BACKING_SUPPORTED
+	if (addr == 0 || size == 0 || !TiledImportCarveWanted()) {
+		return false;
+	}
+	GemBacking* gem = LibKernel::Memory::GetGemBacking();
+	if (gem == nullptr) {
+		return false;
+	}
+	GemBacking::CarveInfo info;
+	return gem->CarveGuestRange(addr, size, &info);
+#else
+	(void)addr;
+	(void)size;
 	return false;
 #endif
 }
@@ -12994,6 +13040,7 @@ void ShadowOnFlip(uint64_t address, uint64_t size, uint32_t width, uint32_t heig
                   uint32_t bytes_per_pixel, uint32_t pixel_format, uint32_t tile_mode, uint32_t flip_ctx,
                   const std::function<uint32_t(uint64_t, uint64_t)>& download_region) {
 	NativePassCapture::NoteFlip(6); // (every displayed flip, whatever path requested it)
+	NativeTimestampLog::NoteFlip();  // KYTY_NATIVE_GPU_TS_LOG (diagnostic)
 	static std::atomic<uint64_t> flips {0};
 	const uint64_t               n    = flips.fetch_add(1, std::memory_order_relaxed);
 	SubmitTrace::Instance().Flip();

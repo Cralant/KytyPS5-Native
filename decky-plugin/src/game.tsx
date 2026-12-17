@@ -560,7 +560,25 @@ function SettingsTab(props: {
         : bounds
         ? `${p} % · up to ${Math.round((game.rr_ps5 * p) / 100)}p`
         : `${p} % of the mode's best size${step && p > 100 ? " (the best: no more)" : ""}`;
-    const write = (value: string) => apply({ rr: value }, () => setRenderResolution(game.title_id, value));
+    // Saros's Lowest row: the floor goes after the value (",min:<height>"); "default" with a floor is written as "game".
+    const floorRow = bounds && game.rr_floor_supported;
+    const floor = floorRow ? game.rr_floor : 0;
+    const withFloor = (value: string, f: number) => (f ? `${value === "default" ? "game" : value},min:${f}` : value);
+    const write = (value: string) => apply({ rr: value }, () => setRenderResolution(game.title_id, withFloor(value, floor)));
+    // The upper limit's height (Game: the game's own 1296p), and the floors offered under it.
+    const ceiling = Math.min(2160, kind === "scale" ? Math.round((game.rr_ps5 * n) / 100) : kind === "fixed" ? n : game.rr_ps5);
+    const floorShown = Math.min(floor || game.rr_game_floor, ceiling);
+    const floorValues = game.rr_floors
+      .filter((h) => h <= ceiling)
+      .map((h) => ({
+        data: h === game.rr_game_floor ? 0 : h,
+        label: `${h}p${h === game.rr_game_floor ? " (PS5)" : ""}${h === ceiling ? " · the upper limit" : ""}`,
+      }));
+    if (!floorValues.some((v) => v.data === floor))
+      floorValues.unshift({ data: floor, label: `${floorShown}p · ${floor ? `${floor}p` : "the PS5's 900p"} capped at the upper limit` });
+    const writeFloor = (f: number) =>
+      apply({ rr: kind === "default" && f ? "game" : game.rr, rr_floor: f }, () =>
+        setRenderResolution(game.title_id, withFloor(kind === "default" && f ? "game" : game.rr, f)));
     const firstHeight = (want: number) => heights.find((h) => h <= want) || heights[heights.length - 1];
     const values =
       shown === "scale"
@@ -582,8 +600,9 @@ function SettingsTab(props: {
               ? "Scale: of the Performance mode's 1440p (the Cinematic mode keeps native 4K). Fixed: that height in the " +
                 "Performance and the Cinematic mode. The output stays 4K. "
               : bounds
-              ? "The game's resolution is dynamic (900p to 1296p on a PS5): Fixed sets the upper limit, Scale moves both " +
-                "limits. Above 1296p the game allocates larger render buffers once. "
+              ? "The game's resolution is dynamic (900p to 1296p on a PS5): Scale and Fixed set the upper limit" +
+                (floorRow ? ", Lowest the lower one" : ", Scale moves both limits") +
+                ". Above 1296p the game allocates larger render buffers once. "
               : tier
               ? "Game: dynamic resolution as on a PS5 (up to 1368p in a level). Fixed: one render size in every " +
                 "scene (the game's Fixed Resolution setting). 2160, 1872 and 1368p are sizes the game offers; the sizes " +
@@ -621,6 +640,20 @@ function SettingsTab(props: {
             rgOptions={values}
             selectedOption={kind === "default" ? "default" : game.rr}
             onChange={(option) => option.data !== game.rr && write(option.data)}
+          />
+        )}
+        {floorRow && (
+          <DropdownItem
+            label="Lowest"
+            description={
+              "The smallest size the game's dynamic resolution may drop to in a heavy scene (900p on a PS5). Lower keeps " +
+              "the frame rate up with a softer picture; higher keeps the picture sharper and lets the frame rate drop. " +
+              "Never above the upper limit. In the game's Home menu it also changes during play" +
+              envNote("KYTY_RENDER_RESOLUTION")
+            }
+            rgOptions={floorValues}
+            selectedOption={floor}
+            onChange={(option) => option.data !== floor && writeFloor(option.data)}
           />
         )}
       </>

@@ -162,6 +162,12 @@ struct NativeDisplayBuffer {
 // Vulkan), when DirectPresentWanted() is false or the carve is refused. Never takes the native path's lock
 // and never waits for the GPU; takes tens of milliseconds.
 bool ShadowCarveDisplayBuffer(uint64_t addr, uint64_t size, NativeDisplayBuffer* out);
+// KYTY_PRESENT_TILED_IMPORT=1 (read once; off by default): a display buffer being registered that direct presentation
+// did not carve is carved the same way (GemBacking::CarveGuestRange: one VRAM buffer at the same guest addresses,
+// within KYTY_DIRECT_PRESENT_VRAM_MIB), so the presenter can import it as one tiled Vulkan image (swapchain.cpp,
+// TiledImports). Needs GEM + primary mode. False when off or refused; the buffer then stays as it was.
+bool ShadowCarveForTiledImport(uint64_t addr, uint64_t size);
+bool TiledImportCarveWanted();
 // sceVideoOutUnregisterBuffers / close: [addr, addr + size) is no longer a registered display buffer. Its
 // carve stays (and keeps the data), to be reused if the range is registered again. Any thread.
 void ShadowReleaseDisplayBuffer(uint64_t addr, uint64_t size);
