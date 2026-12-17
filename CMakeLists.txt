@@ -506,6 +506,14 @@ add_executable(gfx_abc_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(gfx_abc_tests PRIVATE ${inc_headers})
 
+add_executable(gfx_movie_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GfxMovieTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxMovie.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxSvg.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxAbc.cpp"
+)
+target_include_directories(gfx_movie_tests PRIVATE ${inc_headers})
+
 add_executable(game_restart_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/GameRestartTests.cpp"
 )
@@ -865,6 +873,7 @@ if(BUILD_TESTING)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
 	add_test(NAME rpf9_archive COMMAND $<TARGET_FILE:rpf9_archive_tests>)
 	add_test(NAME gfx_abc COMMAND $<TARGET_FILE:gfx_abc_tests>)
+	add_test(NAME gfx_movie COMMAND $<TARGET_FILE:gfx_movie_tests>)
 	add_test(NAME game_restart COMMAND $<TARGET_FILE:game_restart_tests>)
 	add_test(NAME video_out_vrr COMMAND $<TARGET_FILE:video_out_vrr_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
@@ -1012,6 +1021,7 @@ if(BUILD_TESTING)
 		lru_cache_tests
 		rpf9_archive_tests
 		gfx_abc_tests
+		gfx_movie_tests
 		game_restart_tests
 		video_out_vrr_tests
 		common_tests
