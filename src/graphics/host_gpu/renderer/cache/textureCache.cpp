@@ -953,6 +953,11 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 }
 
+uint64_t TextureCache::ForgetDmabufs(const std::vector<uint64_t>& inodes) {
+	std::scoped_lock lock {m_lock};
+	return m_buffer_cache.ForgetDmabufs(inodes);
+}
+
 bool TextureCache::DetileVideoOut(const ImageInfo& info, VideoOutUpload* out) {
 	std::scoped_lock lock {m_lock};
 	if (info.metadata.compression != VideoOutCompression::Uncompressed || info.HasMetadata() || info.samples > 1 ||

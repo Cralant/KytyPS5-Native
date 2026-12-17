@@ -77,10 +77,15 @@ RENDER_RES_STEP_OFFERED = RENDER_RES_STEP_HEIGHTS[2:]
 # to 100: above 2160 is its 8K path). Fixed every RENDER_RES_HEIGHTS. Value: (the game's own height, the largest Scale).
 RENDER_RES_MODE = {("PPSA01341", "01.007.000"): (1440, 150), ("PPSA01317", "01.710.000"): (2160, 100)}
 RENDER_RES_MODE_MARK = b"render mode table: %s, KYTY_RENDER_RESOLUTION="
-# Saros 01.005.002: Unreal Engine's dynamic-resolution bounds, live (loader/renderDrsBounds.h): Scale scales the game's
-# 900p..1296p, Fixed sets the upper bound (2160 .. 720).
+# Saros 01.005.002: Unreal Engine's dynamic-resolution bounds, live (loader/renderDrsBounds.h), the game's 900p..1296p:
+# Scale and Fixed set the upper bound (2160 .. 720). A Kyty with RENDER_RES_FLOOR_MARK also takes the lower bound, the
+# Lowest row: ",min:<height>" after the value ("scale:75,min:540", "game,min:720"), one of RENDER_RES_FLOOR_HEIGHTS;
+# none: the game's 900p (capped at the upper bound). Before that Kyty, Scale scaled both bounds.
 RENDER_RES_BOUNDS = ("PPSA07631", "01.005.002")
 RENDER_RES_BOUNDS_MARK = b"render drs bounds: Saros 01.005.002"
+RENDER_RES_FLOOR_MARK = b"max %.3f %% (%.0fp to "
+RENDER_RES_FLOOR_HEIGHTS = (1296, 1080, 900, 810, 720, 648, 540, 450)
+RENDER_RES_GAME_FLOOR = 900
 # Astro Bot 01.019.000: its own Fixed Resolution setting holds one of its tiers, live (loader/renderFixedTier.h);
 # Fixed only, 2160 / 1872 / 1368 (the PS5's gameplay cap). A Kyty with the resize mark also offers the heights between
 # them (tier 3 resized at start), RENDER_RES_TIER_OFFERED.
@@ -102,6 +107,10 @@ CINEMATIC_SCALE_MARK = b"would scale it too"
 # Rows of switches newer than a Kyty may be: a log format each brings.
 PRESENT_DIRECT_DETILE_MARK = b"presenter: KYTY_PRESENT_DIRECT_DETILE: "
 VRR_ANCHOR_MARK = b"counted from their due time (KYTY_VRR_ANCHOR="
+PRESENT_TILED_IMPORT_MARK = b"presenter: KYTY_PRESENT_TILED_IMPORT: "
+# The DCC import row needs a Kyty whose carve waits for a driver that offers the modifier (8123a3af8): older
+# builds carve the DCC buffers on any driver.
+PRESENT_DCC_IMPORT_MARK = b"the presenter's driver does not offer the DCC import modifier"
 STOP_SKIP_KFD_MARK = b"stop: KFD queues left to process exit"
 MENU_LEGACY_MARK = b"game menu: KYTY_MENU_LEGACY=1: "
 RENDER_RES_TIER_RESIZE_MARK = b"render fixed tier: tier 3 resized to"
@@ -1781,6 +1790,8 @@ def _flags(tid):
                      "cinematic_scale": _binary_has(_emulator(), CINEMATIC_SCALE_MARK),
                      "present_direct_detile": _binary_has(_emulator(), PRESENT_DIRECT_DETILE_MARK),
                      "vrr_anchor": _binary_has(_emulator(), VRR_ANCHOR_MARK),
+                     "present_tiled_import": _binary_has(_emulator(), PRESENT_TILED_IMPORT_MARK),
+                     "present_dcc_import": _binary_has(_emulator(), PRESENT_DCC_IMPORT_MARK),
                      "stop_skip_kfd": _binary_has(_emulator(), STOP_SKIP_KFD_MARK),
                      "menu_legacy": _binary_has(_emulator(), MENU_LEGACY_MARK),
                      "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK),
@@ -1812,8 +1823,22 @@ def _resolution_settings(tid, version, defaults, menu, preset_versions):
             "outputs_hlx": [], "outputs_game": [], "output": "default"}
 
 
+def _render_res_split(value):
+    """A KYTY_RENDER_RESOLUTION value's two parts: the value before ",min:" and the floor height (0: none or not one
+    Kyty takes; loader/renderResolution.h ParseFloor)."""
+    base, sep, floor = str(value).partition(",min:")
+    if not sep:
+        return base, 0
+    return base, int(floor) if floor.isdigit() and floor == str(int(floor)) and int(floor) in RENDER_RES_FLOOR_HEIGHTS else 0
+
+
 def _render_res_ok(value):
-    """Whether `value` is a KYTY_RENDER_RESOLUTION Kyty takes (loader/renderResolution.h Parse)."""
+    """Whether `value` is a KYTY_RENDER_RESOLUTION Kyty takes (loader/renderResolution.h Parse), with or without a
+    floor (",min:<height>")."""
+    has_floor = ",min:" in str(value)
+    value, floor = _render_res_split(value)
+    if has_floor and not floor:
+        return False
     if value == "game":
         return True
     kind, _, n = str(value).partition(":")
@@ -1852,7 +1877,13 @@ def _render_resolution(tid, version, defaults, menu, env):
         and (backend != "mode" or _binary_has(_emulator(), RENDER_RES_MODE_MARK))
         and (backend != "bounds" or _binary_has(_emulator(), RENDER_RES_BOUNDS_MARK))
         and (backend != "tier" or _binary_has(_emulator(), RENDER_RES_TIER_MARK)),
-        "rr": value if _render_res_ok(value) else "default",
+        "rr": _render_res_split(value)[0] if _render_res_ok(value) else "default",
+        # Saros: the Lowest row (a Kyty that takes ",min:"): the floor height in the menu file (0: the game's), the
+        # heights offered (the page shows those not above the upper limit), the game's own.
+        "rr_floor_supported": backend == "bounds" and _binary_has(_emulator(), RENDER_RES_FLOOR_MARK),
+        "rr_floor": _render_res_split(value)[1] if _render_res_ok(value) else 0,
+        "rr_floors": list(RENDER_RES_FLOOR_HEIGHTS) if backend == "bounds" else [],
+        "rr_game_floor": RENDER_RES_GAME_FLOOR if backend == "bounds" else 0,
         "rr_scales": ([p for p in RENDER_RES_SCALES if p <= max_scale] if backend == "mode" else list(RENDER_RES_SCALES)
                       if backend == "bounds" else [] if backend == "tier" else [p for p in RENDER_RES_SCALES if p <= 100]),
         "rr_heights": (list(RENDER_RES_STEP_OFFERED) if backend == "step"
@@ -3083,7 +3114,8 @@ class Plugin:
 
     async def set_render_resolution(self, title_id, value):
         """The Render resolution rows' choice, in the in-game menu's file (KYTY_RENDER_RESOLUTION, which Kyty keeps when it
-        rewrites the file and the Home menu's rows change): game | scale:<percent> | fixed:<height>; "default": none
+        rewrites the file and the Home menu's rows change): game | scale:<percent> | fixed:<height>, Saros also with
+        ",min:<height>" (the Lowest row); "default": none
         there, the title default. For the next start: refused while a game runs (its Home menu changes it then)."""
         if not _title_ok(title_id) or not (value == "default" or _render_res_ok(value)):
             return {"ok": False, "log": "not a render resolution"}

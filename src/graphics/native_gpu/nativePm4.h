@@ -1286,6 +1286,9 @@ public:
 		uint64_t dcc       = 0;
 		uint32_t dcc6      = 0;
 		uint32_t dcc7      = 0;
+		// KYTY_PRESENT_DCC_IMPORT=1: the presenter shows this buffer through its DCC import (with this dcc): the
+		// pass is left out, the caches are still flushed before the flip.
+		bool     skip      = false;
 	};
 	// The registered copies, asked for at the start of each translation (they are registered on another thread):
 	// up to `max` of them into `out`.

@@ -1,6 +1,7 @@
 #include "common/liveFlags.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/nativePassCapture.h"
+#include "graphics/native_gpu/nativeTimestampLog.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 
 #include "graphics/native_gpu/nativeAcbNullGate.h"
@@ -23,6 +24,7 @@
 #include "loader/systemContent.h"
 
 #include <algorithm>
+#include <sys/stat.h>
 #include <atomic>
 #include <bitset>
 #include <cerrno>
@@ -282,7 +284,7 @@ bool EnvOn(const char* name) {
 }
 
 // Diagnostic. KYTY_NATIVE_GPU_SUBMIT_TRACE=path: one line per guest submission (E: time, id, queue, buffers of each
-// kind still unfinished), per translated buffer (X: id, kind, draws, draws whose pixel shader or compute shader is in
+// kind still unfinished, the submitting thread's name), per translated buffer (X: id, kind, draws, draws whose pixel shader or compute shader is in
 // KYTY_NATIVE_GPU_TRACE_PS=0xADDR,..., the first draw's shader) and per finished buffer (D: time, id).
 // KYTY_NATIVE_GPU_SUBMIT_SYNC=1: a graphics buffer's submission returns once it and every buffer submitted before it
 // are finished (at most KYTY_NATIVE_GPU_SUBMIT_SYNC_MS later, 50 by default: a buffer may wait for something the
@@ -305,8 +307,10 @@ public:
 		m_pending.emplace(id, acb);
 		(acb ? m_open_acb : m_open_dcb)++;
 		if (m_file != nullptr) {
-			std::fprintf(m_file, "E %.6f %llu %x %u %u %u\n", NowSecShadow(), static_cast<unsigned long long>(id), queue, size_dw,
-			             m_open_dcb, m_open_acb);
+			char name[32] = "?";
+			pthread_getname_np(pthread_self(), name, sizeof(name));
+			std::fprintf(m_file, "E %.6f %llu %x %u %u %u %s\n", NowSecShadow(), static_cast<unsigned long long>(id), queue, size_dw,
+			             m_open_dcb, m_open_acb, name);
 		}
 		return id;
 	}
@@ -2603,6 +2607,7 @@ public:
 	// flip (DisplayPlain). A slot's sequence number is odd while it is being written.
 	bool AddDisplayCopy(const NativeDisplaySurface& s) {
 #if KYTY_GEM_BACKING_SUPPORTED
+		RestorePlain(s.plain, "registered again");
 		std::lock_guard<std::mutex> lock(m_mutex);
 		const auto* gem = m_gem != nullptr ? m_gem : LibKernel::Memory::GetGemBacking();
 		if (gem == nullptr || s.size == 0 || !gem->IsGpuWritable(s.plain) || !gem->IsGpuWritable(s.plain + s.size - 1u)) {
@@ -2644,6 +2649,8 @@ public:
 		slot.resident.store(false, std::memory_order_relaxed);
 		slot.dcc.store(dcc, std::memory_order_relaxed);
 		slot.dcc67.store(dcc67, std::memory_order_relaxed);
+		slot.imported.store(false, std::memory_order_relaxed);
+		slot.imported_flips.store(0, std::memory_order_relaxed);
 		slot.plain.store(s.plain, std::memory_order_relaxed);
 		slot.label.store(s.label, std::memory_order_relaxed);
 		InstallDisplayCopyLocked(index);
@@ -2748,6 +2755,7 @@ public:
 				c.dcc       = slot.dcc.load(std::memory_order_relaxed);
 				c.dcc6      = static_cast<uint32_t>(slot.dcc67.load(std::memory_order_relaxed));
 				c.dcc7      = static_cast<uint32_t>(slot.dcc67.load(std::memory_order_relaxed) >> 32u);
+				c.skip      = c.dcc != 0 && slot.imported.load(std::memory_order_acquire);
 				if (slot.seq.load(std::memory_order_acquire) == seq) {
 					if (installed) {
 						out[n++] = c;
@@ -2767,6 +2775,9 @@ public:
 	void NoteDisplayDcc(uint64_t source, uint64_t dcc, uint32_t dcc6, uint32_t dcc7) {
 		for (auto& slot: m_display_copies) {
 			if (slot.source.load(std::memory_order_acquire) == source) {
+				if (slot.dcc.load(std::memory_order_relaxed) != dcc) {
+					slot.imported.store(false, std::memory_order_release);
+				}
 				slot.dcc67.store(dcc6 | (static_cast<uint64_t>(dcc7) << 32u), std::memory_order_relaxed);
 				slot.dcc.store(dcc, std::memory_order_release);
 			}
@@ -2787,6 +2798,135 @@ public:
 	}
 	[[nodiscard]] uint64_t FlipSource(uint32_t ctx) const { return m_flip_sources[ctx & 0xffu].load(std::memory_order_acquire); }
 
+	// ShadowDisplayDccOf: the slot whose plain buffer is `plain`, read as ListDisplayCopies reads slots.
+	bool DisplayDccOf(uint64_t plain, NativeDisplayDcc* out) const {
+		for (const auto& slot: m_display_copies) {
+			for (int tries = 0; tries < 4; tries++) {
+				const uint32_t seq = slot.seq.load(std::memory_order_acquire);
+				if ((seq & 1u) != 0 || slot.source.load(std::memory_order_acquire) == 0 ||
+				    slot.plain.load(std::memory_order_relaxed) != plain) {
+					break;
+				}
+				const NativeDisplaySurface s = slot.surface;
+				NativeDisplayDcc           d;
+				d.source         = s.address;
+				d.size           = s.size;
+				d.registered_dcc = s.metadata;
+				d.dcc_size       = s.metadata_size;
+				d.width          = s.width;
+				d.height         = s.height;
+				d.dcc            = slot.dcc.load(std::memory_order_acquire);
+				const uint64_t dcc67 = slot.dcc67.load(std::memory_order_relaxed);
+				d.dcc6           = static_cast<uint32_t>(dcc67);
+				d.dcc7           = static_cast<uint32_t>(dcc67 >> 32u);
+				if (slot.seq.load(std::memory_order_acquire) == seq) {
+					*out = d;
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// ShadowDisplayImported: true when the state changed.
+	bool DisplayImported(uint64_t plain, uint64_t dcc, bool ok) {
+		if (!ok) {
+			// The plain buffer must hold memory again before a copy pass can write it.
+			RestorePlain(plain, "an import failed");
+		}
+		bool     changed  = false;
+		bool     all      = true;
+		uint32_t flips    = UINT32_MAX;
+		uint64_t size     = 0;
+		uint64_t base     = 0;
+		uint64_t bytes    = 0;
+		for (auto& slot: m_display_copies) {
+			if (slot.source.load(std::memory_order_acquire) == 0 || slot.plain.load(std::memory_order_relaxed) != plain) {
+				continue;
+			}
+			const bool want = ok && slot.dcc.load(std::memory_order_acquire) == dcc;
+			const bool was  = slot.imported.exchange(want, std::memory_order_acq_rel);
+			changed |= was != want;
+			if (!want || !was) {
+				slot.imported_flips.store(0, std::memory_order_relaxed);
+			} else {
+				slot.imported_flips.fetch_add(1, std::memory_order_relaxed);
+			}
+			all &= want;
+			flips = std::min(flips, slot.imported_flips.load(std::memory_order_relaxed));
+			size  = std::max(size, slot.surface.plain_size);
+			base  = slot.surface.plain_size != 0 ? slot.surface.plain_release : base;
+			bytes = std::max(bytes, slot.surface.size);
+		}
+		// Every registration of the buffer reads through the import, and has for kReleaseAfter flips: flips complete
+		// in order, so the copy passes of frames translated before the flag was set are done (their flips were shown).
+		constexpr uint32_t kReleaseAfter = 8;
+		if (ok && all && size != 0 && base != 0 && flips != UINT32_MAX && flips >= kReleaseAfter && DccImportFreesPlain()) {
+			ReleasePlain(plain, bytes, base, size);
+		}
+		return changed;
+	}
+
+	void ReleasePlain(uint64_t plain, uint64_t bytes_of_plain, uint64_t base, uint64_t size) {
+#if KYTY_GEM_BACKING_SUPPORTED
+		std::lock_guard<std::mutex> lock(m_release_mutex);
+		for (const auto& r: m_released_plains) {
+			if (r.plain == plain) return;
+		}
+		auto* gem = m_gem != nullptr ? m_gem : LibKernel::Memory::GetGemBacking();
+		if (gem == nullptr || m_released_plains.size() >= kDisplayCopySlots) return;
+		m_released_plains.push_back({plain, base, size});
+		// The presenter's imports of these buffers would keep them alive: their inodes go to the presenter.
+		std::vector<GemBacking::DmabufPiece> pieces;
+		uint32_t                             listed = 0;
+		if (bytes_of_plain != 0 && gem->DmabufPieces(plain, bytes_of_plain, pieces)) {
+			for (const auto& p: pieces) {
+				struct stat st {};
+				if (::fstat(p.fd, &st) == 0 && m_released_dmabufs.size() < kReleasedDmabufsMax &&
+				    std::find(m_released_dmabufs.begin(), m_released_dmabufs.end(), static_cast<uint64_t>(st.st_ino)) ==
+				        m_released_dmabufs.end()) {
+					m_released_dmabufs.push_back(static_cast<uint64_t>(st.st_ino));
+					listed++;
+				}
+			}
+		}
+		const uint64_t bytes = gem->DemoteGuestRange(base, size, true);
+		std::fprintf(stderr, "native shadow: KYTY_PRESENT_DCC_IMPORT=3: plain copy 0x%llx given back (blocks 0x%llx +0x%llx): %llu MiB of "
+		             "resident blocks released; %u exported buffer(s) for the presenter to drop\n", static_cast<unsigned long long>(plain),
+		             static_cast<unsigned long long>(base), static_cast<unsigned long long>(size),
+		             static_cast<unsigned long long>(bytes >> 20u), listed);
+#else
+		(void)plain;
+		(void)bytes_of_plain;
+		(void)base;
+		(void)size;
+#endif
+	}
+
+	void TakeReleasedDmabufs(std::vector<uint64_t>& out) {
+		std::lock_guard<std::mutex> lock(m_release_mutex);
+		out.insert(out.end(), m_released_dmabufs.begin(), m_released_dmabufs.end());
+		m_released_dmabufs.clear();
+	}
+
+	void RestorePlain(uint64_t plain, const char* why) {
+#if KYTY_GEM_BACKING_SUPPORTED
+		std::lock_guard<std::mutex> lock(m_release_mutex);
+		for (auto it = m_released_plains.begin(); it != m_released_plains.end(); ++it) {
+			if (it->plain != plain) continue;
+			auto* gem = m_gem != nullptr ? m_gem : LibKernel::Memory::GetGemBacking();
+			const uint32_t blocks = gem != nullptr ? gem->PromoteGuestRange(it->base, it->size) : 0;
+			std::fprintf(stderr, "native shadow: KYTY_PRESENT_DCC_IMPORT=3: plain copy 0x%llx brought back (%s): %u blocks\n",
+			             static_cast<unsigned long long>(plain), why, blocks);
+			m_released_plains.erase(it);
+			return;
+		}
+#else
+		(void)plain;
+		(void)why;
+#endif
+	}
+
 	[[nodiscard]] bool HasDisplayCopy(uint64_t address) const {
 		return std::any_of(m_display_copies.begin(), m_display_copies.end(),
 		                   [address](const DisplayCopySlot& slot) { return slot.source.load(std::memory_order_acquire) == address; });
@@ -2802,6 +2942,11 @@ public:
 			}
 			*plain = slot.plain.load(std::memory_order_relaxed);
 			if (ctx != 0 && m_flip_copied[ctx & 0xffu].exchange(0, std::memory_order_acq_rel) == ctx) {
+				return true;
+			}
+			// KYTY_PRESENT_DCC_IMPORT=3: the presenter reads this buffer through its import, the plain copy may hold no
+			// memory: no copy of its own.
+			if (DccImportFreesPlain() && slot.imported.load(std::memory_order_acquire)) {
 				return true;
 			}
 			if (CopyDisplayNow(i)) {
@@ -9054,7 +9199,21 @@ private:
 		// descriptor's dwords 6 (low) and 7.
 		std::atomic<uint64_t> dcc {0};
 		std::atomic<uint64_t> dcc67 {0};
+		// KYTY_PRESENT_DCC_IMPORT=1: the presenter showed the buffer through its DCC import with this slot's dcc;
+		// cleared when the dcc changes, at registration and when an import fails.
+		std::atomic<bool>     imported {false};
+		std::atomic<uint32_t> imported_flips {0}; // flips shown through the import since `imported` was set
 	};
+	// KYTY_PRESENT_DCC_IMPORT=3: plain buffers given back (address, size), under m_release_mutex.
+	std::mutex                                    m_release_mutex;
+	struct ReleasedPlain {
+		uint64_t plain = 0;
+		uint64_t base  = 0; // the range given back
+		uint64_t size  = 0;
+	};
+	std::vector<ReleasedPlain>                    m_released_plains;
+	static constexpr size_t                       kReleasedDmabufsMax = 64;
+	std::vector<uint64_t>                         m_released_dmabufs; // inodes, until the presenter takes them
 	static constexpr uint32_t                      kDisplayCopySlots  = 32;
 	static constexpr uint32_t                      kDisplayCopyTables = 256;
 	std::array<DisplayCopySlot, kDisplayCopySlots> m_display_copies;
@@ -9539,6 +9698,7 @@ public:
 		std::lock_guard<std::mutex> lock(m_mutex);
 		Job job {buffer, size_dw, queue, std::move(then), NowSecShadow()};
 		job.trace = trace;
+		job.tslog = buffer != nullptr ? NativeTimestampLog::NewBuffer() : 0;
 		job.va    = Shadow::Instance().VaDeferredNow(); // on the guest's thread, as it submits
 		if (m_acb_thread && buffer != nullptr && IsGuestComputeQueue(queue)) {
 			job.gate = m_acb_gate.EnqueueCompute();
@@ -9722,6 +9882,7 @@ private:
 		double          enqueued;
 		uint64_t        gate  = 0; // m_acb_gate's stamp, with the ACB thread: compute buffers and Kyty's own submissions
 		uint64_t        trace = 0; // SubmitTrace's id
+		uint64_t        tslog = 0; // KYTY_NATIVE_GPU_TS_LOG's buffer id (diagnostic; 0 when off)
 		uint64_t        va    = 0; // KYTY_NATIVE_GPU_VA_DEFER: the latest deferred page-table point when the guest submitted it
 		std::shared_ptr<Prep> prep; // KYTY_NATIVE_GPU_PREP_THREAD: its first steps, for this exact buffer
 		const uint32_t* flatten_stop = nullptr; // RewindStop::deep: the job ends there, down its chain
@@ -9742,6 +9903,7 @@ private:
 		bool                  acb      = false; // a guest ACB
 		int                   joins    = 1;     // the queues it is in: Finish runs it once the last one reaches it
 		uint64_t              trace    = 0;     // SubmitTrace's id
+		uint64_t              tslog    = 0;     // KYTY_NATIVE_GPU_TS_LOG's buffer id (diagnostic)
 	};
 	// KYTY_NATIVE_GPU_CHUNK_DW=N: graphics buffers longer than N dwords go to the GPU in chunks of about N
 	// (TranslateChunks) instead of at the title's segments.
@@ -10161,6 +10323,10 @@ private:
 			uint64_t outer;
 			~TraceScope() { t_trace_job = outer; }
 		} trace_scope {std::exchange(t_trace_job, job.trace)};
+		struct TsScope {
+			~TsScope() { NativeTimestampLog::SetCurrent(0); }
+		} ts_scope;
+		NativeTimestampLog::SetCurrent(job.tslog);
 		t_trace_enqueued = job.enqueued;
 		t_trace_picked   = picked;
 		t_trace_started  = NowSecShadow();
@@ -10173,6 +10339,7 @@ private:
 		} stop_scope {job.flatten_stop};
 		auto done      = std::make_shared<Done>();
 		done->trace    = job.trace;
+		done->tslog    = job.tslog;
 		done->then     = std::move(job.then);
 		done->buffer   = job.buffer;
 		done->size_dw  = job.size_dw;
@@ -10342,7 +10509,12 @@ private:
 		const double now = NowSecShadow();
 		auto         done = std::make_shared<Done>();
 		done->trace       = job.trace;
+		done->tslog       = job.tslog;
 		t_trace_job       = job.trace;
+		NativeTimestampLog::SetCurrent(job.tslog);
+		struct TsScope {
+			~TsScope() { NativeTimestampLog::SetCurrent(0); }
+		} ts_scope;
 		done->then        = std::move(job.then);
 		done->buffer      = job.buffer;
 		done->size_dw     = job.size_dw;
@@ -11595,6 +11767,7 @@ private:
 		if (--done.joins > 0) {
 			return;
 		}
+		NativeTimestampLog::BufferDone(done.tslog); // KYTY_NATIVE_GPU_TS_LOG (diagnostic): the GPU has passed its end
 		SubmitTrace::Instance().Done(done.trace);
 		const double start = NowSecShadow();
 		if (done.whole) {
@@ -11847,6 +12020,47 @@ void ShadowNoteFlipContext(uint32_t ctx, uint64_t label) {
 	}
 }
 
+bool ShadowDisplayDccOf(uint64_t plain, NativeDisplayDcc* out) {
+	return DisplayCopyMode() != 0 && Shadow::Instance().DisplayDccOf(plain, out);
+}
+
+bool DccImportFreesPlain() {
+	static const bool env = [] {
+		const char* i = std::getenv("KYTY_PRESENT_DCC_IMPORT");
+		return i != nullptr && i[0] == '3' && i[1] == '\0';
+	}();
+	return env && DccCompareCarveWanted();
+}
+
+uint64_t ShadowGemBlockSize() {
+#if KYTY_GEM_BACKING_SUPPORTED
+	return GemBacking::BlockSize();
+#else
+	return 16ull << 20u;
+#endif
+}
+
+bool ShadowBackingOffsetOf(uint64_t vaddr, uint64_t* offset) {
+#if KYTY_GEM_BACKING_SUPPORTED
+	auto* gem = LibKernel::Memory::GetGemBacking();
+	return gem != nullptr && gem->BackingOffsetOf(vaddr, offset);
+#else
+	(void)vaddr;
+	(void)offset;
+	return false;
+#endif
+}
+
+void ShadowTakeReleasedDmabufs(std::vector<uint64_t>& out) {
+	if (DisplayCopyMode() == 2 && DccImportFreesPlain()) {
+		Shadow::Instance().TakeReleasedDmabufs(out);
+	}
+}
+
+bool ShadowDisplayImported(uint64_t plain, uint64_t dcc, bool ok) {
+	return DisplayCopyMode() == 2 && Shadow::Instance().DisplayImported(plain, dcc, ok);
+}
+
 bool ShadowDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* plain) {
 	return DisplayCopyMode() != 0 && Shadow::Instance().DisplayPlain(label, ctx, plain);
 }
@@ -11895,6 +12109,71 @@ bool ShadowCarveDisplayBuffer(uint64_t addr, uint64_t size, NativeDisplayBuffer*
 	(void)addr;
 	(void)size;
 	(void)out;
+	return false;
+#endif
+}
+
+bool TiledImportCarveWanted() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PRESENT_TILED_IMPORT");
+		// "1": carve and import; "carve" (diagnostic): carve only, the presenter keeps its other paths.
+		return v != nullptr && ((v[0] == '1' && v[1] == '\0') || std::strcmp(v, "carve") == 0) && KYTY_GEM_BACKING_SUPPORTED &&
+		       EnvOn("KYTY_NATIVE_GPU_GEM") &&
+		       EnvOn("KYTY_NATIVE_GPU_PRIMARY") && !EnvOn("KYTY_NATIVE_GPU_NULL");
+	}();
+	return on;
+}
+
+// KYTY_PRESENT_DCC_COMPARE=N (test, swapchain.cpp): its imports need the DCC display buffers' pixels and metadata
+// each in one buffer object, so they are carved as KYTY_PRESENT_TILED_IMPORT carves the plain ones.
+// The presenter's device offers the DCC import modifier (SetDccImportDriverOffered, set once after device creation):
+// -1 not checked yet, 0 no, 1 yes.
+static std::atomic<int> g_dcc_import_driver {-1};
+
+void SetDccImportDriverOffered(bool offered) {
+	g_dcc_import_driver.store(offered ? 1 : 0, std::memory_order_release);
+}
+
+bool DccCompareCarveWanted() {
+	static const bool env = [] {
+		const char* v = std::getenv("KYTY_PRESENT_DCC_COMPARE");
+		const char* i = std::getenv("KYTY_PRESENT_DCC_IMPORT");
+		return ((v != nullptr && v[0] >= '1' && v[0] <= '9') || (i != nullptr && i[0] >= '1' && i[0] <= '3' && i[1] == '\0')) &&
+		       KYTY_GEM_BACKING_SUPPORTED && EnvOn("KYTY_NATIVE_GPU_GEM") &&
+		       EnvOn("KYTY_NATIVE_GPU_PRIMARY") && !EnvOn("KYTY_NATIVE_GPU_NULL");
+	}();
+	if (!env) {
+		return false;
+	}
+	// Without a driver that offers the modifier (stock RADV, or RADV_BC250_KYTY_DCC_IMPORT unset) the imports can never
+	// happen: no DCC carve and no whole-block plain copies, so the switch costs nothing there. Not checked yet counts as no.
+	const int driver = g_dcc_import_driver.load(std::memory_order_acquire);
+	if (driver != 1) {
+		static std::atomic<bool> told {false};
+		if (!told.exchange(true)) {
+			std::fprintf(stderr, "native shadow: KYTY_PRESENT_DCC_IMPORT/COMPARE: no DCC carve, %s\n",
+			             driver == 0 ? "the presenter's driver does not offer the DCC import modifier"
+			                         : "the presenter's driver was not checked yet");
+		}
+		return false;
+	}
+	return true;
+}
+
+bool ShadowCarveForTiledImport(uint64_t addr, uint64_t size) {
+#if KYTY_GEM_BACKING_SUPPORTED
+	if (addr == 0 || size == 0 || (!TiledImportCarveWanted() && !DccCompareCarveWanted())) {
+		return false;
+	}
+	GemBacking* gem = LibKernel::Memory::GetGemBacking();
+	if (gem == nullptr) {
+		return false;
+	}
+	GemBacking::CarveInfo info;
+	return gem->CarveGuestRange(addr, size, &info);
+#else
+	(void)addr;
+	(void)size;
 	return false;
 #endif
 }
@@ -12994,6 +13273,7 @@ void ShadowOnFlip(uint64_t address, uint64_t size, uint32_t width, uint32_t heig
                   uint32_t bytes_per_pixel, uint32_t pixel_format, uint32_t tile_mode, uint32_t flip_ctx,
                   const std::function<uint32_t(uint64_t, uint64_t)>& download_region) {
 	NativePassCapture::NoteFlip(6); // (every displayed flip, whatever path requested it)
+	NativeTimestampLog::NoteFlip();  // KYTY_NATIVE_GPU_TS_LOG (diagnostic)
 	static std::atomic<uint64_t> flips {0};
 	const uint64_t               n    = flips.fetch_add(1, std::memory_order_relaxed);
 	SubmitTrace::Instance().Flip();

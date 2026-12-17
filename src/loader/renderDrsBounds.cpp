@@ -30,6 +30,12 @@
 // then writes its bounds into both slots and re-applies them every 500 ms if they change (each re-apply logged, bounded).
 // Not covered: run on the box; where the engine's heuristic sits inside the bounds (the trace logs buffer sizes, not the
 // viewport); r.DynamicRes.ThrottlingMaxScreenPercentage; PS5 Pro mode (other profile values: not touched).
+// Read only, for diagnosis: the heuristic's own cvars (same object layout, registered in the same function 0x259d090;
+// compiled defaults FrameTimeBudget 33.3 ms, DynamicFrameTime 0, TargetedGPUHeadRoomPercentage 10,
+// OverBudgetGPUHeadRoomPercentage 0, MaxConsecutiveOverBudgetGPUFrameCount 2, GPUTimingMeasureMethod 0,
+// ThrottlingMaxScreenPercentage 0) are logged once the game's bounds are seen and on each change for ten minutes after
+// (at most kHeurLogMax lines). Whether the game runs with a 30 or a 60 fps budget decides why its resolution does not
+// drop at 17 ms frames (ISSUES.md 2026-12-16). Nothing is written to them.
 namespace Loader::RenderDrsBounds {
 namespace {
 namespace RR = RenderResolution;
@@ -37,6 +43,26 @@ namespace RR = RenderResolution;
 constexpr uint64_t kMinObj   = 0x93152d0;
 constexpr uint64_t kMaxObj   = 0x93152e8;
 constexpr uint64_t kModeObj  = 0x9344260;
+// The heuristic's cvars (read only): name, object RVA, float or int32.
+struct HeurCvar {
+	const char* name;
+	uint64_t    obj;
+	bool        is_float;
+};
+constexpr HeurCvar kHeur[] = {
+	{"FrameTimeBudget", 0x9315318, true},
+	{"DynamicFrameTime", 0x9315348, false},
+	{"DynamicFrameTime.Track", 0x9315378, false},
+	{"TargetedGPUHeadRoomPercentage", 0x93153a8, true},
+	{"OverBudgetGPUHeadRoomPercentage", 0x93153c0, true},
+	{"MaxConsecutiveOverBudgetGPUFrameCount", 0x9315450, false},
+	{"GPUTimingMeasureMethod", 0x9315468, false},
+	{"ThrottlingMaxScreenPercentage", 0x9315300, true},
+	{"UseGameThreadCriticalPath", 0x9315330, false},
+};
+constexpr int kHeurCount  = static_cast<int>(sizeof(kHeur) / sizeof(kHeur[0]));
+constexpr int kHeurLogMax = 20;
+constexpr int kHeurTicks  = 1200; // ten minutes of 500 ms ticks after the game's bounds are seen
 constexpr uint64_t kRegMin   = 0x259d1cd;
 constexpr uint64_t kRegMax   = 0x259d1ef;
 constexpr uint8_t  kRegMinBytes[] = {0x41, 0xc7, 0x04, 0x24, 0x00, 0x00, 0x48, 0x42};
@@ -58,6 +84,9 @@ bool                    g_held  = false;
 float                   g_game[2][2] {}; // the game's {min, max} x {game thread, render thread}, as seen
 int                     g_logged = 0;
 int                     g_waited = 0;    // ticks without the game's bounds (one line after a minute)
+uint32_t                g_heur[kHeurCount][2] {}; // the heuristic cvars last logged, raw {game, render} words
+int                     g_heur_logged = 0;
+int                     g_heur_ticks  = 0; // ticks left to watch them for changes
 Info                    g_last;          // State() between ticks
 
 bool ReadGuest(uint64_t va, void* dst, size_t n) {
@@ -91,6 +120,38 @@ Now ReadNow() {
 	return n;
 }
 
+// Under g_mutex: log the heuristic's cvars (game thread / render thread) when first read and when any changes.
+void HeurWatch() {
+	if (g_heur_ticks <= 0 || g_heur_logged >= kHeurLogMax) return;
+	g_heur_ticks--;
+	uint32_t now[kHeurCount][2] {};
+	for (int i = 0; i < kHeurCount; i++) {
+		const uint64_t d = DataOf(kHeur[i].obj);
+		if (d == 0 || !ReadGuest(d, now[i], 8)) return; // not readable now: try again next tick
+	}
+	if (g_heur_logged > 0 && std::memcmp(now, g_heur, sizeof(now)) == 0) return;
+	std::memcpy(g_heur, now, sizeof(now));
+	std::string line = g_heur_logged++ == 0 ? "render drs bounds: heuristic:" : "render drs bounds: heuristic changed:";
+	for (int i = 0; i < kHeurCount; i++) {
+		char buf[96];
+		if (kHeur[i].is_float) {
+			float f[2];
+			std::memcpy(f, now[i], 8);
+			std::snprintf(buf, sizeof(buf), " %s %.3f/%.3f", kHeur[i].name, f[0], f[1]);
+		} else {
+			std::snprintf(buf, sizeof(buf), " %s %d/%d", kHeur[i].name, static_cast<int32_t>(now[i][0]), static_cast<int32_t>(now[i][1]));
+		}
+		line += buf;
+	}
+	::printf("%s (game/render thread)\n", line.c_str());
+	std::fflush(stdout);
+}
+
+// Under g_mutex: the choice sets bounds (Scale, Fixed, or a floor under Game / Default).
+bool Wanted() {
+	return g_choice.kind == RR::Kind::Scale || g_choice.kind == RR::Kind::Fixed || g_choice.floor > 0;
+}
+
 bool Near(float a, double b) {
 	return std::fabs(static_cast<double>(a) - b) < 0.01;
 }
@@ -100,8 +161,9 @@ void Log(const char* what, const Bounds& b, const Now& n) {
 	if (g_logged++ == kLogMax) {
 		::printf("render drs bounds: further re-apply lines not logged\n");
 	} else {
-		::printf("render drs bounds: %s: %s, min %.3f max %.3f %% (up to %.0fx%.0f), opmode %d\n", what, RR::Key(g_choice).c_str(),
-		         b.min, b.max, std::ceil(3840.0 * b.max / 100.0), std::ceil(kOutputH * b.max / 100.0), n.opmode);
+		::printf("render drs bounds: %s: %s, min %.3f max %.3f %% (%.0fp to %.0fx%.0f), opmode %d\n", what, RR::Key(g_choice).c_str(),
+		         b.min, b.max, std::ceil(kOutputH * b.min / 100.0), std::ceil(3840.0 * b.max / 100.0), std::ceil(kOutputH * b.max / 100.0),
+		         n.opmode);
 	}
 	std::fflush(stdout);
 }
@@ -134,8 +196,10 @@ void Tick() {
 		g_ready = true;
 		::printf("render drs bounds: the game's bounds seen: min %.3f max %.3f %%, opmode %d\n", n.v[0][0], n.v[1][0], n.opmode);
 		std::fflush(stdout);
+		g_heur_ticks = kHeurTicks;
 	}
-	const bool want = g_choice.kind == RR::Kind::Scale || g_choice.kind == RR::Kind::Fixed;
+	HeurWatch();
+	const bool want = Wanted();
 	if (!want) {
 		if (g_held) {
 			WriteGuest(n.at[0], g_game[0], 8);
@@ -146,7 +210,7 @@ void Tick() {
 		}
 		return;
 	}
-	const Bounds b  = BoundsFor(static_cast<int>(g_choice.kind), g_choice.value, g_lock);
+	const Bounds b  = BoundsFor(static_cast<int>(g_choice.kind), g_choice.value, g_lock, g_choice.floor);
 	const auto   mn = static_cast<float>(b.min), mx = static_cast<float>(b.max);
 	if (n.v[0][0] != mn || n.v[0][1] != mn || n.v[1][0] != mx || n.v[1][1] != mx) {
 		const bool again = g_held;
@@ -160,7 +224,7 @@ void Worker() {
 	std::unique_lock lock(g_mutex);
 	for (;;) {
 		// Ticks until the game's bounds are seen (to show them), then while a choice is held.
-		const bool active = !g_ready || g_held || g_choice.kind == RR::Kind::Scale || g_choice.kind == RR::Kind::Fixed;
+		const bool active = !g_ready || g_held || Wanted() || (g_heur_ticks > 0 && g_heur_logged < kHeurLogMax);
 		if (active) {
 			g_cv.wait_for(lock, kTick, [] { return g_wake; });
 		} else {
@@ -211,7 +275,7 @@ void Setup(uint64_t base, uint64_t size) {
 	}
 	::printf("render drs bounds: Saros 01.005.002, cvars at 0x%llx / 0x%llx, KYTY_RENDER_RESOLUTION=%s%s%s\n",
 	         static_cast<unsigned long long>(base + kMinObj), static_cast<unsigned long long>(base + kMaxObj), rr != nullptr ? rr : "",
-	         RR::Parse(rr).kind == RR::Kind::Scale || RR::Parse(rr).kind == RR::Kind::Fixed ? " (set once the game's bounds are seen)" : "",
+	         RR::Parse(rr).kind == RR::Kind::Scale || RR::Parse(rr).kind == RR::Kind::Fixed || RR::Parse(rr).floor > 0 ? " (set once the game's bounds are seen)" : "",
 	         g_lock ? ", KYTY_RENDER_DRS_LOCK=1 (min = max)" : "");
 	std::fflush(stdout);
 	std::thread(Worker).detach();
@@ -225,14 +289,15 @@ Info State() {
 	i.held   = g_held;
 	i.kind   = static_cast<int>(g_choice.kind);
 	i.value  = g_choice.value;
+	i.floor_h = g_choice.floor;
 	return i;
 }
 
-void Request(int kind, int value) {
+void Request(int kind, int value, int floor_h) {
 	{
 		std::scoped_lock lock(g_mutex);
 		if (g_status != 1) return;
-		g_choice = {static_cast<RR::Kind>(kind), value};
+		g_choice = {static_cast<RR::Kind>(kind), value, floor_h};
 		g_wake   = true;
 	}
 	g_cv.notify_one();

@@ -302,6 +302,12 @@ public:
 	                       size_t capacity = VIDEO_OUT_FLIP_QUEUE_CAPACITY, uint32_t timeout_us = 0);
 	// `vrr`: the vblank at monotonic second `now` is a VRR one (Vrr::Active), whose flips are due by time.
 	bool Flip(bool vrr = false, double now = 0);
+	// KYTY_VRR_TRACE: the submit and ready times (DirectNow) of the last flip Flip showed under VRR.
+	void LastShownTimes(double* submit, double* ready) {
+		Common::LockGuard lock(m_mutex);
+		*submit = m_last_shown_submit;
+		*ready  = m_last_shown_ready;
+	}
 	void GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out);
 	bool     IsSafeForRendering(VideoOutConfig& cfg, int index, uint64_t before, uint64_t eop_mark);
 	// The reserved, not yet submitted EOP flip whose interrupt context is `ctx`; it then gets the
@@ -381,7 +387,10 @@ private:
 		uint32_t pixmap;
 		double   direct_sent;     // monotonic seconds when it was sent to the display
 		double   direct_deadline; // the watchdog's limit for its CompleteNotify
+		double   submit_time = 0; // KYTY_VRR_TRACE: DirectNow when the title submitted the flip
+		double   ready_time  = 0; // KYTY_VRR_TRACE: DirectNow when its frame was done (Ready)
 	};
+	double m_last_shown_submit = 0, m_last_shown_ready = 0;
 	void SignalDoneLocked();
 	// A change that may let Flip show a group: wakes a VrrWait.
 	void VrrChangedLocked() {
@@ -913,21 +922,55 @@ static void AddNativeDisplayCopy(const BufferAttributeGroup& group, const VideoO
 	struct Plain {
 		uint64_t address = 0;
 		uint64_t size    = 0;
+		uint64_t release = 0; // KYTY_PRESENT_DCC_IMPORT=3: NativeDisplaySurface::plain_release / plain_size
+		uint64_t blocks  = 0;
 	};
 	static std::mutex                          mutex;
 	static std::unordered_map<uint64_t, Plain> plains;
 	std::lock_guard<std::mutex>                lock(mutex);
 	auto&                                      plain = plains[s.address];
+	// KYTY_PRESENT_DCC_IMPORT=3: inside whole GEM blocks of the backing that hold nothing else, so that giving them back
+	// frees all the memory the buffer made resident. Blocks are cut by backing offset, and runtime memory's VA and
+	// backing offset differ by a multiple of 16 KiB only, while the buffer needs a 64 KiB aligned VA: the allocation
+	// is the buffer rounded up to blocks plus two blocks, so that the whole blocks inside it hold the aligned buffer.
+	// When the backing offset is not known, nothing is given back. The two extra blocks are VA only: nothing touches
+	// them, so they never become resident.
+	const bool     whole = Graphics::NativeGpu::DccImportFreesPlain() && compressed;
+	const uint64_t block = Graphics::NativeGpu::ShadowGemBlockSize();
 	if (plain.size != s.size) {
 		constexpr uint64_t align = 65536;
-		const uint64_t     base  = LibKernel::Memory::AllocateRuntimeMemory(0, s.size + align, Common::VirtualMemory::Mode::ReadWrite,
-		                                                                          "video_out_plain");
+		const uint64_t     span  = whole ? ((s.size + block - 1u) & ~(block - 1u)) + 2u * block : s.size + align;
+		const uint64_t     base  = LibKernel::Memory::AllocateRuntimeMemory(0, span, Common::VirtualMemory::Mode::ReadWrite,
+		                                                                     "video_out_plain");
 		if (base == 0) {
 			return;
 		}
-		plain = {(base + align - 1u) & ~(align - 1u), s.size};
+		uint64_t start   = (base + align - 1u) & ~(align - 1u);
+		uint64_t release = 0;
+		uint64_t blocks  = 0;
+		uint64_t offset  = 0;
+		if (whole && Graphics::NativeGpu::ShadowBackingOffsetOf(base, &offset)) {
+			const uint64_t first  = base + ((block - (offset % block)) % block); // the first block boundary of the backing
+			const uint64_t inside = (base + span - first) / block * block;     // whole blocks from there
+			const uint64_t at     = (first + align - 1u) & ~(align - 1u);
+			if (at + s.size <= first + inside) {
+				start   = at;
+				release = first;
+				blocks  = inside;
+			}
+		}
+		if (whole) {
+			std::fprintf(stderr, "video out: KYTY_PRESENT_DCC_IMPORT=3: plain copy at 0x%llx (allocation 0x%llx +0x%llx, backing offset "
+			             "0x%llx): %s 0x%llx +0x%llx\n", static_cast<unsigned long long>(start), static_cast<unsigned long long>(base),
+			             static_cast<unsigned long long>(span), static_cast<unsigned long long>(offset),
+			             blocks != 0 ? "given back later as blocks" : "nothing to give back,", static_cast<unsigned long long>(release),
+			             static_cast<unsigned long long>(blocks));
+		}
+		plain = {start, s.size, release, blocks};
 	}
-	s.plain = plain.address;
+	s.plain         = plain.address;
+	s.plain_release = whole ? plain.release : 0;
+	s.plain_size    = whole ? plain.blocks : 0;
 	(void)Graphics::NativeGpu::ShadowAddDisplayCopy(s);
 }
 
@@ -1326,6 +1369,26 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			// A direct flip held back until it is due goes to the display at its vblank.
 			bool presented = m_flip_queue.PumpDirect();
 			presented |= m_flip_queue.Flip(true, at);
+			// KYTY_VRR_TRACE=<file> (diagnostic, read once): one CSV row per VRR vblank: when the thread woke, when the
+			// vblank was scheduled, the time it counts from, whether it came for a flip and showed one, and for a shown
+			// flip when the title submitted it and when its frame was done. Buffered, closed at exit; ~60 rows a second.
+			static FILE* vrr_trace = [] {
+				const char* path = std::getenv("KYTY_VRR_TRACE");
+				FILE*       f    = path != nullptr && path[0] != '\0' ? std::fopen(path, "w") : nullptr;
+				if (f != nullptr) {
+					std::fprintf(f, "wake_s,scheduled_s,at_s,for_flip,presented,submit_s,ready_s\n");
+					std::fprintf(stderr, "video out: KYTY_VRR_TRACE: one row per VRR vblank to %s\n", path);
+				}
+				return f;
+			}();
+			if (vrr_trace != nullptr) {
+				double submit = 0, ready = 0;
+				if (presented) {
+					m_flip_queue.LastShownTimes(&submit, &ready);
+				}
+				std::fprintf(vrr_trace, "%.6f,%.6f,%.6f,%d,%d,%.6f,%.6f\n", now, scheduled, at, for_flip ? 1 : 0,
+				             presented ? 1 : 0, presented ? submit : 0.0, presented ? ready : 0.0);
+			}
 			m_vrr_skip_serial = for_flip && !presented ? m_flip_queue.VrrSerial() : ~uint64_t {0};
 			if (!presented && m_presenter.NeedsSystemOverlayRefresh() && OverlayFrameReady()) {
 				if (!m_presenter.PresentLastFrame()) {
@@ -1589,6 +1652,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t f
 	r.index      = index;
 	r.flip_arg   = flip_arg;
 	r.submit_ptc = LibKernel::KernelGetProcessTimeCounter();
+	r.submit_time = DirectNow();
 	r.source     = source;
 	r.state      = RequestState::Reserved;
 	r.flip_mode  = flip_mode;
@@ -1920,7 +1984,8 @@ void FlipQueue::Complete(uint64_t request_id) {
 	auto request = std::find_if(m_requests.begin(), m_requests.end(),
 	                            [request_id](const auto& r) { return r.id == request_id; });
 	if (request != m_requests.end()) {
-		request->state = RequestState::Ready;
+		request->state      = RequestState::Ready;
+		request->ready_time = DirectNow();
 		VrrChangedLocked();
 		m_mutex.Unlock();
 		return;
@@ -2262,6 +2327,8 @@ bool FlipQueue::Flip(bool vrr, double now) {
 		r.cfg->flip_vblank = r.cfg->vblank_status.count;
 		if (vrr) {
 			r.cfg->vrr_flip_time = now;
+			m_last_shown_submit  = r.submit_time;
+			m_last_shown_ready   = r.ready_time;
 		}
 		r.cfg->flip_status.count++;
 		r.cfg->flip_status.processTime              = LibKernel::KernelGetProcessTime();
@@ -2404,8 +2471,9 @@ bool FlipQueue::TryDirect(uint64_t request_id, bool complete_follows) {
 		m_cpu_requests.erase(std::find_if(m_cpu_requests.begin(), m_cpu_requests.end(),
 		                                  [request_id](const auto& o) { return o.id == request_id; }));
 	}
-	it->state  = RequestState::Ready;
-	it->direct = true;
+	it->state      = RequestState::Ready;
+	it->ready_time = DirectNow();
+	it->direct     = true;
 	it->frame  = nullptr;
 	it->pixmap = slot.pixmap;
 	VrrChangedLocked();
@@ -3138,6 +3206,50 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 			direct_slots[static_cast<size_t>(i)] =
 			    MakeDirectSlot(*direct, DriverState().GetPresenter(), bus, group, registrations[static_cast<size_t>(i)], index,
 			                   std::atomic_ref<uint64_t>(ctx->labels[index]).load(std::memory_order_acquire));
+		}
+	}
+
+	// KYTY_PRESENT_TILED_IMPORT: the buffers direct presentation did not carve, carved for the presenter's tiled import
+	// (a 4-byte render-target layout without DCC, as the import takes). Before the port's lock, as above. The carve stays
+	// when the buffer is unregistered and is reused if the range comes back (GemBacking keeps it; the VRAM budget
+	// bounds the carves together).
+	const bool tiled_carve = Graphics::NativeGpu::TiledImportCarveWanted();
+	const bool dcc_carve   = Graphics::NativeGpu::DccCompareCarveWanted(); // KYTY_PRESENT_DCC_COMPARE (test)
+	if (!headset && (tiled_carve || dcc_carve)) {
+		for (int i = 0; i < buffer_num; i++) {
+			if (direct_slots[static_cast<size_t>(i)].size != 0) {
+				continue;
+			}
+			const auto& reg  = registrations[static_cast<size_t>(i)];
+			const auto  info = group.ImageInfo(reg);
+			// DCC is judged from the registration itself: ImageInfo no longer carries it when the buffer gets a native plain
+			// copy (AddNativeDisplayCopy), and such a buffer is presented from that copy, never imported.
+			const bool  dcc  = info.HasMetadata() || reg.metadata_address != 0 ||
+			                  group.category == VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED;
+			const char* why  = info.tile_mode != Graphics::Prospero::TileMode::kRenderTarget || info.bytes_per_block != 4
+			                       ? "not a 4-byte render-target layout"
+			                   : dcc && !dcc_carve ? "compressed (DCC)"
+			                   : !dcc && !tiled_carve ? "no DCC (KYTY_PRESENT_DCC_COMPARE carves DCC buffers only)"
+			                   : !Graphics::NativeGpu::ShadowCarveForTiledImport(info.data.address, info.data.size)
+			                       ? "carve refused"
+			                       : nullptr;
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_TILED_IMPORT: buffer %d (%ux%u, %llu bytes) %s%s\n",
+			             buffer_index_start + i, info.extent.width, info.extent.height,
+			             static_cast<unsigned long long>(info.data.size), why == nullptr ? "carved into one VRAM buffer" : "not carved: ",
+			             why == nullptr ? "" : why);
+			// The registered metadata too (KYTY_PRESENT_DCC_COMPARE imports the metadata the title draws with, learned
+			// later; when that is the registered one, it is then one piece).
+			if (why == nullptr && dcc && dcc_carve && reg.metadata_address != 0) {
+				Graphics::VideoOutPixelFormatInfo pf {};
+				Graphics::TileSizeAlign          meta {};
+				const bool ok = Graphics::DecodeVideoOutPixelFormat(group.attribute.pixel_format, pf) &&
+				                Graphics::TileGetDccSize(info.extent.width, info.extent.height, 1, pf.bytes_per_element, 1,
+				                                         info.tile_mode, meta) &&
+				                Graphics::NativeGpu::ShadowCarveForTiledImport(reg.metadata_address, (meta.size + 0xfffu) & ~0xfffull); // 4 KiB pages: titles pack metadata against the next buffer (Yotei)
+				std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_COMPARE: buffer %d's registered metadata 0x%llx (%llu bytes) %s\n",
+				             buffer_index_start + i, static_cast<unsigned long long>(reg.metadata_address),
+				             static_cast<unsigned long long>(meta.size), ok ? "carved" : "not carved");
+			}
 		}
 	}
 

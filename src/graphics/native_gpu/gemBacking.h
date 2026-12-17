@@ -2265,7 +2265,9 @@ public:
 	// dummy (a stray access reads garbage, never faults); the buffer is freed. PromoteGuestRange brings the data
 	// back exactly (promotion copies a block's memfd data). Nothing on the GPU may be using the range. Blocks
 	// with code or display-buffer carves stay. Returns the bytes given back.
-	uint64_t DemoteGuestRange(uint64_t vaddr, uint64_t size) {
+	// `discard` (Kyty, KYTY_PRESENT_DCC_IMPORT=3: a display buffer's plain copy no longer used): the data is dropped
+	// instead of kept, the memfd stays a hole; a later promotion brings zeros.
+	uint64_t DemoteGuestRange(uint64_t vaddr, uint64_t size, bool discard = false) {
 		GemLockSite gem_lock_site(__func__);
 		std::lock_guard<TimedMutex> lock(m_lock);
 		VaSync                      va_sync(*this);
@@ -2290,7 +2292,7 @@ public:
 			if (uncarved != block.size) {
 				continue;
 			}
-			if (DemoteBlockUnlocked(index)) {
+			if (DemoteBlockUnlocked(index, discard)) {
 				released += block.size;
 			}
 		}
@@ -2300,7 +2302,7 @@ public:
 		return released;
 	}
 
-	bool DemoteBlockUnlocked(uint64_t index) {
+	bool DemoteBlockUnlocked(uint64_t index, bool discard = false) {
 		VaJournal::Scope va_journal_scope(VaJournal::tDemote);
 		Block&         block = m_blocks[index];
 		const uint64_t start = index * BlockSize();
@@ -2312,7 +2314,7 @@ public:
 		// The data into the memfd, page by page, skipping pages that are all zeros (they stay holes: no RAM, no swap).
 		constexpr uint64_t kPage = 4096;
 		bool               ok    = true;
-		for (uint64_t at = 0; at < block.size && ok; at += kPage) {
+		for (uint64_t at = 0; at < block.size && ok && !discard; at += kPage) {
 			const uint64_t* q    = reinterpret_cast<const uint64_t*>(from + at);
 			bool            zero = true;
 			for (uint64_t i = 0; i < kPage / 8 && zero; i++) {
@@ -2425,6 +2427,18 @@ public:
 	// True when `vaddr` lies in a view of this backing.
 	[[nodiscard]] bool IsBacked(uint64_t vaddr) const {
 		return m_mapping_index.Lookup(vaddr).backed;
+	}
+
+	// Kyty (KYTY_PRESENT_DCC_IMPORT=3): the backing offset of guest address `vaddr`, when it lies in a view.
+	bool BackingOffsetOf(uint64_t vaddr, uint64_t* offset) {
+		GemLockSite                 gem_lock_site(__func__);
+		std::lock_guard<TimedMutex> lock(m_lock);
+		bool                        found = false;
+		ForEachViewOverlap(vaddr, 1, [&](uint64_t, uint64_t, uint64_t backing, uint64_t) {
+			*offset = backing;
+			found   = true;
+		});
+		return found;
 	}
 
 	// True when `vaddr` is mapped into the GPU VM at all: a view of the backing or an external range.
@@ -3269,8 +3283,15 @@ public:
 		}
 		WinSettleBackingUnlocked(b, size);
 		if (CarveOverlapsUnlocked(b, size)) {
-			std::fprintf(stderr, "GemBacking: display buffer 0x%llx (+0x%llx) not carved: it overlaps another display buffer's carve in part\n",
-			             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size));
+			std::fprintf(stderr, "GemBacking: display buffer 0x%llx (+0x%llx) not carved: it overlaps another display buffer's carve in part "
+			             "(backing 0x%llx +0x%llx)\n", static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size),
+			             static_cast<unsigned long long>(b), static_cast<unsigned long long>(size));
+			for (const auto& [at, carve]: m_carves) {
+				if (at < b + size && at + carve.size > b) {
+					std::fprintf(stderr, "GemBacking:   it meets carve backing 0x%llx +0x%llx\n", static_cast<unsigned long long>(at),
+					             static_cast<unsigned long long>(carve.size));
+				}
+			}
 			return false;
 		}
 		// The data is copied from the block buffers, so every block under the range must be one. With
@@ -4427,7 +4448,17 @@ private:
 		c.in.domains         = AMDGPU_GEM_DOMAIN_VRAM;
 		// VRAM_CONTIGUOUS is the kernel's own flag: GEM_CREATE refuses it from userspace (EINVAL). The display's pin
 		// places the buffer where scan-out needs it.
-		const uint64_t wants = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED | AMDGPU_GEM_CREATE_EXPLICIT_SYNC;
+		// KYTY_CARVE_IMPLICIT_SYNC=1 (diagnostic, exactly "1"): the buffer is made without EXPLICIT_SYNC, so CS jobs listing
+		// it are ordered by the kernel's implicit sync as the GTT blocks are. Measures what the flag does to frame pacing.
+		static const bool implicit = [] {
+			const char* v  = std::getenv("KYTY_CARVE_IMPLICIT_SYNC");
+			const bool  on = v != nullptr && v[0] == '1' && v[1] == '\0';
+			if (on) {
+				std::fprintf(stderr, "GemBacking: KYTY_CARVE_IMPLICIT_SYNC=1: carved and scan-out buffers are implicit sync\n");
+			}
+			return on;
+		}();
+		const uint64_t wants = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED | (implicit ? 0u : AMDGPU_GEM_CREATE_EXPLICIT_SYNC);
 		c.in.domain_flags    = wants;
 		int r                = Ioctl(DRM_IOCTL_AMDGPU_GEM_CREATE, &c); // the kernel zeroes `c.in` and returns `c.out`
 		if (r != 0) {
@@ -4448,7 +4479,7 @@ private:
 		op.op                = AMDGPU_GEM_OP_GET_GEM_CREATE_INFO;
 		op.value             = reinterpret_cast<uintptr_t>(&created);
 		if ((r = Ioctl(DRM_IOCTL_AMDGPU_GEM_OP, &op)) != 0 || (created.domains & AMDGPU_GEM_DOMAIN_VRAM) == 0 ||
-		    (created.domain_flags & AMDGPU_GEM_CREATE_EXPLICIT_SYNC) == 0) {
+		    (!implicit && (created.domain_flags & AMDGPU_GEM_CREATE_EXPLICIT_SYNC) == 0)) {
 			std::fprintf(stderr, "GemBacking: VRAM scan-out buffer of %llu KiB not available (domains 0x%llx, flags 0x%llx%s%s); the "
 			                     "display buffer stays in GTT\n",
 			             static_cast<unsigned long long>(size >> 10u), static_cast<unsigned long long>(created.domains),

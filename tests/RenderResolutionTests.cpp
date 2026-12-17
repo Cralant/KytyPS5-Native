@@ -215,11 +215,42 @@ int main() {
 		const auto f2160 = BoundsFor(static_cast<int>(Kind::Fixed), 2160, true);
 		CHECK(near(f2160.max, 100) && near(f2160.min, 100)); // the lock
 		const auto s150 = BoundsFor(static_cast<int>(Kind::Scale), 150, false);
-		CHECK(near(s150.max, 90) && near(s150.min, 62.499));
+		CHECK(near(s150.max, 90) && near(s150.min, 41.666)); // Scale moves the upper bound only
 		const auto s100 = BoundsFor(static_cast<int>(Kind::Scale), 100, false);
 		CHECK(near(s100.max, 60) && near(s100.min, 41.666)); // the game's own
+		const auto s50 = BoundsFor(static_cast<int>(Kind::Scale), 50, false);
+		CHECK(near(s50.max, 30) && near(s50.min, 30)); // the game's floor capped at the upper bound: one size
+		const auto s50f = BoundsFor(static_cast<int>(Kind::Scale), 50, false, 450);
+		CHECK(near(s50f.max, 30) && near(s50f.min, 20.833)); // 450p .. 648p: what Scale 50 % was before the floor row
+		const auto f1440f = BoundsFor(static_cast<int>(Kind::Fixed), 1440, false, 1080);
+		CHECK(near(f1440f.max, 66.667) && near(f1440f.min, 50)); // a floor above the game's
+		const auto f720f = BoundsFor(static_cast<int>(Kind::Fixed), 720, false, 1080);
+		CHECK(near(f720f.max, 33.333) && near(f720f.min, 33.333)); // a floor above the upper bound: capped
+		const auto gf = BoundsFor(static_cast<int>(Kind::Game), 0, false, 720);
+		CHECK(near(gf.max, 60) && near(gf.min, 33.333)); // Game's upper bound with a floor
+		const auto df = BoundsFor(static_cast<int>(Kind::Default), 0, true, 720);
+		CHECK(near(df.max, 60) && near(df.min, 60)); // (the lock)
 		const auto g = BoundsFor(static_cast<int>(Kind::Game), 0, false);
 		CHECK(g.max == 0 && g.min == 0);
+	}
+
+	// The floor in the menu file's value (",min:<H>").
+	{
+		CHECK((Parse("scale:75,min:540") == Choice {Kind::Scale, 75, 540}));
+		CHECK((Parse("fixed:1440,min:1080") == Choice {Kind::Fixed, 1440, 1080}));
+		CHECK((Parse("game,min:720") == Choice {Kind::Game, 0, 720}));
+		CHECK((Parse("scale:75,min:541") == Choice {Kind::Scale, 75, 0})); // not an offered floor: none
+		CHECK((Parse("scale:75,min:") == Choice {Kind::Scale, 75, 0}));
+		CHECK(Parse("scale:74,min:720").kind == Kind::Default);
+		CHECK(Parse(",min:720").kind == Kind::Default);
+		CHECK(Parse(",min:720").floor == 0);
+		CHECK(Key(Choice {Kind::Scale, 75, 540}) == "scale:75,min:540");
+		CHECK(Key(Choice {Kind::Game, 0, 720}) == "game,min:720");
+		CHECK(Key(Choice {Kind::Default, 0, 720}) == "game,min:720");
+		CHECK((Choice {Kind::Scale, 75, 540} != Choice {Kind::Scale, 75, 0}));
+		for (const char* v: {"game", "scale:50", "fixed:1080", "game,min:450", "scale:150,min:1296", "fixed:720,min:648"}) {
+			CHECK(Key(Parse(v)) == v);
+		}
 	}
 
 	if (g_failed != 0) {

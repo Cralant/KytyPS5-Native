@@ -150,6 +150,12 @@ export interface GameInfo {
   rr_ps5: number;
   rr_drs: boolean;
   rr_default: string;
+  // Saros: the Lowest row (",min:<height>" after the value in the menu file; `rr` is the value without it): offered with
+  // a Kyty that takes it, the floor (0: the game's own, rr_game_floor, capped at the upper limit), the heights offered.
+  rr_floor_supported: boolean;
+  rr_floor: number;
+  rr_floors: number[];
+  rr_game_floor: number;
   preset_versions: string[];
   // KYTY_FLIP_RATE in the menu file: "default" when none, else title | 0 | 1 | 2.
   flip_rate: string;
@@ -278,7 +284,8 @@ export const setPostfx = callable<[titleId: string, key: string | null, value: n
 export const setUpscalerSharpness = callable<[titleId: string, sharpness: string], Result>("set_upscaler_sharpness");
 export const setUpscaleOutput = callable<[titleId: string, output: string], Result>("set_upscale_output");
 export const setUpscalePreset = callable<[titleId: string, preset: string], Result>("set_upscale_preset");
-// "default" (no line: the title default), "game", "scale:<percent>" or "fixed:<height>"; refused while a game runs.
+// "default" (no line: the title default), "game", "scale:<percent>" or "fixed:<height>", Saros also with ",min:<height>"
+// (the Lowest row); refused while a game runs.
 export const setRenderResolution = callable<[titleId: string, value: string], Result>("set_render_resolution");
 export const setShortcutGames = callable<[shortcuts: { path: string; appid: number }[]], Result>("set_shortcut_games");
 export const setFlipRate = callable<[titleId: string, rate: string], Result>("set_flip_rate");
