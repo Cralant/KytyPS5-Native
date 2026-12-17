@@ -22,6 +22,7 @@
 #include "graphics/presentation/postFx.h"
 #include "graphics/presentation/window/postFxPass.h"
 #include "graphics/presentation/window/windowInternal.h"
+#include "graphics/presentation/window/makoFrameGen.h"
 
 #include <algorithm>
 #include <array>
@@ -581,6 +582,8 @@ struct Presenter::Impl {
 	// Frame generation 2x (window/frameGen.h): a flip shows the generated frame and leaves its real frame
 	// here for the next VideoOut tick (PresentPendingReal), one vblank later.
 	bool TryFrameGen(Frame& real);
+	bool TryMakoFrameGen(Frame& real);
+	void EnsureView(Frame& frame);
 	bool PresentPendingReal();
 	// Dynamic frame generation (FrameGen::Dynamic): real frames are queued as they arrive, on vblank ticks; each tick
 	// shows the content of `tick - (M - 1)`, M the longest recent gap between real frames in ticks: a real frame
@@ -664,6 +667,7 @@ struct Presenter::Impl {
 	std::atomic<uint32_t> direct_streak {0};
 	std::atomic_bool      hdr_ever {false};
 	std::unique_ptr<FrameGen::Generator> fg;
+	std::unique_ptr<MakoFrameGen::Generator> mako; // KYTY_FRAMEGEN=mako (one at a time with fg)
 	Frame*                               fg_real = nullptr;
 	std::deque<FgReal>                   fg_reals;            // dynamic: arrived real frames, the newest last
 	std::deque<uint64_t>                 fg_gaps;             // their recent arrival gaps, in ticks
@@ -3018,9 +3022,17 @@ bool Presenter::Impl::PresentPendingReal() {
 
 // Called with present_mutex held and `real` this flip's main-bus frame (owned: busy).
 bool Presenter::Impl::TryFrameGen(Frame& real) {
-	if (!FrameGen::Active()) {
+	if (!FrameGen::Active() || FrameGen::Mako()) {
 		fg.reset(); // off or paused: its FidelityFX contexts and images go (about 200 MB; RAM is scarce here)
+	}
+	if (!FrameGen::Active() || !FrameGen::Mako()) {
+		mako.reset(); // (its program ends and the shared images go: about 3 frames' worth)
+	}
+	if (!FrameGen::Active()) {
 		return false;
+	}
+	if (FrameGen::Mako()) {
+		return TryMakoFrameGen(real);
 	}
 	if (fg == nullptr) {
 		fg = std::make_unique<FrameGen::Generator>(window.graphic_ctx);
@@ -3076,6 +3088,77 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 		return false;
 	}
 	auto& main = layers[0];
+	if (main.frame != nullptr) {
+		frames.Release(main.frame);
+	}
+	main = {generated, 0, false};
+	Present();
+	CountFgPresent(true);
+	fg_real = &real;
+	return true;
+}
+
+void Presenter::Impl::EnsureView(Frame& frame) {
+	if (frame.view != nullptr) {
+		return;
+	}
+	vk::ImageViewCreateInfo view {};
+	view.image            = frame.image.image;
+	view.viewType         = vk::ImageViewType::e2D;
+	view.format           = frame.image.format;
+	view.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+	RequireVulkanSuccess(window.graphic_ctx.device.createImageView(&view, nullptr, &frame.view), "create frame image view");
+}
+
+// MAKO FG (makoFrameGen.h): as TryFrameGen, the generated frame now and `real` at the next vblank. Two submissions:
+// the real frame into the program's input (signalling its timeline), then, after the program was asked for the frame
+// between it and the one before, the program's output into a presenter frame (waiting for the program on the GPU).
+bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
+	if (mako == nullptr) {
+		mako = std::make_unique<MakoFrameGen::Generator>(window.graphic_ctx, present_scheduler);
+	}
+	if (mako->Failed()) {
+		return false;
+	}
+	if (real.blank || !(real.image.usage & vk::ImageUsageFlagBits::eSampled)) {
+		mako->Reset();
+		return false;
+	}
+	const vk::Extent2D extent {real.image.extent.width, real.image.extent.height};
+	Frame*             generated = frames.Acquire(extent, real.image.format);
+	generated->source_flags      = real.source_flags;
+	generated->blank             = false;
+	generated->fg_boundary       = 0;
+	generated->Configure(window.graphic_ctx, extent, real.image.format);
+	if (!(generated->image.usage & vk::ImageUsageFlagBits::eStorage)) {
+		frames.Release(generated);
+		mako->Reset();
+		return false;
+	}
+	EnsureView(real);
+	EnsureView(*generated);
+	const MakoFrameGen::FrameRef source {real.view, extent, real.IsHdr(), real.IsLinear()};
+	auto&                        input = present_scheduler.BeginCommand();
+	real.Transit(input.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+	SubmitInfo     in_submit;
+	const bool     recorded = mako->RecordInput(input.Handle(), source, &in_submit);
+	const uint64_t in_tick  = present_scheduler.Submit(in_submit);
+	mako->Submitted(in_tick);
+	if (!recorded || !mako->Schedule()) {
+		frames.Release(generated);
+		// The first frame of a history only primes it: shown now and again at the next vblank, as a skipped FSR 3 one.
+		fg_repeat = recorded && !mako->Failed();
+		return false;
+	}
+	auto& output = present_scheduler.BeginCommand();
+	generated->Transit(output.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
+	SubmitInfo out_submit;
+	mako->RecordOutput(output.Handle(), {generated->view, extent, real.IsHdr(), real.IsLinear()}, &out_submit);
+	generated->image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral};
+	const uint64_t tick    = present_scheduler.Submit(out_submit);
+	mako->Submitted(tick);
+	generated->present_tick = tick;
+	auto& main              = layers[0];
 	if (main.frame != nullptr) {
 		frames.Release(main.frame);
 	}

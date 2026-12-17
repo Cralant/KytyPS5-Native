@@ -1,0 +1,70 @@
+// Kyty frame generation, presenter side: MAKO FG (by Eugenio Segala, github.com/eugeniosegala/MAKO), a frame
+// interpolation model that runs in its own program, mako-fg-host. The user installs that program (binary-only,
+// non-commercial terms; the setting that turns it on must name "MAKO FG"); KYTY_MAKO_FG_HOST gives its path. Kyty links
+// none of its code: it starts the program, talks to it over a socket in the program's documented message format and
+// shares frames with it as exported Vulkan images and one timeline semaphore.
+//
+// MAKO FG needs only the two real frames and the time between them: no depth, motion vectors or HUD-less frame, so it
+// works for titles without a frame-generation profile. 2x as FSR 3's 2x (frameGen.h): the generated frame at the
+// flip's vblank, the real one at the next.
+//
+// Switches (read once): KYTY_FRAMEGEN=mako (off by default); KYTY_MAKO_FG_HOST=<path of mako-fg-host> (required);
+// KYTY_MAKO_FG_PACKAGE=<model directory> (optional, else the program's own); KYTY_MAKO_FG_MODE=quality | balanced
+// (default) | performance | extra-performance (how often motion is searched: every 1st, 2nd, 3rd, 4th pair);
+// KYTY_MAKO_FG_FLOW=25..100 (motion-analysis resolution in %, default 80 up to 1440 lines and less above, as MAKO).
+#pragma once
+
+#include "graphics/host_gpu/graphicContext.h"
+
+#include <cstdint>
+#include <memory>
+
+namespace Libs::Graphics {
+class CommandScheduler;
+struct SubmitInfo;
+} // namespace Libs::Graphics
+
+namespace Libs::Graphics::MakoFrameGen {
+
+// KYTY_FRAMEGEN=mako (read once). Device creation asks for VK_KHR_external_semaphore_fd only then.
+[[nodiscard]] bool Selected();
+
+struct FrameRef {
+	vk::ImageView view   = nullptr;
+	vk::Extent2D  extent {};
+	bool          hdr    = false; // BT.2100 PQ in A2B10G10R10
+	bool          linear = false; // linear SDR values
+};
+
+class Generator final {
+public:
+	Generator(GraphicContext& graphics, CommandScheduler& scheduler);
+	~Generator();
+	Generator(const Generator&)            = delete;
+	Generator& operator=(const Generator&) = delete;
+
+	// The program is missing, did not start, does not speak this protocol or was lost: no frame generation until the
+	// setting is switched off and on again (which makes a new Generator).
+	[[nodiscard]] bool Failed() const;
+	// The next frame starts a new history (a pause, an unusable frame): it is not interpolated with the one before.
+	void Reset();
+
+	// Step 1, with `real` in SHADER_READ_ONLY_OPTIMAL: records the copy of the real frame into the next shared input and
+	// adds the timeline value its submission signals to `submit`. False: nothing recorded (present `real` alone).
+	[[nodiscard]] bool RecordInput(vk::CommandBuffer command, const FrameRef& real, SubmitInfo* submit);
+	// Step 2, after that submission: asks the program for the frame halfway between the last two inputs. True: one is
+	// coming, and RecordOutput must follow (in a later command buffer). False on the first frame of a history (it only
+	// primes) or a failure.
+	[[nodiscard]] bool Schedule();
+	// Step 3, with `output` (storage usage, same extent) in GENERAL: records the copy of the generated frame into it
+	// and adds the wait for it to `submit`.
+	void RecordOutput(vk::CommandBuffer command, const FrameRef& output, SubmitInfo* submit);
+	// The presenter tick of a submission that used the shared images (they are freed only after it).
+	void Submitted(uint64_t tick);
+
+private:
+	struct Impl;
+	std::unique_ptr<Impl> m_impl;
+};
+
+} // namespace Libs::Graphics::MakoFrameGen

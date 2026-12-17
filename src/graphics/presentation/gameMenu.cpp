@@ -16,6 +16,7 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/postFx.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/window/makoFrameGen.h"
 #include "common/emulatorConfig.h"
 #include "libs/controller.h"
 #include "libs/padProfiles.h"
@@ -1089,7 +1090,10 @@ void SaveMenuChoiceNow() {
 	static const char* const kUpscaler[] = {"game", "hlx_fsr4", "hlx_dlss_e", "fsr3", "hlx_fsr4_full"};
 	static_assert(std::size(kUpscaler) == static_cast<size_t>(UpscalerKind::Count));
 	const auto  fg  = FrameGen();
-	const char* fgs = fg == FrameGenMode::Off ? "off" : fg == FrameGenMode::Fsr3Dynamic ? "fsr3_dynamic" : "fsr3";
+	const char* fgs = fg == FrameGenMode::Off           ? "off"
+	                  : fg == FrameGenMode::Fsr3Dynamic ? "fsr3_dynamic"
+	                  : fg == FrameGenMode::Mako        ? "mako"
+	                                                    : "fsr3";
 	// The render (KYTY_UPSCALE_PRESET, KYTY_RENDER_RESOLUTION) and output (KYTY_UPSCALE_OUTPUT) lines come from the
 	// rows' choice. Other
 	// lines are kept as they are; so are the upscaler, frame generation and flip rate lines of a title without an
@@ -1211,8 +1215,10 @@ void StepUpscaling(UpscalingItem item, int step) {
 		// (Dynamic uses the same memory as 2x and is not offered: development only, KYTY_FRAMEGEN=fsr3_dynamic.)
 		const Staged       st   = StagedNow();
 		const FrameGenMode from = MenuV2() && st.fg ? st.framegen : FrameGen();
-		const int n = from == FrameGenMode::Fsr3Dynamic ? static_cast<int>(FrameGenMode::Count) : static_cast<int>(FrameGenMode::Fsr3Dynamic);
-		const auto to = static_cast<FrameGenMode>((static_cast<int>(from) + (step < 0 ? n - 1 : 1)) % n);
+		// (KYTY_FRAMEGEN=mako at start: Off <-> MAKO FG instead.)
+		const int n = from == FrameGenMode::Fsr3Dynamic ? static_cast<int>(FrameGenMode::Fsr3Dynamic) + 1 : static_cast<int>(FrameGenMode::Fsr3Dynamic);
+		const auto to = MakoFrameGen::Selected() ? (from == FrameGenMode::Off ? FrameGenMode::Mako : FrameGenMode::Off)
+		                                         : static_cast<FrameGenMode>((static_cast<int>(from) + (step < 0 ? n - 1 : 1)) % n);
 		if (MenuV2()) { // staged until Apply
 			{
 				std::scoped_lock lock(g_stage_mutex);
@@ -1986,7 +1992,11 @@ void V2GraphicsRows(V2Page& p, const MenuState& state) {
 			r.label  = "Frame generation";
 			r.value  = FrameGenName(shown);
 			r.staged = st.fg;
-			V2Sides(r, static_cast<int>(shown), n);
+			if (MakoFrameGen::Selected()) {
+				V2Sides(r, shown == FrameGenMode::Off ? 0 : 1, 2);
+			} else {
+				V2Sides(r, static_cast<int>(shown), n);
+			}
 			if (st.fg) r.desc = std::string("Now: ") + FrameGenName(FrameGen()) + ". " + kIconSquare + " applies. " + r.desc;
 		} else if (item == UpItemFlipRate) {
 			const int flip = VideoOut::VideoOutFlipRateOverride();
@@ -4082,6 +4092,8 @@ void DrawGameMenu(vk::Extent2D extent) {
                 ImGui::TextWrapped("Frame generation: one interpolated frame between real frames (FSR 3.1); the game runs at half the refresh rate.");
             } else if (FrameGen() == FrameGenMode::Fsr3Dynamic) {
                 ImGui::TextWrapped("Frame generation: interpolated frames (FSR 3.1) only for the refreshes the game misses; none at 60 FPS.");
+            } else if (FrameGen() == FrameGenMode::Mako) {
+                ImGui::TextWrapped("Frame generation: one interpolated frame between real frames (MAKO FG by Eugenio Segala, its own program); the game runs at half the refresh rate.");
             }
             if (level > 15) {
                 ImGui::TextWrapped("Below 1920 x 1080 (the game's lowest built-in level) is experimental.");
