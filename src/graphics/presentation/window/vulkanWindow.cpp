@@ -19,6 +19,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/windowInternal.h"
+#include "graphics/presentation/window/makoFrameGen.h"
 #include "kernel/memory.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
@@ -428,6 +429,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		    (dcc_import != nullptr && dcc_import[0] >= '1' && dcc_import[0] <= '3' && dcc_import[1] == '\0')) {
 			graphics.drm_modifier_import_enabled = add(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
 		}
+	}
+	// KYTY_FRAMEGEN=mako (makoFrameGen.h): the timeline semaphore shared with mako-fg-host. Not asked for otherwise.
+	if (Libs::Graphics::MakoFrameGen::Selected() && graphics.dma_buf_import_enabled) {
+		graphics.external_semaphore_fd_enabled = add(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
 	}
 #endif
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
