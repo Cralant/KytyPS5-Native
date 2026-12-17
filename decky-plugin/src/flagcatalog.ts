@@ -194,7 +194,7 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "present_tiled_import",
           },
           {
-            ...f("KYTY_PRESENT_DCC_IMPORT", "DCC import of display buffers", "On, plain copies freed", "Native mode (on by default since 2026-12-17): a compressed (DCC) display buffer is shown straight from the game's buffer and its metadata, and the translator leaves out its copy into a plain buffer. Needs the BC-250 test RADV with the DCC import patch (VK_DRIVER_FILES and RADV_BC250_KYTY_DCC_IMPORT=1 in the env file); with another driver it does nothing and carves nothing. GT7 and Ghost of Yotei (64-byte DCC blocks) are read directly; other layouts (Silksong) are decompressed by the driver first (patch 0009). GT7: presenter 0.8 -> 0.15 ms a flip, picture identical to the copy. Freeing the plain copies gives back ~80 MiB on GT7", [
+            ...f("KYTY_PRESENT_DCC_IMPORT", "DCC import of display buffers", "On, plain copies freed", "Native mode (on by default since 2026-12-17): a compressed (DCC) display buffer is shown straight from the game's buffer and its metadata, and the translator leaves out its copy into a plain buffer. Needs the BC-250 repository's Mesa (patches 0008/0009) with RADV_BC250_KYTY_DCC_IMPORT=1, which the launcher sets by default (=0 in the env file turns the driver side off); with another driver it does nothing and carves nothing. GT7 and Ghost of Yotei (64-byte DCC blocks) are read directly; other layouts (Silksong) are decompressed by the driver first (patch 0009). GT7: presenter 0.8 -> 0.15 ms a flip, picture identical to the copy. Freeing the plain copies gives back ~80 MiB on GT7", [
               ["0", "Off"],
               ["1", "On, plain copies kept"],
               ["2", "Control: import, copy kept"],
@@ -387,7 +387,7 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "live_render_scale",
           },
           {
-            ...f("KYTY_LIVE_RENDER_SCALE_SYNC", "Live render scale at the frame check", "On", "With the live render scale on: the game's render loop takes a change right before it decides whether to start its next frame, so the game resets with that frame held back, as for its own settings. Off: Kyty sets the game's reset flag from its own thread, as before (GTA VI crashed about one switch in two)"),
+            ...f("KYTY_LIVE_RENDER_SCALE_SYNC", "Live render scale at the frame check", "On", "With the live render scale on: the game's render loop takes a change right before it decides whether to start its next frame, so the game resets with that frame held back, as for its own settings. Off: Kyty sets the game's reset flag from its own thread, as before (PPSA38500 crashed about one switch in two)"),
             needs: "live_render_scale_sync",
           },
         ],
