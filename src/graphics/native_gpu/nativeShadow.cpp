@@ -24,6 +24,7 @@
 #include "loader/systemContent.h"
 
 #include <algorithm>
+#include <sys/stat.h>
 #include <atomic>
 #include <bitset>
 #include <cerrno>
@@ -2606,6 +2607,7 @@ public:
 	// flip (DisplayPlain). A slot's sequence number is odd while it is being written.
 	bool AddDisplayCopy(const NativeDisplaySurface& s) {
 #if KYTY_GEM_BACKING_SUPPORTED
+		RestorePlain(s.plain, "registered again");
 		std::lock_guard<std::mutex> lock(m_mutex);
 		const auto* gem = m_gem != nullptr ? m_gem : LibKernel::Memory::GetGemBacking();
 		if (gem == nullptr || s.size == 0 || !gem->IsGpuWritable(s.plain) || !gem->IsGpuWritable(s.plain + s.size - 1u)) {
@@ -2647,6 +2649,8 @@ public:
 		slot.resident.store(false, std::memory_order_relaxed);
 		slot.dcc.store(dcc, std::memory_order_relaxed);
 		slot.dcc67.store(dcc67, std::memory_order_relaxed);
+		slot.imported.store(false, std::memory_order_relaxed);
+		slot.imported_flips.store(0, std::memory_order_relaxed);
 		slot.plain.store(s.plain, std::memory_order_relaxed);
 		slot.label.store(s.label, std::memory_order_relaxed);
 		InstallDisplayCopyLocked(index);
@@ -2751,6 +2755,7 @@ public:
 				c.dcc       = slot.dcc.load(std::memory_order_relaxed);
 				c.dcc6      = static_cast<uint32_t>(slot.dcc67.load(std::memory_order_relaxed));
 				c.dcc7      = static_cast<uint32_t>(slot.dcc67.load(std::memory_order_relaxed) >> 32u);
+				c.skip      = c.dcc != 0 && slot.imported.load(std::memory_order_acquire);
 				if (slot.seq.load(std::memory_order_acquire) == seq) {
 					if (installed) {
 						out[n++] = c;
@@ -2770,6 +2775,9 @@ public:
 	void NoteDisplayDcc(uint64_t source, uint64_t dcc, uint32_t dcc6, uint32_t dcc7) {
 		for (auto& slot: m_display_copies) {
 			if (slot.source.load(std::memory_order_acquire) == source) {
+				if (slot.dcc.load(std::memory_order_relaxed) != dcc) {
+					slot.imported.store(false, std::memory_order_release);
+				}
 				slot.dcc67.store(dcc6 | (static_cast<uint64_t>(dcc7) << 32u), std::memory_order_relaxed);
 				slot.dcc.store(dcc, std::memory_order_release);
 			}
@@ -2790,6 +2798,135 @@ public:
 	}
 	[[nodiscard]] uint64_t FlipSource(uint32_t ctx) const { return m_flip_sources[ctx & 0xffu].load(std::memory_order_acquire); }
 
+	// ShadowDisplayDccOf: the slot whose plain buffer is `plain`, read as ListDisplayCopies reads slots.
+	bool DisplayDccOf(uint64_t plain, NativeDisplayDcc* out) const {
+		for (const auto& slot: m_display_copies) {
+			for (int tries = 0; tries < 4; tries++) {
+				const uint32_t seq = slot.seq.load(std::memory_order_acquire);
+				if ((seq & 1u) != 0 || slot.source.load(std::memory_order_acquire) == 0 ||
+				    slot.plain.load(std::memory_order_relaxed) != plain) {
+					break;
+				}
+				const NativeDisplaySurface s = slot.surface;
+				NativeDisplayDcc           d;
+				d.source         = s.address;
+				d.size           = s.size;
+				d.registered_dcc = s.metadata;
+				d.dcc_size       = s.metadata_size;
+				d.width          = s.width;
+				d.height         = s.height;
+				d.dcc            = slot.dcc.load(std::memory_order_acquire);
+				const uint64_t dcc67 = slot.dcc67.load(std::memory_order_relaxed);
+				d.dcc6           = static_cast<uint32_t>(dcc67);
+				d.dcc7           = static_cast<uint32_t>(dcc67 >> 32u);
+				if (slot.seq.load(std::memory_order_acquire) == seq) {
+					*out = d;
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// ShadowDisplayImported: true when the state changed.
+	bool DisplayImported(uint64_t plain, uint64_t dcc, bool ok) {
+		if (!ok) {
+			// The plain buffer must hold memory again before a copy pass can write it.
+			RestorePlain(plain, "an import failed");
+		}
+		bool     changed  = false;
+		bool     all      = true;
+		uint32_t flips    = UINT32_MAX;
+		uint64_t size     = 0;
+		uint64_t base     = 0;
+		uint64_t bytes    = 0;
+		for (auto& slot: m_display_copies) {
+			if (slot.source.load(std::memory_order_acquire) == 0 || slot.plain.load(std::memory_order_relaxed) != plain) {
+				continue;
+			}
+			const bool want = ok && slot.dcc.load(std::memory_order_acquire) == dcc;
+			const bool was  = slot.imported.exchange(want, std::memory_order_acq_rel);
+			changed |= was != want;
+			if (!want || !was) {
+				slot.imported_flips.store(0, std::memory_order_relaxed);
+			} else {
+				slot.imported_flips.fetch_add(1, std::memory_order_relaxed);
+			}
+			all &= want;
+			flips = std::min(flips, slot.imported_flips.load(std::memory_order_relaxed));
+			size  = std::max(size, slot.surface.plain_size);
+			base  = slot.surface.plain_size != 0 ? slot.surface.plain_release : base;
+			bytes = std::max(bytes, slot.surface.size);
+		}
+		// Every registration of the buffer reads through the import, and has for kReleaseAfter flips: flips complete
+		// in order, so the copy passes of frames translated before the flag was set are done (their flips were shown).
+		constexpr uint32_t kReleaseAfter = 8;
+		if (ok && all && size != 0 && base != 0 && flips != UINT32_MAX && flips >= kReleaseAfter && DccImportFreesPlain()) {
+			ReleasePlain(plain, bytes, base, size);
+		}
+		return changed;
+	}
+
+	void ReleasePlain(uint64_t plain, uint64_t bytes_of_plain, uint64_t base, uint64_t size) {
+#if KYTY_GEM_BACKING_SUPPORTED
+		std::lock_guard<std::mutex> lock(m_release_mutex);
+		for (const auto& r: m_released_plains) {
+			if (r.plain == plain) return;
+		}
+		auto* gem = m_gem != nullptr ? m_gem : LibKernel::Memory::GetGemBacking();
+		if (gem == nullptr || m_released_plains.size() >= kDisplayCopySlots) return;
+		m_released_plains.push_back({plain, base, size});
+		// The presenter's imports of these buffers would keep them alive: their inodes go to the presenter.
+		std::vector<GemBacking::DmabufPiece> pieces;
+		uint32_t                             listed = 0;
+		if (bytes_of_plain != 0 && gem->DmabufPieces(plain, bytes_of_plain, pieces)) {
+			for (const auto& p: pieces) {
+				struct stat st {};
+				if (::fstat(p.fd, &st) == 0 && m_released_dmabufs.size() < kReleasedDmabufsMax &&
+				    std::find(m_released_dmabufs.begin(), m_released_dmabufs.end(), static_cast<uint64_t>(st.st_ino)) ==
+				        m_released_dmabufs.end()) {
+					m_released_dmabufs.push_back(static_cast<uint64_t>(st.st_ino));
+					listed++;
+				}
+			}
+		}
+		const uint64_t bytes = gem->DemoteGuestRange(base, size, true);
+		std::fprintf(stderr, "native shadow: KYTY_PRESENT_DCC_IMPORT=3: plain copy 0x%llx given back (blocks 0x%llx +0x%llx): %llu MiB of "
+		             "resident blocks released; %u exported buffer(s) for the presenter to drop\n", static_cast<unsigned long long>(plain),
+		             static_cast<unsigned long long>(base), static_cast<unsigned long long>(size),
+		             static_cast<unsigned long long>(bytes >> 20u), listed);
+#else
+		(void)plain;
+		(void)bytes_of_plain;
+		(void)base;
+		(void)size;
+#endif
+	}
+
+	void TakeReleasedDmabufs(std::vector<uint64_t>& out) {
+		std::lock_guard<std::mutex> lock(m_release_mutex);
+		out.insert(out.end(), m_released_dmabufs.begin(), m_released_dmabufs.end());
+		m_released_dmabufs.clear();
+	}
+
+	void RestorePlain(uint64_t plain, const char* why) {
+#if KYTY_GEM_BACKING_SUPPORTED
+		std::lock_guard<std::mutex> lock(m_release_mutex);
+		for (auto it = m_released_plains.begin(); it != m_released_plains.end(); ++it) {
+			if (it->plain != plain) continue;
+			auto* gem = m_gem != nullptr ? m_gem : LibKernel::Memory::GetGemBacking();
+			const uint32_t blocks = gem != nullptr ? gem->PromoteGuestRange(it->base, it->size) : 0;
+			std::fprintf(stderr, "native shadow: KYTY_PRESENT_DCC_IMPORT=3: plain copy 0x%llx brought back (%s): %u blocks\n",
+			             static_cast<unsigned long long>(plain), why, blocks);
+			m_released_plains.erase(it);
+			return;
+		}
+#else
+		(void)plain;
+		(void)why;
+#endif
+	}
+
 	[[nodiscard]] bool HasDisplayCopy(uint64_t address) const {
 		return std::any_of(m_display_copies.begin(), m_display_copies.end(),
 		                   [address](const DisplayCopySlot& slot) { return slot.source.load(std::memory_order_acquire) == address; });
@@ -2805,6 +2942,11 @@ public:
 			}
 			*plain = slot.plain.load(std::memory_order_relaxed);
 			if (ctx != 0 && m_flip_copied[ctx & 0xffu].exchange(0, std::memory_order_acq_rel) == ctx) {
+				return true;
+			}
+			// KYTY_PRESENT_DCC_IMPORT=3: the presenter reads this buffer through its import, the plain copy may hold no
+			// memory: no copy of its own.
+			if (DccImportFreesPlain() && slot.imported.load(std::memory_order_acquire)) {
 				return true;
 			}
 			if (CopyDisplayNow(i)) {
@@ -9057,7 +9199,21 @@ private:
 		// descriptor's dwords 6 (low) and 7.
 		std::atomic<uint64_t> dcc {0};
 		std::atomic<uint64_t> dcc67 {0};
+		// KYTY_PRESENT_DCC_IMPORT=1: the presenter showed the buffer through its DCC import with this slot's dcc;
+		// cleared when the dcc changes, at registration and when an import fails.
+		std::atomic<bool>     imported {false};
+		std::atomic<uint32_t> imported_flips {0}; // flips shown through the import since `imported` was set
 	};
+	// KYTY_PRESENT_DCC_IMPORT=3: plain buffers given back (address, size), under m_release_mutex.
+	std::mutex                                    m_release_mutex;
+	struct ReleasedPlain {
+		uint64_t plain = 0;
+		uint64_t base  = 0; // the range given back
+		uint64_t size  = 0;
+	};
+	std::vector<ReleasedPlain>                    m_released_plains;
+	static constexpr size_t                       kReleasedDmabufsMax = 64;
+	std::vector<uint64_t>                         m_released_dmabufs; // inodes, until the presenter takes them
 	static constexpr uint32_t                      kDisplayCopySlots  = 32;
 	static constexpr uint32_t                      kDisplayCopyTables = 256;
 	std::array<DisplayCopySlot, kDisplayCopySlots> m_display_copies;
@@ -11864,6 +12020,47 @@ void ShadowNoteFlipContext(uint32_t ctx, uint64_t label) {
 	}
 }
 
+bool ShadowDisplayDccOf(uint64_t plain, NativeDisplayDcc* out) {
+	return DisplayCopyMode() != 0 && Shadow::Instance().DisplayDccOf(plain, out);
+}
+
+bool DccImportFreesPlain() {
+	static const bool on = [] {
+		const char* i = std::getenv("KYTY_PRESENT_DCC_IMPORT");
+		return i != nullptr && i[0] == '3' && i[1] == '\0' && DccCompareCarveWanted();
+	}();
+	return on;
+}
+
+uint64_t ShadowGemBlockSize() {
+#if KYTY_GEM_BACKING_SUPPORTED
+	return GemBacking::BlockSize();
+#else
+	return 16ull << 20u;
+#endif
+}
+
+bool ShadowBackingOffsetOf(uint64_t vaddr, uint64_t* offset) {
+#if KYTY_GEM_BACKING_SUPPORTED
+	auto* gem = LibKernel::Memory::GetGemBacking();
+	return gem != nullptr && gem->BackingOffsetOf(vaddr, offset);
+#else
+	(void)vaddr;
+	(void)offset;
+	return false;
+#endif
+}
+
+void ShadowTakeReleasedDmabufs(std::vector<uint64_t>& out) {
+	if (DisplayCopyMode() == 2 && DccImportFreesPlain()) {
+		Shadow::Instance().TakeReleasedDmabufs(out);
+	}
+}
+
+bool ShadowDisplayImported(uint64_t plain, uint64_t dcc, bool ok) {
+	return DisplayCopyMode() == 2 && Shadow::Instance().DisplayImported(plain, dcc, ok);
+}
+
 bool ShadowDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* plain) {
 	return DisplayCopyMode() != 0 && Shadow::Instance().DisplayPlain(label, ctx, plain);
 }
@@ -11927,9 +12124,22 @@ bool TiledImportCarveWanted() {
 	return on;
 }
 
+// KYTY_PRESENT_DCC_COMPARE=N (test, swapchain.cpp): its imports need the DCC display buffers' pixels and metadata
+// each in one buffer object, so they are carved as KYTY_PRESENT_TILED_IMPORT carves the plain ones.
+bool DccCompareCarveWanted() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PRESENT_DCC_COMPARE");
+		const char* i = std::getenv("KYTY_PRESENT_DCC_IMPORT");
+		return ((v != nullptr && v[0] >= '1' && v[0] <= '9') || (i != nullptr && i[0] >= '1' && i[0] <= '3' && i[1] == '\0')) &&
+		       KYTY_GEM_BACKING_SUPPORTED && EnvOn("KYTY_NATIVE_GPU_GEM") &&
+		       EnvOn("KYTY_NATIVE_GPU_PRIMARY") && !EnvOn("KYTY_NATIVE_GPU_NULL");
+	}();
+	return on;
+}
+
 bool ShadowCarveForTiledImport(uint64_t addr, uint64_t size) {
 #if KYTY_GEM_BACKING_SUPPORTED
-	if (addr == 0 || size == 0 || !TiledImportCarveWanted()) {
+	if (addr == 0 || size == 0 || (!TiledImportCarveWanted() && !DccCompareCarveWanted())) {
 		return false;
 	}
 	GemBacking* gem = LibKernel::Memory::GetGemBacking();

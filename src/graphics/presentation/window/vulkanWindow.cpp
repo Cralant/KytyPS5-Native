@@ -418,7 +418,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		add(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
 		graphics.dma_buf_import_enabled = true;
 		// KYTY_PRESENT_TILED_IMPORT=1: display buffers imported as tiled images (swapchain.cpp, PresentTiledImport).
-		if (const char* v = std::getenv("KYTY_PRESENT_TILED_IMPORT"); v != nullptr && v[0] == '1' && v[1] == '\0') {
+		// KYTY_PRESENT_DCC_COMPARE=N (test, swapchain.cpp) imports display buffers with modifiers too.
+		// KYTY_PRESENT_DCC_IMPORT=1/2 (swapchain.cpp) too.
+		const char* dcc_compare = std::getenv("KYTY_PRESENT_DCC_COMPARE");
+		const char* dcc_import  = std::getenv("KYTY_PRESENT_DCC_IMPORT");
+		if (const char* v = std::getenv("KYTY_PRESENT_TILED_IMPORT");
+		    (v != nullptr && v[0] == '1' && v[1] == '\0') || (dcc_compare != nullptr && dcc_compare[0] >= '1' && dcc_compare[0] <= '9') ||
+		    (dcc_import != nullptr && dcc_import[0] >= '1' && dcc_import[0] <= '3' && dcc_import[1] == '\0')) {
 			graphics.drm_modifier_import_enabled = add(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
 		}
 	}
