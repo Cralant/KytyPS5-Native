@@ -83,6 +83,7 @@ add_executable(native_gpu_pm4_translator_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/NativeGpuPm4TranslatorTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativePm4.cpp"
 	"${KYTY_SOURCE_DIR}/common/liveFlags.cpp"
+	"${KYTY_TESTS_DIR}/NativeTimestampLogOff.cpp"
 )
 target_include_directories(native_gpu_pm4_translator_tests PRIVATE ${inc_headers})
 find_package(Threads REQUIRED)
@@ -99,6 +100,7 @@ add_executable(native_gpu_pm4_translate_bench EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/NativeGpuPm4TranslateBench.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativePm4.cpp"
 	"${KYTY_SOURCE_DIR}/common/liveFlags.cpp"
+	"${KYTY_TESTS_DIR}/NativeTimestampLogOff.cpp"
 )
 target_include_directories(native_gpu_pm4_translate_bench PRIVATE ${inc_headers})
 target_link_libraries(native_gpu_pm4_translate_bench PRIVATE Threads::Threads)
