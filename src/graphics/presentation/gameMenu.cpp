@@ -90,7 +90,7 @@ PadRows ReadPadRows() {
 // Ghost of Yotei's mapped table), live where the backend can, kept in the menu file. Render resolution as a preset and
 // output resolution: choices for the next start (the title sizes its frame for them at boot), written to the menu
 // file; shown when the title offers more than its own size (UpscalingItems).
-enum UpscalingItem : int { UpItemUpscaler, UpItemSharpness, UpItemFrameGen, UpItemFlipRate, UpItemRenderMode, UpItemRenderValue, UpItemRenderFloor, UpItemRender, UpItemOutput, UpItemHlxBackend, UpItemBack };
+enum UpscalingItem : int { UpItemUpscaler, UpItemSharpness, UpItemFrameGen, UpItemFlipRate, UpItemRenderMode, UpItemRenderValue, UpItemRenderFloor, UpItemRender, UpItemOutput, UpItemHlxBackend, UpItemDespeckle, UpItemBack };
 // The Exit and Restart confirm pages: the action, Cancel.
 enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel, ConfirmItemCount };
 // menu V2: the keep / revert dialog after an Apply, and the prompt on leaving a page with staged rows.
@@ -693,6 +693,10 @@ std::string UpscalingNote(UpscalingItem item) {
 	if (item == UpItemSharpness) {
 		return "Used by FSR 3.1 (Kyty) only: the game's TAA and HLX keep their own. Changes now; kept for the next start.";
 	}
+	if (item == UpItemDespeckle) {
+		return "Clamps lone pixels before the upscaler. Off keeps 1-pixel detail but can leave black specks on water; Specks "
+		       "and glints also calms sparkles. Kept for the next start.";
+	}
 	if (item == UpItemFlipRate) {
 		return "On: each game frame stays on screen for 2 (or 3) refreshes, at most 30 (20) frames a second at 60 Hz. Changes "
 		       "now; kept for the next start.";
@@ -775,7 +779,11 @@ std::string UpscalingNote(UpscalingItem item) {
 // offers more than its own size, the output resolution row, Back.
 std::vector<UpscalingItem> UpscalingItems() {
 	std::vector<UpscalingItem> v;
-	if (NativeUpscaler::TitleSupported()) v = {UpItemUpscaler, UpItemSharpness, UpItemFrameGen, UpItemFlipRate};
+	if (NativeUpscaler::TitleSupported()) {
+		// (menu V2 only: the legacy page draws its first rows by these values, so it keeps the original four)
+		v = MenuV2() ? std::vector<UpscalingItem> {UpItemUpscaler, UpItemSharpness, UpItemDespeckle, UpItemFrameGen, UpItemFlipRate}
+		             : std::vector<UpscalingItem> {UpItemUpscaler, UpItemSharpness, UpItemFrameGen, UpItemFlipRate};
+	}
 	if (const RrView rv = RrViewNow(); rv.backend != RrBackend::None) {
 		v.push_back(UpItemRenderMode);
 		if (!rv.unavailable && RrDisplayChoice(rv).c.kind != RR::Kind::Game) v.push_back(UpItemRenderValue);
@@ -1109,7 +1117,7 @@ void SaveMenuChoiceNow() {
 			had_framegen = had_framegen || key == "KYTY_FRAMEGEN";
 			if (key == "KYTY_UPSCALE_PRESET" || key == "KYTY_UPSCALE_OUTPUT" || key == "KYTY_HLX_BACKEND" || key == "KYTY_RENDER_RESOLUTION") continue;
 			if (supported && (key == "KYTY_UPSCALER" || key == "KYTY_FRAMEGEN" || key == "KYTY_FLIP_RATE" ||
-			                  key == "KYTY_UPSCALER_SHARPNESS")) continue;
+			                  key == "KYTY_UPSCALER_SHARPNESS" || key == "KYTY_HLX_DESPECKLE")) continue;
 			if (key.rfind("KYTY_POSTFX_", 0) == 0 && key != "KYTY_POSTFX_LUT") continue; // (PostFx::SaveLines writes them)
 			// (the former "Audio reflections" row's lines: AudioPropagation is always on now)
 			if (key == "KYTY_AUDIO_PROPAGATION" || key == "KYTY_AUDIO_PROPAGATION_GAIN") continue;
@@ -1135,6 +1143,9 @@ void SaveMenuChoiceNow() {
 				} else {
 					std::fprintf(f, "KYTY_UPSCALER_SHARPNESS=%d.%d\n", s.sharpness / 10, s.sharpness % 10);
 				}
+			}
+			if (const int d = NativeUpscaler::Despeckle(); d != 1) { // (the composite route's clean-up; without the line: 1)
+				std::fprintf(f, "KYTY_HLX_DESPECKLE=%d\n", d);
 			}
 			if (const int flip = VideoOut::VideoOutFlipRateOverride(); flip >= 0) {
 				std::fprintf(f, "KYTY_FLIP_RATE=%d\n", flip);
@@ -1237,6 +1248,12 @@ void StepUpscaling(UpscalingItem item, int step) {
 		const int            next     = kRates[(at + (step < 0 ? 2 : 1)) % 3];
 		g_flip_rate_title             = next < 0;
 		VideoOut::VideoOutSetFlipRateOverride(next);
+		SaveMenuChoice();
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+		return;
+	}
+	if (item == UpItemDespeckle) { // the composite route's scene clean-up, live: off -> specks -> specks and glints
+		NativeUpscaler::SetDespeckle((NativeUpscaler::Despeckle() + (step < 0 ? 2 : 1)) % 3);
 		SaveMenuChoice();
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
 		return;
@@ -1944,6 +1961,9 @@ void V2GraphicsRows(V2Page& p, const MenuState& state) {
 		if (item == UpItemSharpness && (st.up ? st.upscaler : CurrentSettings().upscaler) != UpscalerKind::Fsr3) {
 			continue; // (RCAS sharpness is FSR 3.1 (Kyty)'s only: shown while it is in use or staged)
 		}
+		if (item == UpItemDespeckle && !DespeckleApplies(st.up ? st.upscaler : CurrentSettings().upscaler)) {
+			continue; // (the composite route's clean-up: shown while an upscaler other than the game's is in use or staged)
+		}
 		V2Row r;
 		r.desc = UpscalingNote(item);
 		r.step = [item](int d) { StepUpscaling(item, d); };
@@ -1979,6 +1999,16 @@ void V2GraphicsRows(V2Page& p, const MenuState& state) {
                 s.sharpness = -1;
                 ApplySettings(s);
                 SaveMenuChoice();
+			};
+		} else if (item == UpItemDespeckle) {
+			static const char* const kNames[] = {"Off", "Specks", "Specks and glints"};
+			const int                d        = Despeckle();
+			r.label = "Despeckle";
+			r.value = kNames[d];
+			V2Sides(r, d, 3);
+			r.reset = [] {
+				SetDespeckle(1);
+				SaveMenuChoice();
 			};
 		} else if (item == UpItemFrameGen) {
 			const FrameGenMode shown = st.fg ? st.framegen : FrameGen();

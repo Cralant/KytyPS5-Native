@@ -398,6 +398,13 @@ export const FLAG_TABS: FlagTab[] = [
             ...f("KYTY_LIVE_RENDER_SCALE_SYNC", "Live render scale at the frame check", "On", "With the live render scale on: the game's render loop takes a change right before it decides whether to start its next frame, so the game resets with that frame held back, as for its own settings. Off: Kyty sets the game's reset flag from its own thread, as before (GTA VI crashed about one switch in two)"),
             needs: "live_render_scale_sync",
           },
+          {
+            ...f("KYTY_GTA_TEMPORAL", "TAA-route inputs (PPSA38500 01.002.001)", "On", "With HLX FSR 4, HLX DLSS or FSR 3.1 (Kyty) and a render preset: the upscaler gets GTA VI's own reactive mask (moving leaves and particles without motion vectors), the camera's near/far planes and field of view from the game instead of fixed values, and on the SDR picture FSR 4 is told it is gamma-encoded (0x158). Frames whose inputs fail stricter checks keep the game's TAA. From David's fork. Off: the cleared mask and fixed camera values used before. Other games and versions: no effect", [
+              ["1", "On"],
+              ["0", "Off"],
+            ]),
+            needs: "gta_temporal",
+          },
         ],
       },
       {

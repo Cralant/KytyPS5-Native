@@ -37,6 +37,7 @@ import {
   setUpscaler,
   setUpscaleOutput,
   setUpscalerSharpness,
+  setDespeckle,
   setUpscalePreset,
   setVblank,
   toast,
@@ -825,6 +826,26 @@ function SettingsTab(props: {
             ]}
             selectedOption={game.sharpness}
             onChange={(option) => apply({ sharpness: option.data }, () => setUpscalerSharpness(game.title_id, option.data))}
+          />
+        ) : null}
+        {game.upscaler_supported && game.despeckle_supported &&
+        (game.upscaler === "default" ? game.upscaler_default : game.upscaler) !== "game" ? (
+          <DropdownItem
+            label="Despeckle"
+            description={
+              "Cleans the game's picture before the upscaler. Off keeps 1-pixel detail (wires, leaves, highlights) but " +
+              "can leave black specks on water; Specks clamps single pixels to their neighbours; Specks and glints also " +
+              "tames sparkling highlights. The in-game menu (Graphics page) changes this live too: the last change " +
+              "wins. Applies from the game's next start" +
+              envNote("KYTY_HLX_DESPECKLE")
+            }
+            rgOptions={[
+              { data: "default", label: "Specks (default)" },
+              { data: "0", label: "Off" },
+              { data: "2", label: "Specks and glints" },
+            ]}
+            selectedOption={game.despeckle === "1" ? "default" : game.despeckle}
+            onChange={(option) => apply({ despeckle: option.data }, () => setDespeckle(game.title_id, option.data))}
           />
         ) : null}
         <DropdownItem
