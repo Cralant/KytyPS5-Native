@@ -12025,11 +12025,11 @@ bool ShadowDisplayDccOf(uint64_t plain, NativeDisplayDcc* out) {
 }
 
 bool DccImportFreesPlain() {
-	static const bool on = [] {
+	static const bool env = [] {
 		const char* i = std::getenv("KYTY_PRESENT_DCC_IMPORT");
-		return i != nullptr && i[0] == '3' && i[1] == '\0' && DccCompareCarveWanted();
+		return i != nullptr && i[0] == '3' && i[1] == '\0';
 	}();
-	return on;
+	return env && DccCompareCarveWanted();
 }
 
 uint64_t ShadowGemBlockSize() {
@@ -12126,15 +12126,38 @@ bool TiledImportCarveWanted() {
 
 // KYTY_PRESENT_DCC_COMPARE=N (test, swapchain.cpp): its imports need the DCC display buffers' pixels and metadata
 // each in one buffer object, so they are carved as KYTY_PRESENT_TILED_IMPORT carves the plain ones.
+// The presenter's device offers the DCC import modifier (SetDccImportDriverOffered, set once after device creation):
+// -1 not checked yet, 0 no, 1 yes.
+static std::atomic<int> g_dcc_import_driver {-1};
+
+void SetDccImportDriverOffered(bool offered) {
+	g_dcc_import_driver.store(offered ? 1 : 0, std::memory_order_release);
+}
+
 bool DccCompareCarveWanted() {
-	static const bool on = [] {
+	static const bool env = [] {
 		const char* v = std::getenv("KYTY_PRESENT_DCC_COMPARE");
 		const char* i = std::getenv("KYTY_PRESENT_DCC_IMPORT");
 		return ((v != nullptr && v[0] >= '1' && v[0] <= '9') || (i != nullptr && i[0] >= '1' && i[0] <= '3' && i[1] == '\0')) &&
 		       KYTY_GEM_BACKING_SUPPORTED && EnvOn("KYTY_NATIVE_GPU_GEM") &&
 		       EnvOn("KYTY_NATIVE_GPU_PRIMARY") && !EnvOn("KYTY_NATIVE_GPU_NULL");
 	}();
-	return on;
+	if (!env) {
+		return false;
+	}
+	// Without a driver that offers the modifier (stock RADV, or RADV_BC250_KYTY_DCC_IMPORT unset) the imports can never
+	// happen: no DCC carve and no whole-block plain copies, so the switch costs nothing there. Not checked yet counts as no.
+	const int driver = g_dcc_import_driver.load(std::memory_order_acquire);
+	if (driver != 1) {
+		static std::atomic<bool> told {false};
+		if (!told.exchange(true)) {
+			std::fprintf(stderr, "native shadow: KYTY_PRESENT_DCC_IMPORT/COMPARE: no DCC carve, %s\n",
+			             driver == 0 ? "the presenter's driver does not offer the DCC import modifier"
+			                         : "the presenter's driver was not checked yet");
+		}
+		return false;
+	}
+	return true;
 }
 
 bool ShadowCarveForTiledImport(uint64_t addr, uint64_t size) {
