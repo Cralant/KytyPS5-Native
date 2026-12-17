@@ -228,6 +228,14 @@ static int StreamRehead() {
 	static const Common::Live::Int v("KYTY_NATIVE_GPU_STREAM_REHEAD", 0);
 	return v.Get();
 }
+// KYTY_NATIVE_GPU_STREAM_GUARDS (0: off, the default; 1: on), from David's 2107ee4e6: (a) a stream trampoline the CP has
+// not left behind when the wait for it times out ends the native GPU path (OnGpuFailureLocked) instead of being
+// overwritten, which has sent the CP down the newer chain and hung the gfx ring; (b) KYTY_NATIVE_GPU_STREAM_REHEAD starts a
+// new chain only while the CP shadow is in Load mode, the one whose gated preamble restores the CP state for it.
+static int StreamGuards() {
+	static const Common::Live::Int v("KYTY_NATIVE_GPU_STREAM_GUARDS", 0);
+	return v.Get();
+}
 static int StreamLiveFlush() {
 	static const Common::Live::Int v("KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH", 0);
 	return v.Get();
@@ -6737,6 +6745,10 @@ private:
 			const double t0 = NowSecShadow();
 			while (static_cast<int32_t>(*done - (n - kStreamTramps)) < 0) {
 				if (NowSecShadow() - t0 > m_timeout_sec) {
+					if (StreamGuards() != 0) {
+						OnGpuFailureLocked("stream trampoline still in use by the CP", -ETIMEDOUT);
+						return; // not overwritten: the CP may still follow it
+					}
 					break; // a hung ring: its timeout disables the path anyway
 				}
 				struct timespec nap = {0, 50000};
@@ -6798,7 +6810,8 @@ private:
 	}
 	// KYTY_NATIVE_GPU_STREAM_REHEAD: whether a chain that just ended may go on as a new one from the next chunk.
 	bool ReheadPossibleLocked() const {
-		return StreamRehead() != 0 && !m_stream_final && !m_disabled && !m_stream_hold && !m_stopping.load(std::memory_order_acquire);
+		return StreamRehead() != 0 && !m_stream_final && !m_disabled && !m_stream_hold && !m_stopping.load(std::memory_order_acquire) &&
+		       (StreamGuards() == 0 || m_cp_shadow_load.load(std::memory_order_acquire));
 	}
 	// KYTY_NATIVE_GPU_STREAM_REHEAD: the chain just ended early; `batch`, the DCB's next chunk, heads a new one, so the rest
 	// of the DCB streams again instead of going as CSs of their own, each a job with a pipeline sync, a VM flush and a
