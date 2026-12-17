@@ -57,6 +57,10 @@ LIVE_SCALE_MARK = b"live render scale: menu row"
 # A kyty_emulator whose live render scale hands its requests to the render loop's frame check (KYTY_LIVE_RENDER_SCALE_SYNC)
 # names the switch's off value in a log line.
 LIVE_SCALE_SYNC_MARK = b"KYTY_LIVE_RENDER_SCALE_SYNC=0"
+# A kyty_emulator with the stream guards (KYTY_NATIVE_GPU_STREAM_GUARDS) and the .zar page-cache drop (KYTY_ZAR_DONTNEED)
+# names them.
+STREAM_GUARDS_MARK = b"KYTY_NATIVE_GPU_STREAM_GUARDS"
+ZAR_DONTNEED_MARK = b"KYTY_ZAR_DONTNEED"
 # The Render resolution rows (Game / Scale / Fixed), here and in the Home menu: KYTY_RENDER_RESOLUTION in the menu file,
 # "game", "scale:<percent>" or "fixed:<height>"; no line: the title default. A kyty_emulator that reads it logs the first
 # bytes; a wrapper that passes it on from the menu file names the second among the menu file's keys. Backends: PPSA38500
@@ -1786,6 +1790,8 @@ def _flags(tid):
         "supports": {"hlx_vulkan": _binary_has(HLX_HELPER, HLX_VULKAN_MARK),
                      "live_render_scale": _binary_has(_emulator(), LIVE_SCALE_MARK),
                      "live_render_scale_sync": _binary_has(_emulator(), LIVE_SCALE_SYNC_MARK),
+                     "stream_guards": _binary_has(_emulator(), STREAM_GUARDS_MARK),
+                     "zar_dontneed": _binary_has(_emulator(), ZAR_DONTNEED_MARK),
                      "amm_winmap": _binary_has(_emulator(), AMM_WINMAP_MARK),
                      "dmem_winmap": _binary_has(_emulator(), DMEM_WINMAP_MARK),
                      "status_shm": _binary_has(_emulator(), STATUS_SHM_MARK),
