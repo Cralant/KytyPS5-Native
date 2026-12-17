@@ -33,6 +33,13 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <bit>
+#include <cerrno>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <vector>
 #include <vulkan/vk_platform.h>
 
@@ -59,6 +66,10 @@ struct Presenter::Frame {
 	void CopyFrom(CommandBuffer& command, Image& source);
 	// KYTY_PRESENT_DIRECT_DETILE: the frame's pixels from a linear buffer (TextureCache::DetileVideoOut).
 	void UploadFrom(CommandBuffer& command, const TextureCache::VideoOutUpload& upload);
+	// KYTY_PRESENT_TILED_IMPORT: the frame's pixels copied from the display buffer imported as a tiled image.
+	void CopyFromTiled(CommandBuffer& command, vk::Image source, vk::Extent2D extent, bool fresh);
+	// KYTY_PRESENT_DCC_IMPORT: the frame's pixels copied from the display buffer imported with its DCC.
+	void CopyFromDcc(CommandBuffer& command, vk::Image source, vk::Extent2D extent, uint32_t queue_family);
 	void Clear(CommandBuffer& command, const vk::ClearColorValue& color);
 };
 
@@ -357,6 +368,63 @@ void Presenter::Frame::UploadFrom(CommandBuffer& command_buffer, const TextureCa
 	source.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
 	source.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
 	command.pipelineBarrier2(dependency);
+}
+
+void Presenter::Frame::CopyFromTiled(CommandBuffer& command_buffer, vk::Image source, vk::Extent2D extent, bool fresh) {
+	command_buffer.EndRendering();
+	auto command = command_buffer.Handle();
+	// The title's GPU wrote the buffer outside this device (ordered by the kernel's implicit sync on the dma-buf, as
+	// the buffer import of DIRECT_DETILE is): make those writes visible to the copy. The image stays in GENERAL; a
+	// new import starts from UNDEFINED once (no compression metadata with this modifier, so nothing is discarded).
+	vk::ImageMemoryBarrier2 barrier {};
+	barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
+	barrier.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
+	barrier.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+	barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
+	barrier.oldLayout           = fresh ? vk::ImageLayout::eUndefined : vk::ImageLayout::eGeneral;
+	barrier.newLayout           = vk::ImageLayout::eGeneral;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image               = source;
+	barrier.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+	vk::DependencyInfo dependency {};
+	dependency.imageMemoryBarrierCount = 1;
+	dependency.pImageMemoryBarriers    = &barrier;
+	command.pipelineBarrier2(dependency);
+	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
+	vk::ImageCopy copy {};
+	copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	copy.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	copy.extent         = {std::min(extent.width, image.extent.width), std::min(extent.height, image.extent.height), 1};
+	command.copyImage(source, vk::ImageLayout::eGeneral, image.image, vk::ImageLayout::eTransferDstOptimal, copy);
+}
+
+void Presenter::Frame::CopyFromDcc(CommandBuffer& command_buffer, vk::Image source, vk::Extent2D extent, uint32_t queue_family) {
+	command_buffer.EndRendering();
+	auto command = command_buffer.Handle();
+	// The title's GPU writes the buffer and its metadata outside this device: acquired from the external owner each
+	// time, contents kept (GENERAL, never UNDEFINED); the texture unit decompresses on the copy's read.
+	vk::ImageMemoryBarrier2 barrier {};
+	barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
+	barrier.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
+	barrier.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+	barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
+	barrier.oldLayout           = vk::ImageLayout::eGeneral;
+	barrier.newLayout           = vk::ImageLayout::eGeneral;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+	barrier.dstQueueFamilyIndex = queue_family;
+	barrier.image               = source;
+	barrier.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+	vk::DependencyInfo dependency {};
+	dependency.imageMemoryBarrierCount = 1;
+	dependency.pImageMemoryBarriers    = &barrier;
+	command.pipelineBarrier2(dependency);
+	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
+	vk::ImageCopy copy {};
+	copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	copy.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	copy.extent         = {std::min(extent.width, image.extent.width), std::min(extent.height, image.extent.height), 1};
+	command.copyImage(source, vk::ImageLayout::eGeneral, image.image, vk::ImageLayout::eTransferDstOptimal, copy);
 }
 
 void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColorValue& color) {
@@ -1290,6 +1358,891 @@ Swapchain::Status Swapchain::Present() {
 	return Status::Success;
 }
 
+// KYTY_PRESENT_GPU_TIMES=1 (diagnostic, read once; off by default): GPU timestamps around Kyty's presentation passes.
+// Job 1 (PrepareFrame, the flip's frame at its EOP interrupt; KYTY_PRESENT_DIRECT_DETILE path only): before the detile,
+// after it, after the copy into the frame image. Job 2 (Draw, at the vblank): its start, before RecordPresentCommands
+// (after the system overlay's preparation), after it. Each record's 3 timestamps are read without waiting 16 records
+// later; every 600 job-1 records the p50/p90 of each part, and the time on the GPU from the end of job 1 to the start of
+// job 2, go to stderr. A fixed pool of 2 x 32 records x 3 timestamps; nothing else changes.
+// KYTY_PRESENT_TILED_IMPORT=1 (read once; off by default; needs VK_EXT_image_drm_format_modifier, enabled at device
+// creation only with this switch): native primary mode, a flip's display buffer in the PS5's render-target layout
+// (TileMode::kRenderTarget, 4 bytes a pixel, single dma-buf piece, no compression or colour transform) is imported as
+// a Vulkan image with the matching DRM format modifier (AMD GFX10 SW_64KB_R_X, PIPE_XOR_BITS 4, no DCC: the one
+// directPresent.cpp shows display buffers with) and copied into the frame in one pass: no detile into scratch and no
+// copy of the scratch. Anything not eligible, or an import that fails, takes the DIRECT_DETILE / texture-cache path.
+// Imports are cached per (dma-buf inode, offset, size, format): at most kMax, the least recently used one is evicted
+// and destroyed once the GPU is past its last use (scheduler deferral).
+static bool PresentTiledImport() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PRESENT_TILED_IMPORT");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return on;
+}
+
+class TiledImports {
+public:
+	static constexpr uint64_t kModifier = 0x0200000000801b02ull;
+	static constexpr size_t   kMax      = 8;
+
+	// The imported image of the display buffer `info`, or null (not eligible / failed: the caller takes another path).
+	// `fresh`: imported now, still in UNDEFINED layout.
+	vk::Image Get(GraphicContext& ctx, CommandScheduler& scheduler, const ImageInfo& info, vk::Format format, bool* fresh) {
+		*fresh = false;
+		if (!ctx.drm_modifier_import_enabled) return Refuse(0, "VK_EXT_image_drm_format_modifier not enabled", info);
+		if (m_failed) return nullptr;
+		if (info.tile_mode != Prospero::TileMode::kRenderTarget) return Refuse(1, "tile mode", info);
+		if (info.bytes_per_block != 4) return Refuse(2, "bytes per block", info);
+		if (info.samples > 1 || info.resources.layers != 1) return Refuse(3, "samples / layers", info);
+		if (info.metadata.compression != VideoOutCompression::Uncompressed || info.HasMetadata()) {
+			return Refuse(4, "compression / metadata", info);
+		}
+		if (info.GetColorTransform() != ColorTransform::None) return Refuse(5, "colour transform", info);
+		if (format != vk::Format::eA2B10G10R10UnormPack32 && format != vk::Format::eA2R10G10B10UnormPack32 &&
+		    format != vk::Format::eR8G8B8A8Unorm && format != vk::Format::eB8G8R8A8Unorm) {
+			return Refuse(6, "format", info);
+		}
+		std::vector<NativeGpu::NativeDmabufPiece> pieces;
+		if (!NativeGpu::ShadowDmabufPieces(info.data.address, info.data.size, pieces)) return Refuse(7, "no dma-buf pieces", info);
+		if (pieces.size() != 1 || pieces[0].len < info.data.size) return Refuse(8, "not one dma-buf piece", info);
+		const auto& piece = pieces[0];
+		struct stat st {};
+		if (::fstat(piece.fd, &st) != 0) return Refuse(9, "fstat", info);
+		std::lock_guard lock(m_mutex);
+		m_tick++;
+		for (auto& e: m_entries) {
+			if (e.ino == st.st_ino && e.offset == piece.bo_offset && e.width == info.extent.width &&
+			    e.height == info.extent.height && e.format == format) {
+				e.last_use = m_tick;
+				*fresh     = e.fresh;
+				e.fresh    = false;
+				return e.image;
+			}
+		}
+		Entry e {st.st_ino, piece.bo_offset, info.extent.width, info.extent.height, format};
+		if (!Import(ctx, piece, e)) return nullptr;
+		if (m_entries.size() >= kMax) {
+			auto lru = std::min_element(m_entries.begin(), m_entries.end(),
+			                            [](const Entry& a, const Entry& b) { return a.last_use < b.last_use; });
+			scheduler.DeferOperation([device = ctx.device, image = lru->image, memory = lru->memory]() {
+				device.destroyImage(image);
+				device.freeMemory(memory);
+			});
+			m_entries.erase(lru);
+			m_evicted++;
+		}
+		e.last_use = m_tick;
+		e.fresh    = false;
+		m_entries.push_back(e);
+		m_imported++;
+		std::fprintf(stderr, "presenter: KYTY_PRESENT_TILED_IMPORT: imported %ux%u display buffer (format %d, dma-buf offset "
+		             "0x%llx of 0x%llx), %zu cached, %llu imported, %llu evicted\n", info.extent.width, info.extent.height,
+		             static_cast<int>(format), static_cast<unsigned long long>(piece.bo_offset),
+		             static_cast<unsigned long long>(piece.bo_size), m_entries.size(),
+		             static_cast<unsigned long long>(m_imported), static_cast<unsigned long long>(m_evicted));
+		*fresh = true;
+		return e.image;
+	}
+
+private:
+	struct Entry {
+		ino_t            ino      = 0;
+		uint64_t         offset   = 0;
+		uint32_t         width    = 0;
+		uint32_t         height   = 0;
+		vk::Format       format   = vk::Format::eUndefined;
+		vk::Image        image    = nullptr;
+		vk::DeviceMemory memory   = nullptr;
+		uint64_t         last_use = 0;
+		bool             fresh    = false;
+	};
+
+	// Each reason is logged once a session.
+	vk::Image Refuse(int bit, const char* why, const ImageInfo& info) {
+		if ((m_refused.fetch_or(1u << bit) & (1u << bit)) == 0) {
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_TILED_IMPORT: %ux%u display buffer (format %d, tile mode %d, %u bytes "
+			             "a block) not imported: %s\n", info.extent.width, info.extent.height, static_cast<int>(info.pixel_format),
+			             static_cast<int>(info.tile_mode), static_cast<unsigned>(info.bytes_per_block), why);
+		}
+		return nullptr;
+	}
+
+	bool Fail(const char* what, int code) {
+		std::fprintf(stderr, "presenter: KYTY_PRESENT_TILED_IMPORT: %s failed (%d); display buffers take the detile path "
+		             "for the rest of the session\n", what, code);
+		m_failed = true;
+		return false;
+	}
+
+	bool Import(GraphicContext& ctx, const NativeGpu::NativeDmabufPiece& piece, Entry& e) {
+		const auto& device = ctx.device;
+		// The pitch RADV computes for SW_64KB_R_X at 4 bytes a pixel: 128-pixel blocks (it must match exactly).
+		vk::SubresourceLayout plane {};
+		plane.offset   = piece.bo_offset;
+		plane.rowPitch = static_cast<uint64_t>((e.width + 127u) & ~127u) * 4u;
+		vk::ImageDrmFormatModifierExplicitCreateInfoEXT modifier {};
+		modifier.drmFormatModifier           = kModifier;
+		modifier.drmFormatModifierPlaneCount = 1;
+		modifier.pPlaneLayouts               = &plane;
+		vk::ExternalMemoryImageCreateInfo external {};
+		external.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+		external.pNext       = &modifier;
+		vk::ImageCreateInfo ci {};
+		ci.pNext         = &external;
+		ci.imageType     = vk::ImageType::e2D;
+		ci.format        = e.format;
+		ci.extent        = vk::Extent3D {e.width, e.height, 1};
+		ci.mipLevels     = 1;
+		ci.arrayLayers   = 1;
+		ci.samples       = vk::SampleCountFlagBits::e1;
+		ci.tiling        = vk::ImageTiling::eDrmFormatModifierEXT;
+		ci.usage         = vk::ImageUsageFlagBits::eTransferSrc;
+		ci.sharingMode   = vk::SharingMode::eExclusive;
+		ci.initialLayout = vk::ImageLayout::eUndefined;
+		const auto created = device.createImage(ci);
+		if (created.result != vk::Result::eSuccess) return Fail("vkCreateImage with the modifier", static_cast<int>(created.result));
+		const vk::Image image        = created.value;
+		const auto      requirements = device.getImageMemoryRequirements(image);
+		const auto      properties   = device.getMemoryFdPropertiesKHR(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, piece.fd);
+		const uint32_t  types        = properties.result == vk::Result::eSuccess
+		                                   ? properties.value.memoryTypeBits & requirements.memoryTypeBits
+		                                   : 0u;
+		if (types == 0 || requirements.size > piece.bo_size) {
+			device.destroyImage(image);
+			return Fail("memory types / size", static_cast<int>(types));
+		}
+		const int fd = ::dup(piece.fd); // the import takes ownership
+		if (fd < 0) {
+			device.destroyImage(image);
+			return Fail("dup", errno);
+		}
+		vk::MemoryDedicatedAllocateInfo dedicated {};
+		dedicated.image = image;
+		vk::ImportMemoryFdInfoKHR import {};
+		import.handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+		import.fd         = fd;
+		import.pNext      = &dedicated;
+		vk::MemoryAllocateInfo allocate {};
+		allocate.pNext           = &import;
+		allocate.allocationSize  = piece.bo_size;
+		allocate.memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(types));
+		const auto allocated     = device.allocateMemory(allocate);
+		if (allocated.result != vk::Result::eSuccess) {
+			::close(fd);
+			device.destroyImage(image);
+			return Fail("vkAllocateMemory (dma-buf import)", static_cast<int>(allocated.result));
+		}
+		if (device.bindImageMemory(image, allocated.value, 0) != vk::Result::eSuccess) {
+			device.freeMemory(allocated.value);
+			device.destroyImage(image);
+			return Fail("vkBindImageMemory", 0);
+		}
+		e.image  = image;
+		e.memory = allocated.value;
+		return true;
+	}
+
+	std::mutex         m_mutex;
+	std::vector<Entry> m_entries;
+	uint64_t           m_tick     = 0;
+	uint64_t           m_imported = 0;
+	uint64_t           m_evicted  = 0;
+	bool               m_failed   = false;
+	std::atomic<uint32_t> m_refused {0};
+};
+
+static TiledImports& GetTiledImports() {
+	static TiledImports t;
+	return t;
+}
+
+// KYTY_PRESENT_DCC_COMPARE=N (test, read once; unset or 0: off). Needs the BC-250 test RADV (Mesa patch 0008) with
+// RADV_BC250_KYTY_DCC_IMPORT=1, native primary mode and the plain copy keeping DCC (KYTY_NATIVE_GPU_DISPLAY_COPY 2,
+// the default). Every Nth flip that is taken from a plain copy of a buffer the title draws with DCC (once that DCC is
+// learned): the title's buffer is imported with its DCC as one Vulkan image (DRM format modifier 0x020000000091bb02:
+// GFX10 SW_64KB_R_X, DCC with 64-byte independent blocks, constant encode, pipe-aligned, PIPE_XOR_BITS 4; pixels
+// and the learned metadata as two DISJOINT memory planes, each one dma-buf piece), and that image and the plain copy
+// (the linear pixels KYTY_PRESENT_DIRECT_DETILE detiled for this flip; the plain buffer is several dma-buf pieces) are
+// copied into two host buffers. Runs only on the DIRECT_DETILE path. A worker
+// thread compares them byte for byte once the GPU is done and logs one line. One comparison in flight, at most
+// kMaxCompares a session; imports cached (kMax, least recently used evicted after the GPU is past it). What is shown
+// does not change. The first failure turns it off for the session.
+// KYTY_PRESENT_DCC_IMPORT (opt-in, off by default; needs the side RADV with patch 0008 and RADV_BC250_KYTY_DCC_IMPORT=1,
+// the DIRECT_DETILE path, native primary rendering with GEM backing): a flip of a DCC display buffer (presented from
+// its plain copy, DisplayCopyMode 2) is shown by importing the title's buffer with its learned DCC (DccCompare's
+// import, cached, carved into VRAM like the compare's) and copying it into the frame. =1: shown so, and from the
+// first good import of a buffer on the translator leaves that buffer's copy pass out (Pm4Translator::DisplayCopy::
+// skip); an import that fails later brings the pass back (that frame shows a stale plain copy). =2 (control for
+// measurements): the same carve and import, the plain copy shown and the pass kept. Anything else: off.
+static int PresentDccImport() {
+	static const int mode = [] {
+		const char* v = std::getenv("KYTY_PRESENT_DCC_IMPORT");
+		// =3: as 1 (NativeGpu::DccImportFreesPlain gives the plain buffers' RAM back as well).
+		return v != nullptr && v[0] >= '1' && v[0] <= '3' && v[1] == '\0' ? (v[0] == '3' ? 1 : v[0] - '0') : 0;
+	}();
+	return mode;
+}
+
+static uint32_t PresentDccCompareEvery() {
+	static const uint32_t every = [] {
+		const char* v = std::getenv("KYTY_PRESENT_DCC_COMPARE");
+		if (v == nullptr) return 0u;
+		const long n = std::strtol(v, nullptr, 10);
+		return n > 0 && n < 100000 ? static_cast<uint32_t>(n) : 0u;
+	}();
+	return every;
+}
+
+class DccCompare {
+public:
+	static constexpr uint64_t kModifier    = 0x020000000091bb02ull;
+	static constexpr size_t   kMax         = 8;
+	static constexpr uint32_t kMaxCompares = 40;
+
+	// KYTY_PRESENT_DCC_IMPORT: the flip's buffer through its DCC import, or null (the plain copy is shown).
+	vk::Image ForPresent(GraphicContext& ctx, CommandScheduler& scheduler, const ImageInfo& info, vk::Format format,
+	                     NativeGpu::NativeDisplayDcc* out) {
+		std::lock_guard lock(m_mutex);
+		if (m_off) return nullptr;
+		NativeGpu::NativeDisplayDcc d;
+		if (!NativeGpu::ShadowDisplayDccOf(info.data.address, &d)) return Once(0, "the flip is not taken from a plain copy"), nullptr;
+		if (d.dcc == 0) return Once(1, "the title's DCC is not learned yet"), nullptr;
+		if (d.width != info.extent.width || d.height != info.extent.height) return Once(2, "plain copy and buffer differ in size"), nullptr;
+		if (!ctx.drm_modifier_import_enabled) return Off("VK_EXT_image_drm_format_modifier not enabled", 0), nullptr;
+		if (!m_checked) {
+			m_checked = true;
+			if (!Listed(ctx, format)) {
+				Off("the modifier is not offered for this format (not the test RADV, or RADV_BC250_KYTY_DCC_IMPORT unset)",
+				    static_cast<int>(format));
+				return nullptr;
+			}
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_IMPORT=%d: %s\n", PresentDccImport(),
+			             PresentDccImport() == 1 ? "DCC display buffers shown through their import, copy passes left out"
+			                                     : "control: imports made, plain copies shown, copy passes kept");
+		}
+		const auto image = GetDcc(ctx, scheduler, d, format);
+		*out             = d;
+		return image;
+	}
+
+	void Maybe(GraphicContext& ctx, CommandScheduler& scheduler, CommandBuffer& buffer, const ImageInfo& info, vk::Format format,
+	           const TextureCache::VideoOutUpload& upload) {
+		std::lock_guard lock(m_mutex);
+		if (m_off || m_started >= kMaxCompares || m_busy.load(std::memory_order_acquire)) return;
+		if (m_flips++ % PresentDccCompareEvery() != 0) return;
+		NativeGpu::NativeDisplayDcc d;
+		if (!NativeGpu::ShadowDisplayDccOf(info.data.address, &d)) return Once(0, "the flip is not taken from a plain copy");
+		if (d.dcc == 0) return Once(1, "the title's DCC is not learned yet");
+		if (d.width != info.extent.width || d.height != info.extent.height) return Once(2, "plain copy and buffer differ in size");
+		if (!ctx.drm_modifier_import_enabled) return Off("VK_EXT_image_drm_format_modifier not enabled", 0);
+		if (!m_checked) {
+			m_checked = true;
+			if (!Listed(ctx, format)) {
+				return Off("the modifier is not offered for this format (not the test RADV, or RADV_BC250_KYTY_DCC_IMPORT unset)",
+				           static_cast<int>(format));
+			}
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_COMPARE: every %u flips, at most %u comparisons\n",
+			             PresentDccCompareEvery(), kMaxCompares);
+		}
+		for (const auto& c: upload.copies) {
+			if (c.imageSubresource.mipLevel != 0 || c.imageSubresource.baseArrayLayer != 0 || c.imageOffset.z != 0 ||
+			    c.imageOffset.x < 0 || c.imageOffset.y < 0 ||
+			    static_cast<uint64_t>(c.imageOffset.x) + c.imageExtent.width > d.width ||
+			    static_cast<uint64_t>(c.imageOffset.y) + c.imageExtent.height > d.height) {
+				return Once(3, "the detile's copies are not plain 2D regions of the buffer");
+			}
+		}
+		const auto image = GetDcc(ctx, scheduler, d, format);
+		if (!image) return;
+		const uint64_t bytes = static_cast<uint64_t>(d.width) * d.height * 4u;
+		Host           a;
+		Host           b;
+		Host           c; // raw-read control: the same pixels without DCC (empty when that import failed)
+		if (!MakeHost(ctx, bytes, a) || !MakeHost(ctx, bytes, b) || (m_last_raw && !MakeHost(ctx, bytes, c))) {
+			FreeHost(ctx.device, a);
+			FreeHost(ctx.device, b);
+			FreeHost(ctx.device, c);
+			return Off("host buffers", 0);
+		}
+		const vk::Image raw = m_last_raw;
+		buffer.EndRendering();
+		auto                                   command = buffer.Handle();
+		std::array<vk::ImageMemoryBarrier2, 1> barriers {};
+		for (auto& barrier: barriers) {
+			barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
+			barrier.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
+			barrier.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+			barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
+			barrier.oldLayout           = vk::ImageLayout::eGeneral;
+			barrier.newLayout           = vk::ImageLayout::eGeneral;
+			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		}
+		// The title's GPU writes the buffer and its metadata outside this device: acquire both from the external
+		// owner each time, keeping the contents (GENERAL, never UNDEFINED).
+		barriers[0].image               = image;
+		barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+		barriers[0].dstQueueFamilyIndex = ctx.queue_family;
+		vk::DependencyInfo dependency {};
+		dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
+		dependency.pImageMemoryBarriers    = barriers.data();
+		command.pipelineBarrier2(dependency);
+		vk::BufferImageCopy region {};
+		region.imageSubresource = vk::ImageSubresourceLayers {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		region.imageExtent      = vk::Extent3D {d.width, d.height, 1};
+		command.copyImageToBuffer(image, vk::ImageLayout::eGeneral, a.buffer, 1, &region);
+		if (raw) {
+			vk::ImageMemoryBarrier2 rb = barriers[0];
+			rb.image               = raw;
+			rb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			rb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			vk::DependencyInfo raw_dependency {};
+			raw_dependency.imageMemoryBarrierCount = 1;
+			raw_dependency.pImageMemoryBarriers    = &rb;
+			command.pipelineBarrier2(raw_dependency);
+			command.copyImageToBuffer(raw, vk::ImageLayout::eGeneral, c.buffer, 1, &region);
+		}
+		// The plain copy: DIRECT_DETILE's linear pixels in its scratch buffer (made visible to transfer reads by
+		// UploadFrom's barrier), row by row into the same linear layout.
+		std::vector<vk::BufferCopy> rows;
+		for (const auto& c: upload.copies) {
+			const uint64_t row_len = c.bufferRowLength != 0 ? c.bufferRowLength : c.imageExtent.width;
+			for (uint32_t y = 0; y < c.imageExtent.height; y++) {
+				vk::BufferCopy row {};
+				row.srcOffset = c.bufferOffset + row_len * 4u * y;
+				row.dstOffset = ((static_cast<uint64_t>(c.imageOffset.y) + y) * d.width + static_cast<uint64_t>(c.imageOffset.x)) * 4u;
+				row.size      = static_cast<uint64_t>(c.imageExtent.width) * 4u;
+				rows.push_back(row);
+			}
+		}
+		command.copyBuffer(upload.buffer, b.buffer, static_cast<uint32_t>(rows.size()), rows.data());
+		// The scratch buffer is reused by the next detile: this read ends before any later write to it.
+		vk::BufferMemoryBarrier2 scratch {};
+		scratch.srcStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+		scratch.srcAccessMask       = vk::AccessFlagBits2::eTransferRead;
+		scratch.dstStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
+		scratch.dstAccessMask       = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+		scratch.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		scratch.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		scratch.buffer              = upload.buffer;
+		scratch.offset              = upload.offset;
+		scratch.size                = upload.size;
+		vk::DependencyInfo after_scratch {};
+		after_scratch.bufferMemoryBarrierCount = 1;
+		after_scratch.pBufferMemoryBarriers    = &scratch;
+		command.pipelineBarrier2(after_scratch);
+		vk::MemoryBarrier2 host {};
+		host.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+		host.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+		host.dstStageMask  = vk::PipelineStageFlagBits2::eHost;
+		host.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+		vk::DependencyInfo to_host {};
+		to_host.memoryBarrierCount = 1;
+		to_host.pMemoryBarriers    = &host;
+		command.pipelineBarrier2(to_host);
+		m_busy.store(true, std::memory_order_release);
+		const uint32_t n      = ++m_started;
+		auto*          busy   = &m_busy;
+		const auto     device = ctx.device;
+		scheduler.DeferOperation([device, a, b, c, d, n, bytes, busy]() {
+			std::thread([device, a, b, c, d, n, bytes, busy]() { Compare(device, a, b, c, d, n, bytes, busy); }).detach();
+		});
+	}
+
+private:
+	struct Entry {
+		ino_t            pix_ino   = 0;
+		uint64_t         pix_off   = 0;
+		ino_t            meta_ino  = 0;
+		uint64_t         meta_off  = 0;
+		uint32_t         width     = 0;
+		uint32_t         height    = 0;
+		vk::Format       format    = vk::Format::eUndefined;
+		vk::Image        image     = nullptr;
+		vk::DeviceMemory memory[2] = {nullptr, nullptr}; // [1] null when both planes share one dma-buf
+		vk::Image        raw       = nullptr;            // the pixels without DCC, on memory[0] (raw-read control)
+		uint64_t         last_use  = 0;
+	};
+	struct Host {
+		vk::Buffer       buffer   = nullptr;
+		vk::DeviceMemory memory   = nullptr;
+		bool             coherent = false;
+	};
+
+	void Once(int bit, const char* why) {
+		if ((m_said & (1u << bit)) == 0) {
+			m_said |= 1u << bit;
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_%s: not yet: %s\n", PresentDccImport() != 0 ? "IMPORT" : "COMPARE", why);
+		}
+	}
+	void Off(const char* why, int code) {
+		m_off = true;
+		std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_%s: off for the session: %s (%d)\n", PresentDccImport() != 0 ? "IMPORT" : "COMPARE",
+		             why, code);
+	}
+
+	static bool Listed(GraphicContext& ctx, vk::Format format) {
+		vk::DrmFormatModifierPropertiesListEXT list {};
+		vk::FormatProperties2                  props {};
+		props.pNext = &list;
+		ctx.physical_device.getFormatProperties2(format, &props);
+		std::vector<vk::DrmFormatModifierPropertiesEXT> mods(list.drmFormatModifierCount);
+		list.pDrmFormatModifierProperties = mods.data();
+		ctx.physical_device.getFormatProperties2(format, &props);
+		const auto need = vk::FormatFeatureFlagBits::eDisjoint | vk::FormatFeatureFlagBits::eTransferSrc;
+		for (const auto& m: mods) {
+			if (m.drmFormatModifier == kModifier) {
+				return m.drmFormatModifierPlaneCount == 2 && (m.drmFormatModifierTilingFeatures & need) == need;
+			}
+		}
+		return false;
+	}
+
+	vk::Image GetDcc(GraphicContext& ctx, CommandScheduler& scheduler, const NativeGpu::NativeDisplayDcc& d, vk::Format format) {
+		std::vector<NativeGpu::NativeDmabufPiece> px;
+		std::vector<NativeGpu::NativeDmabufPiece> md;
+		if (!NativeGpu::ShadowDmabufPieces(d.source, d.size, px) || px.size() != 1 || px[0].len < d.size) {
+			Once(4, "the title's pixels are not one dma-buf piece");
+			return nullptr;
+		}
+		if (d.dcc_size == 0 || !NativeGpu::ShadowDmabufPieces(d.dcc, d.dcc_size, md) || md.size() != 1 || md[0].len < d.dcc_size) {
+			// The metadata the title draws with is learned after registration, so it was not carved then: carve it
+			// now, once per address (at most kMax). GPU writes during the carve's copy go to the old blocks and are
+			// lost (gemBacking.h, CarveGuestRange): the first comparisons after it may differ.
+			if (d.dcc_size != 0 && std::find(m_meta_carves.begin(), m_meta_carves.end(), d.dcc) == m_meta_carves.end() &&
+			    m_meta_carves.size() < kMax) {
+				m_meta_carves.push_back(d.dcc);
+				const uint64_t size = (d.dcc_size + 0xfffu) & ~0xfffull; // 4 KiB pages: titles pack it against the next range (Yotei)
+				const bool     ok   = NativeGpu::ShadowCarveForTiledImport(d.dcc, size);
+				std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_COMPARE: learned metadata 0x%llx (+0x%llx, %zu pieces) %s\n",
+				             static_cast<unsigned long long>(d.dcc), static_cast<unsigned long long>(size), md.size(),
+				             ok ? "carved into one VRAM buffer" : "not carved");
+			}
+			Once(5, "the learned metadata is not one dma-buf piece");
+			return nullptr;
+		}
+		struct stat sp {};
+		struct stat sm {};
+		if (::fstat(px[0].fd, &sp) != 0 || ::fstat(md[0].fd, &sm) != 0) {
+			Once(6, "fstat");
+			return nullptr;
+		}
+		m_tick++;
+		for (auto& e: m_entries) {
+			if (e.pix_ino == sp.st_ino && e.pix_off == px[0].bo_offset && e.meta_ino == sm.st_ino && e.meta_off == md[0].bo_offset &&
+			    e.width == d.width && e.height == d.height && e.format == format) {
+				e.last_use = m_tick;
+				m_last_raw = e.raw;
+				return e.image;
+			}
+		}
+		m_last_raw = nullptr;
+		Entry e {sp.st_ino, px[0].bo_offset, sm.st_ino, md[0].bo_offset, d.width, d.height, format};
+		if (!Import(ctx, px[0], md[0], sp.st_ino == sm.st_ino, e)) return nullptr;
+		if (m_entries.size() >= kMax) {
+			auto lru = std::min_element(m_entries.begin(), m_entries.end(),
+			                            [](const Entry& x, const Entry& y) { return x.last_use < y.last_use; });
+			scheduler.DeferOperation([device = ctx.device, old = *lru]() {
+				device.destroyImage(old.image);
+				if (old.raw) device.destroyImage(old.raw);
+				for (const auto& m: old.memory) {
+					if (m) device.freeMemory(m);
+				}
+			});
+			m_entries.erase(lru);
+		}
+		e.last_use = m_tick;
+		m_last_raw = e.raw;
+		m_entries.push_back(e);
+		std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_COMPARE: imported buffer 0x%llx with DCC 0x%llx (registered 0x%llx; T# "
+		             "dwords 6/7 0x%08x 0x%08x), %ux%u format %d: pixels at dma-buf offset 0x%llx of 0x%llx, metadata at 0x%llx of "
+		             "0x%llx%s, %zu cached\n", static_cast<unsigned long long>(d.source), static_cast<unsigned long long>(d.dcc),
+		             static_cast<unsigned long long>(d.registered_dcc), d.dcc6, d.dcc7, d.width, d.height, static_cast<int>(format),
+		             static_cast<unsigned long long>(px[0].bo_offset), static_cast<unsigned long long>(px[0].bo_size),
+		             static_cast<unsigned long long>(md[0].bo_offset), static_cast<unsigned long long>(md[0].bo_size),
+		             sp.st_ino == sm.st_ino ? " (same dma-buf)" : "", m_entries.size());
+		return e.image;
+	}
+
+	vk::DeviceMemory ImportFd(GraphicContext& ctx, const NativeGpu::NativeDmabufPiece& piece, uint32_t type_bits) {
+		const auto properties = ctx.device.getMemoryFdPropertiesKHR(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, piece.fd);
+		const uint32_t types  = properties.result == vk::Result::eSuccess ? properties.value.memoryTypeBits & type_bits : 0u;
+		if (types == 0) return nullptr;
+		const int fd = ::dup(piece.fd); // the import takes ownership
+		if (fd < 0) return nullptr;
+		vk::ImportMemoryFdInfoKHR import {};
+		import.handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+		import.fd         = fd;
+		vk::MemoryAllocateInfo allocate {};
+		allocate.pNext           = &import; // no dedicated allocation: DISJOINT images may not have one
+		allocate.allocationSize  = piece.bo_size;
+		allocate.memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(types));
+		const auto allocated     = ctx.device.allocateMemory(allocate);
+		if (allocated.result != vk::Result::eSuccess) {
+			::close(fd);
+			return nullptr;
+		}
+		return allocated.value;
+	}
+
+	bool Import(GraphicContext& ctx, const NativeGpu::NativeDmabufPiece& px, const NativeGpu::NativeDmabufPiece& md, bool same, Entry& e) {
+		const auto& device = ctx.device;
+		if ((px.bo_offset & 4095u) != 0 || (md.bo_offset & 4095u) != 0) {
+			Once(7, "a plane offset is not 4 KiB aligned");
+			return false;
+		}
+		std::array<vk::SubresourceLayout, 2> planes {};
+		planes[0].offset   = px.bo_offset;
+		planes[0].rowPitch = static_cast<uint64_t>((e.width + 127u) & ~127u) * 4u;
+		planes[1].offset   = md.bo_offset;
+		planes[1].rowPitch = planes[0].rowPitch;
+		vk::ImageDrmFormatModifierExplicitCreateInfoEXT modifier {};
+		modifier.drmFormatModifier           = kModifier;
+		modifier.drmFormatModifierPlaneCount = 2;
+		modifier.pPlaneLayouts               = planes.data();
+		vk::ExternalMemoryImageCreateInfo external {};
+		external.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+		external.pNext       = &modifier;
+		vk::ImageCreateInfo ci {};
+		ci.pNext         = &external;
+		ci.flags         = vk::ImageCreateFlagBits::eDisjoint;
+		ci.imageType     = vk::ImageType::e2D;
+		ci.format        = e.format;
+		ci.extent        = vk::Extent3D {e.width, e.height, 1};
+		ci.mipLevels     = 1;
+		ci.arrayLayers   = 1;
+		ci.samples       = vk::SampleCountFlagBits::e1;
+		ci.tiling        = vk::ImageTiling::eDrmFormatModifierEXT;
+		ci.usage         = vk::ImageUsageFlagBits::eTransferSrc;
+		ci.sharingMode   = vk::SharingMode::eExclusive;
+		ci.initialLayout = vk::ImageLayout::eUndefined;
+		const auto created = device.createImage(ci);
+		if (created.result != vk::Result::eSuccess) {
+			Off("vkCreateImage with the DCC modifier", static_cast<int>(created.result));
+			return false;
+		}
+		const vk::Image image = created.value;
+		auto requirement = [&](vk::ImageAspectFlagBits aspect) {
+			vk::ImagePlaneMemoryRequirementsInfo plane {};
+			plane.planeAspect = aspect;
+			vk::ImageMemoryRequirementsInfo2 info {};
+			info.pNext = &plane;
+			info.image = image;
+			return device.getImageMemoryRequirements2(info).memoryRequirements;
+		};
+		const auto r0 = requirement(vk::ImageAspectFlagBits::eMemoryPlane0EXT);
+		const auto r1 = requirement(vk::ImageAspectFlagBits::eMemoryPlane1EXT);
+		if (r0.size > px.bo_size || r1.size > md.bo_size) {
+			device.destroyImage(image);
+			Once(8, "a plane does not fit its dma-buf");
+			return false;
+		}
+		const vk::DeviceMemory m0 = ImportFd(ctx, px, same ? r0.memoryTypeBits & r1.memoryTypeBits : r0.memoryTypeBits);
+		const vk::DeviceMemory m1 = same || !m0 ? nullptr : ImportFd(ctx, md, r1.memoryTypeBits);
+		if (!m0 || (!same && !m1)) {
+			if (m0) device.freeMemory(m0);
+			device.destroyImage(image);
+			Off("dma-buf import", 0);
+			return false;
+		}
+		std::array<vk::BindImagePlaneMemoryInfo, 2> plane_binds {};
+		plane_binds[0].planeAspect = vk::ImageAspectFlagBits::eMemoryPlane0EXT;
+		plane_binds[1].planeAspect = vk::ImageAspectFlagBits::eMemoryPlane1EXT;
+		std::array<vk::BindImageMemoryInfo, 2> binds {};
+		for (size_t i = 0; i < 2; i++) {
+			binds[i].pNext        = &plane_binds[i];
+			binds[i].image        = image;
+			binds[i].memory       = i == 0 || same ? m0 : m1;
+			binds[i].memoryOffset = 0; // the plane layouts carry the offsets
+		}
+		const auto bound = device.bindImageMemory2(static_cast<uint32_t>(binds.size()), binds.data());
+		if (bound != vk::Result::eSuccess) {
+			device.freeMemory(m0);
+			if (m1) device.freeMemory(m1);
+			device.destroyImage(image);
+			Off("vkBindImageMemory2 of the two planes", static_cast<int>(bound));
+			return false;
+		}
+		e.image     = image;
+		e.memory[0] = m0;
+		e.memory[1] = m1;
+		e.raw       = PresentDccCompareEvery() != 0 ? ImportRaw(ctx, px, m0, e) : nullptr;
+		return true;
+	}
+
+	// The raw-read control: the pixel plane alone as an image with the plain render-target modifier (no DCC), bound to
+	// the pixel dma-buf's memory. Null when that fails (logged once): the comparison then runs without the control.
+	vk::Image ImportRaw(GraphicContext& ctx, const NativeGpu::NativeDmabufPiece& px, vk::DeviceMemory memory, const Entry& e) {
+		const auto&           device = ctx.device;
+		vk::SubresourceLayout plane {};
+		plane.offset   = px.bo_offset;
+		plane.rowPitch = static_cast<uint64_t>((e.width + 127u) & ~127u) * 4u;
+		vk::ImageDrmFormatModifierExplicitCreateInfoEXT modifier {};
+		modifier.drmFormatModifier           = 0x0200000000801b02ull;
+		modifier.drmFormatModifierPlaneCount = 1;
+		modifier.pPlaneLayouts               = &plane;
+		vk::ExternalMemoryImageCreateInfo external {};
+		external.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+		external.pNext       = &modifier;
+		vk::ImageCreateInfo ci {};
+		ci.pNext         = &external;
+		ci.imageType     = vk::ImageType::e2D;
+		ci.format        = e.format;
+		ci.extent        = vk::Extent3D {e.width, e.height, 1};
+		ci.mipLevels     = 1;
+		ci.arrayLayers   = 1;
+		ci.samples       = vk::SampleCountFlagBits::e1;
+		ci.tiling        = vk::ImageTiling::eDrmFormatModifierEXT;
+		ci.usage         = vk::ImageUsageFlagBits::eTransferSrc;
+		ci.sharingMode   = vk::SharingMode::eExclusive;
+		ci.initialLayout = vk::ImageLayout::eUndefined;
+		const auto created = device.createImage(ci);
+		if (created.result != vk::Result::eSuccess) {
+			Once(9, "raw-read control: vkCreateImage with the plain modifier failed");
+			return nullptr;
+		}
+		const auto requirements = device.getImageMemoryRequirements(created.value);
+		if (requirements.size > px.bo_size || device.bindImageMemory(created.value, memory, 0) != vk::Result::eSuccess) {
+			device.destroyImage(created.value);
+			Once(10, "raw-read control: the plain image does not fit or bind");
+			return nullptr;
+		}
+		return created.value;
+	}
+
+	static bool MakeHost(GraphicContext& ctx, uint64_t bytes, Host& h) {
+		vk::BufferCreateInfo bi {};
+		bi.size        = bytes;
+		bi.usage       = vk::BufferUsageFlagBits::eTransferDst;
+		bi.sharingMode = vk::SharingMode::eExclusive;
+		const auto created = ctx.device.createBuffer(bi);
+		if (created.result != vk::Result::eSuccess) return false;
+		h.buffer           = created.value;
+		const auto req     = ctx.device.getBufferMemoryRequirements(h.buffer);
+		const auto& mp     = ctx.physical_device_memory_properties;
+		uint32_t   type    = UINT32_MAX;
+		const vk::MemoryPropertyFlags want[2] = {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached,
+		                                         vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent};
+		for (int pass = 0; pass < 2 && type == UINT32_MAX; pass++) {
+			for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+				if ((req.memoryTypeBits & (1u << i)) != 0 && (mp.memoryTypes[i].propertyFlags & want[pass]) == want[pass]) {
+					type = i;
+					break;
+				}
+			}
+		}
+		if (type == UINT32_MAX) return false;
+		vk::MemoryAllocateInfo allocate {};
+		allocate.allocationSize  = req.size;
+		allocate.memoryTypeIndex = type;
+		const auto allocated     = ctx.device.allocateMemory(allocate);
+		if (allocated.result != vk::Result::eSuccess) return false;
+		h.memory   = allocated.value;
+		h.coherent = (mp.memoryTypes[type].propertyFlags & vk::MemoryPropertyFlagBits::eHostCoherent) ? true : false;
+		return ctx.device.bindBufferMemory(h.buffer, h.memory, 0) == vk::Result::eSuccess;
+	}
+
+	static void FreeHost(vk::Device device, const Host& h) {
+		if (h.buffer) device.destroyBuffer(h.buffer);
+		if (h.memory) device.freeMemory(h.memory);
+	}
+
+	static void Compare(vk::Device device, Host a, Host b, Host c, NativeGpu::NativeDisplayDcc d, uint32_t n, uint64_t bytes,
+	                    std::atomic<bool>* busy) {
+		const auto ma = device.mapMemory(a.memory, 0, VK_WHOLE_SIZE);
+		const auto mb = device.mapMemory(b.memory, 0, VK_WHOLE_SIZE);
+		void*      mc = nullptr;
+		if (c.memory) {
+			const auto m = device.mapMemory(c.memory, 0, VK_WHOLE_SIZE);
+			mc           = m.result == vk::Result::eSuccess ? m.value : nullptr;
+		}
+		if (ma.result == vk::Result::eSuccess && mb.result == vk::Result::eSuccess) {
+			for (const Host* h: {&a, &b, &c}) {
+				if (h->memory && !h->coherent) {
+					vk::MappedMemoryRange range {};
+					range.memory = h->memory;
+					range.size   = VK_WHOLE_SIZE;
+					(void)device.invalidateMappedMemoryRanges(1, &range);
+				}
+			}
+			const auto*    pa    = static_cast<const uint32_t*>(ma.value);
+			const auto*    pb    = static_cast<const uint32_t*>(mb.value);
+			const auto*    pc    = static_cast<const uint32_t*>(mc);
+			uint64_t       raw_diff = 0;
+			const uint64_t count = bytes / 4u;
+			uint64_t       diff = 0, zero_a = 0, zero_b = 0, first = UINT64_MAX;
+			uint64_t       hash_a = 1469598103934665603ull, hash_b = 1469598103934665603ull;
+			uint32_t       bits = 0;
+			for (uint64_t i = 0; i < count; i++) {
+				const uint32_t x = pa[i];
+				const uint32_t y = pb[i];
+				hash_a           = (hash_a ^ x) * 1099511628211ull;
+				hash_b           = (hash_b ^ y) * 1099511628211ull;
+				zero_a += x == 0 ? 1u : 0u;
+				zero_b += y == 0 ? 1u : 0u;
+				if (pc != nullptr && pc[i] != y) raw_diff++;
+				if (x != y) {
+					if (first == UINT64_MAX) first = i;
+					diff++;
+					bits |= x ^ y;
+				}
+			}
+			char where[160] = "";
+			if (first != UINT64_MAX) {
+				std::snprintf(where, sizeof(where), " (first at %llu,%llu: import 0x%08x, plain 0x%08x; differing bits 0x%08x)",
+				              static_cast<unsigned long long>(first % d.width), static_cast<unsigned long long>(first / d.width),
+				              pa[first], pb[first], bits);
+			}
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_COMPARE: comparison %u: buffer 0x%llx, DCC 0x%llx (T# dwords 6/7 0x%08x "
+			             "0x%08x), %ux%u: %llu of %llu pixels differ%s; hash import %016llx plain %016llx; zero pixels import "
+			             "%llu plain %llu\n", n, static_cast<unsigned long long>(d.source), static_cast<unsigned long long>(d.dcc),
+			             d.dcc6, d.dcc7, d.width, d.height, static_cast<unsigned long long>(diff),
+			             static_cast<unsigned long long>(count), where, static_cast<unsigned long long>(hash_a),
+			             static_cast<unsigned long long>(hash_b), static_cast<unsigned long long>(zero_a),
+			             static_cast<unsigned long long>(zero_b));
+			if (pc != nullptr) {
+				std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_COMPARE: comparison %u raw-read control: the same pixels read "
+				             "without DCC differ from the plain copy in %llu of %llu pixels\n", n,
+				             static_cast<unsigned long long>(raw_diff), static_cast<unsigned long long>(count));
+			}
+		} else {
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_COMPARE: comparison %u: map failed\n", n);
+		}
+		if (ma.result == vk::Result::eSuccess) device.unmapMemory(a.memory);
+		if (mb.result == vk::Result::eSuccess) device.unmapMemory(b.memory);
+		if (mc != nullptr) device.unmapMemory(c.memory);
+		FreeHost(device, a);
+		FreeHost(device, b);
+		FreeHost(device, c);
+		busy->store(false, std::memory_order_release);
+	}
+
+	std::mutex         m_mutex;
+	std::vector<Entry> m_entries;
+	uint64_t           m_tick    = 0;
+	std::vector<uint64_t> m_meta_carves;
+	vk::Image             m_last_raw = nullptr; // GetDcc's entry's raw-read image
+	uint64_t           m_flips   = 0;
+	uint32_t           m_started = 0;
+	uint32_t           m_said    = 0;
+	bool               m_checked = false;
+	bool               m_off     = false;
+	std::atomic<bool>  m_busy {false};
+};
+
+static DccCompare& GetDccCompare() {
+	static DccCompare c;
+	return c;
+}
+
+class PresentGpuTimes {
+public:
+	static PresentGpuTimes& Get() {
+		static PresentGpuTimes t;
+		return t;
+	}
+	static bool On() {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_PRESENT_GPU_TIMES");
+			return v != nullptr && v[0] == '1' && v[1] == '\0';
+		}();
+		return on;
+	}
+	// A record of job `job` (0: job 1, 1: job 2) starts in `cmd` (outside a render pass); returns its first query.
+	uint32_t Begin(const GraphicContext& ctx, vk::CommandBuffer cmd, int job) {
+		std::lock_guard lock(m_mutex);
+		if (!m_pool) {
+			if (m_failed) return kNone;
+			vk::QueryPoolCreateInfo info {};
+			info.queryType  = vk::QueryType::eTimestamp;
+			info.queryCount = kQueries;
+			if (ctx.device.createQueryPool(&info, nullptr, &m_pool) != vk::Result::eSuccess) {
+				m_failed = true;
+				std::fprintf(stderr, "presenter: KYTY_PRESENT_GPU_TIMES: no query pool, off\n");
+				return kNone;
+			}
+			m_device = ctx.device;
+			m_tick_ns = ctx.physical_device_properties.limits.timestampPeriod;
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_GPU_TIMES: on (tick %.2f ns)\n", m_tick_ns);
+		}
+		const uint64_t n    = m_next[job]++;
+		const uint32_t base = (static_cast<uint32_t>(job) * kRecords + static_cast<uint32_t>(n % kRecords)) * 3u;
+		if (n >= kLag) Collect(job, (static_cast<uint32_t>(job) * kRecords + static_cast<uint32_t>((n - kLag) % kRecords)) * 3u);
+		cmd.resetQueryPool(m_pool, base, 3);
+		cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool, base);
+		return base;
+	}
+	void Mark(vk::CommandBuffer cmd, uint32_t base, uint32_t i) {
+		if (base == kNone) return;
+		cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool, base + i);
+	}
+	static constexpr uint32_t kNone = ~0u;
+
+private:
+	static constexpr uint32_t kRecords = 32;
+	static constexpr uint64_t kLag     = 16;
+	static constexpr uint32_t kQueries = 2 * kRecords * 3;
+	static constexpr size_t   kStats   = 600;
+
+	// Under m_mutex: a record written kLag records ago (normally long done; not available yet: skipped).
+	void Collect(int job, uint32_t base) {
+		uint64_t r[6] {}; // value, availability x 3
+		const auto res = m_device.getQueryPoolResults(m_pool, base, 3, sizeof(r), r, 2 * sizeof(uint64_t),
+		                                              vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+		if (res != vk::Result::eSuccess || r[1] == 0 || r[3] == 0 || r[5] == 0 || r[2] < r[0] || r[4] < r[2]) {
+			m_skipped++;
+			return;
+		}
+		const double t0 = static_cast<double>(r[0]), t1 = static_cast<double>(r[2]), t2 = static_cast<double>(r[4]);
+		auto ms = [&](double a, double b) { return (b - a) * m_tick_ns * 1e-6; };
+		if (job == 0) {
+			m_v[0].push_back(ms(t0, t1)); // detile
+			m_v[1].push_back(ms(t1, t2)); // copy into the frame image
+			m_j1_end[m_j1_n++ % 128] = r[4];
+		} else {
+			m_v[2].push_back(ms(t0, t1)); // job 2 start to the present pass (overlay preparation, barriers)
+			m_v[3].push_back(ms(t1, t2)); // RecordPresentCommands' work (blit into the swapchain image, overlay)
+			uint64_t best = 0; // the latest job-1 end before this job 2 started
+			for (uint64_t i = 0; i < std::min<uint64_t>(m_j1_n, 128); i++) {
+				if (m_j1_end[i] <= r[0] && m_j1_end[i] > best) best = m_j1_end[i];
+			}
+			if (best != 0 && ms(static_cast<double>(best), t0) < 50.0) m_v[4].push_back(ms(static_cast<double>(best), t0));
+		}
+		if (m_v[0].size() >= kStats) Report();
+	}
+	void Report() {
+		static const char* names[5] = {"job 1 detile", "job 1 copy into the frame", "job 2 before the pass",
+		                               "job 2 present pass", "job 1 end to job 2 start (GPU)"};
+		std::string line = "presenter: KYTY_PRESENT_GPU_TIMES (ms, p50/p90/mean):";
+		for (int i = 0; i < 5; i++) {
+			auto& v = m_v[i];
+			if (v.empty()) continue;
+			std::sort(v.begin(), v.end());
+			double sum = 0;
+			for (double x: v) sum += x;
+			char buf[128];
+			std::snprintf(buf, sizeof(buf), " %s %.3f/%.3f/%.3f (n %zu);", names[i], v[v.size() / 2], v[v.size() * 9 / 10],
+			              sum / static_cast<double>(v.size()), v.size());
+			line += buf;
+			v.clear();
+		}
+		std::fprintf(stderr, "%s skipped %llu\n", line.c_str(), static_cast<unsigned long long>(m_skipped));
+		m_skipped = 0;
+	}
+
+	std::mutex          m_mutex;
+	vk::Device          m_device = nullptr;
+	vk::QueryPool       m_pool   = nullptr;
+	bool                m_failed = false;
+	double              m_tick_ns = 1.0;
+	uint64_t            m_next[2] {};
+	uint64_t            m_skipped = 0;
+	std::vector<double> m_v[5];
+	uint64_t            m_j1_end[128] {};
+	uint64_t            m_j1_n = 0;
+};
+
 Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(window)) {}
 
 Presenter::~Presenter() = default;
@@ -1318,14 +2271,92 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	// (the sRGB views map to UNORM of the same layout; the frame generation's A2R10G10B10 swap needs the blit).
 	const bool same_bits = frame_format == info.pixel_format || info.pixel_format == vk::Format::eR8G8B8A8Srgb ||
 	                       info.pixel_format == vk::Format::eB8G8R8A8Srgb;
+	// KYTY_PRESENT_DCC_IMPORT: the title's DCC display buffer through RADV's DCC import, one copy into the frame (=1);
+	// =2 imports only (control).
+	if (!headset && same_bits && PresentDccImport() != 0 && NativeGpu::ShadowShowsNativeFrames()) {
+		const auto copy_format = info.pixel_format == vk::Format::eR8G8B8A8Srgb   ? vk::Format::eR8G8B8A8Unorm
+		                         : info.pixel_format == vk::Format::eB8G8R8A8Srgb ? vk::Format::eB8G8R8A8Unorm
+		                                                                           : info.pixel_format;
+		NativeGpu::NativeDisplayDcc d;
+		const auto source = GetDccCompare().ForPresent(m_impl->window.graphic_ctx, m_impl->renderer.GetCommandScheduler(), info,
+		                                               copy_format, &d);
+		if (source && PresentDccImport() == 1) {
+			uint32_t ts = PresentGpuTimes::kNone;
+			if (PresentGpuTimes::On()) {
+				buffer.EndRendering();
+				ts = PresentGpuTimes::Get().Begin(m_impl->window.graphic_ctx, buffer.Handle(), 0);
+			}
+			frame->Configure(m_impl->window.graphic_ctx, {info.extent.width, info.extent.height}, frame_format);
+			frame->CopyFromDcc(buffer, source, {info.extent.width, info.extent.height}, m_impl->window.graphic_ctx.queue_family);
+			PresentGpuTimes::Get().Mark(buffer.Handle(), ts, 1); // the one copy is reported as the "detile" part
+			PresentGpuTimes::Get().Mark(buffer.Handle(), ts, 2);
+			if (NativeGpu::ShadowDisplayImported(info.data.address, d.dcc, true)) {
+				std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_IMPORT: buffer 0x%llx (DCC 0x%llx) shown through its DCC import; "
+				             "its copy pass is left out from the next frames\n",
+				             static_cast<unsigned long long>(d.source), static_cast<unsigned long long>(d.dcc));
+			}
+			// =3: the presenter's imports of a plain copy given back would keep its memory.
+			std::vector<uint64_t> released;
+			NativeGpu::ShadowTakeReleasedDmabufs(released);
+			if (!released.empty()) {
+				const uint64_t dropped = m_impl->renderer.GetTextureCache().ForgetDmabufs(released);
+				std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_IMPORT=3: %zu exported buffer(s) of a plain copy given back; %llu MiB of "
+				             "imports (and the mirror) dropped\n", released.size(), static_cast<unsigned long long>(dropped >> 20u));
+			}
+			return *frame;
+		}
+		if (PresentDccImport() == 1 && d.source != 0 && NativeGpu::ShadowDisplayImported(info.data.address, 0, false)) {
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_IMPORT: buffer 0x%llx (DCC 0x%llx): import failed after its copy pass "
+			             "was left out; the pass comes back (this frame may show a stale plain copy)\n",
+			             static_cast<unsigned long long>(d.source), static_cast<unsigned long long>(d.dcc));
+		}
+	}
+	// KYTY_PRESENT_TILED_IMPORT: the display buffer imported as a tiled image, one copy into the frame.
+	if (!headset && same_bits && PresentTiledImport() && NativeGpu::ShadowShowsNativeFrames()) {
+		bool       fresh  = false;
+		const auto source = GetTiledImports().Get(m_impl->window.graphic_ctx, m_impl->renderer.GetCommandScheduler(), info,
+		                                          frame_format, &fresh);
+		if (source) {
+			uint32_t ts = PresentGpuTimes::kNone;
+			if (PresentGpuTimes::On()) {
+				buffer.EndRendering();
+				ts = PresentGpuTimes::Get().Begin(m_impl->window.graphic_ctx, buffer.Handle(), 0);
+			}
+			frame->Configure(m_impl->window.graphic_ctx, {info.extent.width, info.extent.height}, frame_format);
+			frame->CopyFromTiled(buffer, source, {info.extent.width, info.extent.height}, fresh);
+			PresentGpuTimes::Get().Mark(buffer.Handle(), ts, 1); // the one copy is reported as the "detile" part
+			PresentGpuTimes::Get().Mark(buffer.Handle(), ts, 2);
+			static std::atomic<bool> told {false};
+			if (!told.exchange(true)) {
+				std::fprintf(stderr, "presenter: KYTY_PRESENT_TILED_IMPORT: %ux%u display buffer (format %d) copied straight "
+				             "from its tiled import\n", info.extent.width, info.extent.height, static_cast<int>(info.pixel_format));
+			}
+			return *frame;
+		}
+	}
 	// Only frames the native GPU rendered: elsewhere the texture-cache image holds what Kyty drew, not guest memory.
 	if (!headset && same_bits && PresentDirectDetile() && NativeGpu::ShadowShowsNativeFrames()) {
 		TextureCache::VideoOutUpload upload;
 		static std::atomic<bool> told_on {false};
 		static std::atomic<bool> told_off {false};
+		uint32_t ts = PresentGpuTimes::kNone;
+		if (PresentGpuTimes::On()) {
+			buffer.EndRendering(); // a query reset is not allowed inside rendering; the detile ends it anyway
+			ts = PresentGpuTimes::Get().Begin(m_impl->window.graphic_ctx, buffer.Handle(), 0);
+		}
 		if (m_impl->renderer.GetTextureCache().DetileVideoOut(info, &upload)) {
+			PresentGpuTimes::Get().Mark(buffer.Handle(), ts, 1);
 			frame->Configure(m_impl->window.graphic_ctx, {info.extent.width, info.extent.height}, frame_format);
 			frame->UploadFrom(buffer, upload);
+			PresentGpuTimes::Get().Mark(buffer.Handle(), ts, 2);
+			// KYTY_PRESENT_DCC_COMPARE (test): the title's DCC buffer through RADV's DCC import against this plain copy.
+			if (PresentDccCompareEvery() != 0) {
+				const auto copy_format = info.pixel_format == vk::Format::eR8G8B8A8Srgb   ? vk::Format::eR8G8B8A8Unorm
+				                         : info.pixel_format == vk::Format::eB8G8R8A8Srgb ? vk::Format::eB8G8R8A8Unorm
+				                                                                           : info.pixel_format;
+				GetDccCompare().Maybe(m_impl->window.graphic_ctx, m_impl->renderer.GetCommandScheduler(), buffer, info,
+				                      copy_format, upload);
+			}
 			if (!told_on.exchange(true)) {
 				std::fprintf(stderr, "presenter: KYTY_PRESENT_DIRECT_DETILE: %ux%u display buffer (format %d, tile mode %d) "
 				             "detiled straight into the frame, %zu copies\n", info.extent.width, info.extent.height,
@@ -1577,11 +2608,15 @@ uint64_t Presenter::Impl::Draw(Frame* main, bool overlay_wanted, bool again) {
 	// present_mutex owns the prepared frames and this scheduler. Only queue submission
 	// is shared with rendering, and it has its own queue_mutex.
 	auto&      command             = present_scheduler.BeginCommand();
+	const uint32_t ts = PresentGpuTimes::On() ? PresentGpuTimes::Get().Begin(window.graphic_ctx, command.Handle(), 1)
+	                                          : PresentGpuTimes::kNone;
 	const bool draw_system_overlay = [&] {
 		Common::DebugCounters::ScopedTimer overlay_time(Common::DebugCounters::Counter::OverlayNs);
 		return overlay_wanted && swapchain.PrepareSystemOverlay();
 	}();
+	PresentGpuTimes::Get().Mark(command.Handle(), ts, 1);
 	swapchain.RecordPresentCommands(command, main, layers[1], draw_system_overlay);
+	PresentGpuTimes::Get().Mark(command.Handle(), ts, 2);
 	NativeGpu::ShadowYieldGfxRing();
 	return swapchain.Submit(present_scheduler, again);
 }

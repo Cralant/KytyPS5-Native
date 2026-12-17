@@ -1,6 +1,7 @@
 #include "common/liveFlags.h"
 #include "graphics/native_gpu/nativePm4.h"
 #include "graphics/native_gpu/nativePassCapture.h"
+#include "graphics/native_gpu/nativeTimestampLog.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 
 #include <ctime>
@@ -6563,6 +6564,18 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			body.push_back(0x2eu);
 			emit_barrier(true);
 		}
+		if (copy->skip) {
+			// The flip still counts as carried (videoOut takes the plain address; the presenter maps it back to the
+			// buffer): no separate copy is submitted for it.
+			add_ref(copy->source, copy->size, false);
+			if (copy->dcc != 0) {
+				add_ref(copy->dcc, copy->meta_size, false);
+			}
+			r.display_copies.push_back(ctx);
+			seg_effects = true;
+			NoteOnce(49, "video-out buffer's copy pass left out: the presenter reads it through its DCC import");
+			return;
+		}
 		auto set = [&](uint32_t off, std::initializer_list<uint32_t> v) {
 			body.push_back(Pkt3(IT_SET_SH_REG, 1u + static_cast<uint32_t>(v.size()), true));
 			body.push_back(off);
@@ -7056,6 +7069,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 								EmitTimestampRelease(body, dst, m_compute_ring);
 							}
 							note_write({dst, 0, false, true, true});
+							if (NativeTimestampLog::Active()) {
+								NativeTimestampLog::Note(dst, m_compute_ring); // KYTY_NATIVE_GPU_TS_LOG (diagnostic)
+							}
 							stats.timestamps_native++;
 							stats.labels_native++;
 							seg_effects = true;
@@ -8203,6 +8219,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				}
 				if (clock) {
 					stats.timestamps_native++;
+					if (NativeTimestampLog::Active()) {
+						NativeTimestampLog::Note(dst, m_compute_ring); // KYTY_NATIVE_GPU_TS_LOG (diagnostic)
+					}
 				}
 				stats.labels_native++;
 				seg_effects = true;

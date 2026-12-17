@@ -16,6 +16,9 @@
 //   fixed:<H>   a render height of H lines at the current output, in every mode (kFixedHeights)
 //   no line     the title default (Default): as before this choice existed
 // A game with dynamic resolution (DRS) takes the value as an upper limit: its mode can allow less.
+// A DRS title whose backend sets the lower limit too (PPSA07631: loader/renderDrsBounds.h) takes ",min:<H>" after any of
+// them ("game,min:720", "scale:75,min:540"): the lowest render height, one of kFloorHeights; without it the game's own.
+// Other backends ignore it.
 // Backends: PPSA38500 01.002.001's live render scale (runtimeLinker.cpp, loader/liveRenderScale.h) and Ghost of Yotei's
 // mapped resolution table (nativeUpscaler.cpp). Pure logic here, shared by the menu, the backends and the unit test.
 namespace RenderResolution {
@@ -25,8 +28,9 @@ enum class Kind : int { Default = 0, Game = 1, Scale = 2, Fixed = 3 };
 struct Choice {
 	Kind kind  = Kind::Default;
 	int  value = 0; // Scale: percent; Fixed: height in lines
+	int  floor = 0; // DRS lower limit, a height in kFloorHeights; 0: the game's own
 
-	bool operator==(const Choice& o) const { return kind == o.kind && value == o.value; }
+	bool operator==(const Choice& o) const { return kind == o.kind && value == o.value && floor == o.floor; }
 	bool operator!=(const Choice& o) const { return !(*this == o); }
 };
 
@@ -36,6 +40,9 @@ constexpr int kScaleSteps[] = {150, 115, 100, 90, 85, 80, 75, 67, 60, 50};
 // Render heights, largest first. All are levels of Ghost of Yotei's 128x72 grid (2160 - 72 * level): 0, 5, 7, 10, 12,
 // 15, 20.
 constexpr int kFixedHeights[] = {2160, 1800, 1656, 1440, 1296, 1080, 720};
+// Lower limits a DRS title's floor row offers, largest first (Saros: its PS5 floor is 900p; 450p is what Scale 50 %
+// gave it before the floor had a row of its own).
+constexpr int kFloorHeights[] = {1296, 1080, 900, 810, 720, 648, 540, 450};
 // Wolverine 01.001.005's resolution table (RVA 0x9b7e7d0, 20-byte rows: u32 width, u32 height, three floats), largest
 // first; its DRS step s renders row s + kStepRow. Fixed heights there are these rows' (a step table, below).
 constexpr int kStepWidths[]  = {3840, 3584, 3328, 3072, 2816, 2560, 2304, 2048, 1920, 1792, 1664};
@@ -56,9 +63,29 @@ inline bool InList(const int* list, size_t n, int v) {
 	return false;
 }
 
-// "game", "scale:<N>" with N in kScaleSteps, "fixed:<H>" with H in kFixedHeights, kStepHeights or kTierHeights; anything
-// else is Default.
+// ",min:<H>" at the end of a value: H when it is one of kFloorHeights, else 0. `len` gets the length before it.
+inline int ParseFloor(const char* v, size_t* len) {
+	const char* m = v != nullptr ? std::strstr(v, ",min:") : nullptr;
+	if (len != nullptr) *len = v == nullptr ? 0 : m != nullptr ? static_cast<size_t>(m - v) : std::strlen(v);
+	if (m == nullptr) return 0;
+	char*      end = nullptr;
+	const long h   = std::strtol(m + 5, &end, 10);
+	return end != m + 5 && *end == '\0' && InList(kFloorHeights, std::size(kFloorHeights), static_cast<int>(h)) ? static_cast<int>(h) : 0;
+}
+
+// "game", "scale:<N>" with N in kScaleSteps, "fixed:<H>" with H in kFixedHeights, kStepHeights or kTierHeights, each
+// with an optional ",min:<H>" (ParseFloor); anything else is Default.
+inline Choice ParseBase(const char* v);
 inline Choice Parse(const char* v) {
+	size_t      len   = 0;
+	const int   floor = ParseFloor(v, &len);
+	if (v == nullptr) return {};
+	const std::string base(v, len);
+	Choice            c = ParseBase(base.c_str());
+	if (c.kind != Kind::Default) c.floor = floor;
+	return c;
+}
+inline Choice ParseBase(const char* v) {
 	Choice c;
 	if (v == nullptr) return c;
 	if (std::strcmp(v, "game") == 0) {
@@ -83,14 +110,17 @@ inline Choice Parse(const char* v) {
 	return c;
 }
 
-// The menu file's value ("" for Default: no line).
+// The menu file's value ("" for Default: no line; with a floor, Default is written as "game").
 inline std::string Key(const Choice& c) {
+	std::string k;
 	switch (c.kind) {
-		case Kind::Game: return "game";
-		case Kind::Scale: return "scale:" + std::to_string(c.value);
-		case Kind::Fixed: return "fixed:" + std::to_string(c.value);
-		default: return "";
+		case Kind::Game: k = "game"; break;
+		case Kind::Scale: k = "scale:" + std::to_string(c.value); break;
+		case Kind::Fixed: k = "fixed:" + std::to_string(c.value); break;
+		default: k = c.floor > 0 ? "game" : ""; break;
 	}
+	if (c.floor > 0) k += ",min:" + std::to_string(c.floor);
+	return k;
 }
 
 inline const char* KindName(Kind k) {

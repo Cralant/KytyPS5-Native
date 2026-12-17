@@ -117,6 +117,11 @@ struct NativeDisplaySurface {
 	uint32_t height        = 0;
 	uint32_t format        = 0; // texture descriptor format
 	uint32_t tile_mode     = 0; // texture descriptor tile mode
+	// KYTY_PRESENT_DCC_IMPORT=3: guest range [plain_release, plain_release + plain_size), whole GEM blocks of the
+	// backing that hold the plain buffer and nothing else (given back once the buffer is shown through its DCC
+	// import); plain_size 0 otherwise.
+	uint64_t plain_release = 0;
+	uint64_t plain_size    = 0;
 };
 // How video-out buffers reach the presenter in native primary mode with GEM backing (0 outside it, and with direct
 // scan-out, which shows the title's buffer itself). 2, the default: buffers registered with DCC keep it and are
@@ -139,6 +144,40 @@ int ShadowDisplayPlainCarried(uint64_t label, uint32_t ctx, uint64_t* plain);
 // plain buffer to present. The flip's command buffer carried the copy pass, or (a flip submitted from the CPU has no
 // packet to put it in front of) the pass runs now as a job of its own and is waited for.
 bool ShadowDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* plain);
+// KYTY_PRESENT_DCC_COMPARE (swapchain.cpp, test): for a plain copy's address, the buffer it is copied from and how the
+// title draws that buffer with DCC: `dcc` is the metadata address its draws use (0: not learned yet), `dcc6`/`dcc7`
+// dwords 6 and 7 of the title's descriptor, `registered_dcc` the metadata it was registered with.
+struct NativeDisplayDcc {
+	uint64_t source         = 0;
+	uint64_t size           = 0;
+	uint64_t dcc            = 0;
+	uint64_t dcc_size       = 0;
+	uint64_t registered_dcc = 0;
+	uint32_t dcc6           = 0;
+	uint32_t dcc7           = 0;
+	uint32_t width          = 0;
+	uint32_t height         = 0;
+};
+bool ShadowDisplayDccOf(uint64_t plain, NativeDisplayDcc* out);
+// KYTY_PRESENT_DCC_COMPARE set (with the native GEM primary path): DCC display buffers are carved at registration.
+bool DccCompareCarveWanted();
+// The presenter's device offers the DCC import modifier (vulkanWindow.cpp, once after device creation). Until it is set,
+// and when it is false, DccCompareCarveWanted is false: no carve and no whole-block plain copies.
+void SetDccImportDriverOffered(bool offered);
+// KYTY_PRESENT_DCC_IMPORT: the presenter showed the buffer whose plain copy is `plain` through its DCC import with
+// metadata `dcc` (ok), or could not (!ok, the copy pass comes back). True when that changed the buffer's state.
+bool ShadowDisplayImported(uint64_t plain, uint64_t dcc, bool ok);
+// KYTY_PRESENT_DCC_IMPORT=3 (with the conditions of DccCompareCarveWanted): as =1, and a plain buffer's RAM is given
+// back (GemBacking::DemoteGuestRange, data dropped) once every flip of it has gone through the import for
+// kReleaseAfter flips; an import that fails later brings it back (zeros) before the copy pass comes back.
+bool DccImportFreesPlain();
+// KYTY_PRESENT_DCC_IMPORT=3: the inodes of the exported buffers a plain copy given back lay in, since the last call.
+// The presenter drops its imports of them (TextureCache::ForgetDmabufs): an import keeps the buffer alive.
+void ShadowTakeReleasedDmabufs(std::vector<uint64_t>& out);
+// GEM backing's block size (16 MiB unless KYTY_NATIVE_GPU_BLOCK_MIB).
+uint64_t ShadowGemBlockSize();
+// The GEM backing offset of guest address `vaddr` (false when it is not in the backing).
+bool ShadowBackingOffsetOf(uint64_t vaddr, uint64_t* offset);
 
 // Direct scan-out flips (KYTY_DIRECT_PRESENT=1; off unless set, for now). On the PS5 a flip does no GPU
 // work: the title's release has written the frame, and the kernel queues the buffer itself to the display
@@ -162,6 +201,12 @@ struct NativeDisplayBuffer {
 // Vulkan), when DirectPresentWanted() is false or the carve is refused. Never takes the native path's lock
 // and never waits for the GPU; takes tens of milliseconds.
 bool ShadowCarveDisplayBuffer(uint64_t addr, uint64_t size, NativeDisplayBuffer* out);
+// KYTY_PRESENT_TILED_IMPORT=1 (read once; off by default): a display buffer being registered that direct presentation
+// did not carve is carved the same way (GemBacking::CarveGuestRange: one VRAM buffer at the same guest addresses,
+// within KYTY_DIRECT_PRESENT_VRAM_MIB), so the presenter can import it as one tiled Vulkan image (swapchain.cpp,
+// TiledImports). Needs GEM + primary mode. False when off or refused; the buffer then stays as it was.
+bool ShadowCarveForTiledImport(uint64_t addr, uint64_t size);
+bool TiledImportCarveWanted();
 // sceVideoOutUnregisterBuffers / close: [addr, addr + size) is no longer a registered display buffer. Its
 // carve stays (and keeps the data), to be reused if the range is registered again. Any thread.
 void ShadowReleaseDisplayBuffer(uint64_t addr, uint64_t size);

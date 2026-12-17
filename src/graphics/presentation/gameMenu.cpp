@@ -90,7 +90,7 @@ PadRows ReadPadRows() {
 // Ghost of Yotei's mapped table), live where the backend can, kept in the menu file. Render resolution as a preset and
 // output resolution: choices for the next start (the title sizes its frame for them at boot), written to the menu
 // file; shown when the title offers more than its own size (UpscalingItems).
-enum UpscalingItem : int { UpItemUpscaler, UpItemSharpness, UpItemFrameGen, UpItemFlipRate, UpItemRenderMode, UpItemRenderValue, UpItemRender, UpItemOutput, UpItemHlxBackend, UpItemBack };
+enum UpscalingItem : int { UpItemUpscaler, UpItemSharpness, UpItemFrameGen, UpItemFlipRate, UpItemRenderMode, UpItemRenderValue, UpItemRenderFloor, UpItemRender, UpItemOutput, UpItemHlxBackend, UpItemBack };
 // The Exit and Restart confirm pages: the action, Cancel.
 enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel, ConfirmItemCount };
 // menu V2: the keep / revert dialog after an Apply, and the prompt on leaving a page with staged rows.
@@ -299,8 +299,9 @@ std::string OutputChoiceName(const std::string& h) {
 // - Demon's Souls 01.007.000 and Gran Turismo 7 01.710.000 (loader/renderModeTable.h): the render size is written at
 //   start (next start here). Demon's Souls: Scale is a percent of the Performance mode's 1440p (Cinematic keeps native
 //   4K), Fixed a height in both modes. GT7: Scale of its 2160p, Fixed up to 2160p.
-// - Saros 01.005.002 (loader/renderDrsBounds.h): Unreal Engine's dynamic-resolution bounds, live. Scale scales both
-//   bounds (the game's 900..1296p), Fixed sets the upper bound (an upper limit: the engine's heuristic can render less).
+// - Saros 01.005.002 (loader/renderDrsBounds.h): Unreal Engine's dynamic-resolution bounds, live (the game's
+//   900..1296p). Scale and Fixed set the upper bound (an upper limit: the engine's heuristic can render less); a third
+//   row, Lowest, sets the lower bound (",min:<H>" in the value; the game's 900p, capped at the upper bound, without it).
 // - Astro Bot 01.019.000 (loader/renderFixedTier.h): the game's own Fixed Resolution setting holds one of its tiers
 //   (2160, 1872, 1368p), live; the heights between them resize tier 3 at start (next start here). No Scale (the game's
 //   own size is a range that changes with the scene).
@@ -509,6 +510,33 @@ int RrHeight(const RrView& v, const RR::Choice& c) {
 	return RR::LevelHeight(RR::LevelFor(c, v.best, v.top));
 }
 
+// The Lowest row (a DRS backend that sets the lower bound too: Saros). The upper limit's height a choice comes to (Game:
+// the game's own), the game's own lower limit, the floors offered under the upper limit (largest first), and the lower
+// limit a choice comes to (its floor, else the game's; never above the upper limit).
+int RrCeilingHeight(const RrView& v, const RR::Choice& c) {
+	const int h = RrHeight(v, c);
+	return h > 0 ? h : v.ps5_h;
+}
+int RrGameFloorHeight() {
+	return static_cast<int>(std::lround(2160.0 * Loader::RenderDrsBounds::kGameMin / 100.0)); // 900
+}
+std::vector<int> RrFloorHeights(const RrView& v, const RR::Choice& c) {
+	return RR::Upto(RR::kFloorHeights, std::size(RR::kFloorHeights), RrCeilingHeight(v, c));
+}
+int RrFloorHeight(const RrView& v, const RR::Choice& c) {
+	return std::min(c.floor > 0 ? c.floor : RrGameFloorHeight(), RrCeilingHeight(v, c));
+}
+std::string RrFloorText(const RrView& v, const RrShown& s) {
+	const int h = RrFloorHeight(v, s.c);
+	std::string t = std::to_string(h) + "p";
+	if (h == RrCeilingHeight(v, s.c) && (s.c.floor == 0 || s.c.floor > h)) {
+		t += " \xc2\xb7 the upper limit";
+	} else if (s.c.floor == 0) {
+		t += " (PS5)";
+	}
+	return "< " + t + " >";
+}
+
 std::string RrValueText(const RrView& v, const RrShown& s) {
 	if (v.unavailable) return "Not available for this version";
 	const int h = RrHeight(v, s.c);
@@ -583,7 +611,7 @@ void RrApply(const RrView& v, const RR::Choice& c) {
 	} else if (v.backend == RrBackend::Mode) {
 		Loader::RenderModeTable::Request(static_cast<int>(c.kind), c.value); // (the next start's)
 	} else if (v.backend == RrBackend::Bounds) {
-		Loader::RenderDrsBounds::Request(static_cast<int>(c.kind), c.value);
+		Loader::RenderDrsBounds::Request(static_cast<int>(c.kind), c.value, c.floor);
 	} else if (v.backend == RrBackend::Tier) {
 		Loader::RenderFixedTier::Request(static_cast<int>(c.kind), c.value);
 	}
@@ -615,6 +643,9 @@ void StepRenderResolution(UpscalingItem item, int step) {
 			now_pct      = i.mode_best_h > 0 && i.now_h > 0 ? static_cast<int>(std::lround(100.0 * i.now_h / i.mode_best_h)) : 100;
 		}
 		to.value = to.kind == RR::Kind::Scale ? RR::Snap(v.scales, now_pct) : to.kind == RR::Kind::Fixed ? RR::Snap(v.heights, now_h) : 0;
+	} else if (item == UpItemRenderFloor) { // the lower limit shown now, one step; the game's own height is no floor line
+		const int f = RR::StepValue(RrFloorHeights(v, s.c), RrFloorHeight(v, s.c), step);
+		to.floor    = f == RrGameFloorHeight() ? 0 : f;
 	} else if (s.c.kind == RR::Kind::Scale) {
 		to.value = RR::StepValue(v.scales, s.c.value, step);
 	} else if (s.c.kind == RR::Kind::Fixed) {
@@ -674,7 +705,7 @@ std::string UpscalingNote(UpscalingItem item) {
 		                                                  : "The first start with Vulkan builds HelixSR's Vulkan kernels before the game "
 		                                                    "starts: about 23 minutes, once.");
 	}
-	if (item == UpItemRenderMode || item == UpItemRenderValue) {
+	if (item == UpItemRenderMode || item == UpItemRenderValue || item == UpItemRenderFloor) {
 		const RrView v = RrViewNow();
 		std::string  n = "Game: what the game renders on a PS5. Scale: a share of that. Fixed: one height in every mode. Kept for "
 		                 "the next start. ";
@@ -693,10 +724,15 @@ std::string UpscalingNote(UpscalingItem item) {
 		if (v.backend == RrBackend::Bounds && v.unavailable) {
 			return "Not available for this version of the game: its resolution controls were found in 01.005.002.";
 		}
+		if (v.backend == RrBackend::Bounds && item == UpItemRenderFloor) {
+			return "Lowest: the smallest size the game's dynamic resolution may drop to when a scene is heavy (900p on a PS5). "
+			       "Lower keeps the frame rate up in heavy scenes with a softer picture; higher keeps the picture sharper and lets "
+			       "the frame rate drop. Never above the upper limit. Changes now; kept for the next start.";
+		}
 		if (v.backend == RrBackend::Bounds) {
-			return n + "Changes now. The game's resolution is dynamic (900p to 1296p on a PS5): Fixed sets the upper limit, Scale "
-			           "moves both limits. Above 1296p the game allocates larger render buffers once. The output stays 4K; the "
-			           "game's own TSR scales up.";
+			return n + "Changes now. The game's resolution is dynamic (900p to 1296p on a PS5): Scale and Fixed set the upper "
+			           "limit, the Lowest row the lower one. Above 1296p the game allocates larger render buffers once. The output "
+			           "stays 4K; the game's own TSR scales up.";
 		}
 		const bool gt7 = v.backend == RrBackend::Mode && Loader::RenderModeTable::State().game == Loader::RenderModeTable::Game::Gt7;
 		if (v.backend == RrBackend::Mode && v.unavailable) {
@@ -743,6 +779,7 @@ std::vector<UpscalingItem> UpscalingItems() {
 	if (const RrView rv = RrViewNow(); rv.backend != RrBackend::None) {
 		v.push_back(UpItemRenderMode);
 		if (!rv.unavailable && RrDisplayChoice(rv).c.kind != RR::Kind::Game) v.push_back(UpItemRenderValue);
+		if (!rv.unavailable && rv.backend == RrBackend::Bounds) v.push_back(UpItemRenderFloor); // (Saros: the lower limit)
 	} else if (RenderChoices().size() > 1) {
 		v.push_back(UpItemRender);
 	}
@@ -1139,7 +1176,7 @@ void SaveMenuChoice() {
 // the launcher, because the title sizes its frame for them.
 void StepUpscaling(UpscalingItem item, int step) {
 	using namespace NativeUpscaler;
-	if (item == UpItemRenderMode || item == UpItemRenderValue) { // written to the menu file, applied now where live
+	if (item == UpItemRenderMode || item == UpItemRenderValue || item == UpItemRenderFloor) { // written to the menu file, applied now where live
 		StepRenderResolution(item, step);
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
 		return;
@@ -1965,7 +2002,7 @@ void V2GraphicsRows(V2Page& p, const MenuState& state) {
 				VideoOut::VideoOutSetFlipRateOverride(-1);
 				SaveMenuChoice();
 			};
-		} else if (item == UpItemRenderMode || item == UpItemRenderValue) {
+		} else if (item == UpItemRenderMode || item == UpItemRenderValue || item == UpItemRenderFloor) {
 			const RrView  v = RrViewNow();
 			const RrShown s = RrDisplayChoice(v);
 			r.next          = !v.live;
@@ -1980,6 +2017,13 @@ void V2GraphicsRows(V2Page& p, const MenuState& state) {
 					r.can_left  = s.c.kind == RR::Kind::Scale || s.c.kind == RR::Kind::Fixed; // (Game, Scale, Fixed)
 					r.can_right = s.c.kind != RR::Kind::Fixed;
 				}
+			} else if (item == UpItemRenderFloor) {
+				const auto list = RrFloorHeights(v, s.c);
+				const int  f    = RrFloorHeight(v, s.c);
+				r.label         = "Lowest";
+				r.value         = V2Strip(RrFloorText(v, s));
+				r.can_left      = RR::StepValue(list, f, -1) != f;
+				r.can_right     = RR::StepValue(list, f, 1) != f;
 			} else {
 				const auto& list = s.c.kind == RR::Kind::Scale ? v.scales : v.heights;
 				r.label          = s.c.kind == RR::Kind::Scale ? "Scale" : "Height";
@@ -1988,7 +2032,9 @@ void V2GraphicsRows(V2Page& p, const MenuState& state) {
 				r.can_right      = RR::StepValue(list, s.c.value, 1) != s.c.value;
 			}
 			if (st.rr) {
-				r.desc = "Now: " + V2Strip(RrValueText(v, RrShownChoice(v))) + ". " + kIconSquare + " applies. " + r.desc;
+				const RrShown in_use = RrShownChoice(v);
+				r.desc = "Now: " + V2Strip(item == UpItemRenderFloor ? RrFloorText(v, in_use) : RrValueText(v, in_use)) + ". " +
+				         kIconSquare + " applies. " + r.desc;
 			}
 		} else if (item == UpItemRender || item == UpItemOutput) {
 			const auto        choices = item == UpItemRender ? RenderChoices() : OutputChoices();
@@ -3905,6 +3951,9 @@ void DrawGameMenu(vk::Extent2D extent) {
                 if (at(UpItemRenderValue) < static_cast<int>(items.size())) {
                     row(at(UpItemRenderValue), rs.c.kind == RR::Kind::Scale ? "Scale" : "Height", (RrValueText(rv, rs) + mark).c_str());
                 }
+                if (at(UpItemRenderFloor) < static_cast<int>(items.size())) {
+                    row(at(UpItemRenderFloor), "Lowest", (RrFloorText(rv, rs) + mark).c_str());
+                }
                 if (const std::string st = RrStatus(rv); !st.empty()) {
                     ImGui::PushFont(nullptr, 16.0f * scale);
                     ImGui::TextWrapped("%s", st.c_str());
@@ -3932,7 +3981,7 @@ void DrawGameMenu(vk::Extent2D extent) {
             // A row marked (next start): Restart game (Main page) is the way to it now. Text only.
             const bool next_start = selected_item == UpItemRender || selected_item == UpItemOutput ||
                                     selected_item == UpItemHlxBackend ||
-                                    ((selected_item == UpItemRenderMode || selected_item == UpItemRenderValue) &&
+                                    ((selected_item == UpItemRenderMode || selected_item == UpItemRenderValue || selected_item == UpItemRenderFloor) &&
                                      at(UpItemRenderMode) < static_cast<int>(items.size()) && !RrViewNow().live);
             if (next_start && RestartExitCode() != 0) { // (Restart game is a Main page row)
                 note += note.empty() || note.back() == ' ' ? "To apply it now: Main page, Restart game." : " To apply it now: Main page, Restart game.";
@@ -3940,7 +3989,7 @@ void DrawGameMenu(vk::Extent2D extent) {
             // menu V2: a staged row says what is in use now and how to apply (its note's "changes from the next frame"
             // then means: after Apply).
             if (MenuV2() && (selected_item == UpItemUpscaler || selected_item == UpItemFrameGen ||
-                             ((selected_item == UpItemRenderMode || selected_item == UpItemRenderValue) && RrViewNow().live))) {
+                             ((selected_item == UpItemRenderMode || selected_item == UpItemRenderValue || selected_item == UpItemRenderFloor) && RrViewNow().live))) {
                 std::string now;
                 if (selected_item == UpItemUpscaler && staged.up) {
                     now = NativeUpscaler::UpscalerName(NativeUpscaler::CurrentSettings().upscaler);

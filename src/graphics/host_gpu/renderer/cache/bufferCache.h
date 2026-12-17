@@ -108,6 +108,9 @@ public:
 	// Queue after the range's state change becomes visible, or a drain could consume it first.
 	void               QueueBdaSync(uint64_t vaddr, uint64_t size);
 	void               RunGarbageCollector();
+	// KYTY_PRESENT_DCC_IMPORT=3: drops the imports of the exported buffers with these inodes (a plain display copy given
+	// back: an import keeps its buffer alive), and the native mirror, behind the GPU. Returns the bytes dropped.
+	uint64_t           ForgetDmabufs(const std::vector<uint64_t>& inodes);
 
 private:
 	// BC-250 native primary mode: a natively rendered image source copied on the GPU from the native
@@ -122,6 +125,7 @@ private:
 	struct ImportedDmabuf {
 		vk::Buffer       buffer;
 		vk::DeviceMemory memory;
+		uint64_t         size = 0;
 	};
 	std::map<uint64_t, ImportedDmabuf> m_imported_dmabufs; // by the dma-buf's inode
 	std::unique_ptr<Buffer>            m_native_mirror;

@@ -70,6 +70,8 @@ public:
 		std::vector<vk::BufferImageCopy> copies;
 	};
 	[[nodiscard]] bool DetileVideoOut(const ImageInfo& info, VideoOutUpload* out);
+	// KYTY_PRESENT_DCC_IMPORT=3: BufferCache::ForgetDmabufs under the cache lock (DetileVideoOut imports them).
+	uint64_t ForgetDmabufs(const std::vector<uint64_t>& inodes);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
