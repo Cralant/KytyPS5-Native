@@ -109,6 +109,8 @@ PRESENT_DIRECT_DETILE_MARK = b"presenter: KYTY_PRESENT_DIRECT_DETILE: "
 VRR_ANCHOR_MARK = b"counted from their due time (KYTY_VRR_ANCHOR="
 PRESENT_TILED_IMPORT_MARK = b"presenter: KYTY_PRESENT_TILED_IMPORT: "
 PRESENT_IMPORT_GTT_MARK = b"presenter: KYTY_PRESENT_IMPORT_GTT=1: "
+# KYTY_FRAMEGEN=mako (makoFrameGen.cpp): MAKO FG by Eugenio Segala in its own program; its rows need that Kyty.
+MAKO_FG_MARK = b"[MAKO FG] context "
 # The DCC import row needs a Kyty whose carve waits for a driver that offers the modifier (8123a3af8): older
 # builds carve the DCC buffers on any driver.
 PRESENT_DCC_IMPORT_MARK = b"the presenter's driver does not offer the DCC import modifier"
@@ -1779,7 +1781,8 @@ def _flags(tid):
         # KYTY_LIVE_RENDER_SCALE=menu (runtimeLinker.cpp), KYTY_AMM_WINMAP (gemBacking.h),
         # KYTY_STATUS_SHM (performanceOverlay.cpp), KYTY_UPSCALER_FIT (nativeUpscaler.cpp), KYTY_DMEM_WINMAP and
         # KYTY_DMEM_WINMAP_RANGES (memoryAddressSpace.inc); KYTY_HLX_SKIP_GUARD (kytyps5-run.sh hlx_skip_guard),
-        # KYTY_HLX_SKIP_RETRY (hlx_skip_retry); KYTYPS5_OOM_ADJ (kytyps5-run.sh oom_adj).
+        # KYTY_HLX_SKIP_RETRY (hlx_skip_retry); KYTYPS5_OOM_ADJ (kytyps5-run.sh oom_adj); KYTY_MAKO_FG_MODE and
+        # KYTY_MAKO_FG_FLOW (makoFrameGen.cpp).
         "supports": {"hlx_vulkan": _binary_has(HLX_HELPER, HLX_VULKAN_MARK),
                      "live_render_scale": _binary_has(_emulator(), LIVE_SCALE_MARK),
                      "amm_winmap": _binary_has(_emulator(), AMM_WINMAP_MARK),
@@ -1798,7 +1801,8 @@ def _flags(tid):
                      "menu_legacy": _binary_has(_emulator(), MENU_LEGACY_MARK),
                      "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK),
                      "hlx_skip_retry": _wrapper_has(HLX_SKIP_RETRY_MARK),
-                     "oom_adj": _wrapper_has(OOM_ADJ_WRAPPER_MARK)},
+                     "oom_adj": _wrapper_has(OOM_ADJ_WRAPPER_MARK),
+                     "mako_fg": _binary_has(_emulator(), MAKO_FG_MARK)},
         # HLX FSR 4's skip list (the Upscaler tab's row while there is one).
         "hlx_skip": _hlx_skip(),
     }
