@@ -1,6 +1,7 @@
 // Kyty's switches the flag manager offers: those of the README's switch reference (checked against the
 // source there), in tabs and sections. Each has the values it is offered with; "default" is what Kyty
-// does without the switch. Frame generation and the switches that take a path (hang dump directory,
+// does without the switch. Frame generation (KYTY_FRAMEGEN, the Home menu's row) and the switches that take a path
+// (MAKO FG's program and model, hang dump directory,
 // write-watch file, black-box directory, grip dump directory, a frame-times file other than the default) are left to the
 // env file.
 
@@ -385,6 +386,26 @@ export const FLAG_TABS: FlagTab[] = [
               ["0", "Off"],
             ]),
             needs: "live_render_scale",
+          },
+        ],
+      },
+      {
+        // KYTY_FRAMEGEN=mako with KYTY_MAKO_FG_HOST=<mako-fg-host> in the env file turns it on (MAKO FG's own terms:
+        // binary-only, non-commercial; the setting names "MAKO FG").
+        title: "Frame generation: MAKO FG",
+        flags: [
+          {
+            ...f("KYTY_MAKO_FG_MODE", "MAKO FG mode", "Balanced", "MAKO FG by Eugenio Segala (KYTY_FRAMEGEN=mako in the env file): how often it searches for motion, every pair of real frames (Quality) to every 4th (Extra performance); less costs less GPU time. Not measured in Kyty", [
+              ["quality", "Quality"],
+              ["balanced", "Balanced"],
+              ["performance", "Performance"],
+              ["extra-performance", "Extra performance"],
+            ]),
+            needs: "mako_fg",
+          },
+          {
+            ...f("KYTY_MAKO_FG_FLOW", "MAKO FG motion resolution (%)", "80, less above 1440 lines", "MAKO FG: the resolution its motion search runs at, as a share of the frame. Lower costs less GPU time and misses small motion. Not measured in Kyty", nums("50", "60", "70", "80", "100")),
+            needs: "mako_fg",
           },
         ],
       },
