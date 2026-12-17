@@ -1,5 +1,5 @@
 // upscale_composite.keep_taa_shader_hashes and upscale_composite.hdr.keep_taa_shader_hashes: the profile parser against
-// the GTA VI profile and edited copies of it.
+// the PPSA38500 profile and edited copies of it.
 // Built with -fno-exceptions like Kyty, so a malformed list must be skipped without aborting.
 //   keep_taa_profile_test <PPSA38500-01.002.001-4a8b2d1dc72d.json> <scratch dir>
 // Build (from the repository root):
@@ -32,12 +32,12 @@ static TitleProfile FromJson(const std::string& dir, const char* name, const Jso
 
 int main(int argc, char** argv) {
 	if (argc != 3) return 2;
-	const TitleProfile gta = LoadProfileFile(argv[1]);
-	CHECK(gta.taa && gta.taa_composite_table);
+	const TitleProfile p38500 = LoadProfileFile(argv[1]);
+	CHECK(p38500.taa && p38500.taa_composite_table);
 	// The pause/loading blur pyramid hashes (ac7b3d2a9e05ab85, 93d8e45d1163a218) are not
 	// kept: they also run in normal in-game vehicle transitions and blur the image (#30).
 	const std::vector<uint64_t> want = {0xf04bb0d015b87db4ull, 0xbf5294393cabf721ull, 0x5ce35234bfeffb1full};
-	CHECK(gta.taa_keep_taa_hashes == want);
+	CHECK(p38500.taa_keep_taa_hashes == want);
 
 	std::ifstream     in(argv[1]);
 	const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
 	Json j = base; // no list: empty, the composite route as before
 	j["runtime"]["taa"]["upscale_composite"].erase("keep_taa_shader_hashes");
 	TitleProfile p = FromJson(dir, "none.json", j);
-	CHECK(p.taa_composite_table && p.taa_keep_taa_hashes.empty() && p.taa_composite_hash == gta.taa_composite_hash);
+	CHECK(p.taa_composite_table && p.taa_keep_taa_hashes.empty() && p.taa_composite_hash == p38500.taa_composite_hash);
 
 	j = base; // entries that are not hex strings are skipped, a 0x prefix is accepted
 	j["runtime"]["taa"]["upscale_composite"]["keep_taa_shader_hashes"] = Json::array({"", 5, "zz", "0x1234", nullptr});
@@ -66,13 +66,13 @@ int main(int argc, char** argv) {
 	CHECK(!p.taa_composite_table && p.taa_keep_taa_hashes.empty());
 
 	// upscale_composite.hdr.keep_taa_shader_hashes: the HDR-only list, next to the plain one
-	CHECK(gta.taa_composite_hash_hdr == 0x72d4117c259f8461ull && gta.taa_keep_taa_hashes_hdr.empty());
+	CHECK(p38500.taa_composite_hash_hdr == 0x72d4117c259f8461ull && p38500.taa_keep_taa_hashes_hdr.empty());
 
 	j = base; // parsed as the plain list; the plain list and the HDR composite unchanged
 	j["runtime"]["taa"]["upscale_composite"]["hdr"]["keep_taa_shader_hashes"] = Json::array({"aaaa", 7, "", "0x1234", nullptr, "zz"});
 	p = FromJson(dir, "hdr.json", j);
-	CHECK(p.taa_composite_table && p.taa_keep_taa_hashes == want && p.taa_composite_hash_hdr == gta.taa_composite_hash_hdr &&
-	      p.taa_composite_scene_format_hdr == gta.taa_composite_scene_format_hdr);
+	CHECK(p.taa_composite_table && p.taa_keep_taa_hashes == want && p.taa_composite_hash_hdr == p38500.taa_composite_hash_hdr &&
+	      p.taa_composite_scene_format_hdr == p38500.taa_composite_scene_format_hdr);
 	CHECK(p.taa_keep_taa_hashes_hdr == (std::vector<uint64_t> {0xaaaa, 0x1234}));
 
 	j = base; // HDR list only, no plain list

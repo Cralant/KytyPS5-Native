@@ -350,7 +350,7 @@ static struct {
 	int         aw_flush, aw_batch, aw_mock;
 	int         aw_winmap, wm_skip_gpu; /* --backing winmap: the ammwin strategy over DRM_IOCTL_AMDGPU_BC250_WINMAP */
 } cfg = {
-    .trace       = "/dev/shm/gta-drive-maps.txt",
+    .trace       = "/dev/shm/amm-drive-maps.txt",
     .pool_base   = 0x182800000ull,
     .pool_size   = 0x185c00000ull,
     .block       = 16 * MIB,
@@ -3614,7 +3614,7 @@ static int run_probe(void) {
  * Command line
  * ---------------------------------------------------------------------------------------------------------- */
 static void usage(void) {
-	puts("ammbench: replay of GTA VI's direct-memory maps against one mapping strategy (see README.md)\n"
+	puts("ammbench: replay of PPSA38500's direct-memory maps against one mapping strategy (see README.md)\n"
 	     "\n"
 	     "  --strategy NAME[,NAME..]|all  baseline lazy batch-zap batch-munmap-coalesce no-placeholder populate view-move revive;\n"
 	     "                                ammwin (not part of 'all')\n"
@@ -3634,7 +3634,7 @@ static void usage(void) {
 	     "  --gpu-va                      gem: also bind/unbind each piece in the fd's own GPU VM (GEM_VA)\n"
 	     "  --gpu-va-wait                 gem: wait for each map's page-table update (Kyty with KYTY_NATIVE_GPU_VA_DEFER=0)\n"
 	     "  --view-map auto|direct|kyty|prefix  how a fresh view is made (auto: memfd direct, gem kyty)\n"
-	     "  --trace PATH                  default /dev/shm/gta-drive-maps.txt; --pool-base HEX --pool-size HEX --block-mib N\n"
+	     "  --trace PATH                  default /dev/shm/amm-drive-maps.txt; --pool-base HEX --pool-size HEX --block-mib N\n"
 	     "                                lines (hex): 'va size dmem' or 'M va size dmem' map, 'U va size' unmap, 'B n' end of a\n"
 	     "                                command buffer, each with an optional last column t_us; '#' comment. With U lines no\n"
 	     "                                unmaps are synthesized; with B lines the batch strategies flush there (not --cmdbuf);\n"

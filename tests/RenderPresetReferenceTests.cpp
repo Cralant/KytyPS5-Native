@@ -1,7 +1,7 @@
 // KYTY_RENDER_PRESET_SCALED: the output height a startup render-preset plan was made for
 // (NativeUpscaler::Profiles::StartupPresetReferenceHeight, upscaler/titleProfile.h). After dmorazasanchez's
 // tests/RenderPresetReferenceTests.cpp (his fork, 7cd7f8f1e), which takes plan files on the command line; this one writes
-// its own plans (the forms gta-render-preset.py and the shipped PPSA38500-render-*.json use, and broken ones) and needs
+// its own plans (the forms ppsa38500-render-preset.py and the shipped PPSA38500-render-*.json use, and broken ones) and needs
 // no arguments. Every case must give the expected height; anything unreadable must give 2160 (the old behaviour).
 
 #include "graphics/native_gpu/upscaler/titleProfile.h"
@@ -47,7 +47,7 @@ std::string Plan(const std::string& extra, const std::string& first_mod_name) {
 } // namespace
 
 int main() {
-	// gta-render-preset.py's plans: the explicit field (and the name agrees).
+	// ppsa38500-render-preset.py's plans: the explicit field (and the name agrees).
 	for (const int h: {1080, 1440, 1800, 2160}) {
 		const std::string out = std::to_string(h * 16 / 9) + "x" + std::to_string(h);
 		Case(("generated, " + out).c_str(),

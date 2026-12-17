@@ -1,5 +1,5 @@
 // The Home menu's and Decky's "Render resolution" choice (loader/renderResolution.h): parsing, steps, the mapping onto
-// Ghost of Yotei's level table and GTA VI's continuous scale, labels.
+// Ghost of Yotei's level table and PPSA38500's continuous scale, labels.
 #include "loader/renderDrsBounds.h"
 #include "loader/renderResolution.h"
 
@@ -80,7 +80,7 @@ int main() {
 	CHECK(LevelFor(Choice {Kind::Game, 0}, 5, 0) == -1);
 	CHECK(LevelFor(Choice {}, 5, 0) == -1);
 
-	// GTA VI's scale: Scale of the game's start scale, Fixed at the output, inside [0.2, max].
+	// PPSA38500's scale: Scale of the game's start scale, Fixed at the output, inside [0.2, max].
 	const double q = 2.0 / 3.0;
 	CHECK(HeightOf(ScaleFor(Choice {Kind::Scale, 75}, q, q, 2160), 2160) == 1080);
 	CHECK(HeightOf(ScaleFor(Choice {Kind::Scale, 90}, q, q, 2160), 2160) == 1296);

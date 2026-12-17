@@ -1832,7 +1832,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 			EXIT("Failed to apply game cheat\n");
 		}
 	}
-	// GTA VI graphics settings: off unless KYTY_GRAPHICS_SETTINGS names a file (loader/graphicsSettings.h).
+	// PPSA38500 graphics settings: off unless KYTY_GRAPHICS_SETTINGS names a file (loader/graphicsSettings.h).
 	GraphicsSettings::Initialize(m_programs.empty() ? nullptr : m_programs.front());
 	Common::WriteFpEnv(Common::GuestFpEnv);
 	if (libc != nullptr && libc->dynamic_info->init_vaddr != 0) {

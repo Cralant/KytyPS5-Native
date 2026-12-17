@@ -751,8 +751,9 @@ static void SetOutputModeLocked(VideoOutConfig& cfg, uint64_t mode) {
 	}
 }
 
-// KYTY_VBLANK_HIGH_RATE=always: every title gets the configured rate, as before; otherwise a configured 119 Hz or more
-// only reaches a title that asked for it.
+// KYTY_VBLANK_HIGH_RATE=always: with a rate set by hand (--vblank-frequency), every title gets it, as before;
+// otherwise a configured 119 Hz or more only reaches a title that asked for it. With the display's rate (no rate set)
+// it does nothing (Vrr::HighRateAlwaysApplies).
 static bool HighRateAlways() {
 	static const bool always = [] {
 		const char* v = std::getenv("KYTY_VBLANK_HIGH_RATE");
@@ -768,7 +769,8 @@ static uint32_t OutputHzNow() {
 }
 
 static uint32_t TitleVblankHzNow() {
-	return Vrr::TitleVblankHz(OutputHzNow(), g_high_rate_ports.load(std::memory_order_relaxed) > 0, HighRateAlways());
+	return Vrr::TitleVblankHz(OutputHzNow(), g_high_rate_ports.load(std::memory_order_relaxed) > 0,
+	                          Vrr::HighRateAlwaysApplies(HighRateAlways(), Config::VblankFrequencyAuto()));
 }
 
 // The timing of VRR vblanks now: the output mode's period and the display's highest refresh.
@@ -1314,7 +1316,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 				std::fprintf(stderr, "video out: %u vblanks a second (output at %u Hz, %s%s)\n", hz_now, output,
 				             automatic ? "from the display" : "as set",
 				             output < Vrr::HIGH_RATE_HZ ? ""
-				             : HighRateAlways()       ? "; KYTY_VBLANK_HIGH_RATE=always"
+				             : Vrr::HighRateAlwaysApplies(HighRateAlways(), automatic) ? "; KYTY_VBLANK_HIGH_RATE=always"
 				             : hz_now == output       ? "; the title asked for the high-rate output mode"
 				                                      : "; the title has not asked for a high-rate output mode");
 			}
@@ -3432,7 +3434,7 @@ KYTY_SYSV_ABI int VideoOutUnregisterBuffers(int handle, int set_index) {
 }
 
 KYTY_SYSV_ABI int VideoOutSubmitFlip(int handle, int index, int flip_mode, int64_t flip_arg) {
-	Loader::GraphicsSettings::OnFrameBoundary(); // GTA VI graphics settings, when opted in
+	Loader::GraphicsSettings::OnFrameBoundary(); // PPSA38500 graphics settings, when opted in
 	NativePassCapture::NoteFlip(1); // (KYTY_PASS_CAPTURE: frames are counted by flip requests)
 	PRINT_NAME();
 
@@ -3485,7 +3487,7 @@ KYTY_SYSV_ABI int VideoOutGetBufferLabelAddress(int handle, void** address) {
 
 int VideoOutDriver::SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handle, int index,
                                       int flip_mode, int64_t flip_arg, uint64_t& request_id) {
-	Loader::GraphicsSettings::OnFrameBoundary(); // GTA VI graphics settings, when opted in
+	Loader::GraphicsSettings::OnFrameBoundary(); // PPSA38500 graphics settings, when opted in
 	NativePassCapture::NoteFlip(2);
 	EXIT_IF(buffer.IsInvalid());
 
@@ -3554,7 +3556,7 @@ bool VideoOutDriver::IsSafeForRendering(int handle, int index, uint64_t before, 
 // queue, so flips submitted after it are shown after it.
 int VideoOutDriver::SubmitEopFlip(int handle, int index, int flip_mode, int64_t flip_arg,
                                   uint32_t* ctx, bool wait_for_slot) {
-	Loader::GraphicsSettings::OnFrameBoundary(); // GTA VI graphics settings, opt-in (Agc's SetFlip calls this directly)
+	Loader::GraphicsSettings::OnFrameBoundary(); // PPSA38500 graphics settings, opt-in (Agc's SetFlip calls this directly)
 	if (ctx == nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_ADDRESS;
 	}

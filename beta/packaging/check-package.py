@@ -91,8 +91,8 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
               [f'Argument: --screen-width\nArgument: {width}', f'Argument: --screen-height\nArgument: {height}'],
               ['KYTY_UPSCALE_OUTPUT=', 'Argument: 3840', 'Argument: 2160'],
               args=['--game', str(temp/'eboot.bin'), '--screen-width', '3840', '--screen-height', '2160'])
-    tested_gta = bundle/'upscalers/title-profiles/PPSA38500-01.002.001-4a8b2d1dc72d.json'
-    game = json.loads(tested_gta.read_text())['game']
+    tested_p38500 = bundle/'upscalers/title-profiles/PPSA38500-01.002.001-4a8b2d1dc72d.json'
+    game = json.loads(tested_p38500.read_text())['game']
     profile.write_text(json.dumps({'game': game}))
     ppsa38500 = dict(extra, KYTY_BC250_TITLE_ID='PPSA38500', KYTY_UPSCALER='hlx_fsr4', KYTY_UPSCALE_PRESET='performance')
     route(ppsa38500, 'PPSA38500 Performance', 'kyty_emulator_ppsa38500',

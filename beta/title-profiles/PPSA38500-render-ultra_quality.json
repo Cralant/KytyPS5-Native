@@ -4,7 +4,7 @@
  "process": "eboot.bin",
  "mods": [
   {
-   "name": "ultra_quality: render 2944x1656 (level 7; base PS5 render scale 0.667 -> 0.766666651 as an immediate at 0x62eadc0; encoding and float choice from dmorazasanchez gta-render-preset.py) -> HLX 3840x2160",
+   "name": "ultra_quality: render 2944x1656 (level 7; base PS5 render scale 0.667 -> 0.766666651 as an immediate at 0x62eadc0; encoding and float choice from dmorazasanchez ppsa38500-render-preset.py) -> HLX 3840x2160",
    "enabled": true,
    "memory": [
     {

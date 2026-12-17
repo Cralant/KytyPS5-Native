@@ -226,7 +226,7 @@ inline float JFloat(const Json* v, float def) {
 
 // The output height a startup render-preset plan (KYTY_RENDER_PRESET_PATCH) was made for: its
 // "render_preset_reference_height" (1080, 1440, 1800 or 2160), else the " -> HLX <w>x<h>" ending of its first mod's name
-// (beta/title-profiles/gta-render-preset.py writes both; the shipped PPSA38500-render-*.json name 3840x2160), else 2160.
+// (beta/title-profiles/ppsa38500-render-preset.py writes both; the shipped PPSA38500-render-*.json name 3840x2160), else 2160.
 // After dmorazasanchez's StartupPresetReferenceHeight (his fork, 7cd7f8f1e). A plan that cannot be read: 2160.
 inline int StartupPresetReferenceHeight(const char* path) {
 	std::ifstream in(path);

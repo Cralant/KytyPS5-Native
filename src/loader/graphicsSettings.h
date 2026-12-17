@@ -1,20 +1,20 @@
 #ifndef KYTY_LOADER_GRAPHICS_SETTINGS_H_
 #define KYTY_LOADER_GRAPHICS_SETTINGS_H_
 
-// GTA VI (PPSA38500 01.002.001) graphics settings: the game's own quality tiers and tunables, read back from its globals
+// PPSA38500 (PPSA38500 01.002.001) graphics settings: the game's own quality tiers and tunables, read back from its globals
 // and, when the user asks for it, changed through byte-checked code patches at start (restart settings) or writes to its
 // globals at a flip (live settings).
 //
 // Ported from David's (dmorazasanchez) KytyPS5-Native fork, commit e1dbd8364 "Beta 14: independent per-game graphics
-// settings" (src/loader/graphicsSettings.{h,cpp}; the GTA VI part is unchanged through b1fdfccaa, v0.1.5). The patch sites,
-// fingerprints and globals are his; the LOD lock's 13 sites are credited in his code to an "Issue #20". Changed here: GTA VI
+// settings" (src/loader/graphicsSettings.{h,cpp}; the PPSA38500 part is unchanged through b1fdfccaa, v0.1.5). The patch sites,
+// fingerprints and globals are his; the LOD lock's 13 sites are credited in his code to an "Issue #20". Changed here: PPSA38500
 // only; read only by default through a per-title file (below); a live apply writes only the settings that changed and
 // gives a setting back to the game only while our value is still in place (his wrote every live setting's start-of-game
 // value back on each apply); read-only sharpening diagnostics; no cheat/preset conflict scan, smoke test, last-working
 // snapshot or file redirection.
 //
 // Settings file: KYTY_GRAPHICS_SETTINGS=<path to a JSON file>, or when unset ~/.config/KytyPS5-Native/graphics/
-// <title id>.graphics.json, created as {} for GTA VI. KYTY_GRAPHICS_SETTINGS=0 (or off), any other title, or another
+// <title id>.graphics.json, created as {} for PPSA38500. KYTY_GRAPHICS_SETTINGS=0 (or off), any other title, or another
 // build of the executable: nothing in the game is read or written and OnFrameBoundary is one relaxed atomic load. A file
 // holding {} only reads: values go to the log, and with the variable set also to <path>.status.json with the
 // sharpening chain. Format (the same as David's launcher writes):

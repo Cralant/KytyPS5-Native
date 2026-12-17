@@ -510,7 +510,7 @@ def load(path):
 # KYTY_UPSCALE_OUTPUT (output resolution) lines there are the player's choices, from the menu's rows for the next start
 # or the Decky plugin; no line = the game's own size (as on a PS5). KYTY_HLX_BACKEND (d3d12 or vulkan): the menu's HLX
 # DLSS backend row (no line: D3D12, the default). KYTY_RENDER_RESOLUTION (game, scale:<N>, fixed:<H>): the menu's and
-# the plugin's Render resolution rows, read by Kyty itself for a title with a backend for them (GTA VI's live render
+# the plugin's Render resolution rows, read by Kyty itself for a title with a backend for them (PPSA38500's live render
 # scale with its own TAA, Ghost of Yotei's mapped table); no line: the title default. KYTY_UPSCALER_FIT (1): size the
 # upscaler's shared textures and context to the job (upscaler memory diet); no line: off.
 user_output = E.get('KYTY_UPSCALE_OUTPUT', '')  # the env file's output resolution (title-defaults' is not the player's)
@@ -648,7 +648,7 @@ def hlx_setup():
 # HLX FSR 4's skip list. HelixSR tries its prebuilt shader sets ("tiers") in order; when the game ends while one is being
 # built, the next start leaves that tier out for good: HLX_FSR_skip.txt next to its DLL, a line "tier <n> d3d12core
 # <bytes>" each, <bytes> the size of the d3d12core.dll (vkd3d-proton) it ran on (HelixSR 3.4.1 README: "delete that file
-# to try it again"). A tier 0 left out costs GTA VI 5.0 -> 10.4 ms a frame (tier 1, 1440p -> 4K). The DLL HLX loads is the
+# to try it again"). A tier 0 left out costs PPSA38500 5.0 -> 10.4 ms a frame (tier 1, 1440p -> 4K). The DLL HLX loads is the
 # prefix's system32 copy (above, from Proton). KYTY_HLX_SKIP_GUARD=1 (default off): lines for another d3d12core.dll (a
 # vkd3d-proton since replaced, which builds everything anew) are dropped, the file kept first as
 # HLX_FSR_skip.txt.bak-<date> (the last 3 kept); lines for the current one stay (HelixSR wrote them after a real failure),
@@ -878,12 +878,12 @@ if shipped and not E.get('KYTY_RENDER_PRESET_PATCH') and (hlx_run or user_preset
     patch = os.path.join(os.path.dirname(shipped), rp['patch'].replace('<preset>', preset)) if rp.get('patch') else ''
     # KYTY_RENDER_PRESET_SCALED=1 (env file; off by default): with HLX at an output below 4K (KYTY_UPSCALE_OUTPUT 1800 or
     # 1440), PPSA38500's preset renders at its size for that output instead of for 4K (quality at 1440: 1664x936, not
-    # 2560x1440). The plan comes from title-profiles/gta-render-preset.py (dmorazasanchez's generator, his fork 7cd7f8f1e;
+    # 2560x1440). The plan comes from title-profiles/ppsa38500-render-preset.py (dmorazasanchez's generator, his fork 7cd7f8f1e;
     # at 2160 it writes the shipped plans' bytes) into $CONFIG/render-presets (one file per preset and height, rewritten);
     # Kyty reads its render_preset_reference_height (PresetLevelFor, HLX's output). A render size above the 2560x1440
     # the title's own render-memory budget holds (dlaa at 1800) keeps the shipped plan, as without the switch.
     out_req = E.get('KYTY_UPSCALE_OUTPUT', '').lower().removesuffix('p')
-    gen = os.path.join(os.path.dirname(shipped), 'gta-render-preset.py')
+    gen = os.path.join(os.path.dirname(shipped), 'ppsa38500-render-preset.py')
     if E.get('KYTY_RENDER_PRESET_SCALED') == '1' and hlx_run and out_req in ('1800', '1440') and os.path.isfile(gen) \
             and os.path.basename(shipped).startswith('PPSA38500-'):
         dest = os.path.join(config, 'render-presets', 'PPSA38500-render-%s-%sp.json' % (preset, out_req))
@@ -934,7 +934,7 @@ render_default = td_preset if title == 'PPSA26344' else (td_preset if td_preset 
 export('KYTY_MENU_RENDER_DEFAULT', render_default, force=True)
 export('KYTY_MENU_OUTPUT_GAME', ','.join(h for h in out_game if h != '2160'), force=True)
 # HLX output below 4K is offered where the render size comes from a mapped table (Ghost of Yotei), or from startup
-# render patches with the profile's final composite (GTA VI: HLX's output is the composite's scene; an output at or
+# render patches with the profile's final composite (PPSA38500: HLX's output is the composite's scene; an output at or
 # above the preset's render height applies, one below it keeps 4K and logs hlx_output_kept).
 # A profile maps a table with runtime.resolution_controller {"kind": "level_table_override"} (titleProfile.h); Ghost of
 # Yotei's table is built in. A profile with neither (Wolverine's) leaves the render size to the game: HLX keeps 4K.

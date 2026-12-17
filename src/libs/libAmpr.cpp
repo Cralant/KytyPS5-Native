@@ -1735,8 +1735,8 @@ struct Submission {
 	bool                warned = false;
 };
 
-// KYTY_APR_LOOKAHEAD (the APR engine): 0 or unset, a submission issues its reads up to its next command that is not a
-// read, and the next submission starts once it has completed. 1: reads are also issued past write*OnCompletion commands
+// KYTY_APR_LOOKAHEAD (the APR engine; unset: 2, for every title): 0, a submission issues its reads up to its next command
+// that is not a read, and the next submission starts once it has completed. 1: reads are also issued past write*OnCompletion commands
 // (counter, address, kernel event). They still run in order at the cursor, once every read before them is done: the SDK
 // says they wait for the preceding commands of their buffer, and nothing says later commands wait for them. 2: also,
 // the next submissions of the priority issue their reads while the one before finishes, when no wait or map is left
@@ -1748,7 +1748,10 @@ struct Submission {
 static int AprLookahead() {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_APR_LOOKAHEAD");
-		return v != nullptr && v[0] >= '0' && v[0] <= '3' ? v[0] - '0' : 0;
+		if (v == nullptr || v[0] == '\0') {
+			return 2; // 2 cut slow-storage startup stalls (USB, SAROS) and was neutral elsewhere (etisare, 12-16)
+		}
+		return v[0] >= '0' && v[0] <= '3' ? v[0] - '0' : 0;
 	}();
 	return mode;
 }

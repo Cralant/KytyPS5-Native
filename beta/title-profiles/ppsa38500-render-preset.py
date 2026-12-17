@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PPSA38500 (01.002.001): startup render-preset patch generator scaled to chosen output resolution.
 
-usage: gta-render-preset.py PRESET OUTPUT_H OUT_FILE [--jitter32]
+usage: ppsa38500-render-preset.py PRESET OUTPUT_H OUT_FILE [--jitter32]
        PRESET: dlaa | ultra_quality | quality | balanced | performance | ultra_performance
        OUTPUT_H: 2160 | 1800 | 1440 | 1080
 
