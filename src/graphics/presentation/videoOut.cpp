@@ -220,6 +220,14 @@ struct DirectSlot {
 	uint32_t height  = 0;
 	uint64_t address = 0; // the carved range, released at unregistration (size 0: not carved)
 	uint64_t size    = 0;
+	// Ranges carved for the presenter's imports (KYTY_PRESENT_TILED_IMPORT / KYTY_PRESENT_DCC_IMPORT: the pixels and
+	// the registered metadata), released at unregistration as well, so a larger buffer registered later over the same
+	// memory may replace their carves (GemBacking::CarveGuestRange). Size 0: none.
+	struct Range {
+		uint64_t address = 0;
+		uint64_t size    = 0;
+	};
+	std::array<Range, 2> import_carves {};
 };
 
 // On the PS5 the display engine reads a buffer from the vblank that shows it until the vblank that
@@ -839,6 +847,11 @@ static void ReleaseDirectSlots(Graphics::DirectPresenter* direct, std::span<cons
 		}
 		if (slot.size != 0) {
 			Graphics::NativeGpu::ShadowReleaseDisplayBuffer(slot.address, slot.size);
+		}
+		for (const auto& r: slot.import_carves) {
+			if (r.size != 0) {
+				Graphics::NativeGpu::ShadowReleaseDisplayBuffer(r.address, r.size);
+			}
 		}
 	}
 }
@@ -3237,6 +3250,9 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 			             buffer_index_start + i, info.extent.width, info.extent.height,
 			             static_cast<unsigned long long>(info.data.size), why == nullptr ? "carved into one VRAM buffer" : "not carved: ",
 			             why == nullptr ? "" : why);
+			if (why == nullptr) {
+				direct_slots[static_cast<size_t>(i)].import_carves[0] = {info.data.address, info.data.size};
+			}
 			// The registered metadata too (KYTY_PRESENT_DCC_COMPARE imports the metadata the title draws with, learned
 			// later; when that is the registered one, it is then one piece).
 			if (why == nullptr && dcc && dcc_carve && reg.metadata_address != 0) {
@@ -3249,6 +3265,9 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 				std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_COMPARE: buffer %d's registered metadata 0x%llx (%llu bytes) %s\n",
 				             buffer_index_start + i, static_cast<unsigned long long>(reg.metadata_address),
 				             static_cast<unsigned long long>(meta.size), ok ? "carved" : "not carved");
+				if (ok) {
+					direct_slots[static_cast<size_t>(i)].import_carves[1] = {reg.metadata_address, (meta.size + 0xfffu) & ~0xfffull};
+				}
 			}
 		}
 	}
