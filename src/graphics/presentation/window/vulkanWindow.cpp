@@ -734,7 +734,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	// checks the exact format per buffer (swapchain.cpp, DccCompare::Listed).
 	{
 		constexpr uint64_t kDccImportModifier = 0x020000000091bb02ull;
-		bool               offered            = false;
+		// A layout the texture unit does not read (256B blocks, not independent: Silksong): offered by the driver that
+		// offers every layout, with the CB's decompress.
+		constexpr uint64_t kDccDecompressModifier = 0x020000000088bb02ull;
+		bool               offered                = false;
+		bool               decompress             = false;
 		if (graphics.drm_modifier_import_enabled) {
 			const auto need = vk::FormatFeatureFlagBits::eDisjoint | vk::FormatFeatureFlagBits::eTransferSrc;
 			for (const auto format: {vk::Format::eA2B10G10R10UnormPack32, vk::Format::eA2R10G10B10UnormPack32,
@@ -749,11 +753,15 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 				for (const auto& m: mods) {
 					offered = offered || (m.drmFormatModifier == kDccImportModifier && m.drmFormatModifierPlaneCount == 2 &&
 					                      (m.drmFormatModifierTilingFeatures & need) == need);
+					decompress = decompress || (m.drmFormatModifier == kDccDecompressModifier && m.drmFormatModifierPlaneCount == 2 &&
+					                            (m.drmFormatModifierTilingFeatures & need) == need);
 				}
 			}
-			std::fprintf(stderr, "presenter: DCC import modifier %s by the driver\n", offered ? "offered" : "not offered");
+			std::fprintf(stderr, "presenter: DCC import modifier %s by the driver%s\n", offered ? "offered" : "not offered",
+			             offered && decompress ? ", every layout (decompress)" : "");
 		}
 		Libs::Graphics::NativeGpu::SetDccImportDriverOffered(offered);
+		Libs::Graphics::NativeGpu::SetDccDecompressDriverOffered(offered && decompress);
 	}
 #endif
 	return device;

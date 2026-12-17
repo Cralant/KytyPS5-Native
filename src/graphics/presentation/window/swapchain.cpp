@@ -1560,7 +1560,8 @@ static TiledImports& GetTiledImports() {
 // RADV_BC250_KYTY_DCC_IMPORT=1, native primary mode and the plain copy keeping DCC (KYTY_NATIVE_GPU_DISPLAY_COPY 2,
 // the default). Every Nth flip that is taken from a plain copy of a buffer the title draws with DCC (once that DCC is
 // learned): the title's buffer is imported with its DCC as one Vulkan image (DRM format modifier 0x020000000091bb02:
-// GFX10 SW_64KB_R_X, DCC with 64-byte independent blocks, constant encode, pipe-aligned, PIPE_XOR_BITS 4; pixels
+// GFX10 SW_64KB_R_X, DCC with 64-byte independent blocks, constant encode, pipe-aligned, PIPE_XOR_BITS 4; or, for
+// titles that draw with 256-byte blocks, 0x020000000088bb02, see DccCompare::ModifierFor; pixels
 // and the learned metadata as two DISJOINT memory planes, each one dma-buf piece), and that image and the plain copy
 // (the linear pixels KYTY_PRESENT_DIRECT_DETILE detiled for this flip; the plain buffer is several dma-buf pieces) are
 // copied into two host buffers. Runs only on the DIRECT_DETILE path. A worker
@@ -1595,9 +1596,23 @@ static uint32_t PresentDccCompareEvery() {
 
 class DccCompare {
 public:
+	// GFX10 SW_64KB_R_X, DCC with independent 64B blocks, 64B max compressed, constant encode, pipe-aligned,
+	// PIPE_XOR_BITS 4 (DCC_CONTROL 0x80208: GT7, Yotei): the layout the presenter checks the driver for.
 	static constexpr uint64_t kModifier    = 0x020000000091bb02ull;
 	static constexpr size_t   kMax         = 8;
 	static constexpr uint32_t kMaxCompares = 40;
+
+	// The modifier that describes how the title drew the buffer, from its CB_COLORn_DCC_CONTROL, as patch 0008 builds
+	// them (ac_bc250_kyty_dcc_modifier): GFX10 SW_64KB_R_X, DCC, pipe-aligned, PIPE_XOR_BITS 4, and the title's
+	// INDEPENDENT_64B_BLOCKS (bit 9), INDEPENDENT_128B_BLOCKS (bit 20), MAX_COMPRESSED_BLOCK_SIZE (bits 6:5) and
+	// ENABLE_CONSTANT_ENCODE_REG_WRITE (bit 19, the modifier's constant encode). GT7, Yotei 0x80208: kModifier;
+	// Silksong 0x48: 0x020000000088bb02. 0: a layout no modifier describes (not DisplayDccImportable).
+	static uint64_t ModifierFor(uint32_t control) {
+		if (!NativeGpu::DisplayDccImportable(control)) return 0;
+		return 0x020000000080bb02ull | (static_cast<uint64_t>((control >> 9u) & 1u) << 16u) |
+		       (static_cast<uint64_t>((control >> 20u) & 1u) << 17u) | (static_cast<uint64_t>((control >> 5u) & 3u) << 18u) |
+		       (static_cast<uint64_t>((control >> 19u) & 1u) << 20u);
+	}
 
 	// KYTY_PRESENT_DCC_IMPORT: the flip's buffer through its DCC import, or null (the plain copy is shown).
 	vk::Image ForPresent(GraphicContext& ctx, CommandScheduler& scheduler, const ImageInfo& info, vk::Format format,
@@ -1611,7 +1626,7 @@ public:
 		if (!ctx.drm_modifier_import_enabled) return Off("VK_EXT_image_drm_format_modifier not enabled", 0), nullptr;
 		if (!m_checked) {
 			m_checked = true;
-			if (!Listed(ctx, format)) {
+			if (!Listed(ctx, format, kModifier)) {
 				Off("the modifier is not offered for this format (not the test RADV, or RADV_BC250_KYTY_DCC_IMPORT unset)",
 				    static_cast<int>(format));
 				return nullptr;
@@ -1637,7 +1652,7 @@ public:
 		if (!ctx.drm_modifier_import_enabled) return Off("VK_EXT_image_drm_format_modifier not enabled", 0);
 		if (!m_checked) {
 			m_checked = true;
-			if (!Listed(ctx, format)) {
+			if (!Listed(ctx, format, kModifier)) {
 				return Off("the modifier is not offered for this format (not the test RADV, or RADV_BC250_KYTY_DCC_IMPORT unset)",
 				           static_cast<int>(format));
 			}
@@ -1759,6 +1774,7 @@ private:
 		uint32_t         width     = 0;
 		uint32_t         height    = 0;
 		vk::Format       format    = vk::Format::eUndefined;
+		uint64_t         modifier  = 0;
 		vk::Image        image     = nullptr;
 		vk::DeviceMemory memory[2] = {nullptr, nullptr}; // [1] null when both planes share one dma-buf
 		vk::Image        raw       = nullptr;            // the pixels without DCC, on memory[0] (raw-read control)
@@ -1782,7 +1798,7 @@ private:
 		             why, code);
 	}
 
-	static bool Listed(GraphicContext& ctx, vk::Format format) {
+	static bool Listed(GraphicContext& ctx, vk::Format format, uint64_t wanted) {
 		vk::DrmFormatModifierPropertiesListEXT list {};
 		vk::FormatProperties2                  props {};
 		props.pNext = &list;
@@ -1792,7 +1808,7 @@ private:
 		ctx.physical_device.getFormatProperties2(format, &props);
 		const auto need = vk::FormatFeatureFlagBits::eDisjoint | vk::FormatFeatureFlagBits::eTransferSrc;
 		for (const auto& m: mods) {
-			if (m.drmFormatModifier == kModifier) {
+			if (m.drmFormatModifier == wanted) {
 				return m.drmFormatModifierPlaneCount == 2 && (m.drmFormatModifierTilingFeatures & need) == need;
 			}
 		}
@@ -1800,6 +1816,25 @@ private:
 	}
 
 	vk::Image GetDcc(GraphicContext& ctx, CommandScheduler& scheduler, const NativeGpu::NativeDisplayDcc& d, vk::Format format) {
+		const uint64_t mod = ModifierFor(d.control);
+		if (mod == 0) {
+			if ((m_said & (1u << 10u)) == 0) {
+				std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC: buffer 0x%llx is drawn with a DCC layout no import modifier "
+				             "describes (DCC_CONTROL 0x%08x): its plain copy is shown\n",
+				             static_cast<unsigned long long>(d.source), d.control);
+			}
+			Once(10, "a DCC layout no modifier describes");
+			return nullptr;
+		}
+		if (!ListedCached(ctx, format, mod)) {
+			if ((m_said & (1u << 11u)) == 0) {
+				std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC: the driver does not offer modifier 0x%016llx (format %d) for "
+				             "buffer 0x%llx (DCC_CONTROL 0x%08x): its plain copy is shown\n", static_cast<unsigned long long>(mod),
+				             static_cast<int>(format), static_cast<unsigned long long>(d.source), d.control);
+			}
+			Once(11, "the driver does not offer the modifier for this DCC layout");
+			return nullptr;
+		}
 		std::vector<NativeGpu::NativeDmabufPiece> px;
 		std::vector<NativeGpu::NativeDmabufPiece> md;
 		if (!NativeGpu::ShadowDmabufPieces(d.source, d.size, px) || px.size() != 1 || px[0].len < d.size) {
@@ -1831,14 +1866,14 @@ private:
 		m_tick++;
 		for (auto& e: m_entries) {
 			if (e.pix_ino == sp.st_ino && e.pix_off == px[0].bo_offset && e.meta_ino == sm.st_ino && e.meta_off == md[0].bo_offset &&
-			    e.width == d.width && e.height == d.height && e.format == format) {
+			    e.width == d.width && e.height == d.height && e.format == format && e.modifier == mod) {
 				e.last_use = m_tick;
 				m_last_raw = e.raw;
 				return e.image;
 			}
 		}
 		m_last_raw = nullptr;
-		Entry e {sp.st_ino, px[0].bo_offset, sm.st_ino, md[0].bo_offset, d.width, d.height, format};
+		Entry e {sp.st_ino, px[0].bo_offset, sm.st_ino, md[0].bo_offset, d.width, d.height, format, mod};
 		if (!Import(ctx, px[0], md[0], sp.st_ino == sm.st_ino, e)) return nullptr;
 		if (m_entries.size() >= kMax) {
 			auto lru = std::min_element(m_entries.begin(), m_entries.end(),
@@ -1856,9 +1891,10 @@ private:
 		m_last_raw = e.raw;
 		m_entries.push_back(e);
 		std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_COMPARE: imported buffer 0x%llx with DCC 0x%llx (registered 0x%llx; T# "
-		             "dwords 6/7 0x%08x 0x%08x), %ux%u format %d: pixels at dma-buf offset 0x%llx of 0x%llx, metadata at 0x%llx of "
-		             "0x%llx%s, %zu cached\n", static_cast<unsigned long long>(d.source), static_cast<unsigned long long>(d.dcc),
-		             static_cast<unsigned long long>(d.registered_dcc), d.dcc6, d.dcc7, d.width, d.height, static_cast<int>(format),
+		             "dwords 6/7 0x%08x 0x%08x; modifier 0x%016llx), %ux%u format %d: pixels at dma-buf offset 0x%llx of 0x%llx, "
+		             "metadata at 0x%llx of 0x%llx%s, %zu cached\n", static_cast<unsigned long long>(d.source),
+		             static_cast<unsigned long long>(d.dcc), static_cast<unsigned long long>(d.registered_dcc), d.dcc6, d.dcc7,
+		             static_cast<unsigned long long>(mod), d.width, d.height, static_cast<int>(format),
 		             static_cast<unsigned long long>(px[0].bo_offset), static_cast<unsigned long long>(px[0].bo_size),
 		             static_cast<unsigned long long>(md[0].bo_offset), static_cast<unsigned long long>(md[0].bo_size),
 		             sp.st_ino == sm.st_ino ? " (same dma-buf)" : "", m_entries.size());
@@ -1898,7 +1934,7 @@ private:
 		planes[1].offset   = md.bo_offset;
 		planes[1].rowPitch = planes[0].rowPitch;
 		vk::ImageDrmFormatModifierExplicitCreateInfoEXT modifier {};
-		modifier.drmFormatModifier           = kModifier;
+		modifier.drmFormatModifier           = e.modifier;
 		modifier.drmFormatModifierPlaneCount = 2;
 		modifier.pPlaneLayouts               = planes.data();
 		vk::ExternalMemoryImageCreateInfo external {};
@@ -2117,6 +2153,23 @@ private:
 		FreeHost(device, c);
 		busy->store(false, std::memory_order_release);
 	}
+
+	// Listed() per (format, modifier), asked once each; bounded (a title shows a few formats).
+	static constexpr size_t kMaxListed = 16;
+	struct ListedEntry {
+		vk::Format format   = vk::Format::eUndefined;
+		uint64_t   modifier = 0;
+		bool       offered  = false;
+	};
+	bool ListedCached(GraphicContext& ctx, vk::Format format, uint64_t wanted) {
+		for (const auto& l: m_listed) {
+			if (l.format == format && l.modifier == wanted) return l.offered;
+		}
+		const bool offered = Listed(ctx, format, wanted);
+		if (m_listed.size() < kMaxListed) m_listed.push_back({format, wanted, offered});
+		return offered;
+	}
+	std::vector<ListedEntry> m_listed;
 
 	std::mutex         m_mutex;
 	std::vector<Entry> m_entries;
