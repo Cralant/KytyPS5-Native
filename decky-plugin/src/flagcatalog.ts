@@ -342,6 +342,14 @@ export const FLAG_TABS: FlagTab[] = [
             ["single", "Single"],
           ]),
           f("KYTY_DUALSENSE_BT_HAPTICS", "DualSense haptics over Bluetooth", "On", "Sends the HD-haptics stream to a Bluetooth DualSense"),
+          f("KYTY_PAD_GLYPHS", "Button prompts for the pad in use", "Off", "GTA VI 01.002.001: prompts show Xbox, Steam Controller or Switch Pro buttons drawn from Steam's own glyphs, following player 1's pad or fixed to one set (applies at game start)", [
+            ["auto", "Follow the pad"],
+            ["ps", "DualSense"],
+            ["xbox", "Xbox"],
+            ["steam", "Steam Controller"],
+            ["switch", "Switch Pro"],
+            ["0", "Off"],
+          ]),
         ],
       },
       {
