@@ -708,7 +708,7 @@ vk::Buffer BufferCache::ImportDmabuf(int piece_fd, uint64_t bo_size) {
 		device.destroyBuffer(buffer);
 		return nullptr;
 	}
-	m_imported_dmabufs.emplace(st.st_ino, ImportedDmabuf {buffer, memory});
+	m_imported_dmabufs.emplace(st.st_ino, ImportedDmabuf {buffer, memory, bo_size});
 	return buffer;
 #else
 	(void)piece_fd;
@@ -883,6 +883,27 @@ bool BufferCache::HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
+}
+
+uint64_t BufferCache::ForgetDmabufs(const std::vector<uint64_t>& inodes) {
+	uint64_t bytes = 0;
+	for (const uint64_t inode: inodes) {
+		const auto found = m_imported_dmabufs.find(inode);
+		if (found == m_imported_dmabufs.end()) {
+			continue;
+		}
+		bytes += found->second.size;
+		m_scheduler.DeferOperation([device = m_graphics.device, d = found->second] {
+			device.destroyBuffer(d.buffer);
+			device.freeMemory(d.memory);
+		});
+		m_imported_dmabufs.erase(found);
+	}
+	if (bytes != 0 && m_native_mirror != nullptr) {
+		bytes += m_native_mirror->Size();
+		m_scheduler.DeferOperation([owner = std::move(m_native_mirror)]() mutable { owner.reset(); });
+	}
+	return bytes;
 }
 
 void BufferCache::RunGarbageCollector() {

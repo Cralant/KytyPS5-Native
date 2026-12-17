@@ -2265,7 +2265,9 @@ public:
 	// dummy (a stray access reads garbage, never faults); the buffer is freed. PromoteGuestRange brings the data
 	// back exactly (promotion copies a block's memfd data). Nothing on the GPU may be using the range. Blocks
 	// with code or display-buffer carves stay. Returns the bytes given back.
-	uint64_t DemoteGuestRange(uint64_t vaddr, uint64_t size) {
+	// `discard` (Kyty, KYTY_PRESENT_DCC_IMPORT=3: a display buffer's plain copy no longer used): the data is dropped
+	// instead of kept, the memfd stays a hole; a later promotion brings zeros.
+	uint64_t DemoteGuestRange(uint64_t vaddr, uint64_t size, bool discard = false) {
 		GemLockSite gem_lock_site(__func__);
 		std::lock_guard<TimedMutex> lock(m_lock);
 		VaSync                      va_sync(*this);
@@ -2290,7 +2292,7 @@ public:
 			if (uncarved != block.size) {
 				continue;
 			}
-			if (DemoteBlockUnlocked(index)) {
+			if (DemoteBlockUnlocked(index, discard)) {
 				released += block.size;
 			}
 		}
@@ -2300,7 +2302,7 @@ public:
 		return released;
 	}
 
-	bool DemoteBlockUnlocked(uint64_t index) {
+	bool DemoteBlockUnlocked(uint64_t index, bool discard = false) {
 		VaJournal::Scope va_journal_scope(VaJournal::tDemote);
 		Block&         block = m_blocks[index];
 		const uint64_t start = index * BlockSize();
@@ -2312,7 +2314,7 @@ public:
 		// The data into the memfd, page by page, skipping pages that are all zeros (they stay holes: no RAM, no swap).
 		constexpr uint64_t kPage = 4096;
 		bool               ok    = true;
-		for (uint64_t at = 0; at < block.size && ok; at += kPage) {
+		for (uint64_t at = 0; at < block.size && ok && !discard; at += kPage) {
 			const uint64_t* q    = reinterpret_cast<const uint64_t*>(from + at);
 			bool            zero = true;
 			for (uint64_t i = 0; i < kPage / 8 && zero; i++) {
@@ -2425,6 +2427,18 @@ public:
 	// True when `vaddr` lies in a view of this backing.
 	[[nodiscard]] bool IsBacked(uint64_t vaddr) const {
 		return m_mapping_index.Lookup(vaddr).backed;
+	}
+
+	// Kyty (KYTY_PRESENT_DCC_IMPORT=3): the backing offset of guest address `vaddr`, when it lies in a view.
+	bool BackingOffsetOf(uint64_t vaddr, uint64_t* offset) {
+		GemLockSite                 gem_lock_site(__func__);
+		std::lock_guard<TimedMutex> lock(m_lock);
+		bool                        found = false;
+		ForEachViewOverlap(vaddr, 1, [&](uint64_t, uint64_t, uint64_t backing, uint64_t) {
+			*offset = backing;
+			found   = true;
+		});
+		return found;
 	}
 
 	// True when `vaddr` is mapped into the GPU VM at all: a view of the backing or an external range.
@@ -3269,8 +3283,15 @@ public:
 		}
 		WinSettleBackingUnlocked(b, size);
 		if (CarveOverlapsUnlocked(b, size)) {
-			std::fprintf(stderr, "GemBacking: display buffer 0x%llx (+0x%llx) not carved: it overlaps another display buffer's carve in part\n",
-			             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size));
+			std::fprintf(stderr, "GemBacking: display buffer 0x%llx (+0x%llx) not carved: it overlaps another display buffer's carve in part "
+			             "(backing 0x%llx +0x%llx)\n", static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size),
+			             static_cast<unsigned long long>(b), static_cast<unsigned long long>(size));
+			for (const auto& [at, carve]: m_carves) {
+				if (at < b + size && at + carve.size > b) {
+					std::fprintf(stderr, "GemBacking:   it meets carve backing 0x%llx +0x%llx\n", static_cast<unsigned long long>(at),
+					             static_cast<unsigned long long>(carve.size));
+				}
+			}
 			return false;
 		}
 		// The data is copied from the block buffers, so every block under the range must be one. With
