@@ -13,14 +13,17 @@
 //   hlx-hdr    experimental: the packet's inputs to the HLX helper (HLX FSR 4, DLSS, FSR 3.1 (Kyty), whichever upscaler
 //              the settings choose) when HlxContract holds: mfsr2, a 4K context, reversed depth, no inputs whose meaning
 //              is unknown, the colour taken as linear HDR. GTA VI PPSA38500 01.002.001, in Pro mode (--trinity; this
-//              switch never turns Pro mode on). A packet that fails the contract, a helper that is starting, failed or
-//              out of memory, and a frame the helper does not finish get the spatial write instead.
-// Default off (unset). From dmorazasanchez's KytyPS5-Native-beta (6e6dcc5aa, 30ebf8c8f, 68c0ce0f5).
+//              switch never turns Pro mode on) or on the base console's PSSR path (KYTY_PSSR_BASE=1,
+//              loader/pssrUnlock.h, which implies hlx-hdr). A packet that fails the contract, a helper that is starting,
+//              failed or out of memory, and a frame the helper does not finish get the spatial write instead.
+// Default off (unset). From dmorazasanchez's KytyPS5-Native-beta (6e6dcc5aa, 30ebf8c8f, 68c0ce0f5; the base-console
+// view contract, projection match and exposure curve from ff960df01, 1c53e545a, e7bc2feec, c4afec49e).
 //
 // Header-only and pure (no GPU, no guest memory), unit-tested in tests/NativeGpuPssrBridgeTests.cpp.
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/native_gpu/upscaler/temporalInputs.h"
 #include "graphics/shader/shaderBindings.h"
+#include "loader/pssrUnlock.h"
 
 #include <algorithm>
 #include <cmath>
@@ -109,8 +112,45 @@ inline uint32_t LevelHeight(const Texture& t) { return std::max(1u, (t.Height5()
 // X, Y, Z read from components 0, 1, 2 (DST_SEL values 4..7 are X..W); W is free.
 inline bool RgbInOrder(const Texture& t) { return t.DstSelX() == 4 && t.DstSelY() == 5 && t.DstSelZ() == 6; }
 
+// The base-console PSSR path's views (KYTY_PSSR_BASE; David's observation on PPSA38500 01.002.001, beta ff960df01): the
+// output is an RGBA16F render target written through its own T# (never a format or tile bit changed in place). Only
+// the loader-approved session selects this second output contract; its render size is the session's.
+inline bool BaseMfsr2(const Pssr::Request& r, const Pssr::Extension& e) {
+	if (e.source != uint32_t(Pssr::Source::Mfsr2) || !e.dispatch_id || !e.context_generation ||
+	    !Loader::PssrUnlock::OutputIs(e.context_width, e.context_height) || e.title_flags != Pssr::kReverseDepth ||
+	    e.color_space || e.encoding || r.x || r.y || !Loader::PssrUnlock::SessionRenderSizeOk(r.width, r.height)) return false;
+	const auto c = Tex(r.input), d = Tex(r.depth), m = Tex(r.motion), o = Tex(r.output), x = Tex(r.exposure);
+	const Texture* views[] = {&c, &d, &m, &o, &x};
+	constexpr uint32_t formats[] = {71, 22, 29, 71, 77};
+	for (unsigned i = 0; i < 5; ++i) {
+		const auto& t = *views[i];
+		const uint32_t w = i == 4 ? 1 : i == 3 ? 3840 : r.width;
+		const uint32_t h = i == 4 ? 1 : i == 3 ? 2160 : r.height;
+		if (!Temporal::SingleView(t, w, h) || t.Width5() + 1 != w || t.Height5() + 1 != h ||
+		    uint32_t(t.Format()) != formats[i]) return false;
+		for (unsigned j = 0; j < i; ++j) if (t.Base40() == views[j]->Base40()) return false;
+	}
+	if (o.TileMode() != Gpu::TileMode::kRenderTarget ||
+	    o.MetaCompress() || o.WriteCompress() || o.DstSelXYZW() != 0xfac ||
+	    c.TileMode() != Gpu::TileMode::kRenderTarget || !RgbInOrder(c) ||
+	    d.TileMode() != Gpu::TileMode::kDepth || m.TileMode() != Gpu::TileMode::kRenderTarget ||
+	    d.DstSelX() != 4 || m.DstSelX() != 4 || m.DstSelY() != 5 ||
+	    x.MetaCompress() || x.TileMode() != Gpu::TileMode::kStandard256B || x.DstSelXYZW() != 0xfac) return false;
+	return true;
+}
+
+inline bool MatchProjection(const Pssr::Request& r, const Pssr::Extension& e, const float* p,
+                            Temporal::CameraPlanes* camera) {
+	return (e.present & Pssr::kHasDepthRange) && (r.flags & Pssr::kReverseDepth) &&
+	       Temporal::ExtractReversedZCamera(p, r.width, r.height, camera) && !camera->infinite &&
+	       std::abs(camera->near_plane - e.depth_range[0]) < camera->near_plane * 1e-4f &&
+	       std::abs(camera->far_plane - e.depth_range[1]) < camera->far_plane * 1e-4f &&
+	       std::abs(p[8] * (-0.5f * r.width) - r.jitter[0]) < 0.0001f &&
+	       std::abs(p[9] * (0.5f * r.height) - r.jitter[1]) < 0.0001f;
+}
+
 inline Verdict Assess(bool parsed, const Pssr::Request& r, const Pssr::Extension* ext, bool compute_ring, bool cond_exec,
-                      bool barrier, const Limits& lim = {}) {
+                      bool barrier, const Limits& lim = {}, bool base = false) {
 	Verdict v;
 	if (!parsed) {
 		v.linear = kShortPacket;
@@ -123,8 +163,9 @@ inline Verdict Assess(bool parsed, const Pssr::Request& r, const Pssr::Extension
 	if (!Is2D(out) || out.BaseLevel() != 0 || out.LastLevel() != 0 || out.BaseArray5() != 0 || out.Depth() != 0) {
 		v.linear |= kOutputNot2D;
 	}
-	if (out.Format() != Gpu::BufferFormat::k11_11_10Float) v.linear |= kOutputFormat;
-	if (out.TileMode() != Gpu::TileMode::kStandard256B) v.linear |= kOutputTiling;
+	const bool captured = base && ext && BaseMfsr2(r, *ext);
+	if (base ? !captured : out.Format() != Gpu::BufferFormat::k11_11_10Float) v.linear |= kOutputFormat;
+	if (!captured && out.TileMode() != Gpu::TileMode::kStandard256B) v.linear |= kOutputTiling;
 	if (out.MetaCompress()) v.linear |= kOutputCompressed;
 	if (!RgbInOrder(out)) v.linear |= kOutputSwizzle;
 	// (scale4_a0 normalises by the image's level-0 size: a selected mip is refused)
@@ -187,11 +228,31 @@ inline bool HlxContract(const Pssr::Request& r, const Pssr::Extension& e, const 
 	return true;
 }
 
-inline uint32_t HlxFlags(const Pssr::Request& r) {
-	// No exposure texture on this wire. Preserve the supplied pre-exposure
-	// separately and request auto exposure only when the title requested it.
+inline uint32_t HlxFlags(const Pssr::Request& r, bool auto_exposure_fallback = false, bool perceptual_bridge = false) {
+	// Explicit KHL2 exposure is mutually exclusive with automatic exposure.
+	// When the reversible perceptual exposure bridge compresses exposed HDR into [0, 1)
+	// before KHL1 DLSS, run DLSS in SDR mode (IsHDR=0, AutoExposure=0) and invert back on unpack.
+	if (perceptual_bridge) return Temporal::kDynamic | Temporal::kInverted;
 	return Temporal::kDynamic | Temporal::kHdr | Temporal::kInverted |
-	       ((r.flags & Pssr::kAutoExposure) ? Temporal::kAutoExposure : 0u);
+	       (((r.flags & Pssr::kAutoExposure) || auto_exposure_fallback) ? Temporal::kAutoExposure : 0u);
+}
+
+// Exact CPU mirror of pssr_pack.s / pssr_tm_unpack_a0.s reversible perceptual exposure curve.
+inline float SafeExposure(float exp) {
+	return (std::isfinite(exp) && exp > 1e-6f && exp < 1e6f) ? exp : 1.0f;
+}
+inline float PerceptualForward(float c, float exp) {
+	const float e = SafeExposure(exp);
+	const float u = (std::isfinite(c) && c > 0.0f) ? (c * e) : 0.0f;
+	const float f = std::min(0.999f, u / (1.0f + u));
+	return std::sqrt(f);
+}
+inline float PerceptualInverse(float y, float exp) {
+	const float e  = SafeExposure(exp);
+	const float yc = std::isfinite(y) ? std::min(std::max(y, 0.0f), 0.9985f) : 0.0f;
+	const float y2 = yc * yc;
+	const float u  = y2 / (1.0f - y2);
+	return std::min(std::max(u / e, 0.0f), 65504.0f);
 }
 
 // The probe's log policy: the first kFirst packets, then one in kEvery, and any packet whose kind changed.

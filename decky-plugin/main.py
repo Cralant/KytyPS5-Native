@@ -65,6 +65,8 @@ ZAR_DONTNEED_MARK = b"KYTY_ZAR_DONTNEED"
 GTA_TEMPORAL_MARK = b"KYTY_GTA_TEMPORAL"
 # A kyty_emulator that handles PSSR packets on the native GPU path (KYTY_NATIVE_PSSR) names the switch.
 NATIVE_PSSR_MARK = b"KYTY_NATIVE_PSSR"
+# A kyty_emulator with the base-console PSSR path (KYTY_PSSR_BASE, loader/pssrUnlock.h) names the switch.
+PSSR_BASE_MARK = b"KYTY_PSSR_BASE"
 # The Render resolution rows (Game / Scale / Fixed), here and in the Home menu: KYTY_RENDER_RESOLUTION in the menu file,
 # "game", "scale:<percent>" or "fixed:<height>"; no line: the title default. A kyty_emulator that reads it logs the first
 # bytes; a wrapper that passes it on from the menu file names the second among the menu file's keys. Backends: PPSA38500
@@ -1808,7 +1810,7 @@ def _flags(tid):
         # KYTY_STATUS_SHM (performanceOverlay.cpp), KYTY_UPSCALER_FIT (nativeUpscaler.cpp), KYTY_DMEM_WINMAP and
         # KYTY_DMEM_WINMAP_RANGES (memoryAddressSpace.inc); KYTY_HLX_SKIP_GUARD (kytyps5-run.sh hlx_skip_guard),
         # KYTY_HLX_SKIP_RETRY (hlx_skip_retry); KYTYPS5_OOM_ADJ (kytyps5-run.sh oom_adj); KYTY_NATIVE_PSSR (nativeUpscaler.cpp),
-        # KYTYPS5_TRINITY (kytyps5-run.sh).
+        # KYTY_PSSR_BASE (loader/pssrUnlockInstall.h), KYTYPS5_TRINITY (kytyps5-run.sh).
         "supports": {"hlx_vulkan": _binary_has(HLX_HELPER, HLX_VULKAN_MARK),
                      "live_render_scale": _binary_has(_emulator(), LIVE_SCALE_MARK),
                      "live_render_scale_sync": _binary_has(_emulator(), LIVE_SCALE_SYNC_MARK),
@@ -1833,6 +1835,7 @@ def _flags(tid):
                      "hlx_skip_retry": _wrapper_has(HLX_SKIP_RETRY_MARK),
                      "oom_adj": _wrapper_has(OOM_ADJ_WRAPPER_MARK),
                      "native_pssr": _binary_has(_emulator(), NATIVE_PSSR_MARK),
+                     "pssr_base": _binary_has(_emulator(), PSSR_BASE_MARK),
                      "trinity": _wrapper_has(TRINITY_WRAPPER_MARK)},
         # HLX FSR 4's skip list (the Upscaler tab's row while there is one).
         "hlx_skip": _hlx_skip(),

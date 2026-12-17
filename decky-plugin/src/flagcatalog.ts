@@ -408,8 +408,15 @@ export const FLAG_TABS: FlagTab[] = [
         ],
       },
       {
-        title: "PS5 Pro mode (PSSR)",
+        title: "PSSR (the PS5 Pro upscaler)",
         flags: [
+          {
+            ...f("KYTY_PSSR_BASE", "PSSR inputs without Pro mode", "Off", "Experimental, GTA VI 01.002.001 only: the game takes its PS5 Pro PSSR path while keeping its PS5 graphics settings, and its own PSSR inputs (colour, depth, motion vectors, jitter) go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1 (Kyty)). No Pro mode and no extra memory. The render size comes from the preset (Performance 1080p, Quality 1440p, ...) or the Render resolution row, 720p to 1440p. Needs that upscaler at start, frame generation off and no output size; otherwise the game runs as without this row (the log says why). Live Render resolution changes are off with it. From David's fork", [
+              ["1", "On"],
+              ["0", "Off"],
+            ]),
+            needs: "pssr_base",
+          },
           {
             ...f("KYTYPS5_TRINITY", "PS5 Pro mode", "Off", "Experimental, set per game: the game starts as on a PS5 Pro (--trinity) if it supports it (the game's log says \"Trinity support=yes\"). Pro mode uses more memory (Kyty adds 1216 MiB to the game's) and GPU time, and no game has been checked in it on this machine yet. On the native GPU path the game's PSSR upscale is only written with the PSSR row below", [
               ["1", "On"],

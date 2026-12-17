@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <array>
+#include <cmath>
 #include <initializer_list>
 
 using namespace NativeUpscaler::PssrBridge;
@@ -256,6 +258,137 @@ void TestModeAndLogGate() {
 	Check(Kind(p.r, &p.e, AssessGpu(p)) != Kind(q.r, &q.e, AssessGpu(q)), "a new render size does");
 }
 
+
+// loader/pssrUnlock.h (KYTY_PSSR_BASE): the pure parts of the base-console PSSR path's installer.
+void TestPssrUnlock() {
+	namespace U = Loader::PssrUnlock;
+	const U::Title* t = U::Find("PPSA38500", "01.002.001");
+	Check(t != nullptr && U::Find("PPSA38500", "01.002.000") == nullptr && U::Find("PPSA07631", "01.002.001") == nullptr,
+	      "one entry: GTA VI 01.002.001 only");
+	Check(t->site_count == 22 && t->shared_blocks == 123 && t->context_blocks == 32, "David's 22 sites and block counts");
+	// cmp byte [rip+disp], 1 at an RVA whose operand is the SoC byte
+	uint8_t       cmp[7]  = {0x80, 0x3d, 0, 0, 0, 0, 1};
+	const int32_t disp    = static_cast<int32_t>(t->soc) - static_cast<int32_t>(t->sites[0]) - 7;
+	std::memcpy(cmp + 2, &disp, 4);
+	Check(U::SiteMatches(cmp, t->sites[0], t->soc), "a site compare");
+	Check(!U::SiteMatches(cmp, t->sites[0] + 1, t->soc), "the same bytes at another RVA point elsewhere");
+	cmp[6] = 0;
+	Check(!U::SiteMatches(cmp, t->sites[0], t->soc), "a compare with 0 is not a site (already changed, or another compare)");
+	// The scale load: David's bytes (movabs rax; vmovss xmm0, [rax]; jmp +0x32 to 0x62e6c07)
+	std::array<uint8_t, 16> code {};
+	Check(U::ScaleLoad(0x1122334455667788ull, t->scale_site, t->scale_resume, &code), "the resume is in rel8 reach");
+	const uint8_t want[16] = {0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xc5, 0xfa, 0x10, 0x00, 0xeb, 0x32};
+	Check(std::memcmp(code.data(), want, 16) == 0, "scale load bytes as David's");
+	Check(!U::ScaleLoad(0, 0x1000, 0x2000, &code), "a resume out of reach is refused");
+	// The render height: Render resolution, else the HLX preset, else 1080p; 720..1440
+	Check(U::RenderHeight(*t, nullptr, 0, 0) == 1080, "default 1080p (David's Performance)");
+	Check(U::RenderHeight(*t, "performance", 0, 0) == 1080 && U::RenderHeight(*t, "quality", 0, 0) == 1440 &&
+	          U::RenderHeight(*t, "balanced", 0, 0) == 1270 && U::RenderHeight(*t, "ultra_performance", 0, 0) == 720,
+	      "HLX presets by their ratio at 2160");
+	Check(U::RenderHeight(*t, "dlaa", 0, 0) == 1440 && U::RenderHeight(*t, "ultra_quality", 0, 0) == 1440,
+	      "above 1440p is clamped (the title's pool)");
+	Check(U::RenderHeight(*t, "quality", 900, 0) == 900, "a Fixed Render resolution wins over the preset");
+	Check(U::RenderHeight(*t, nullptr, 0, 75) == 1080 && U::RenderHeight(*t, nullptr, 0, 50) == 720,
+	      "Scale is a percent of the base console's 1440p");
+	Check(U::RenderHeight(*t, nullptr, 540, 0) == 720, "below 720p is clamped");
+	for (uint32_t h: {720u, 900u, 1080u, 1270u, 1296u, 1440u}) {
+		const float s = U::ScaleFor(*t, h);
+		Check(static_cast<uint32_t>(s * 2160.0f) == h || static_cast<uint32_t>(s * 2160.0f) + 1 == h, "scale gives the height back");
+	}
+	Check(U::RenderSizeOk(*t, 1920, 1080) && U::RenderSizeOk(*t, 1280, 720) && U::RenderSizeOk(*t, 2560, 1440),
+	      "720p..1440p 16:9");
+	Check(!U::RenderSizeOk(*t, 2944, 1656) && !U::RenderSizeOk(*t, 960, 540) && !U::RenderSizeOk(*t, 1920, 1440),
+	      "outside the range or the aspect");
+	// The renderer's state at a PSSR stage
+	U::Renderer st {0, 0x30, 5, 1920, 1080, 3840, 2160, 3840, 2160, 0x2d80};
+	Check(U::Ready(*t, st, 1080), "base console, PSSR mode, the chosen size, 4K post chain, the pool");
+	Check(!U::Ready(*t, st, 1440), "another size than asked for");
+	st.soc = 1;
+	Check(!U::Ready(*t, st, 1080), "a Pro SoC");
+	st.soc  = 0;
+	st.mode = 6;
+	Check(!U::Ready(*t, st, 1080), "not the PSSR mode");
+	st.mode   = 5;
+	st.post_w = 1920;
+	Check(!U::Ready(*t, st, 1080), "a smaller post chain");
+	// The library's blocks inside the title's direct memory (any size, not a fixed 12800 MiB)
+	struct Block {
+		uint64_t offset, size;
+	} blocks[] = {{0, U::kBlock}, {U::kBlock, U::kBlock}};
+	Check(U::Contiguous(blocks, 2, 2, 12000 * U::kMiB), "two contiguous blocks");
+	Check(!U::Contiguous(blocks, 2, 3, 12000 * U::kMiB), "another count than the title's");
+	blocks[1].offset *= 2;
+	Check(!U::Contiguous(blocks, 2, 2, 12000 * U::kMiB), "a hole");
+	blocks[0].offset = 12000 * U::kMiB - U::kBlock;
+	blocks[1].offset = 12000 * U::kMiB;
+	Check(!U::Contiguous(blocks, 2, 2, 12000 * U::kMiB), "past the direct memory");
+	Check(U::Contiguous(blocks, 2, 2, 12800 * U::kMiB), "inside a larger direct memory");
+	Check(!U::Enabled() && U::SharedBlocks() == 0 && !U::OutputIs(3840, 2160), "nothing active without the installer");
+}
+
+// The base-console path's views (David's ff960df01 / 1c53e545a test, with the session's render range).
+void TestBaseViews() {
+	namespace U = Loader::PssrUnlock;
+	Packet p = Gta1080();
+	p.e.dispatch_id = p.e.context_generation = 1;
+	SetTexture(p.r.output, 3840, 2160, kRgba16f, 0x100000000ull, 27);
+	SetTexture(p.r.input, 1920, 1080, kRgba16f, 0x200000000ull, 27);
+	SetTexture(p.r.depth, 1920, 1080, kR32f, 0x300000000ull, 24);
+	SetTexture(p.r.motion, 1920, 1080, kRg16f, 0x400000000ull, 27);
+	SetTexture(p.r.exposure, 1, 1, 77, 0x500000000ull);
+	p.r.depth[6] = p.r.motion[6] = 1u << 21u;
+	p.r.depth[3]  = (p.r.depth[3] & ~4095u) | 516;
+	p.r.motion[3] = (p.r.motion[3] & ~4095u) | 556;
+	p.e.present |= Pssr::kHasDepthRange;
+	p.e.depth_range[0] = 0.15f;
+	p.e.depth_range[1] = 10000;
+	float proj[16] {};
+	proj[5]  = 6.249f;
+	proj[0]  = proj[5] * 9 / 16;
+	proj[8]  = 0.09375f / 960;
+	proj[9]  = -0.0185185671f / 540;
+	proj[10] = 0.15f / (10000 - 0.15f);
+	proj[11] = -1;
+	proj[14] = proj[10] * 10000;
+	p.r.jitter[0] = -0.09375f;
+	p.r.jitter[1] = -0.0185185671f;
+	NativeUpscaler::Temporal::CameraPlanes camera;
+	Check(MatchProjection(p.r, p.e, proj, &camera), "same scene camera and jitter");
+	proj[8] *= -1;
+	Check(!MatchProjection(p.r, p.e, proj, &camera), "jitter sign mismatch");
+	proj[8] *= -1;
+	const auto base = [&] { return Assess(true, p.r, &p.e, false, false, true, {}, true); };
+	Check(!base().LinearReady(), "the RGBA16F render-target output is refused without a session");
+	static const U::Session session {0, U::Find("PPSA38500", "01.002.001"), 1920, 1080, 12800 * U::kMiB, nullptr};
+	U::g_active.store(&session);
+	Check(base().TemporalReady() && HlxContract(p.r, p.e, base()), "the title's mfsr2 views with a session");
+	Check(!AssessGpu(p).LinearReady(), "and still refused by the Pro-mode contract");
+	Packet q = p; // 720p (the lower end of the session's range)
+	q.r.width  = 1280;
+	q.r.height = 720;
+	SetTexture(q.r.input, 1280, 720, kRgba16f, 0x200000000ull, 27);
+	SetTexture(q.r.depth, 1280, 720, kR32f, 0x300000000ull, 24);
+	SetTexture(q.r.motion, 1280, 720, kRg16f, 0x400000000ull, 27);
+	q.r.depth[6] = q.r.motion[6] = 1u << 21u;
+	q.r.depth[3]  = (q.r.depth[3] & ~4095u) | 516;
+	q.r.motion[3] = (q.r.motion[3] & ~4095u) | 556;
+	Check(Assess(true, q.r, &q.e, false, false, true, {}, true).LinearReady(), "a 720p render on the base path");
+	p.r.output[6] |= 1u << 21u;
+	Check(!base().LinearReady(), "compressed output");
+	p.r.output[6]   = 0;
+	p.e.dispatch_id = 0;
+	Check(!base().LinearReady(), "no dispatch serial");
+	p.e.dispatch_id = 3;
+	p.r.exposure[0] = p.r.motion[0];
+	Check(!base().LinearReady(), "exposure aliases motion");
+	U::g_active.store(nullptr);
+	// The reversible exposure curve (David's e7bc2feec/c4afec49e, header-only here; the bridge that uses it is not ported)
+	for (float c: {0.0f, 0.01f, 0.5f, 1.0f, 8.0f, 100.0f}) {
+		const float y = PerceptualForward(c, 2.0f);
+		Check(y >= 0.0f && y < 1.0f && std::abs(PerceptualInverse(y, 2.0f) - c) <= 0.02f * c + 1e-4f, "exposure curve inverts");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -264,6 +397,8 @@ int main() {
 	TestTemporalReport();
 	TestHlxContract();
 	TestModeAndLogGate();
+	TestPssrUnlock();
+	TestBaseViews();
 	std::printf("NativeGpuPssrBridgeTests: %d checks passed\n", g_checks);
 	return 0;
 }
