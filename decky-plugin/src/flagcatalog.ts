@@ -188,18 +188,24 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "present_direct_detile",
           },
           {
-            ...f("KYTY_PRESENT_TILED_IMPORT", "Tiled import of display buffers", "Off", "Native mode: the game's display buffer is carved into one VRAM buffer and shown as a tiled Vulkan image, one copy into the frame instead of a detile pass. Saros at locked 1080p: present passes 0.84 -> 0.36 ms a flip (2+2 runs); same picture. Smoke clean on 8 titles (2026-12-17). Under gamescope 3.17.0 frames came less even; not seen with 3.17.1. Buffers that are compressed (DCC) are left to the DCC import row", [
-              ["1", "On"],
+            ...f("KYTY_PRESENT_TILED_IMPORT", "Tiled import of display buffers", "On", "Native mode (on by default since 2026-12-17): the game's display buffer is carved into one VRAM buffer and shown as a tiled Vulkan image, one copy into the frame instead of a detile pass. Saros at locked 1080p: present passes 0.84 -> 0.36 ms a flip (2+2 runs); same picture. Smoke clean on 8 titles (2026-12-17). Under gamescope 3.17.0 frames came less even; not seen with 3.17.1. Demon's Souls at 4K: 0.84 -> 0.36 ms a flip (1+1 runs). Buffers that are compressed (DCC) are left to the DCC import row", [
+              ["0", "Off"],
             ]),
             needs: "present_tiled_import",
           },
           {
-            ...f("KYTY_PRESENT_DCC_IMPORT", "DCC import of display buffers", "Off", "Native mode: a compressed (DCC) display buffer is shown straight from the game's buffer and its metadata, and the translator leaves out its copy into a plain buffer. Needs the BC-250 test RADV with the DCC import patch (VK_DRIVER_FILES and RADV_BC250_KYTY_DCC_IMPORT=1 in the env file); with another driver it does nothing and carves nothing. Acts on GT7 and Ghost of Yotei (64-byte DCC blocks); not on Hades II or Silksong. GT7: presenter 0.8 -> 0.15 ms a flip, picture identical to the copy. Freeing the plain copies gives back ~80 MiB on GT7", [
-              ["3", "On, plain copies freed"],
+            ...f("KYTY_PRESENT_DCC_IMPORT", "DCC import of display buffers", "On, plain copies freed", "Native mode (on by default since 2026-12-17): a compressed (DCC) display buffer is shown straight from the game's buffer and its metadata, and the translator leaves out its copy into a plain buffer. Needs the BC-250 test RADV with the DCC import patch (VK_DRIVER_FILES and RADV_BC250_KYTY_DCC_IMPORT=1 in the env file); with another driver it does nothing and carves nothing. GT7 and Ghost of Yotei (64-byte DCC blocks) are read directly; other layouts (Silksong) are decompressed by the driver first (patch 0009). GT7: presenter 0.8 -> 0.15 ms a flip, picture identical to the copy. Freeing the plain copies gives back ~80 MiB on GT7", [
+              ["0", "Off"],
               ["1", "On, plain copies kept"],
               ["2", "Control: import, copy kept"],
             ]),
             needs: "present_dcc_import",
+          },
+          {
+            ...f("KYTY_PRESENT_IMPORT_GTT", "Import carves in GTT", "Off", "Native mode: the display buffers carved for the tiled and DCC imports go into GTT (system RAM) instead of the 512 MiB VRAM carve-out, which stays free for what must live there. Costs RAM: a carved buffer is held twice (Saros at 4K: 4 x 32 MiB). Test switch; present cost not yet compared with VRAM carves", [
+              ["1", "On"],
+            ]),
+            needs: "present_import_gtt",
           },
           {
             ...f("KYTY_VRR_ANCHOR", "VRR: count vblanks from their due time", "Off", "With VRR in use the next vblank and flip are counted from when they were due, not from when Kyty's vblank thread woke (about 50 us late each time), so 60 Hz is 60 and not 59.8: Astro Bot 16.720 -> 16.667 ms a frame. Log only: the lateness every 600 vblanks, timing unchanged. No effect without VRR", [
@@ -379,6 +385,10 @@ export const FLAG_TABS: FlagTab[] = [
               ["0", "Off"],
             ]),
             needs: "live_render_scale",
+          },
+          {
+            ...f("KYTY_LIVE_RENDER_SCALE_SYNC", "Live render scale at the frame check", "On", "With the live render scale on: the game's render loop takes a change right before it decides whether to start its next frame, so the game resets with that frame held back, as for its own settings. Off: Kyty sets the game's reset flag from its own thread, as before (GTA VI crashed about one switch in two)"),
+            needs: "live_render_scale_sync",
           },
         ],
       },
