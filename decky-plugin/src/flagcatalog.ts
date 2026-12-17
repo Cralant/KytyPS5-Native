@@ -202,6 +202,12 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "present_dcc_import",
           },
           {
+            ...f("KYTY_PRESENT_IMPORT_GTT", "Import carves in GTT", "Off", "Native mode: the display buffers carved for the tiled and DCC imports go into GTT (system RAM) instead of the 512 MiB VRAM carve-out, which stays free for what must live there. Costs RAM: a carved buffer is held twice (Saros at 4K: 4 x 32 MiB). Test switch; present cost not yet compared with VRAM carves", [
+              ["1", "On"],
+            ]),
+            needs: "present_import_gtt",
+          },
+          {
             ...f("KYTY_VRR_ANCHOR", "VRR: count vblanks from their due time", "Off", "With VRR in use the next vblank and flip are counted from when they were due, not from when Kyty's vblank thread woke (about 50 us late each time), so 60 Hz is 60 and not 59.8: Astro Bot 16.720 -> 16.667 ms a frame. Log only: the lateness every 600 vblanks, timing unchanged. No effect without VRR", [
               ["1", "On"],
               ["0", "Log only"],
