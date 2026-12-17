@@ -155,15 +155,35 @@ struct NativeDisplayDcc {
 	uint64_t registered_dcc = 0;
 	uint32_t dcc6           = 0;
 	uint32_t dcc7           = 0;
+	uint32_t control        = 0; // the title's CB_COLORn_DCC_CONTROL
 	uint32_t width          = 0;
 	uint32_t height         = 0;
 };
 bool ShadowDisplayDccOf(uint64_t plain, NativeDisplayDcc* out);
+// A video-out buffer's DCC layout, by the title's CB_COLORn_DCC_CONTROL (MAX_UNCOMPRESSED_BLOCK_SIZE bits 3:2,
+// MAX_COMPRESSED_BLOCK_SIZE bits 6:5, INDEPENDENT_64B_BLOCKS bit 9, INDEPENDENT_128B_BLOCKS bit 20).
+// Readable: the layout the texture unit was measured to read right (independent 64B blocks, 64B max compressed: GT7,
+// Ghost of Yotei, 0x80208); others (Hollow Knight: Silksong's 256B blocks, not independent, 0x48) showed colour noise
+// through the copy pass and the import. Importable: a layout the DCC import modifiers describe (256B max uncompressed,
+// as RADV's descriptors always use).
+inline bool DisplayDccTextureReadable(uint32_t control) {
+	return ((control >> 2u) & 3u) == 2u && ((control >> 5u) & 3u) == 0u && (control & (1u << 9u)) != 0 &&
+	       (control & (1u << 20u)) == 0;
+}
+inline bool DisplayDccImportable(uint32_t control) {
+	return ((control >> 2u) & 3u) == 2u && ((control >> 5u) & 3u) <= 2u;
+}
+// The presenter shows such buffers through the DCC import with the CB's decompress (KYTY_PRESENT_DCC_IMPORT 1 or 3, the
+// carve's conditions, and a driver that offers every layout: patch 0008 with the decompress). Where it does not, the
+// translator draws video-out buffers whose layout is not readable without DCC (nativePm4.cpp, fix_display_dcc).
+// SetDisplayDccDecompressImport / DisplayDccDecompressImport: nativePm4.h.
 // KYTY_PRESENT_DCC_COMPARE set (with the native GEM primary path): DCC display buffers are carved at registration.
 bool DccCompareCarveWanted();
 // The presenter's device offers the DCC import modifier (vulkanWindow.cpp, once after device creation). Until it is set,
 // and when it is false, DccCompareCarveWanted is false: no carve and no whole-block plain copies.
 void SetDccImportDriverOffered(bool offered);
+// The driver also offers every layout's modifier, with the CB's decompress for the unreadable ones (vulkanWindow.cpp).
+void SetDccDecompressDriverOffered(bool offered);
 // KYTY_PRESENT_DCC_IMPORT: the presenter showed the buffer whose plain copy is `plain` through its DCC import with
 // metadata `dcc` (ok), or could not (!ok, the copy pass comes back). True when that changed the buffer's state.
 bool ShadowDisplayImported(uint64_t plain, uint64_t dcc, bool ok);
