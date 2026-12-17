@@ -3249,9 +3249,12 @@ public:
 	// mapping of those backing bytes (all views, the alias slot) and every GPU mapping (views mapped for
 	// the GPU) follows, at the same addresses. The block buffers under it stay as they are, so nothing is
 	// freed and nothing waits for the GPU. A range already inside a carve returns that carve (bo_offset
-	// is the range's offset inside it) and marks it registered again. False, and nothing changed, when
-	// the range is not one contiguous range of the backing, a view of it is executable, it overlaps a
-	// carve only partly, the budget refuses (KYTY_DIRECT_PRESENT_VRAM_MIB, default 160: the carves
+	// is the range's offset inside it) and marks it registered again. Carves of buffers no longer
+	// registered that lie wholly inside the range are replaced: their data is copied into the new carve
+	// and their buffers retired (a title that registers larger display buffers over the memory of
+	// smaller ones it unregistered: Demon's Souls, 1080p at start, then 4K at the same addresses).
+	// False, and nothing changed, when the range is not one contiguous range of the backing, a view of
+	// it is executable, it overlaps a registered carve or one that reaches past it, the budget refuses (KYTY_DIRECT_PRESENT_VRAM_MIB, default 160: the carves
 	// together, no more) or a step before the move fails. Blocks for the copy (a few ms for 32 MiB) and
 	// for the page-table updates (VaSync, at most 50 ms); takes m_lock.
 	// GPU writes to the range between the copy and the GPU remap still go to the old block buffer and
@@ -3282,7 +3285,22 @@ public:
 			return true;
 		}
 		WinSettleBackingUnlocked(b, size);
+		std::vector<uint64_t> replaced; // backing starts of the carves this one replaces
+		uint64_t              replaced_bytes = 0;
+		bool                  replaceable    = true;
 		if (CarveOverlapsUnlocked(b, size)) {
+			for (const auto& [at, carve]: m_carves) {
+				if (at < b + size && at + carve.size > b) {
+					if (carve.registered || at < b || at + carve.size > b + size) {
+						replaceable = false;
+					} else {
+						replaced.push_back(at);
+						replaced_bytes += carve.size;
+					}
+				}
+			}
+		}
+		if (!replaceable) {
 			std::fprintf(stderr, "GemBacking: display buffer 0x%llx (+0x%llx) not carved: it overlaps another display buffer's carve in part "
 			             "(backing 0x%llx +0x%llx)\n", static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size),
 			             static_cast<unsigned long long>(b), static_cast<unsigned long long>(size));
@@ -3304,7 +3322,7 @@ public:
 				return false;
 			}
 		}
-		if (m_carved_bytes + size > CarveBudget()) {
+		if (m_carved_bytes - replaced_bytes + size > CarveBudget()) {
 			std::fprintf(stderr, "GemBacking: display buffer 0x%llx (+%llu MiB) not carved: %llu MiB carved already, budget %llu MiB "
 			                     "(KYTY_DIRECT_PRESENT_VRAM_MIB)\n",
 			             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size >> 20u),
@@ -3323,21 +3341,19 @@ public:
 		job->bo_size = size;
 		job->bo_cpu  = MapBoWhole(bo, size);
 		std::vector<std::pair<uint8_t*, uint64_t>> sources; // (mapping, size), unmapped at the end
-		bool                                       ok = job->bo_cpu != nullptr;
-		for (uint64_t done = 0; ok && done < size;) {
-			const uint64_t at    = b + done;
-			const uint64_t index = at / BlockSize();
-			const uint64_t inner = at - index * BlockSize();
-			const uint64_t part  = std::min(size - done, m_blocks[index].size - inner);
-			uint8_t* const from  = MapBoWhole(m_blocks[index].bo, m_blocks[index].size);
-			if (from == nullptr) {
-				ok = false;
-				break;
-			}
-			sources.emplace_back(from, m_blocks[index].size);
-			job->copies.push_back(CopySrc {from + inner, part, done});
-			done += part;
-		}
+		// Bytes under a carve being replaced come from that carve: the block buffers under a carve hold the
+		// data from before it was made.
+		bool ok = job->bo_cpu != nullptr &&
+		          ForEachBackingPiece(b, size, [&](const Bo& src, uint64_t src_size, uint64_t inner, bool resident, bool /*carved*/,
+		                                           uint64_t done, uint64_t part) {
+			          uint8_t* const from = resident ? MapBoWhole(src, src_size) : nullptr;
+			          if (from == nullptr) {
+				          return false;
+			          }
+			          sources.emplace_back(from, src_size);
+			          job->copies.push_back(CopySrc {from + inner, part, done});
+			          return true;
+		          });
 		// Every CPU mapping of the backing range: the alias slot, then each view piece split at protection
 		// boundaries, as PromoteBlockUnlocked does. Offsets are from `b`, the carve's first byte.
 		std::vector<std::pair<uint64_t, uint64_t>> gpu_pieces; // (guest address, offset in the carve)
@@ -3396,6 +3412,17 @@ public:
 			VaOp(AMDGPU_VA_OP_REPLACE, bo.handle, gpu_pieces[i].first, gpu_pieces[i].second, gpu_lengths[i]);
 		}
 		MarkVaStale(); // KFD queues may hold translations to the block buffers: flushed before the next KFD submission
+		// Every CPU and GPU mapping of the replaced carves' bytes now maps the new carve (they lie inside it).
+		for (const uint64_t at: replaced) {
+			auto it = m_carves.find(at);
+			std::fprintf(stderr, "GemBacking: display buffer 0x%llx replaces the carve of a display buffer no longer registered "
+			                     "(backing 0x%llx +0x%llx, VRAM BO %u)\n",
+			             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(at),
+			             static_cast<unsigned long long>(it->second.size), it->second.bo.handle);
+			m_carved_bytes -= it->second.size;
+			RetireBoUnlocked(it->second.bo);
+			m_carves.erase(it);
+		}
 		m_carves[b] = Carve {bo, size, true};
 		m_handles_gen.fetch_add(1, std::memory_order_release);
 		m_listed_handles_gen.fetch_add(1, std::memory_order_release);
