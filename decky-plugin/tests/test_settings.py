@@ -309,6 +309,40 @@ class Launch(unittest.TestCase):
         self.assertEqual(main._launch_settings("PPSA00001", "")["sharpness"], "default")
         self.assertEqual((main.SHARPNESS[0], main.SHARPNESS[1], main.SHARPNESS[-1]), ("off", "0.0", "1.0"))
 
+    def test_despeckle(self):
+        # Offered for a title whose profile names its final composite, with a wrapper that passes the menu line.
+        gp = {"schema": "kyty-upscaler-profile", "game": {"title_id": "PPSA00001", "version": "01.002.001"},
+              "runtime": {"adapter": "taa_static_v1", "taa": {"upscale_composite": {"shader_hash": "ff9ad6962ce37a33"}}}}
+        self.put("kyty/title-profiles/P-01.json", gp)
+        self.put("kyty/kytyps5-run.sh", "'KYTY_UPSCALER_SHARPNESS', 'KYTY_HLX_BACKEND', 'KYTY_RENDER_RESOLUTION')\n")
+        s = main._launch_settings("PPSA00001", "01.002.001")
+        self.assertEqual((s["despeckle_supported"], s["despeckle"]), (False, "default"))  # older wrapper
+        self.put("kyty/kytyps5-run.sh", "'KYTY_UPSCALER_FIT', 'KYTY_HLX_DESPECKLE') or k.startswith('KYTY_POSTFX_')\n")
+        self.assertTrue(main._launch_settings("PPSA00001", "01.002.001")["despeckle_supported"])
+        self.assertFalse(main._launch_settings("PPSA00001", "01.003.000")["despeckle_supported"])  # no profile
+        gp["runtime"]["taa"] = {}
+        self.put("kyty/title-profiles/P-01.json", gp)
+        self.assertFalse(main._launch_settings("PPSA00001", "01.002.001")["despeckle_supported"])  # no composite
+        # Written in the Home menu's key; 1 and "default" remove the line (Kyty's default).
+        ids, main._ids = main._ids, lambda: (os.getuid(), os.getgid())
+        self.addCleanup(setattr, main, "_ids", ids)
+        p = main.Plugin()
+        self.assertTrue(asyncio.run(p.set_despeckle("PPSA00001", "0"))["ok"])
+        self.assertEqual(main._keys_read(os.path.join(self.root, "menu/PPSA00001")).get("KYTY_HLX_DESPECKLE"), "0")
+        self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["despeckle"], "0")
+        self.assertTrue(asyncio.run(p.set_despeckle("PPSA00001", "2"))["ok"])
+        self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["despeckle"], "2")
+        for gone in ("1", "default"):
+            self.assertTrue(asyncio.run(p.set_despeckle("PPSA00001", "2"))["ok"])
+            self.assertTrue(asyncio.run(p.set_despeckle("PPSA00001", gone))["ok"])
+            self.assertNotIn("KYTY_HLX_DESPECKLE", main._keys_read(os.path.join(self.root, "menu/PPSA00001")))
+        for bad in ("3", "on", ""):
+            self.assertFalse(asyncio.run(p.set_despeckle("PPSA00001", bad))["ok"], bad)
+        self.put("menu/PPSA00001", "KYTY_HLX_DESPECKLE=7\n")
+        self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["despeckle"], "default")
+        self.put("env/PPSA00001", "KYTY_HLX_DESPECKLE=0\n")
+        self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["env_sets"], {"KYTY_HLX_DESPECKLE": "0"})
+
     def test_hlx_fsr4_full(self):
         import zipfile
         emu = os.path.join(self.root, "kyty", "kyty_emulator")
@@ -641,13 +675,13 @@ class Launch(unittest.TestCase):
             self.assertFalse(f["global_supported"])  # no wrapper script in the test's Kyty folder
             self.assertEqual(f["game"], {"KYTY_SYNC_FASTPATH": "1"})
             self.assertEqual(f["title_defaults"], {"KYTY_AMM_APR_ORDER": "0"})
-            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_defer_free": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False})  # no helper or Kyty in the test's folder
+            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "gta_temporal": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_defer_free": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False})  # no helper or Kyty in the test's folder
             helper = os.path.join(self.root, "hlx-helper.so")
             with open(helper, "wb") as fh:
                 fh.write(b"\0" * 100 + main.HLX_VULKAN_MARK + b" (HelixSR)\0")
             saved_helper, main.HLX_HELPER = main.HLX_HELPER, helper
             try:
-                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_defer_free": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False})
+                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "gta_temporal": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_defer_free": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False})
             finally:
                 main.HLX_HELPER = saved_helper
             emu = os.path.join(self.root, "kyty_emulator")

@@ -61,6 +61,8 @@ LIVE_SCALE_SYNC_MARK = b"KYTY_LIVE_RENDER_SCALE_SYNC=0"
 # names them.
 STREAM_GUARDS_MARK = b"KYTY_NATIVE_GPU_STREAM_GUARDS"
 ZAR_DONTNEED_MARK = b"KYTY_ZAR_DONTNEED"
+# A kyty_emulator with GTA VI's TAA-route inputs (KYTY_GTA_TEMPORAL) names the switch.
+GTA_TEMPORAL_MARK = b"KYTY_GTA_TEMPORAL"
 # The Render resolution rows (Game / Scale / Fixed), here and in the Home menu: KYTY_RENDER_RESOLUTION in the menu file,
 # "game", "scale:<percent>" or "fixed:<height>"; no line: the title default. A kyty_emulator that reads it logs the first
 # bytes; a wrapper that passes it on from the menu file names the second among the menu file's keys. Backends: PPSA38500
@@ -393,6 +395,11 @@ HLX_SKIP_BACKUP = re.compile(r"HLX_FSR_skip\.txt\.bak-\d{8}-\d{6}")
 # none: the game's own choice. The wrapper reads it from the menu file with the FSR 3.1 change.
 SHARPNESS = ("off",) + tuple(f"{i // 10}.{i % 10}" for i in range(11))
 SHARPNESS_WRAPPER_MARK = "'KYTY_UPSCALER_SHARPNESS'"
+# KYTY_HLX_DESPECKLE (an upscaler other than the game's own on a composite-route title, PPSA38500): 0 off, 2 specks and
+# glints, as Kyty's menu writes it; none: 1, the 8-neighbour clamp. The wrapper reads it from the menu file since the
+# despeckle row (2026-12-17); Kyty's menu changes it live.
+DESPECKLE = ("0", "1", "2")
+DESPECKLE_WRAPPER_MARK = "'KYTY_HLX_DESPECKLE'"
 # KYTY_FLIP_RATE: "title" the game's own rate, 0 a flip every vblank, 1 every second, 2 every third.
 FLIP_RATES = ("title", "0", "1", "2")
 # Render presets that fix the render size (a profile's runtime.taa.startup_render_presets): quality is the game's own
@@ -1686,6 +1693,16 @@ def _upscaler_kind(tid, version):
     return kinds.pop() if len(kinds) == 1 else ""
 
 
+def _has_composite(tid, version):
+    """Whether the upscaler profile for this title and version names the game's final composite (the composite
+    route: PPSA38500), where Kyty's despeckle filter applies."""
+    path, prof = _profile_path(tid, version)
+    runtime = prof.get("runtime") if path and isinstance(prof.get("runtime"), dict) else {}
+    taa = runtime.get("taa") if isinstance(runtime.get("taa"), dict) else {}
+    comp = taa.get("upscale_composite") if isinstance(taa.get("upscale_composite"), dict) else {}
+    return bool(comp.get("shader_hash"))
+
+
 def _wrapper_has(marker):
     """Whether the launch wrapper of the Kyty in use has `marker` in it (the package's /usr/bin/kytyps5-run
     runs the kytyps5-run.sh it installs): how a setting the wrapper learnt later is known to work."""
@@ -1792,6 +1809,7 @@ def _flags(tid):
                      "live_render_scale_sync": _binary_has(_emulator(), LIVE_SCALE_SYNC_MARK),
                      "stream_guards": _binary_has(_emulator(), STREAM_GUARDS_MARK),
                      "zar_dontneed": _binary_has(_emulator(), ZAR_DONTNEED_MARK),
+                     "gta_temporal": _binary_has(_emulator(), GTA_TEMPORAL_MARK),
                      "amm_winmap": _binary_has(_emulator(), AMM_WINMAP_MARK),
                      "dmem_winmap": _binary_has(_emulator(), DMEM_WINMAP_MARK),
                      "status_shm": _binary_has(_emulator(), STATUS_SHM_MARK),
@@ -1928,6 +1946,9 @@ def _launch_settings(tid, version):
         "hlx_full_supported": _hlx_full_supported(),
         "sharpness_supported": _wrapper_has(SHARPNESS_WRAPPER_MARK),
         "sharpness": menu.get("KYTY_UPSCALER_SHARPNESS") if menu.get("KYTY_UPSCALER_SHARPNESS") in SHARPNESS else "default",
+        # The despeckle row: a title whose profile names its final composite, with a wrapper that passes the line.
+        "despeckle_supported": _wrapper_has(DESPECKLE_WRAPPER_MARK) and _has_composite(tid, version),
+        "despeckle": menu.get("KYTY_HLX_DESPECKLE") if menu.get("KYTY_HLX_DESPECKLE") in DESPECKLE else "default",
         # "TAA" or "FSR3": what the game's own upscaler ("Game default") is, as Kyty's Home menu shows it.
         "upscaler_game_kind": _upscaler_kind(tid, version),
         "upscaler_versions": versions,
@@ -1935,7 +1956,7 @@ def _launch_settings(tid, version):
         "flip_rate_default": flip_default if flip_default in FLIP_RATES else "title",
         "refresh_hz": int(hz),
         "env_sets": {k: env[k] for k in ("KYTY_UPSCALER", "KYTY_FLIP_RATE", "KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT",
-                                         "KYTY_UPSCALER_SHARPNESS", "KYTY_RENDER_RESOLUTION") if k in env},
+                                         "KYTY_UPSCALER_SHARPNESS", "KYTY_RENDER_RESOLUTION", "KYTY_HLX_DESPECKLE") if k in env},
         # The render size of a game whose profile has render presets: the player's choice in the menu file
         # ("default": none, the game's own size with its own TAA; title-defaults' preset with HLX). The wrapper
         # reads it from the menu file since 2026-12-10 (6ff5cffff); an older one ignores it there.
@@ -3248,6 +3269,18 @@ class Plugin:
         try:
             await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), "KYTY_UPSCALER_SHARPNESS",
                                     None if sharpness == "default" else sharpness)
+        except OSError as e:
+            decky.logger.exception("menu file")
+            return {"ok": False, "log": str(e)}
+        return {"ok": True}
+
+    async def set_despeckle(self, title_id, mode):
+        """The composite route's despeckle filter, in the in-game menu's file; "default": none there (1)."""
+        if mode not in DESPECKLE + ("default",) or not _title_ok(title_id):
+            return {"ok": False, "log": "not a despeckle mode of a game"}
+        try:
+            await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), "KYTY_HLX_DESPECKLE",
+                                    None if mode in ("default", "1") else mode)
         except OSError as e:
             decky.logger.exception("menu file")
             return {"ok": False, "log": str(e)}

@@ -128,6 +128,9 @@ export interface GameInfo {
   hlx_full_supported: boolean;
   sharpness_supported: boolean;
   sharpness: string;
+  // The composite route's despeckle filter (KYTY_HLX_DESPECKLE in the menu file): "0", "2" or "default" (1).
+  despeckle_supported: boolean;
+  despeckle: string;
   // What the game's own upscaler is, from its upscaler profile: "TAA", "FSR3", or "" (not known).
   upscaler_game_kind: string;
   // Post-processing: the wrapper reads KYTY_POSTFX_* from the menu file; those lines, the env file's, a LUT file.
@@ -282,6 +285,7 @@ export const setGraphicsValue = callable<[titleId: string, key: string | null, v
 export const setPostfx = callable<[titleId: string, key: string | null, value: number | null], Result>("set_postfx");
 // "default": off (no line); "50", "100", "150": on at that level.
 export const setUpscalerSharpness = callable<[titleId: string, sharpness: string], Result>("set_upscaler_sharpness");
+export const setDespeckle = callable<[titleId: string, mode: string], Result>("set_despeckle");
 export const setUpscaleOutput = callable<[titleId: string, output: string], Result>("set_upscale_output");
 export const setUpscalePreset = callable<[titleId: string, preset: string], Result>("set_upscale_preset");
 // "default" (no line: the title default), "game", "scale:<percent>" or "fixed:<height>", Saros also with ",min:<height>"

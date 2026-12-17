@@ -9,6 +9,7 @@
 #include "graphics/native_gpu/upscaler/hlxSkipNote.h"
 #include "graphics/native_gpu/upscaler/hlxWire.h"
 #include "graphics/native_gpu/upscaler/taaCalibration.h"
+#include "graphics/native_gpu/upscaler/temporalInputs.h"
 #include "loader/systemContent.h"
 #include "graphics/native_gpu/upscaler/titleProfile.h"
 #include "graphics/native_gpu/upscaler/upscalerShaders.h"
@@ -68,6 +69,9 @@ using Libs::Graphics::ShaderTextureResource;
 namespace Prospero = Libs::Graphics::Prospero;
 bool CalibratedHlxFlags(uint32_t* flags); // (taa_static_v1 calibration; defined with it)
 bool CompositeRouteWanted();               // (the startup-preset composite route; defined with TakeComposite's helpers)
+bool GtaTemporalWanted();                  // (KYTY_GTA_TEMPORAL; defined with TakeComposite's helpers)
+int  DespeckleMode();                      // (the composite route's colour copy; defined with TakeComposite's helpers)
+void DespeckleStore(int mode);
 int  TargetHeight(UpscalerKind u, int output_h); // (the composite route's HLX output)
 thread_local bool       t_blocking_reads = false; // a thread that may wait for GemBacking's lock (never the translator)
 thread_local bool       t_no_retry       = false; // one attempt only (the calibration snapshot's size-halving reads on the translator)
@@ -125,6 +129,10 @@ struct Snapshot {
 	bool                       keep_taa = false; // title constant flag requires keeping TAA this frame (e.g. auxiliary masks)
 	bool                       compute_ring   = false; // the boundary is on a compute ring (KYTY_HLX_EARLY_RELEASE: not released early)
 	bool                       released_early = false; // KYTY_HLX_EARLY_RELEASE: its rest went to the GPU at the helper's note
+	// KYTY_GTA_TEMPORAL: the TAA invocation's index, whether the early copies hold its depth/motion, and the live camera
+	uint64_t                   source_id    = 0;
+	bool                       early_guides = false, live_camera = false;
+	Temporal::CameraPlanes     camera {};
 	std::array<Resource, kResCount> res {};
 	std::array<std::array<uint32_t, 2>, kResCount> dims {}; // this frame's packed extent per resource
 	std::array<uint8_t, 0x730> p {};
@@ -345,6 +353,7 @@ bool StartupSized() {
 std::atomic<bool> g_title_hdr {false};
 std::atomic<int>  g_composite_seen {-1}; // -1 none matched yet, 0 SDR, 1 HDR
 std::atomic<int>  g_layout_hdr {-1};     // the variant HLX's flags were sent for
+std::atomic<uint32_t> g_layout_flags {0}; // the creation flags the running helper got (KYTY_GTA_TEMPORAL's camera convention)
 bool CompositeHdr() {
 	if (Prof().taa_composite_hash_hdr == 0) return false;
 	const int seen = g_composite_seen.load(std::memory_order_relaxed);
@@ -427,6 +436,9 @@ constexpr uint64_t kTransparentUi = 0x18000; // linear 32x32 RGBA16F; Astro UI a
 constexpr uint64_t kCompositeWideTables = 0x1A000;
 constexpr uint64_t kCompositeWideBytes  = 320;
 constexpr uint64_t kControlSize  = 0x20000;
+// (KYTY_GTA_TEMPORAL) The early reactive-mask copy: one 64-byte table per slot, after the composite tables.
+constexpr uint64_t kEarlyMaskTables = 0x1F000;
+static_assert(kCompositeWideTables + kSlots * kCompositeWideBytes <= kEarlyMaskTables && kEarlyMaskTables + kSlots * 64u <= kControlSize);
 // (2026-11-28) Early guides: the TAA pass's depth/motion copies into HLX's regions, two 64-byte tables per slot.
 constexpr uint64_t kEarlyTables  = 0xB000;
 static_assert(kTables + kSlots * kTablesPerSlot * 64u <= kEarlyTables && kEarlyTables + kSlots * 128u <= kFlags);
@@ -875,8 +887,17 @@ bool ConnectHlx(uint64_t total) {
 	if (Prof().taa && Prof().taa_hlx_flags != 0) l.flags = Prof().taa_hlx_flags; // (the TAA title's depth / HDR conventions)
 	CalibratedHlxFlags(&l.flags); // (a calibrated static TAA: its measured depth convention)
 	g_layout_hdr.store(CompositeHdr() ? 1 : 0);
-	if (CompositeLdr() && CompositeRouteWanted()) l.flags &= ~(0x1u | 0x20u); // (display-referred scene: no HDR, no auto exposure)
+	if (GtaTemporalWanted() && CompositeLdr() && CompositeRouteWanted()) {
+		// (KYTY_GTA_TEMPORAL) The display-referred scene is gamma-encoded; FidelityFX's LDR default is linear. FSR 4 (HLX FSR 4
+		// and Full) gets the perceptual-colour flag: GTA VI's calibrated 0x79 becomes 0x158. DLSS (its LDR mode expects
+		// encoded colour already) and FSR 3.1 (Kyty) get 0x58, as without the switch. (David's 68c0ce0f5.)
+		const auto backend = static_cast<UpscalerKind>(g_upscaler.load());
+		l.flags = Temporal::DisplayFlags(l.flags, backend == UpscalerKind::Hlx || backend == UpscalerKind::HlxFull);
+	} else if (CompositeLdr() && CompositeRouteWanted()) {
+		l.flags &= ~(0x1u | 0x20u); // (display-referred scene: no HDR, no auto exposure)
+	}
 	if (const char* f = std::getenv("KYTY_NATIVE_UPSCALER_HLX_FLAGS")) l.flags = static_cast<uint32_t>(std::strtoul(f, nullptr, 0));
+	g_layout_flags.store(l.flags, std::memory_order_release);
 	// HLX pipelining: notes for any of the three switches, early start for its own. A server without them ignores pad.
 	// The in-process FSR 3.1 server gets none of it.
 	const bool pipelining = g_upscaler.load() != static_cast<int>(UpscalerKind::Fsr3);
@@ -1030,7 +1051,10 @@ bool InitDevice(const Snapshot& s) {
 	g_fit_out_extent.store(false); // (set below only when this layout's output took the target's extent)
 	for (unsigned i = 0; i < kResCount; i++) {
 		// A TAA title supplies no reactive / composition masks: HLX gets its own, cleared every frame (clear1.s).
-		const bool mask = GetMode() == Mode::Hlx && Prof().taa && (i == kReactive || i == kComposition) && !s.res[i].present;
+		// (KYTY_GTA_TEMPORAL: the reactive region keeps this layout when the title's own mask is present; the TAA pass copies
+		// that mask into it, a frame without one gets the clear.)
+		const bool mask = GetMode() == Mode::Hlx && Prof().taa && (i == kReactive || i == kComposition) &&
+		                  (!s.res[i].present || (i == kReactive && GtaTemporalWanted()));
 		if (i == kExposure || (!mask && (!s.res[i].present || !Plain2D(s.res[i].t))) ||
 		    (GetMode() == Mode::Hlx && (i == kDilatedMotion || i == kDilatedDepth))) {
 			continue;
@@ -3547,6 +3571,15 @@ Settings CurrentSettings() {
 	return {static_cast<UpscalerKind>(g_upscaler.load()), static_cast<Preset>(g_preset.load()), g_level.load(), g_output_h.load(),
 	        g_sharpness.load()};
 }
+int Despeckle() {
+	return DespeckleMode();
+}
+void SetDespeckle(int mode) {
+	DespeckleStore(std::clamp(mode, 0, 2));
+}
+bool DespeckleApplies(UpscalerKind u) {
+	return u != UpscalerKind::Game && Prof().taa_composite_table; // (every upscaler but the title's own, on the composite route)
+}
 
 // Starting HLX (a Wine/vkd3d helper with the network loaded) takes RAM, which on this machine is the GPU's too.
 // Measured helper footprints: HLX FSR 4 ~520 MB and HLX DLSS ~585 MB at 4K output, HLX FSR 4 ~460 MB at 1440p.
@@ -4393,6 +4426,9 @@ bool                       g_consumer_out_valid = false;
 std::map<uint64_t, bool>   g_consumer_shaders; // under g_taa_mutex
 double                    g_composite_time = 0;
 uint64_t                  g_early_guides    = 0; // the TAA invocation whose depth/motion HLX's regions hold, under g_mutex
+uint64_t                  g_early_mask      = 0; // (KYTY_GTA_TEMPORAL) the TAA invocation whose mask HLX's reactive region holds, under g_mutex
+Temporal::History         g_temporal_history;    // (KYTY_GTA_TEMPORAL) the last frame handed to the upscaler, under g_mutex
+uint64_t                  g_temporal_frames = 0, g_temporal_resets = 0; // (its log line), under g_mutex
 // KYTY_HLX_EARLY_GUIDES=0: the composite copies depth and motion itself, as before (the title has reused them by then).
 bool EarlyGuidesWanted() {
 	static const bool v = [] {
@@ -4438,17 +4474,28 @@ bool CompositeKeepsTaa() {
 	const double until = g_keep_taa_until.load(std::memory_order_relaxed);
 	return until != 0 && MonoSec() < until;
 }
-// KYTY_HLX_DESPECKLE=0: the composite route copies the title's scene into HLX's colour input as it is. By default the
-// copy clamps each pixel to its 8 neighbours (despeckle4.s): the route skips the title's TAA, which would have averaged
-// away the scene's single-pixel noise (the open-world title's stochastic water reflections: black specks HLX keeps as detail).
-// KYTY_HLX_DESPECKLE=2: despeckle4g.s instead, which also caps bright pairs at the second brightest neighbour
-// (the stochastic specular glints: 1-2 pixel clumps the 8-neighbour clamp leaves).
+// Despeckle (NativeUpscaler::Despeckle; KYTY_HLX_DESPECKLE at start, the menu file's line or the env file's; the menu's
+// Despeckle row live). 0: the composite route copies the title's scene into the upscaler's colour input as it is (keeps
+// 1-pixel wires, foliage and highlights). 1 (default): the copy clamps each pixel to its 8 neighbours (despeckle4.s): the
+// route skips the title's TAA, which would have averaged away the scene's single-pixel noise (the open-world title's
+// stochastic water reflections: black specks the upscaler keeps as detail). 2: despeckle4g.s instead, which also caps
+// bright pairs at the second brightest neighbour (the stochastic specular glints: 1-2 pixel clumps the 8-neighbour clamp
+// leaves). Read per frame by the copy pass, so a change applies from the next frame.
+std::atomic<int> g_despeckle {-1}; // -1: not read from the environment yet
 int DespeckleMode() {
-	static const int v = [] {
+	int v = g_despeckle.load(std::memory_order_relaxed);
+	if (v < 0) {
 		const char* e = std::getenv("KYTY_HLX_DESPECKLE");
-		return e == nullptr ? 1 : e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1;
-	}();
+		const int   d = e == nullptr ? 1 : e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1;
+		int         expected = -1;
+		g_despeckle.compare_exchange_strong(expected, d, std::memory_order_relaxed);
+		v = g_despeckle.load(std::memory_order_relaxed);
+	}
 	return v;
+}
+void DespeckleStore(int mode) {
+	g_despeckle.store(mode, std::memory_order_relaxed);
+	LogJson("{\"event\":\"settings\",\"despeckle\":%d}", mode);
 }
 // KYTY_HLX_GLINT_RANK=1..4: the composite route's TAA stand-in clamps the jittered HDR colour, before the title's
 // bloom spreads its fireflies, between the darkest of each pixel's 8 neighbours and the RANK-th brightest
@@ -4466,6 +4513,25 @@ bool DespeckleWanted() {
 }
 bool CompositeRouteWanted() {
 	return StartupSized() && Prof().taa_composite_hash != 0 && g_level.load() > 0 && GetMode() == Mode::Hlx;
+}
+// GTA VI's TAA-route inputs (on by default; GTA VI PPSA38500 01.002.001 only, its TAA shader be611ec637b50b49 on the
+// composite route; KYTY_GTA_TEMPORAL=0 turns them off): from dmorazasanchez's fork (68c0ce0f5, a195117ee, db9e8a254). The
+// title's R8 reactive mask at [2, 336] as the upscaler's reactive input; near/far/FOV from the title's live projection
+// matrix; creation flags 0x158 for FSR 4 on the SDR composite (perceptual colour on the display-referred scene); stricter
+// input checks (exact views, jitter and motion scale, same-frame guides, history restart on a gap). Off: the cleared
+// reactive mask and the fixed camera values as before.
+bool GtaTemporalWanted() {
+	static const bool env = [] {
+		const char* e = std::getenv("KYTY_GTA_TEMPORAL");
+		return e == nullptr || std::strcmp(e, "0") != 0;
+	}();
+	if (!env) return false;
+	static const bool title = [] {
+		std::string id, version;
+		return Loader::SystemContentParamSfoGetString("TITLE_ID", &id) && id == "PPSA38500" &&
+		       Loader::SystemContentParamSfoGetString("APP_VER", &version) && version == "01.002.001";
+	}();
+	return title && Prof().taa_composite_table && Prof().taa_hash == 0xbe611ec637b50b49ull;
 }
 template <class T>
 void SetField(Snapshot& s, unsigned o, T v) {
@@ -5467,7 +5533,10 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 			uint32_t two[2] {};
 			if (TryRead(table + g_cal.jitter_path.offs[0], two, 8) == 8) {
 				const uint64_t block = ((static_cast<uint64_t>(two[0]) | (static_cast<uint64_t>(two[1]) << 32u)) & 0xffffffffffffull) + g_cal.jitter_path.offs[1];
-				prefetch.Add(block + jlo * 4u, (jhi - jlo + 1u) * 4u);
+				// (KYTY_GTA_TEMPORAL: the whole projection matrix the jitter sits in, dwords 16..31, for the live camera planes)
+				const bool     proj = GtaTemporalWanted() && jlo >= 16u && jhi <= 31u;
+				const uint32_t blo  = proj ? 16u : jlo, bhi = proj ? 31u : jhi;
+				prefetch.Add(block + blo * 4u, (bhi - blo + 1u) * 4u);
 			}
 		} else if (prefetched && cal && g_cal.jitter_buffer) {
 			// a buffer descriptor (V#) at the path, the floats at its base: both into the cache
@@ -5509,6 +5578,10 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 	}
 	const TitleProfile::Path*  paths[4] = {&P.taa_color, &P.taa_depth, &P.taa_motion, &OutputPath(P)};
 	const unsigned             slot[4]  = {kColor, kDepth, kMotion, kOutput};
+	// KYTY_GTA_TEMPORAL (David's 68c0ce0f5): the stricter input checks below, only on the composite route's GTA VI TAA.
+	const bool strict = P.taa_composite_table && GtaTemporalWanted() && GetMode() == Mode::Hlx && !Calibrating();
+	bool       reused_inputs = false;
+	s.source_id = taa_index;
 	for (unsigned k = 0; k < 4; k++) {
 		uint64_t at = 0;
 		auto&    r  = s.res[slot[k]];
@@ -5532,6 +5605,7 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 				g_taa_diag[5].fetch_add(1, std::memory_order_relaxed);
 				return;
 			}
+			reused_inputs = true;
 			g_taa_diag[6].fetch_add(1, std::memory_order_relaxed);
 			break;
 		}
@@ -5545,7 +5619,9 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 			return;
 		}
 	}
-	if (P.taa_composite_table && s.res[kColor].present && s.res[kDepth].present && s.res[kMotion].present && s.res[kOutput].present) {
+	// (strict: only a real read renews the reuse window, so a run of failed reads expires after 0.5 s)
+	if (P.taa_composite_table && (!strict || !reused_inputs) && s.res[kColor].present && s.res[kDepth].present && s.res[kMotion].present &&
+	    s.res[kOutput].present) {
 		std::lock_guard lock(g_mutex);
 		for (unsigned q = 0; q < 4; q++) g_taa_good[q] = s.res[slot[q]];
 		g_taa_good_valid = true;
@@ -5557,6 +5633,24 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		if (!g_consumer_out_valid) return;
 		s.res[kOutput].t      = g_consumer_out;
 		s.res[kOutput].handle = g_consumer_out_at;
+	}
+	if (strict) {
+		// (KYTY_GTA_TEMPORAL, David's 08b86013e/a195117ee) GTA VI's per-frame R8 reactive/particle mask at [2, 336] as the
+		// upscaler's reactive input, this frame's only (a previous frame's mask is never reused): the early-guide copy
+		// below moves it into HLX's reactive region. Without a valid one the region is cleared, as without the switch.
+		TitleProfile::Path path;
+		path.ud   = 2;
+		path.offs = {336};
+		auto&          mask = s.res[kReactive];
+		uint64_t       at   = 0;
+		const uint32_t mw = s.res[kColor].t.Width5() + 1u, mh = s.res[kColor].t.Height5() + 1u;
+		if (ReadPath(ud, ud_have, path, mask.t.fields, 32, &at) &&
+		    Temporal::GtaMaskView(mask.t, s.res[kColor].t, s.res[kDepth].t, s.res[kMotion].t, s.res[kOutput].t, mw, mh)) {
+			mask.handle  = at;
+			mask.present = true;
+		} else {
+			mask = {};
+		}
 	}
 	float    jitter[2] {};
 	uint64_t ja = 0;
@@ -5618,6 +5712,7 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		bool  have_j = ReadCalFloat(ud, ud_have, g_cal.jitter_buffer, g_cal.jitter_path, g_cal.jitter_dword, &j[0]) &&
 		              ReadCalFloat(ud, ud_have, g_cal.jitter_buffer, g_cal.jitter_path, g_cal.jitter_dword_y, &j[1]);
 		if (P.taa_composite_table) have_j = JitterRecordOrPredict(taa_index, have_j, j);
+		if (strict && !have_j) return; // (KYTY_GTA_TEMPORAL) the title's TAA runs; never a zero jitter phase
 		if (have_j) {
 			const float ux = g_cal.jitter_units == Cal::JitterUnits::Uv ? static_cast<float>(rw)
 			                 : g_cal.jitter_units == Cal::JitterUnits::Ndc ? 0.5f * static_cast<float>(rw) : 1.0f;
@@ -5646,6 +5741,27 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 			scale = e;
 		}
 	}
+	if (strict) {
+		// (KYTY_GTA_TEMPORAL, David's 68c0ce0f5) Exactly the four images the route expects and a usable jitter / motion scale,
+		// or the title's TAA runs this frame.
+		if (!calibrated || !Temporal::ValidOffsets(jx, jy, mvx, mvy) ||
+		    !Temporal::GtaViews(s.res[kColor].t, s.res[kDepth].t, s.res[kMotion].t, s.res[kOutput].t, rw, rh)) {
+			static std::atomic<unsigned> told {0};
+			if (told.fetch_add(1) < 3) LogJson("{\"event\":\"temporal_reject\",\"source\":%llu,\"why\":\"inputs\"}", static_cast<unsigned long long>(taa_index));
+			return;
+		}
+		// (a195117ee) The live projection the jitter is read from: near/far planes and vertical FOV, instead of the
+		// profile's placeholders. A table-held jitter in a 4x4 matrix (dwords 16..31) only.
+		if (!g_cal.jitter_buffer && g_cal.jitter_path.offs.size() == 2 && g_cal.jitter_dword >= 16u && g_cal.jitter_dword <= 31u &&
+		    g_cal.jitter_dword_y >= 16u && g_cal.jitter_dword_y <= 31u) {
+			uint64_t proj_base = 0;
+			float    proj[16] {};
+			if (ResolvePath(ud, ud_have, g_cal.jitter_path, &proj_base) && TryRead(proj_base + 16u * 4u, proj, sizeof(proj)) == sizeof(proj) &&
+			    Temporal::ExtractReversedZCamera(proj, rw, rh, &s.camera)) {
+				s.live_camera = true;
+			}
+		}
+	}
 	SetField<float>(s, 0x6e8, jx);
 	SetField<float>(s, 0x6ec, jy);
 	SetField<float>(s, 0x6f0, mvx);
@@ -5659,9 +5775,15 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 	SetField<float>(s, 0x710, dt > 0.001 && dt < 0.1 ? static_cast<float>(dt * 1e3) : 16.6667f);
 	SetField<float>(s, 0x714, 1.0f);   // pre-exposure
 	SetField<uint8_t>(s, 0x718, dt == 0 || dt > 0.5 ? 1 : 0); // a first frame or a pause: new history
-	SetField<float>(s, 0x71c, P.taa_near);
-	SetField<float>(s, 0x720, P.taa_far);
-	SetField<float>(s, 0x724, P.taa_fov);
+	float cam_near = P.taa_near, cam_far = P.taa_far, cam_fov = P.taa_fov;
+	if (s.live_camera) { // (KYTY_GTA_TEMPORAL) in the convention of the flags the helper got (or will get: the calibrated ones)
+		uint32_t cam_flags = g_layout_flags.load(std::memory_order_acquire);
+		if (cam_flags == 0) CalibratedHlxFlags(&cam_flags);
+		Temporal::ApplyCameraPlanes(s.camera, cam_flags, &cam_near, &cam_far, &cam_fov);
+	}
+	SetField<float>(s, 0x71c, cam_near);
+	SetField<float>(s, 0x720, cam_far);
+	SetField<float>(s, 0x724, cam_fov);
 	SetField<float>(s, 0x728, 1.0f);
 	SetField<float>(s, 0x72c, scale);  // (HLX output -> the title's output; copy4_scale.s)
 	std::lock_guard guard(g_mutex);
@@ -5970,6 +6092,15 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 			}
 			return false;
 		}
+		if (GtaTemporalWanted()) {
+			// (KYTY_GTA_TEMPORAL, David's 68c0ce0f5) Only with same-frame guide copies on the graphics ring, into regions whose
+			// formats are this frame's: otherwise the title's TAA runs.
+			if (compute_ring || !EarlyGuidesWanted() || !s->res[kDepth].present || !s->res[kMotion].present) return false;
+			for (unsigned i: {kColor, kDepth, kMotion}) {
+				const auto& r = g_dev.region[i];
+				if (!r.bytes || r.w < w || r.h < h || r.format != static_cast<uint32_t>(s->res[i].t.Format())) return false;
+			}
+		}
 		const uint32_t slot = static_cast<uint32_t>(s->id % kSlots);
 		const uint64_t tab = kPassthroughTables + slot * 128u;
 		static_assert(kPassthroughTables + kSlots * 128u <= kControlSize);
@@ -5983,6 +6114,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		// The open-world title has reused their memory for other targets; the composite points HLX and frame generation at these copies.
 		std::vector<uint32_t> early;
 		g_early_guides = 0;
+		g_early_mask   = 0;
 		if (EarlyGuidesWanted() && s->res[kDepth].present && s->res[kMotion].present && g_dev.region[kDepth].bytes != 0 &&
 		    g_dev.region[kMotion].bytes != 0) {
 			unsigned k = 0;
@@ -5993,6 +6125,15 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 				EmitDispatch(early, code, et, g_dev.region[i], std::min(w, g_dev.region[i].w), std::min(h, g_dev.region[i].h), compute_ring);
 			}
 			g_early_guides = s->id;
+			// (KYTY_GTA_TEMPORAL) The title's reactive mask, read and checked in TaaCapture, into HLX's reactive region now:
+			// by the composite the title has reused its memory too. Its own table per slot (kEarlyMaskTables).
+			const auto& mr = g_dev.region[kReactive];
+			if (GtaTemporalWanted() && s->res[kReactive].present && mr.bytes != 0 && mr.format == 1u && w <= mr.w && h <= mr.h) {
+				const uint64_t et = kEarlyMaskTables + slot * 64u;
+				WriteCopyTable(et, s->res[kReactive].t, g_dev.hlx[kReactive]);
+				EmitDispatch(early, kCodeCopy1, et, mr, w, h, compute_ring);
+				g_early_mask = s->id;
+			}
 			static std::atomic<unsigned> told {0};
 			if (told.fetch_add(1) < 2) {
 				LogJson("{\"event\":\"early_guides\",\"invocation\":%llu,\"render\":[%u,%u]}", static_cast<unsigned long long>(s->id), w, h);
@@ -6148,7 +6289,9 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		g_last_output = (s->dims[kOutput][0] << 16u) | (s->dims[kOutput][1] & 0xffffu);
 		for (unsigned i: {kColor, kDepth, kMotion, kReactive, kComposition}) {
 			const uint64_t t = kTables + (slot * kTablesPerSlot + table++) * 64u;
-			if ((i == kDepth || i == kMotion) && s->res[i].t.Base40() == g_dev.hlx[i].Base40()) continue; // (early guides)
+			if ((i == kDepth || i == kMotion || (i == kReactive && GtaTemporalWanted() && s->res[i].present)) &&
+			    s->res[i].t.Base40() == g_dev.hlx[i].Base40())
+				continue; // (early guides; KYTY_GTA_TEMPORAL: and the early mask copy)
 			if (synthetic_mask(i)) { // cleared at the colour's extent
 				WriteCopyTable(t, g_dev.hlx[i], g_dev.hlx[i]);
 				EmitDispatch(out->before, kCodeClear1, t, g_dev.region[i], s->dims[kColor][0], s->dims[kColor][1], compute_ring);
@@ -6387,7 +6530,8 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	float dimensions[2] {};
 	std::memcpy(dimensions, globals, sizeof(dimensions));
 	if (std::fabs(dimensions[0] - width) > 0.1f || std::fabs(dimensions[1] - height) > 0.1f) return reject("source dimensions", dimensions[0], dimensions[1], width, height);
-	Snapshot frame {};
+	Snapshot          frame {};
+	Temporal::History temporal_next {};
 	{
 		std::lock_guard lock(g_mutex);
 		if (!g_composite_taa) return false;
@@ -6402,6 +6546,18 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 			frame.res[kDepth].handle  = 0;
 			frame.res[kMotion].t      = g_dev.hlx[kMotion];
 			frame.res[kMotion].handle = 0;
+			frame.early_guides        = true;
+		}
+		if (GtaTemporalWanted()) {
+			// (KYTY_GTA_TEMPORAL) This frame's mask copy, or none (the reactive region is cleared); and no frame whose depth
+			// and motion are not this frame's copies.
+			if (g_early_mask != 0 && g_early_mask == g_composite_taa->id && frame.res[kReactive].present) {
+				frame.res[kReactive].t      = g_dev.hlx[kReactive];
+				frame.res[kReactive].handle = 0;
+			} else {
+				frame.res[kReactive] = {};
+			}
+			if (!frame.early_guides) return false;
 		}
 		if (frame.Field<uint32_t>(0x6f8) != width || frame.Field<uint32_t>(0x6fc) != height) return false;
 		frame.id = ++g_sequence;
@@ -6423,10 +6579,45 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		const double now = MonoSec(), elapsed = g_composite_time == 0 ? 0 : now - g_composite_time;
 		SetField<float>(frame, 0x710, elapsed > 0.001 && elapsed < 0.1 ? static_cast<float>(elapsed * 1000) : 16.6667f);
 		SetField<uint8_t>(frame, 0x718, elapsed == 0 || elapsed > 0.1 ? 1 : 0);
+		if (GtaTemporalWanted()) {
+			// (KYTY_GTA_TEMPORAL, David's 68c0ce0f5) History also restarts when the TAA invocation is not the one after the last
+			// frame handed over, or the render level or size changed.
+			temporal_next = {frame.source_id, static_cast<uint64_t>(g_level.load() + 1), width, height, now};
+			const bool reset = g_temporal_history.Reset(temporal_next, elapsed == 0 || elapsed > 0.1);
+			SetField<uint8_t>(frame, 0x718, reset ? 1 : 0);
+			g_temporal_resets += reset ? 1 : 0;
+			if (CompositeLdr()) {
+				// The calibrated guides are reversed device Z. The live camera planes in the helper's flag convention, else
+				// the helper's reversed-infinite defaults instead of the profile's forward-Z placeholders. (a195117ee)
+				SetField<float>(frame, 0x714, 1.0f);
+				const uint32_t flags = g_layout_flags.load(std::memory_order_acquire);
+				if (frame.live_camera) {
+					float cam_near = 0, cam_far = 0, cam_fov = 0;
+					Temporal::ApplyCameraPlanes(frame.camera, flags, &cam_near, &cam_far, &cam_fov);
+					SetField<float>(frame, 0x71c, cam_near);
+					SetField<float>(frame, 0x720, cam_far);
+					SetField<float>(frame, 0x724, cam_fov);
+				} else if ((flags & 0x18u) == 0x18u) {
+					SetField<float>(frame, 0x71c, 1e30f);
+					SetField<float>(frame, 0x720, 0.1f);
+				}
+			}
+			if (++g_temporal_frames == 1 || g_temporal_frames % 1800 == 0) {
+				LogJson("{\"event\":\"gta_temporal\",\"frames\":%llu,\"resets\":%llu,\"mask\":%d,\"live_camera\":%d,\"near\":%.6g,\"far\":%.6g,"
+				        "\"fov\":%.6g,\"flags\":\"0x%x\"}",
+				        static_cast<unsigned long long>(g_temporal_frames), static_cast<unsigned long long>(g_temporal_resets),
+				        frame.res[kReactive].present ? 1 : 0, frame.live_camera ? 1 : 0, frame.Field<float>(0x71c), frame.Field<float>(0x720),
+				        frame.Field<float>(0x724), g_layout_flags.load());
+			}
+		}
 		g_composite_time = now;
 		g_pending.push_back(std::make_shared<Snapshot>(frame));
 	}
 	if (!TakeBoundary(packet, ps, false, out)) return false;
+	if (GtaTemporalWanted()) {
+		std::lock_guard lock(g_mutex);
+		g_temporal_history = temporal_next; // (handed over: the next frame's reset compares with this one)
+	}
 	out->reads_later = true;
 	const float output_dimensions[4] = {static_cast<float>(g_dev.region[kOutput].w), static_cast<float>(g_dev.region[kOutput].h),
 	                                    1.0f / g_dev.region[kOutput].w, 1.0f / g_dev.region[kOutput].h};
@@ -6915,6 +7106,13 @@ Settings CurrentSettings() {
 	return {};
 }
 void        ApplySettings(const Settings&) {}
+int Despeckle() {
+	return 1;
+}
+void SetDespeckle(int) {}
+bool DespeckleApplies(UpscalerKind) {
+	return false;
+}
 const char* PresetName(Preset) {
 	return "";
 }
