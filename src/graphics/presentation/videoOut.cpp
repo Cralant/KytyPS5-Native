@@ -1303,7 +1303,14 @@ double VideoOutDriver::Impl::VrrWaitForVblank(std::stop_token& token, double las
 			scheduled = next;
 			return now;
 		}
-		m_flip_queue.VrrWait(serial, next);
+		// MAKO FG's paced 2x (makoFrameGen.h KYTY_MAKO_FG_PACE): the real frame behind a generated one, at its time,
+		// between flips; not a vblank for the title. (+inf otherwise: nothing changes.)
+		const double real_in = m_presenter.PendingFrameIn();
+		if (real_in <= 0) {
+			(void)m_presenter.PresentPendingFrame();
+			continue;
+		}
+		m_flip_queue.VrrWait(serial, std::min(next, now + real_in));
 	}
 }
 

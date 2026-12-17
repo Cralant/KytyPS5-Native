@@ -404,6 +404,13 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "mako_fg",
           },
           {
+            ...f("KYTY_MAKO_FG_PACE", "MAKO FG pacing", "Midpoint", "MAKO FG with VRR: the real frame is shown midway between the generated frame and the next one's predicted time, so both stay about as long on screen. Half interval: half a real-frame interval after the generated frame is done. Off: the real frame waits for the next flip, as FSR 3's 2x. Needs KYTY_NATIVE_GPU_STREAM_SLICE=1 in titles that stream their command buffers (GTA VI), or the generated frame arrives a frame late", [
+              ["0", "Off"],
+              ["1", "Half interval"],
+            ]),
+            needs: "mako_fg",
+          },
+          {
             ...f("KYTY_MAKO_FG_FLOW", "MAKO FG motion resolution (%)", "80, less above 1440 lines", "MAKO FG: the resolution its motion search runs at, as a share of the frame. Lower costs less GPU time and misses small motion. Not measured in Kyty", nums("50", "60", "70", "80", "100")),
             needs: "mako_fg",
           },
