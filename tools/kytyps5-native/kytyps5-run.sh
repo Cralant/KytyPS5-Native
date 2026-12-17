@@ -512,7 +512,8 @@ def load(path):
 # DLSS backend row (no line: D3D12, the default). KYTY_RENDER_RESOLUTION (game, scale:<N>, fixed:<H>): the menu's and
 # the plugin's Render resolution rows, read by Kyty itself for a title with a backend for them (PPSA38500's live render
 # scale with its own TAA, Ghost of Yotei's mapped table); no line: the title default. KYTY_UPSCALER_FIT (1): size the
-# upscaler's shared textures and context to the job (upscaler memory diet); no line: off.
+# upscaler's shared textures and context to the job (upscaler memory diet); no line: off. KYTY_PAD_GLYPHS (0, auto,
+# ps, xbox, steam, switch): the menu's Controller prompts row; no line: off.
 user_output = E.get('KYTY_UPSCALE_OUTPUT', '')  # the env file's output resolution (title-defaults' is not the player's)
 menu = os.path.join(config, 'menu', title)
 export('KYTY_MENU_SETTINGS', menu, force=True)
@@ -523,7 +524,7 @@ try:
             k, _, v = line.strip().partition('=')
             if (k in ('KYTY_UPSCALER', 'KYTY_FRAMEGEN', 'KYTY_FLIP_RATE', 'KYTY_UPSCALE_PRESET', 'KYTY_UPSCALE_OUTPUT',
                      'KYTY_UPSCALER_SHARPNESS', 'KYTY_HLX_BACKEND', 'KYTY_RENDER_RESOLUTION',
-                     'KYTY_UPSCALER_FIT') or k.startswith('KYTY_POSTFX_')) \
+                     'KYTY_UPSCALER_FIT', 'KYTY_PAD_GLYPHS') or k.startswith('KYTY_POSTFX_')) \
                     and v and not E.get(k):
                 export(k, v)
                 menu_set.add(k)
