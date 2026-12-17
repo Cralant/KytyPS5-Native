@@ -2754,10 +2754,15 @@ public:
 				c.table     = m_submitter->DisplayCopyVa() + kDisplayCopyTables + 64ull * i;
 				c.width     = s.width;
 				c.height    = s.height;
-				c.dcc       = slot.dcc.load(std::memory_order_relaxed);
-				c.dcc6      = static_cast<uint32_t>(slot.dcc67.load(std::memory_order_relaxed));
-				c.dcc7      = static_cast<uint32_t>(slot.dcc67.load(std::memory_order_relaxed) >> 32u);
-				c.control   = slot.control.load(std::memory_order_relaxed);
+				// The learned DCC state is kept per buffer address, so every label of that buffer sees it; a label drawn
+				// without metadata keeps the plain copy (no DCC words, no import skip). From David's 6d0cb34bf.
+				if (c.meta_size != 0) {
+					const uint64_t words = slot.dcc67.load(std::memory_order_relaxed);
+					c.dcc                = slot.dcc.load(std::memory_order_relaxed);
+					c.dcc6               = static_cast<uint32_t>(words);
+					c.dcc7               = static_cast<uint32_t>(words >> 32u);
+					c.control            = slot.control.load(std::memory_order_relaxed);
+				}
 				c.skip      = c.dcc != 0 && slot.imported.load(std::memory_order_acquire);
 				if (slot.seq.load(std::memory_order_acquire) == seq) {
 					if (installed) {
