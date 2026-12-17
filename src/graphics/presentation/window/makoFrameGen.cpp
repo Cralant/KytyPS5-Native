@@ -30,6 +30,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <condition_variable>
+#include <deque>
 #include <vector>
 
 #if defined(__linux__)
@@ -148,7 +150,7 @@ bool Call(int socket, const Request& request, Reply* reply, std::string* why) {
 #define KYTY_MAKO_VK_FUNCS(X)                                                                                                  \
 	X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindImageMemory) \
 	X(vkGetMemoryFdKHR) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSemaphore) X(vkDestroySemaphore)                   \
-	X(vkGetSemaphoreFdKHR) X(vkSignalSemaphore) X(vkGetSemaphoreCounterValue) X(vkCreateSampler) X(vkDestroySampler)           \
+	X(vkGetSemaphoreFdKHR) X(vkSignalSemaphore) X(vkGetSemaphoreCounterValue) X(vkWaitSemaphores) X(vkCreateSampler) X(vkDestroySampler)           \
 	X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout)            \
 	X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateComputePipelines) X(vkDestroyPipeline)                     \
 	X(vkCmdPipelineBarrier) X(vkCmdBindPipeline) X(vkCmdPushDescriptorSetKHR) X(vkCmdPushConstants) X(vkCmdDispatch)
@@ -234,6 +236,93 @@ struct Generator::Impl {
 	std::chrono::steady_clock::time_point last_real {};
 	float                 interval = 0.0F;
 	uint64_t              generated = 0, primed = 0;
+
+	// KYTY_MAKO_FG_LATENCY=1 (diagnostic, read once, off by default): a thread waits on the shared timeline for each
+	// generated frame and every 600 frames prints, in ms: `input` from Kyty's submission of the real frame's copy to its
+	// completion (how long that copy queues on the GPU), `mako` from there to the program's output (its work, queueing
+	// included), and `total`. Bounded: at most 64 frames waiting; older ones are dropped.
+	struct Pending {
+		uint64_t in_value, out_value;
+		double   t0;
+	};
+	double                  input_t = 0; // when the current input's copy was submitted (steady s)
+	std::mutex              lat_mutex;
+	std::condition_variable lat_cv;
+	std::deque<Pending>     lat_queue;
+	bool                    lat_stop = false;
+	std::thread             lat_thread;
+
+	static double Now() {
+		return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+	static bool LatencyLog() {
+		static const bool on = [] {
+			const char* v = Env("KYTY_MAKO_FG_LATENCY");
+			return v != nullptr && v[0] == '1';
+		}();
+		return on;
+	}
+	// Waits (in 20 ms steps, so CloseContext and Lose are not held up) until the timeline reaches `v`. False: the
+	// timeline went away or the program was lost.
+	bool WaitValue(uint64_t v) {
+		for (;;) {
+			{
+				std::lock_guard tl(timeline_mutex);
+				if (timeline == VK_NULL_HANDLE || lost.load()) return false;
+				VkSemaphoreWaitInfo wi {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+				wi.semaphoreCount = 1;
+				wi.pSemaphores    = &timeline;
+				wi.pValues        = &v;
+				const VkResult r  = fn.vkWaitSemaphores(dev, &wi, 20'000'000);
+				if (r == VK_SUCCESS) return true;
+				if (r != VK_TIMEOUT) return false;
+			}
+			std::lock_guard lock(lat_mutex);
+			if (lat_stop) return false;
+		}
+	}
+	void LatencyThread() {
+		std::vector<float> in_ms, mako_ms, total_ms;
+		auto q = [](std::vector<float>& v, double p) {
+			std::sort(v.begin(), v.end());
+			return v.empty() ? 0.0 : static_cast<double>(v[std::min(v.size() - 1, static_cast<size_t>(p * v.size()))]);
+		};
+		for (;;) {
+			Pending e {};
+			{
+				std::unique_lock lock(lat_mutex);
+				lat_cv.wait(lock, [&] { return lat_stop || !lat_queue.empty(); });
+				if (lat_stop) return;
+				e = lat_queue.front();
+				lat_queue.pop_front();
+			}
+			if (!WaitValue(e.in_value)) continue;
+			const double t_in = Now();
+			if (!WaitValue(e.out_value)) continue;
+			const double t_out = Now();
+			in_ms.push_back(static_cast<float>((t_in - e.t0) * 1000.0));
+			mako_ms.push_back(static_cast<float>((t_out - t_in) * 1000.0));
+			total_ms.push_back(static_cast<float>((t_out - e.t0) * 1000.0));
+			if (total_ms.size() == 600) {
+				std::fprintf(stderr,
+				             "[MAKO FG] latency, last 600 frames, ms p10/p50/p90/max: input %.1f/%.1f/%.1f/%.1f, mako %.1f/%.1f/%.1f/%.1f, "
+				             "total %.1f/%.1f/%.1f/%.1f\n",
+				             q(in_ms, .1), q(in_ms, .5), q(in_ms, .9), q(in_ms, 1), q(mako_ms, .1), q(mako_ms, .5), q(mako_ms, .9),
+				             q(mako_ms, 1), q(total_ms, .1), q(total_ms, .5), q(total_ms, .9), q(total_ms, 1));
+				in_ms.clear();
+				mako_ms.clear();
+				total_ms.clear();
+			}
+		}
+	}
+	void LatencyStop() {
+		{
+			std::lock_guard lock(lat_mutex);
+			lat_stop = true;
+		}
+		lat_cv.notify_all();
+		if (lat_thread.joinable()) lat_thread.join();
+	}
 
 	void Off(const std::string& why) {
 		if (!failed) std::fprintf(stderr, "[MAKO FG] off: %s\n", why.c_str());
@@ -587,6 +676,10 @@ struct Generator::Impl {
 	}
 
 	void CloseContext() {
+		{
+			std::lock_guard lock(lat_mutex);
+			lat_queue.clear();
+		}
 		if (ctx >= 0) {
 			if (!lost.load()) {
 				// The program closes its end once the context's GPU work has finished.
@@ -620,6 +713,7 @@ struct Generator::Impl {
 	}
 
 	void Shutdown() {
+		LatencyStop();
 		if (fn.vkDestroyImage != nullptr) CloseContext();
 		if (watcher.joinable()) {
 			const uint64_t one = 1;
@@ -705,6 +799,7 @@ struct Generator::Impl {
 		Copy(cmd, static_cast<VkImageView>(real.view), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, in.view, linear ? 1 : 0);
 		Ownership(cmd, in.image, false, VK_ACCESS_SHADER_WRITE_BIT);
 		submit->AddSignal(static_cast<vk::Semaphore>(timeline), value);
+		input_t = Now();
 		return true;
 	}
 
@@ -732,6 +827,15 @@ struct Generator::Impl {
 			return false;
 		}
 		pending_wait = value + 1;
+		if (LatencyLog()) {
+			if (!lat_thread.joinable()) lat_thread = std::thread([this] { LatencyThread(); });
+			{
+				std::lock_guard lock(lat_mutex);
+				if (lat_queue.size() >= 64) lat_queue.pop_front();
+				lat_queue.push_back({value, value + 1, input_t});
+			}
+			lat_cv.notify_one();
+		}
 		value += 2;
 		wait_max = pending_wait;
 		generated++;
