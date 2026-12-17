@@ -494,6 +494,12 @@ add_executable(lru_cache_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(lru_cache_tests PRIVATE ${inc_headers})
 
+add_executable(rpf9_archive_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/Rpf9ArchiveTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/rpf9Archive.cpp"
+)
+target_include_directories(rpf9_archive_tests PRIVATE ${inc_headers})
+
 add_executable(game_restart_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/GameRestartTests.cpp"
 )
@@ -851,6 +857,7 @@ if(BUILD_TESTING)
 	add_test(NAME vdecsw COMMAND $<TARGET_FILE:vdecsw_tests>)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
+	add_test(NAME rpf9_archive COMMAND $<TARGET_FILE:rpf9_archive_tests>)
 	add_test(NAME game_restart COMMAND $<TARGET_FILE:game_restart_tests>)
 	add_test(NAME video_out_vrr COMMAND $<TARGET_FILE:video_out_vrr_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
@@ -996,6 +1003,7 @@ if(BUILD_TESTING)
 		vdecsw_tests
 		bit_array_tests
 		lru_cache_tests
+		rpf9_archive_tests
 		game_restart_tests
 		video_out_vrr_tests
 		common_tests
