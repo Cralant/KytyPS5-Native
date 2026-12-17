@@ -1967,7 +1967,9 @@ void CheckAmprOrdering(Loader::SymbolDatabase &symbols, uint32_t file_id) {
   constexpr std::array counter_comparisons {
       Comparison{1, 0, 0, 1}, Comparison{1, 0, 0, 1},
       Comparison{4, 0x7ffffffe, 0x7fffffff, 0x80000000},
-      Comparison{5, 0xffffffff, 0, 1}};
+      // A counter's 32 bits compare as a 64-bit value (libAmpr.cpp IsWaitSatisfied, superkeka aaf8860fe): 0x80000000 is
+      // greater than 0x7fffffff for the signed mode too (as signed 32-bit values it would be less and the wait would hold).
+      Comparison{5, 0x7fffffff, 0x7fffffff, 0x80000000}};
   for (const auto &comparison : counter_comparisons) {
     reset(1);
     auto *producer = buffers[0].header.data();
