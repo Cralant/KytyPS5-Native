@@ -221,11 +221,36 @@ using Profiles::JStr;
 using Profiles::TitleProfile;
 // Without KYTY_UPSCALER_PROFILE only the title the built-in profile was made for gets it; any other title runs with
 // no profile (no upscaler), instead of checking another title's addresses and logging its name.
+// The upscaler scanner's store (KYTY_UPSCALER_PROFILE_DIR or KYTYPS5_UPSCALER_PROFILE_DIR, else
+// ~/.config/KytyPS5-Native/upscaler-profiles) holds "<title>-<version>-<sha>.json" profiles, but only KYTY_UPSCALER_PROFILE
+// selects one: a log line says when the running title has one there unselected. From David's 4ed7d8297 (ebowwa's PR #20).
+static void NoteUnselectedProfile(const std::string& title_id) {
+	if (title_id.empty()) return;
+	const char* env = std::getenv("KYTY_UPSCALER_PROFILE_DIR");
+	if (env == nullptr || env[0] == 0) env = std::getenv("KYTYPS5_UPSCALER_PROFILE_DIR");
+	const char*       home = std::getenv("HOME");
+	const std::string dir  = env != nullptr && env[0] != 0 ? std::string(env)
+	                                                       : std::string(home != nullptr ? home : "/tmp") + "/.config/KytyPS5-Native/upscaler-profiles";
+	DIR* d = opendir(dir.c_str());
+	if (d == nullptr) return;
+	while (const dirent* e = readdir(d)) {
+		const std::string name = e->d_name;
+		if (name.size() <= title_id.size() || name.compare(0, title_id.size(), title_id) != 0 || name[title_id.size()] != '-' ||
+		    !name.ends_with(".json") || name.ends_with(".runtime.json") || name.ends_with(".calibration.json")) {
+			continue;
+		}
+		LogJson("{\"event\":\"profile_available\",\"title\":\"%s\",\"path\":\"%s\",\"set\":\"KYTY_UPSCALER_PROFILE\"}", title_id.c_str(),
+		        (dir + "/" + name).c_str());
+		break;
+	}
+	closedir(d);
+}
 TitleProfile LoadProfile() {
 	const char* path = std::getenv("KYTY_UPSCALER_PROFILE");
 	if (path != nullptr && path[0] != 0) return Profiles::LoadProfileFile(path);
 	std::string title_id;
 	Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id);
+	NoteUnselectedProfile(title_id);
 	if (title_id.empty() || title_id == "PPSA26344") return Profiles::BuiltinYotei();
 	TitleProfile none;
 	none.title = title_id + " (no profile)";
