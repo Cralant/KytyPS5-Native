@@ -557,7 +557,7 @@ void TestPosixRename(const std::filesystem::path &root) {
   Loader::SymbolDatabase symbols;
   Libs::InitLibKernel_1(&symbols);
   const auto* symbol = symbols.Find(
-      {"NN01qLRhiqU", "Posix", 1, "libkernel", 1, 1, Loader::SymbolType::Func});
+      {"NN01qLRhiqU", "libkernel", 1, "libkernel", 1, 1, Loader::SymbolType::Func}); // registered in libkernel's block
   Check(symbol != nullptr, "POSIX rename export resolves");
   const auto rename =
       reinterpret_cast<int (KYTY_SYSV_ABI *)(const char*, const char*)>(symbol->vaddr);
