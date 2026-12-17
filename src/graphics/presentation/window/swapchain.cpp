@@ -1643,7 +1643,14 @@ public:
 	void Maybe(GraphicContext& ctx, CommandScheduler& scheduler, CommandBuffer& buffer, const ImageInfo& info, vk::Format format,
 	           const TextureCache::VideoOutUpload& upload) {
 		std::lock_guard lock(m_mutex);
-		if (m_off || m_started >= kMaxCompares || m_busy.load(std::memory_order_acquire)) return;
+		if (m_off || m_started >= kMaxCompares) return;
+		if (m_busy.load(std::memory_order_acquire)) {
+			// A comparison not done after 600 flips: its deferred operation has not run (said once).
+			if (++m_flips - m_busy_since == 600) {
+				std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_COMPARE: comparison %u still waiting after 600 flips\n", m_started);
+			}
+			return;
+		}
 		if (m_flips++ % PresentDccCompareEvery() != 0) return;
 		NativeGpu::NativeDisplayDcc d;
 		if (!NativeGpu::ShadowDisplayDccOf(info.data.address, &d)) return Once(0, "the flip is not taken from a plain copy");
@@ -1757,10 +1764,16 @@ public:
 		to_host.pMemoryBarriers    = &host;
 		command.pipelineBarrier2(to_host);
 		m_busy.store(true, std::memory_order_release);
+		m_busy_since = m_flips;
 		const uint32_t n      = ++m_started;
 		auto*          busy   = &m_busy;
 		const auto     device = ctx.device;
+		if (n == 1) {
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_COMPARE: comparison 1 queued (buffer 0x%llx, modifier 0x%016llx)\n",
+			             static_cast<unsigned long long>(d.source), static_cast<unsigned long long>(ModifierFor(d.control)));
+		}
 		scheduler.DeferOperation([device, a, b, c, d, n, bytes, busy]() {
+			if (n == 1) std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_COMPARE: comparison 1: GPU done, comparing\n");
 			std::thread([device, a, b, c, d, n, bytes, busy]() { Compare(device, a, b, c, d, n, bytes, busy); }).detach();
 		});
 	}
@@ -2178,6 +2191,7 @@ private:
 	vk::Image             m_last_raw = nullptr; // GetDcc's entry's raw-read image
 	uint64_t           m_flips   = 0;
 	uint32_t           m_started = 0;
+	uint64_t           m_busy_since = 0;
 	uint32_t           m_said    = 0;
 	bool               m_checked = false;
 	bool               m_off     = false;
