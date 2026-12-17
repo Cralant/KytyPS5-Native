@@ -51,12 +51,12 @@ APPIMAGE_DIR = os.path.join(SHARE, "appimage")
 # The HLX helper kytyps5-run.sh starts (KYTY_HLX_HOME), and a log line only its Vulkan backend has.
 HLX_HELPER = os.path.join(SHARE, "hlx/helper/hlx_server.exe.so")
 HLX_VULKAN_MARK = b"HLX_SERVER backend vulkan"
-# A kyty_emulator whose KYTY_LIVE_RENDER_SCALE takes "menu" (GTA VI's backend of the Home menu's Render resolution rows)
+# A kyty_emulator whose KYTY_LIVE_RENDER_SCALE takes "menu" (PPSA38500's backend of the Home menu's Render resolution rows)
 # logs this.
 LIVE_SCALE_MARK = b"live render scale: menu row"
 # The Render resolution rows (Game / Scale / Fixed), here and in the Home menu: KYTY_RENDER_RESOLUTION in the menu file,
 # "game", "scale:<percent>" or "fixed:<height>"; no line: the title default. A kyty_emulator that reads it logs the first
-# bytes; a wrapper that passes it on from the menu file names the second among the menu file's keys. Backends: GTA VI
+# bytes; a wrapper that passes it on from the menu file names the second among the menu file's keys. Backends: PPSA38500
 # 01.002.001 with its live render scale on (the game's own TAA), Ghost of Yotei 02.002.000 (its mapped table),
 # Wolverine 01.001.005 (its own fixed path on its resolution table: a Kyty with that backend logs RENDER_RES_STEP_MARK).
 RENDER_RES_MARK = b"render resolution: KYTY_RENDER_RESOLUTION="
@@ -247,8 +247,8 @@ POSTFX = {
     "KYTY_POSTFX_BRIGHTNESS": (50, 200, 5, 100),
     "KYTY_POSTFX_LUT_MIX": (0, 100, 25, 100),
 }
-# GTA VI graphics settings (David Mora Sanchez's (dmorazasanchez) engine, fork commit e1dbd8364, ported to Kyty):
-# on for GTA VI 01.002.001, reading graphics/<title id>.graphics.json (Kyty makes it as {} when missing) or the file
+# PPSA38500 graphics settings (David Mora Sanchez's (dmorazasanchez) engine, fork commit e1dbd8364, ported to Kyty):
+# on for PPSA38500 01.002.001, reading graphics/<title id>.graphics.json (Kyty makes it as {} when missing) or the file
 # KYTY_GRAPHICS_SETTINGS in the game's env file names; KYTY_GRAPHICS_SETTINGS=0 (or off) turns it off. The file holds
 # {"schema": "kyty-graphics-settings-v1", "title_id", "version", "values": {id: bool|number}}; a missing id is the
 # game's own value. Kyty writes <file>.status.json while the game runs, for a file the env file names only. A Kyty
@@ -384,7 +384,7 @@ SHARPNESS_WRAPPER_MARK = "'KYTY_UPSCALER_SHARPNESS'"
 # KYTY_FLIP_RATE: "title" the game's own rate, 0 a flip every vblank, 1 every second, 2 every third.
 FLIP_RATES = ("title", "0", "1", "2")
 # Render presets that fix the render size (a profile's runtime.taa.startup_render_presets): quality is the game's own
-# size (2560x1440 for GTA VI, as on a base PS5), balanced and performance render below it.
+# size (2560x1440 for PPSA38500, as on a base PS5), balanced and performance render below it.
 RENDER_PRESETS_BASE = ("quality", "balanced", "performance")
 # The rest of the DLSS ratios (2026-12-11): dlaa and ultra_quality render above the PS5's size, ultra_performance
 # below it. Offered only with a launch wrapper that applies them (an older one starts those at quality with HLX and
@@ -396,7 +396,7 @@ RENDER_PRESETS_WRAPPER_MARK = "'dlaa', 'ultra_quality', 'quality', 'balanced', '
 # Ghost of Yotei's mapped table). "dynamic" is Ghost of Yotei's own scaling. Output heights: 4K (no line) is the
 # game's own; 1800 and 1440 with HLX; 1080 with the game's own upscaler where a check run showed it works.
 RESOLUTION_WRAPPER_MARK = "KYTY_MENU_OUTPUT_HLX"
-# A wrapper that offers HLX output sizes with startup render patches (GTA VI; Kyty sizes HLX's output on the
+# A wrapper that offers HLX output sizes with startup render patches (PPSA38500; Kyty sizes HLX's output on the
 # composite route at or above the render height).
 RESOLUTION_COMPOSITE_MARK = "hlx_comp = bool("
 UPSCALE_OUTPUTS = ("1800", "1440", "1080")
@@ -1627,7 +1627,7 @@ def _resolution_offer(tid, version, defaults, fixed):
     # HLX output sizes where a mapped dynamic-resolution table sets the render size (Ghost of Yotei's built-in one, or
     # a profile's runtime.resolution_controller {"kind": "level_table_override"}), and, with a wrapper and Kyty that
     # size HLX's output on the composite route (RESOLUTION_COMPOSITE_MARK), where startup render patches set it and
-    # the profile names its final composite (GTA VI). Not with neither (Wolverine: the game keeps its render size,
+    # the profile names its final composite (PPSA38500). Not with neither (Wolverine: the game keeps its render size,
     # HLX 4K). The wrapper's KYTY_MENU_OUTPUT_HLX follows the same rule.
     rc = runtime.get("resolution_controller") if isinstance(runtime.get("resolution_controller"), dict) else {}
     mapped = rc.get("kind") == "level_table_override" and not srp
@@ -1843,18 +1843,18 @@ def _render_res_ok(value):
 
 
 def _render_resolution(tid, version, defaults, menu, env):
-    """The Render resolution rows: which backend the title has ("gta": GTA VI 01.002.001 with KYTY_LIVE_RENDER_SCALE=menu
+    """The Render resolution rows: which backend the title has ("live": PPSA38500 01.002.001 with KYTY_LIVE_RENDER_SCALE=menu
     from its title defaults or env file; "table": Ghost of Yotei 02.002.000; "step": Wolverine 01.001.005; "mode":
     Demon's Souls 01.007.000 and Gran Turismo 7 01.710.000 (at start only); "bounds": Saros 01.005.002; "tier": Astro
     Bot 01.019.000; "": none, no
     rows), whether the Kyty and
-    wrapper in use take it, the menu file's choice ("default": none), the steps offered (GTA VI: up to its PS5 size, what
+    wrapper in use take it, the menu file's choice ("default": none), the steps offered (PPSA38500: up to its PS5 size, what
     its render memory plan takes at the 4K output; Ghost of Yotei: up to its mode's best), the game's own height where
-    known without the game running (GTA VI 1440), whether the value is an upper limit (dynamic resolution), and the title
+    known without the game running (PPSA38500 1440), whether the value is an upper limit (dynamic resolution), and the title
     default's preset for Ghost of Yotei (its "upscale_preset")."""
     tdenv = defaults.get("env") if isinstance(defaults.get("env"), dict) else {}
     live = str(env.get("KYTY_LIVE_RENDER_SCALE", tdenv.get("KYTY_LIVE_RENDER_SCALE", "")))
-    backend = ("gta" if (tid, version) == (GFX_TITLE, GFX_VERSION) and live.startswith("menu")
+    backend = ("live" if (tid, version) == (GFX_TITLE, GFX_VERSION) and live.startswith("menu")
                else "table" if (tid, version) == RENDER_RES_TABLE
                else "step" if (tid, version) == RENDER_RES_STEP and str(env.get("KYTY_RENDER_STEP_TABLE", "")) != "0"
                else "mode" if (tid, version) in RENDER_RES_MODE and str(env.get("KYTY_RENDER_MODE_TABLE", "")) != "0"
@@ -1862,7 +1862,7 @@ def _render_resolution(tid, version, defaults, menu, env):
                else "tier" if (tid, version) == RENDER_RES_TIER and str(env.get("KYTY_RENDER_FIXED_TIER", "")) != "0" else "")
     own_h, max_scale = RENDER_RES_MODE.get((tid, version), (0, 0))
     value = menu.get("KYTY_RENDER_RESOLUTION", "")
-    gta = backend == "gta"
+    p38500 = backend == "live"
     preset = defaults.get("upscale_preset") if backend == "table" and defaults.get("upscale_preset") in RENDER_PRESETS else ""
     return {
         "rr_backend": backend,
@@ -1882,8 +1882,8 @@ def _render_resolution(tid, version, defaults, menu, env):
                       if backend == "bounds" else [] if backend == "tier" else [p for p in RENDER_RES_SCALES if p <= 100]),
         "rr_heights": (list(RENDER_RES_STEP_OFFERED) if backend == "step"
                        else list(RENDER_RES_TIER_OFFERED if _binary_has(_emulator(), RENDER_RES_TIER_RESIZE_MARK) else RENDER_RES_TIER_HEIGHTS)
-                       if backend == "tier" else [h for h in RENDER_RES_HEIGHTS if not gta or h <= 1440]),
-        "rr_ps5": 1440 if gta else own_h if backend == "mode" else 1296 if backend == "bounds" else 1368 if backend == "tier" else 0,
+                       if backend == "tier" else [h for h in RENDER_RES_HEIGHTS if not p38500 or h <= 1440]),
+        "rr_ps5": 1440 if p38500 else own_h if backend == "mode" else 1296 if backend == "bounds" else 1368 if backend == "tier" else 0,
         "rr_drs": backend in ("table", "step", "bounds"),
         "rr_default": preset,
     }
@@ -1932,7 +1932,7 @@ def _launch_settings(tid, version):
         "postfx": {k: v for k, v in menu.items() if k in POSTFX},
         "postfx_env": {k: v for k, v in env.items() if k.startswith("KYTY_POSTFX_")},
         "postfx_lut": os.path.isfile(os.path.join(LUT_DIR, tid + ".cube")),
-        # GTA VI graphics settings: offered for that title with a Kyty that has the engine.
+        # PPSA38500 graphics settings: offered for that title with a Kyty that has the engine.
         "graphics_supported": tid == GFX_TITLE and _binary_has(_emulator(), GFX_SCHEMA.encode()),
         # Native ray tracing: the wrapper passes --native-rt when the title-defaults say "nativeRt": "1"
         # and KYTY_NATIVE_RT is not 0. The switch is offered for those games only.
@@ -3124,7 +3124,7 @@ class Plugin:
         return {"ok": True}
 
     async def get_graphics(self, title_id):
-        """GTA VI graphics settings: the catalogue, whether the engine is on (not turned off in the env file) and
+        """PPSA38500 graphics settings: the catalogue, whether the engine is on (not turned off in the env file) and
         the file it reads, that file's values, and the last run's status (<file>.status.json) when there is one."""
         if title_id != GFX_TITLE:
             return None

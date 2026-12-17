@@ -248,7 +248,7 @@ const TitleProfile& Prof() {
 // preset for the profile's composite route. That title's TAA writes at its render size (render = output, 1920x1080 at
 // fixed:1080, measured 2026-12-12), so HLX / FSR 3.1 (Kyty) placed at the TAA would upscale nothing; on the composite
 // route they take the post-processed render-size scene at the final composite (upscale_composite) and write the
-// composite's scene at the output size, as GTA VI's startup presets do. Before this, only a KYTY_RENDER_PRESET_PATCH
+// composite's scene at the output size, as PPSA38500's startup presets do. Before this, only a KYTY_RENDER_PRESET_PATCH
 // plan (taa_startup_presets) opened the route. The grid level of the written size (> 0), or -1; decided once, after the
 // executable was patched (LoadSettings), and logged with the reason when it does not apply.
 // The written sizes, decided once: the Performance mode's (or every mode's, Fixed) and, with Scale and
@@ -515,7 +515,7 @@ std::atomic<double>   g_hlx_last_release {0.0};   // when the last HLX boundary 
 std::atomic<int64_t>  g_hlx_spawn_time {0};       // when SpawnHlxServer started the running helper (time(), 0: not by us)
 
 // HLX FSR 4's running shader set when HelixSR's skip list made it leave out one it tries first (HlxSkip::Note, e.g.
-// "tier 1 (skip list)": GTA VI 10.4 instead of 5.0 ms a frame), for the menu's status line. Read from HLX_FSR.log next to
+// "tier 1 (skip list)": PPSA38500 10.4 instead of 5.0 ms a frame), for the menu's status line. Read from HLX_FSR.log next to
 // the DLL once per helper start, right after the layout reply (the context exists then, and the log's line with it);
 // a log not yet written for this start (older than the spawn) or without a running tier is looked at again from Status()
 // at most every 3 s, kHlxTierTries times in all. Cleared when the helper stops. Never on the frame path.
@@ -1046,7 +1046,7 @@ bool InitDevice(const Snapshot& s) {
 		// The composite route: the TAA's output is render-sized, so the target above never applies. HLX's output there is
 		// the composite's scene, whose bicubic stretch takes it to the display: KYTY_UPSCALE_OUTPUT 1440 / 1800 sizes it
 		// (HLX 1080p -> 1440p, the title's composite -> 4K), at the display's aspect ratio. An output equal to the render
-		// height (GTA VI quality 2560x1440 at output 1440) is HLX at 1:1 (anti-aliasing only); an output below the render
+		// height (PPSA38500 quality 2560x1440 at output 1440) is HLX at 1:1 (anti-aliasing only); an output below the render
 		// height is not applied (HLX does not downscale): HLX keeps the 4K output then, and the log says so once.
 		if (fixed && i == kOutput && GetMode() == Mode::Hlx && CompositeRouteWanted()) {
 			const int h = TargetHeight(static_cast<UpscalerKind>(g_upscaler.load()), g_output_h.load());
@@ -1068,7 +1068,7 @@ bool InitDevice(const Snapshot& s) {
 		// KYTY_UPSCALER_FIT: the title's own target extent where neither a preset nor the output setting sized the region.
 		// The output keeps the output setting's size (a deliberate scale, scale4_a0); only an extent-sized output can grow.
 		// Not the composite route's output: the TAA's output target is render-sized there, and HLX's output is the
-		// composite's scene at the output setting's height or 4K (GTA VI: fitted, HLX ran 1:1 at the render size).
+		// composite's scene at the output setting's height or 4K (PPSA38500: fitted, HLX ran 1:1 at the render size).
 		const bool composite_out = i == kOutput && fixed && GetMode() == Mode::Hlx && CompositeRouteWanted();
 		if (fit && (r.w == base_w && r.h == base_h) && !(fixed && i != kOutput) && !composite_out) {
 			fit_size(r, s.res[i].t.Width5() + 1u, s.res[i].t.Height5() + 1u, i == kOutput ? need_out : need_in);
@@ -3105,7 +3105,7 @@ void LoadSettings() {
 	// KYTY_RENDER_RESOLUTION (the Render resolution rows' choice, the menu file; no line: as before, e.g. Ghost of
 	// Yotei's title-default preset): game = the game's own dynamic resolution; fixed:<H> = the level nearest not above
 	// H; scale:<N> = N percent of the current mode's best size, found by a probe at the first frames (ApplyLevel; the
-	// game's own until then). Mapped tables only; the GTA VI backend reads it itself (runtimeLinker.cpp).
+	// game's own until then). Mapped tables only; the PPSA38500 backend reads it itself (runtimeLinker.cpp).
 	if (Prof().drs) {
 		const char* rr = std::getenv("KYTY_RENDER_RESOLUTION");
 		const auto  c  = RR::Parse(rr);
@@ -3307,7 +3307,7 @@ int PresetLevelFor(Preset p, int target_h) {
 	// A startup render patch fixes the render size against the title's 4K output (the profile's levels: quality 10,
 	// balanced 12, performance 15), whatever HLX's output: measured from KYTY_UPSCALE_OUTPUT's height instead, the
 	// level is not the patched render size and the composite route never runs (performance at 1440 = 1280x720).
-	// KYTY_RENDER_PRESET_SCALED=1: a plan made for HLX's output height (gta-render-preset.py) says which output its render
+	// KYTY_RENDER_PRESET_SCALED=1: a plan made for HLX's output height (ppsa38500-render-preset.py) says which output its render
 	// size is relative to (taa_preset_reference_height, StartupPresetReferenceHeight; 2160 for the shipped plans), and the
 	// level is measured against that: the same grid the generator picked the render size from (dmorazasanchez, 7cd7f8f1e).
 	if (StartupSized()) target_h = Prof().taa_preset_reference_height; // (2160 without a scaled plan)
@@ -6250,7 +6250,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	// Each full-screen pixel shader seen here (key: its shader address word, as CodeHash64 takes it) -> -1 not a
 	// composite, 0 the SDR pass, 1 the HDR pass. Bounded: shader addresses change as a title loads and unloads code, so
 	// past kMaxShaders entries the map is cleared and each shader is classified again at its next draw (one CodeHash64).
-	// A title draws far fewer distinct full-screen shaders (about 200 on GTA VI).
+	// A title draws far fewer distinct full-screen shaders (about 200 on PPSA38500).
 	constexpr size_t               kMaxShaders = 4096;
 	static std::map<uint64_t, int> shaders;
 	int variant = -1;
@@ -6281,7 +6281,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	// Only while the helper is up: after a failed frame (g_hlx_healthy), a retire, or the teardown that unmaps its
 	// textures, the composite keeps the title's scene. Demon's Souls 2026-12-12 13:46 (FSR 3.1 (Kyty) failed for memory
 	// at fixed:1080): the composite kept sampling HLX's unmapped output (GPU page faults at its address), then the gfx
-	// ring timed out. (After the variant is recorded above: GTA VI's helper start waits for it.)
+	// ring timed out. (After the variant is recorded above: PPSA38500's helper start waits for it.)
 	if (!RuntimeVerified() || Calibrating() || g_dev.state.load() != 2 || !g_hlx_healthy.load() || g_hlx_retire.load() || cu + 1u >= 16u ||
 	    ((ud_have >> cu) & 3u) != 3u)
 		return false;

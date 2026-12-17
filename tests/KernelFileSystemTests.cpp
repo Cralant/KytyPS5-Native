@@ -811,7 +811,7 @@ void TestAddContent(const std::filesystem::path& root) {
               info[i].package_type == 3 && info[i].download_status == 4 &&
               get(1, &info[i].label, &single) == OK &&
               std::memcmp(&single, &info[i], sizeof(single)) == 0,
-          "GTA V entitlements retain their order, metadata, and individual lookups");
+          "PPSA04264 entitlements retain their order, metadata, and individual lookups");
   }
   Check(std::strcmp(info[3].label.data, label(0).c_str()) == 0 &&
             info[3].package_type == 2 && info[3].download_status == 4 &&
@@ -893,11 +893,11 @@ void TestAddContent(const std::filesystem::path& root) {
 
   Loader::AddContentLoad(folder / "missing", {}, "PPSA11111");
   Check(list(0, info.data(), 4, &count) == OK && count == 3,
-        "missing add-ons folder retains GTA V entitlements");
+        "missing add-ons folder retains PPSA04264 entitlements");
   for (size_t i = 0; i < existing.size(); ++i) {
     Check(std::strcmp(info[i].label.data, existing[i]) == 0 &&
               get(0, &info[i].label, &single) == OK,
-          "GTA V entitlement lookup works without detected add-ons");
+          "PPSA04264 entitlement lookup works without detected add-ons");
   }
 }
 

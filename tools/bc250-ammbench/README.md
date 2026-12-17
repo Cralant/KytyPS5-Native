@@ -1,6 +1,6 @@
 # ammbench
 
-Microbenchmark of how KytyPS5-Native maps and unmaps GTA VI's streamed direct memory on the host, so that mapping
+Microbenchmark of how KytyPS5-Native maps and unmaps PPSA38500's streamed direct memory on the host, so that mapping
 strategies can be compared without running the game. One C file, no dependencies.
 
     ./build.sh                      # cc -O2 -g -std=gnu11 -pthread ammbench.c -o ammbench -lm
@@ -12,7 +12,7 @@ strategies can be compared without running the game. One C file, no dependencies
     ./ammbench --trace KYTY_TRACE --strategy baseline,ammwin --ammwin-flush zap --runs 6 --quiet   # needs /dev/ammwin
     ./ammbench --trace KYTY_TRACE --backing winmap --runs 6 --quiet        # needs a kernel with patch 0044
 
-It replays a trace of direct maps (default `/dev/shm/gta-drive-maps.txt`; formats below) against a pool, issues for each map and unmap the syscalls Kyty issues, and reports what that costs the mapping
+It replays a trace of direct maps (default `/dev/shm/amm-drive-maps.txt`; formats below) against a pool, issues for each map and unmap the syscalls Kyty issues, and reports what that costs the mapping
 thread and the other threads of the process.
 
 ## What is modelled, and from which source
@@ -258,7 +258,7 @@ tree; `--probe` shows what the running kernel does.
 
 ## Results on the BC-250, and what is untested
 
-The gem, ammwin and winmap backends have run on the BC-250 (amdgpu, linux-cachyos-bc250) with the GTA VI trace that
+The gem, ammwin and winmap backends have run on the BC-250 (amdgpu, linux-cachyos-bc250) with the PPSA38500 trace that
 Kyty wrote with `KYTY_AMM_TRACE_FILE`. `sys_us_per_map`, 6 runs each:
 
 | Run | us per map |
@@ -271,12 +271,12 @@ Kyty wrote with `KYTY_AMM_TRACE_FILE`. `sys_us_per_map`, 6 runs each:
 
 With the `../bc250-ammwin` module loaded, `--strategy ammwin --ammwin-flush ipi-batch` measured 2.77 us per map
 against 152.8 us for Kyty's path (gem `--gpu-va`) in the same model; the module's own self-test and benchmark are in
-`../bc250-ammwin/results-20261211`. Only the GTA VI trace has been replayed.
+`../bc250-ammwin/results-20261211`. Only the PPSA38500 trace has been replayed.
 
 No results are recorded here for `--gpu-va-wait`, `--prealloc`, the strategies other than baseline on the gem and
 winmap backends, or EINTR handling of the window map. On a new kernel run `--probe` and `--selftest` first.
 
 Memory: the gem backend needs up to 6.25 GiB of GTT memory (memfd: the same in shmem). The ammwin module needs the
-pool in memory (6.1 GiB for the GTA VI trace) and refuses a block that would take MemAvailable below its
-`min_avail_mib` (2048). The winmap backend pins the whole pool (6.1 GiB for the GTA VI trace), which must fit
+pool in memory (6.1 GiB for the PPSA38500 trace) and refuses a block that would take MemAvailable below its
+`min_avail_mib` (2048). The winmap backend pins the whole pool (6.1 GiB for the PPSA38500 trace), which must fit
 `amdgpu.bc250_winmap_pin_mib`.

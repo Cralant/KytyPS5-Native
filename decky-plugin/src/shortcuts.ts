@@ -129,7 +129,7 @@ function canvas(w: number, h: number, draw: (ctx: CanvasRenderingContext2D) => v
 }
 
 // The title logo in pic2, the transparent layer the PS5 draws over the key art: there when what is not transparent
-// is a compact block (GT7's logo), not when it fills much of the frame (Wolverine's figure) or is empty (GTA VI).
+// is a compact block (GT7's logo), not when it fills much of the frame (Wolverine's figure) or is empty (PPSA38500).
 // Returned cropped to it with a margin, at most 1280x720.
 function logoOf(over: HTMLImageElement | null): HTMLCanvasElement | null {
   if (!over) return null;

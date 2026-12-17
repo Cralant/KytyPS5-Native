@@ -74,7 +74,7 @@ bool Read(uint64_t addr, T* out) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// GTA VI PPSA38500 01.002.001 (eboot sha256 f32c890c...), RVAs in the main executable. From David's fork.
+// PPSA38500 PPSA38500 01.002.001 (eboot sha256 f32c890c...), RVAs in the main executable. From David's fork.
 // ---------------------------------------------------------------------------------------------------------------------
 
 constexpr const char* kTitleId = "PPSA38500";
@@ -1001,14 +1001,14 @@ void Initialize(Program* main_program) {
 		return;
 	}
 	if (!Common::EqualNoCase(title_id, kTitleId) || version != kVersion) {
-		g_state.status = "Off: no graphics settings for " + title_id + " " + version + " (GTA VI " + kVersion + " only)";
+		g_state.status = "Off: no graphics settings for " + title_id + " " + version + " (PPSA38500 " + kVersion + " only)";
 		::printf("[GraphicsSettings] %s\n", g_state.status.c_str());
 		return;
 	}
 	g_state.base = main_program->base_vaddr;
 	g_state.size = main_program->mapped_size;
 	if (!VerifyFingerprints(g_state)) {
-		g_state.status = "Off: GTA VI code fingerprints differ (another build of the executable)";
+		g_state.status = "Off: PPSA38500 code fingerprints differ (another build of the executable)";
 		::printf("[GraphicsSettings] %s\n", g_state.status.c_str());
 		return;
 	}
@@ -1044,12 +1044,12 @@ void Initialize(Program* main_program) {
 	ApplyRestartSettings(g_state);
 	g_state.active         = true;
 	g_state.commit_pending = std::any_of(g_state.settings.begin(), g_state.settings.end(), [](const Setting& st) { return st.dirty; });
-	g_state.status         = "Grand Theft Auto VI (" + std::string(kTitleId) + " " + kVersion + ")";
+	g_state.status         = std::string(kTitleId) + " " + kVersion;
 	size_t overrides       = 0;
 	for (const auto& st: g_state.settings) {
 		overrides += st.has_override ? 1 : 0;
 	}
-	::printf("[GraphicsSettings] active for GTA VI, %zu settings, %zu set in %s\n", g_state.settings.size(), overrides,
+	::printf("[GraphicsSettings] active for PPSA38500, %zu settings, %zu set in %s\n", g_state.settings.size(), overrides,
 	         g_state.config_path.c_str());
 	g_active.store(true, std::memory_order_release);
 	g_needs_work.store(true, std::memory_order_release);
@@ -1131,7 +1131,7 @@ MenuSnapshot Snapshot() {
 	std::scoped_lock lock(g_mutex);
 	MenuSnapshot     snap;
 	snap.active              = g_state.active;
-	snap.game_name           = g_state.active ? "Grand Theft Auto VI" : "";
+	snap.game_name           = g_state.active ? "PPSA38500" : "";
 	snap.status_message      = g_state.status;
 	snap.last_action_message = g_state.last_action;
 	for (const auto& st: g_state.settings) {

@@ -86,7 +86,7 @@ PadRows ReadPadRows() {
 	rows.n = Libs::Controller::PadList(rows.pads.data(), kPadRowsMax);
 	return rows;
 }
-// Render resolution (Game / Scale / Fixed and its value): a title with a backend for it (GTA VI's live render scale,
+// Render resolution (Game / Scale / Fixed and its value): a title with a backend for it (PPSA38500's live render scale,
 // Ghost of Yotei's mapped table), live where the backend can, kept in the menu file. Render resolution as a preset and
 // output resolution: choices for the next start (the title sizes its frame for them at boot), written to the menu
 // file; shown when the title offers more than its own size (UpscalingItems).
@@ -283,7 +283,7 @@ std::string OutputChoiceName(const std::string& h) {
 
 // ---- Render resolution: Game / Scale / Fixed (loader/renderResolution.h), one choice per game in the menu file ----
 // KYTY_RENDER_RESOLUTION. Backends:
-// - GTA VI 01.002.001 with KYTY_LIVE_RENDER_SCALE (loader/liveRenderScale.h), its own TAA: live, through the title's own
+// - PPSA38500 01.002.001 with KYTY_LIVE_RENDER_SCALE (loader/liveRenderScale.h), its own TAA: live, through the title's own
 //   graphics reset (a short pause). Scale is a percent of the scale the game started with (its own: 2560 x 1440 at the
 //   4K output, as on a PS5), Fixed a height at the output; both up to what its render memory plan takes (2560 x 1440
 //   at 4K: 728 MiB asserts above it; the ultra-quality preset's patch raises it). It has no graphics modes that change
@@ -305,10 +305,10 @@ std::string OutputChoiceName(const std::string& h) {
 // - Astro Bot 01.019.000 (loader/renderFixedTier.h): the game's own Fixed Resolution setting holds one of its tiers
 //   (2160, 1872, 1368p), live; the heights between them resize tier 3 at start (next start here). No Scale (the game's
 //   own size is a range that changes with the scene).
-// No line (the title default) shows as what it is: the game's own size for GTA VI and Wolverine, Ghost of Yotei's
+// No line (the title default) shows as what it is: the game's own size for PPSA38500 and Wolverine, Ghost of Yotei's
 // title-default preset as a Fixed height. A title with no backend has no such rows.
 namespace RR = RenderResolution;
-enum class RrBackend : uint8_t { None, Gta, Table, Step, Mode, Bounds, Tier };
+enum class RrBackend : uint8_t { None, Live, Table, Step, Mode, Bounds, Tier };
 void SaveMenuChoice();
 
 // ---- menu V2: Apply rows (menu-design.md, section 3) ----
@@ -348,14 +348,14 @@ Staged StagedNow() {
 	return g_staged;
 }
 
-// GTA VI's live render scale with every upscaler (it was the game's own TAA only, as not yet checked with HLX). The
+// PPSA38500's live render scale with every upscaler (it was the game's own TAA only, as not yet checked with HLX). The
 // scale goes through the game's own setter and graphics reset, so whatever runs after the TAA pass gets the new size
 // with the next frame: HLX DLSS re-creates its feature for a new size (hlx_dlss_ngx.h Ensure), HLX FSR 4 and FSR 3.1
 // (Kyty) are created for 3840 x 2160 and take any size below it per dispatch (hlx_server.cpp). The render preset row
-// (next start) is gone for GTA VI with it: Game is the size the game started with, its render preset patch's when one
+// (next start) is gone for PPSA38500 with it: Game is the size the game started with, its render preset patch's when one
 // was applied.
 RrBackend RrWhich() {
-	if (Loader::LiveRenderScale::Active()) return RrBackend::Gta;
+	if (Loader::LiveRenderScale::Active()) return RrBackend::Live;
 	if (Loader::RenderStepTable::State().status != 0) return RrBackend::Step;
 	if (Loader::RenderModeTable::State().status != 0) return RrBackend::Mode;
 	if (Loader::RenderDrsBounds::State().status != 0) return RrBackend::Bounds;
@@ -369,7 +369,7 @@ bool TableAt4k() {
 }
 
 bool RrLive(RrBackend b) {
-	return b == RrBackend::Gta || b == RrBackend::Step || b == RrBackend::Bounds || b == RrBackend::Tier ||
+	return b == RrBackend::Live || b == RrBackend::Step || b == RrBackend::Bounds || b == RrBackend::Tier ||
 	       (b == RrBackend::Table && NativeUpscaler::CurrentSettings().upscaler == NativeUpscaler::UpscalerKind::Game && TableAt4k());
 }
 
@@ -379,8 +379,8 @@ struct RrView {
 	bool             live = false, drs = false, hlx = false;
 	std::vector<int> scales, heights; // the offered steps, largest first
 	int              output_h = 2160, target_h = 2160;
-	int              ps5_h    = 0; // the game's own size (GTA VI), the mode's best (a table, once seen); 0 unknown
-	double           game = 0, max = 0; // GTA VI: the setter's scale at start, the memory plan's limit
+	int              ps5_h    = 0; // the game's own size (PPSA38500), the mode's best (a table, once seen); 0 unknown
+	double           game = 0, max = 0; // PPSA38500: the setter's scale at start, the memory plan's limit
 	int              best = -1, top = 0; // a table: the mode's best level (-1 unknown), the target's top level
 	bool             unavailable = false; // Wolverine / Demon's Souls of another version: the rows say so
 	bool             mode_known  = false; // Wolverine: the game's graphics mode was read
@@ -389,7 +389,7 @@ struct RrView {
 	int              patched_h = 0;       // Astro Bot: tier 3 resized to this height at this start (0: not)
 };
 
-// GTA VI's output height: the render height over the scale that made it (1440 / 0.6667 = 2160). Not
+// PPSA38500's output height: the render height over the scale that made it (1440 / 0.6667 = 2160). Not
 // NativeUpscaler::OutputSize(): with the game's own TAA that is the TAA's output, i.e. the render size itself, and every
 // height on the rows came out scaled twice (the box, 2026-12-12: "PS5 renders 960p", Fixed 720p rendered 1200p). Read
 // only while no change is being applied (Scale() is the one asked for, RenderSize() the one in use); the last good
@@ -409,7 +409,7 @@ RrView RrViewNow() {
 	RrView v;
 	v.backend = RrWhich();
 	v.live    = RrLive(v.backend);
-	if (v.backend == RrBackend::Gta) {
+	if (v.backend == RrBackend::Live) {
 		v.output_h = v.target_h = GtaOutputHeight();
 		v.game     = Live::GameScale();
 		v.max      = Live::MaxScale();
@@ -497,7 +497,7 @@ RrShown RrDisplayChoice(const RrView& v) {
 
 // The render height a choice comes to (0: not known yet: Scale before the mode's best size was seen).
 int RrHeight(const RrView& v, const RR::Choice& c) {
-	if (v.backend == RrBackend::Gta) return RR::HeightOf(RR::ScaleFor(c, v.game, v.max, v.output_h), v.output_h);
+	if (v.backend == RrBackend::Live) return RR::HeightOf(RR::ScaleFor(c, v.game, v.max, v.output_h), v.output_h);
 	if (v.backend == RrBackend::Step) return v.mode_known || c.kind == RR::Kind::Fixed ? RR::StepHeight(RR::StepFor(c, v.steps)) : 0;
 	if (v.backend == RrBackend::Mode) return RR::ModeTableHeight(c, v.ps5_h);
 	if (v.backend == RrBackend::Tier) return c.kind == RR::Kind::Fixed ? c.value : 0;
@@ -554,7 +554,7 @@ std::string RrValueText(const RrView& v, const RrShown& s) {
 
 std::string RrStatus(const RrView& v) {
 	namespace Live = Loader::LiveRenderScale;
-	if (v.backend == RrBackend::Gta) {
+	if (v.backend == RrBackend::Live) {
 		std::string st = RR::StatusLine("", v.ps5_h, false, 0, 0, static_cast<int>(Live::RenderSize().second));
 		return Live::Busy() ? st + " \xc2\xb7 applying" : st;
 	}
@@ -602,7 +602,7 @@ std::string RrStatus(const RrView& v) {
 
 // Applies a choice now where the backend is live (Game: the game's own size; a table's Scale after a probe).
 void RrApply(const RrView& v, const RR::Choice& c) {
-	if (v.backend == RrBackend::Gta) {
+	if (v.backend == RrBackend::Live) {
 		Loader::LiveRenderScale::Request(static_cast<float>(RR::ScaleFor(c, v.game, v.max, v.output_h)));
 	} else if (v.backend == RrBackend::Table) {
 		NativeUpscaler::RenderResolutionSet(static_cast<int>(c.kind), c.value, v.live);
@@ -630,7 +630,7 @@ void StepRenderResolution(UpscalingItem item, int step) {
 		to.kind = RR::StepKind(s.c.kind, step);
 		if (to.kind == RR::Kind::Scale && v.scales.empty()) to.kind = RR::StepKind(to.kind, step); // (Astro Bot: Fixed only)
 		int now_h = 0, now_pct = 100;
-		if (v.backend == RrBackend::Gta) {
+		if (v.backend == RrBackend::Live) {
 			now_h   = RR::HeightOf(Live::Scale(), v.output_h);
 			now_pct = v.game > 0 ? static_cast<int>(std::lround(Live::Scale() / v.game * 100.0)) : 100;
 		} else if (v.backend == RrBackend::Step || v.backend == RrBackend::Mode || v.backend == RrBackend::Bounds ||
@@ -700,7 +700,7 @@ std::string UpscalingNote(UpscalingItem item) {
 	if (item == UpItemHlxBackend) {
 		const char* v = std::getenv("KYTY_MENU_HLX_VULKAN");
 		return std::string("For HLX DLSS, from the next start (the game's env file wins over this row). D3D12 is the default and the "
-		                   "faster one (HLX DLSS 4.4 ms a frame against 5.4 ms on Vulkan, GTA VI at 4K). ") +
+		                   "faster one (HLX DLSS 4.4 ms a frame against 5.4 ms on Vulkan, PPSA38500 at 4K). ") +
 		       (v != nullptr && std::string(v) == "built" ? "HelixSR's Vulkan kernels are built already."
 		                                                  : "The first start with Vulkan builds HelixSR's Vulkan kernels before the game "
 		                                                    "starts: about 23 minutes, once.");
@@ -751,7 +751,7 @@ std::string UpscalingNote(UpscalingItem item) {
 		if (v.backend == RrBackend::Step) {
 			n += "Changes now. The game's resolution is dynamic within its graphics mode's range; Scale and Fixed hold one step of "
 			     "it (Fixed: the mode's nearest height not above the one chosen), and follow a change of mode.";
-		} else if (v.backend == RrBackend::Gta) {
+		} else if (v.backend == RrBackend::Live) {
 			n += "Changes now, through the game's graphics reset (a short pause). Up to " + std::to_string(v.heights.empty() ? 0 : v.heights.front()) +
 			     "p: the game plans its render memory at start.";
 		} else if (v.backend == RrBackend::Table) {
@@ -4061,7 +4061,7 @@ void DrawGameMenu(vk::Extent2D extent) {
             ImGui::Separator();
             ImGui::PushFont(nullptr, 16.0f * scale);
             // What runs now, in one line: the upscaler with its input and output (Status), and the screen when the game
-            // scales its output further (GTA VI's TAA outputs at the render size; the game's own pass fills the 4K
+            // scales its output further (PPSA38500's TAA outputs at the render size; the game's own pass fills the 4K
             // screen). The preset's sizes only when HLX or FSR 3.1 runs with a fixed preset: with the game's own
             // resolution the Status line already says it all (the old "Dynamic (game): resolution chosen by the game"
             // line named a preset that was not in use with TAA).
@@ -4096,8 +4096,8 @@ void DrawGameMenu(vk::Extent2D extent) {
             // upscaler or frame generation row is selected (it ran off the bottom of the page when always shown).
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.28f, 1.0f)); // amber
             const std::string next_preset = NextStartChoice().preset;
-            // (GTA VI with the live scale: the Render resolution rows set the size now, with every upscaler)
-            if (const int restart = RrWhich() == RrBackend::Gta ? 0 : RenderSizeRestart(); restart == 1) {
+            // (PPSA38500 with the live scale: the Render resolution rows set the size now, with every upscaler)
+            if (const int restart = RrWhich() == RrBackend::Live ? 0 : RenderSizeRestart(); restart == 1) {
                 ImGui::TextWrapped("This start began with HLX's %s render size; the game's own size comes back at the next start "
                                    "(Main page: Restart game).",
                                    PresetName(s.preset));
