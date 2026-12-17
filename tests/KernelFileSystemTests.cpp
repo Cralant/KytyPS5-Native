@@ -224,6 +224,13 @@ void TestMutexHandoff() {
   Check(signals.install(30, reinterpret_cast<void *>(ParkMutexWaiter)) == OK,
         "install mutex test signal");
 
+  // KYTY_GUEST_MUTEX_FAST=1 (pthread.cpp, opt-in since 048d11e66): waiters are not starving when they queue, so an
+  // unlock frees the mutex and another thread may take it first (barging). Off (the default): every waiter is starving
+  // from the start, so an unlock hands the mutex to the first waiter in order. The checks below follow the mode the
+  // process runs in; dev-build runs this test in both.
+  const char *fast_env = std::getenv("KYTY_GUEST_MUTEX_FAST");
+  const bool fast = fast_env != nullptr && fast_env[0] == '1';
+
   PthreadMutexattr attr = nullptr;
   Check(PthreadMutexattrInit(&attr) == OK && PthreadMutexattrSettype(&attr, 2) == OK,
         "create recursive mutex attributes");
@@ -245,11 +252,17 @@ void TestMutexHandoff() {
     Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == OK &&
               PthreadMutexUnlock(&mutex) == OK,
           "partial recursive unlock retains ownership");
-    // The last unlock frees the mutex and wakes the first waiter; a thread that gets there first takes it, also
-    // while waiters queue. These waiters are parked in the signal handler and not starving, so there is no handoff.
-    Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == OK &&
-              PthreadMutexUnlock(&mutex) == OK,
-          "unlock frees the mutex while non-starving waiters queue");
+    if (fast) {
+      // The last unlock frees the mutex and wakes the first waiter; a thread that gets there first takes it, also
+      // while waiters queue. These waiters are parked in the signal handler and not starving, so there is no handoff.
+      Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == OK &&
+                PthreadMutexUnlock(&mutex) == OK,
+            "unlock frees the mutex while non-starving waiters queue");
+    } else {
+      // The last unlock hands the mutex to the first waiter, which owns it while still parked in the signal handler.
+      Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == KERNEL_ERROR_EBUSY,
+            "unlock hands the mutex to the first queued waiter");
+    }
     for (auto &waiter : waiters) {
       if (&waiter == &waiters[timed]) {
         continue;
@@ -279,11 +292,17 @@ void TestMutexHandoff() {
   Check(PthreadCancel(waiter.thread) == OK, "cancel queued mutex waiter");
   waiter.resume = 1;
   ParkInLockWait(signals, waiter);
-  // Cancellation is deferred, so the canceled waiter stays queued. It is not starving, so the unlock frees the
-  // mutex and the main thread can take it and give it back; the waiter takes it once it runs again (checked below).
-  Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == OK &&
-            PthreadMutexUnlock(&mutex) == OK,
-        "canceled waiter stays queued while the freed mutex can be taken");
+  // Cancellation is deferred, so the canceled waiter stays queued. Fast mode: it is not starving, so the unlock frees
+  // the mutex and the main thread can take it and give it back. Default: the unlock hands it to the waiter. Either
+  // way the waiter holds it once it runs again (checked below).
+  if (fast) {
+    Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == OK &&
+              PthreadMutexUnlock(&mutex) == OK,
+          "canceled waiter stays queued while the freed mutex can be taken");
+  } else {
+    Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == KERNEL_ERROR_EBUSY,
+          "unlock hands the mutex to the canceled, still queued waiter");
+  }
   waiter.release = true;
   waiter.resume = 2;
   void *result = nullptr;
