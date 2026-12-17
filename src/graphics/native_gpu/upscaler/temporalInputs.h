@@ -127,6 +127,11 @@ struct History {
 		return requested || !source || next.source != source + 1 || owner != next.owner || width != next.width || height != next.height ||
 		       next.time <= time || next.time - time > 0.1;
 	}
+	// The time since this frame in milliseconds, or 1/60 s after a pause or at the start (KYTY_NATIVE_PSSR=hlx-hdr).
+	[[nodiscard]] float FrameMs(double now) const {
+		const double elapsed = now - time;
+		return time > 0 && elapsed > 0.001 && elapsed < 0.1 ? static_cast<float>(elapsed * 1000) : 1000.0f / 60;
+	}
 };
 
 } // namespace NativeUpscaler::Temporal

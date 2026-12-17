@@ -101,6 +101,7 @@ constexpr uint32_t R_WAIT_FLIP_DONE = 0x06;
 constexpr uint32_t R_FLIP           = 0x17;
 constexpr uint32_t R_RELEASE_MEM    = 0x18;
 constexpr uint32_t R_CONTEXT_STATE  = 0x1A; // Kyty's marker for Agc context-state push/pop/clear
+constexpr uint32_t R_PSSR           = 0x1B; // libPsml's PSSR dispatch (graphics/guest_gpu/pssr.h)
 constexpr uint32_t R_DISPATCH_RESET = 0x09;
 constexpr uint32_t R_PUSH_MARKER    = 0x0B;
 constexpr uint32_t R_POP_MARKER     = 0x0C;
@@ -6553,6 +6554,15 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			body.push_back((4u << 8u) | 7u);
 			emit_barrier_raw(true);
 		}
+		// (KYTY_NATIVE_PSSR=hlx-hdr) The unpack above is the last GPU read of HLX's output: its tables and the helper's imports
+		// stay until this point passes (NativeUpscaler::OutputComplete).
+		if (upscaler.retire_id != 0) {
+			TrackerPoint p;
+			p.kind = TrackerPoint::Kind::UpscalerOutput;
+			p.addr = upscaler.retire_id;
+			tracker_point(std::move(p));
+			flush_points();
+		}
 		// KYTY_HLX_DEFER_FREE: at end of pipe, the boundary's reads of HLX's textures are done (a composite boundary: only
 		// the previous frame's, its own draw marks it after).
 		if (upscaler.gate != 0) {
@@ -7270,6 +7280,25 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					}
 					context_state_op(bptr[0]);
 					reg_write = true;
+				} else if (marker == R_PSSR) {
+					// A PSSR dispatch (PS5 Pro titles, --trinity): the GPU's CP skips the NOP, so nothing writes its output unless
+					// the native upscaler does (KYTY_NATIVE_PSSR, upscaler/pssrBridge.h). Never silently: noted once.
+					NoteOnce(50, "a PSSR packet (R_PSSR): its output image is written only with KYTY_NATIVE_PSSR=linear or hlx-hdr "
+					             "(KYTY_NATIVE_PSSR=probe logs each kind)");
+#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+					uint32_t                 left = 0;
+					NativeUpscaler::Boundary pssr;
+					if (NativeUpscaler::PssrPacket(source_va(static_cast<uint32_t>(dw), &left), bptr, body_count, m_compute_ring,
+					                               cond.active, labels && m_fence_va != 0, &pssr)) {
+						// The colour may come from draws: their colour/depth metadata leaves the CB/DB caches before the
+						// texture unit reads it (as for a display copy), then the boundary's full barriers.
+						body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+						body.push_back(0x2eu); // FLUSH_AND_INV_CB_META
+						body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+						body.push_back(0x2cu); // FLUSH_AND_INV_DB_META
+						emit_upscaler_boundary(pssr);
+					}
+#endif
 				}
 				// A plain NOP (AgcCbNop, workload markers) runs in place with direct runs, as the PS5's CP skips
 				// it: dropping it cut the title's run in two (ASTRO BOT: 44k -> 63k dwords a flip run from the

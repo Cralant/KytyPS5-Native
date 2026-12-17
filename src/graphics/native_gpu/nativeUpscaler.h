@@ -34,6 +34,7 @@ struct Boundary {
 	std::vector<uint32_t> after;        // PM4 after the gate (COND_EXEC-guarded unpack); may be empty
 	bool                  skip_dispatch = false; // HLX replaces the title's FSR3: drop the accumulate dispatch itself
 	bool                  reads_later   = false; // (composite route) the title's draw after the boundary reads HLX's output
+	uint64_t              retire_id     = 0;     // (KYTY_NATIVE_PSSR=hlx-hdr) a tracker point after `after`: OutputComplete(id)
 };
 
 // Compute SH registers (dword offsets from 0x2c00) the inserted dispatches write. The translator
@@ -139,6 +140,18 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 // From the translator at every DISPATCH_DIRECT: true for the title's prepare_inputs, prepare_reactivity and
 // luma_instability dispatches of an invocation HLX replaces (KYTY_NATIVE_UPSCALER_SKIP_FSR3=1, hlx mode).
 bool SkipFsr3Dispatch(uint64_t packet);
+// From the translator at libPsml's R_PSSR NOP (`body`: its `count` body dwords, the Request and, version 2, the
+// Extension; graphics/guest_gpu/pssr.h). KYTY_NATIVE_PSSR (upscaler/pssrBridge.h): unset, nothing but a first-packet
+// log line; probe, a bounded log line per packet kind; linear, also a boundary (no gate) that writes a spatial upscale of
+// the colour into the output through the title's T#s when the packet passes the linear checks; hlx-hdr, a gated HLX
+// boundary for packets that pass HlxContract (GTA VI in Pro mode), the spatial write otherwise. `barrier`: the translator
+// can emit its full barrier (fence). True when *out holds work to emit.
+bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool compute_ring, bool cond_exec, bool barrier,
+                Boundary* out);
+// (KYTY_NATIVE_PSSR=hlx-hdr) Before the first translated stream: the control buffer, never on the translation thread.
+void PreparePssr();
+// (KYTY_NATIVE_PSSR=hlx-hdr) From the label tracker at a boundary's retire_id point (`reached` false: abandoned).
+void OutputComplete(uint64_t id, bool reached);
 // From the label tracker once the boundary EOP has passed (`reached`) or was abandoned (drain/stop).
 void GpuComplete(uint64_t id, bool reached);
 // KYTY_HLX_EARLY_START (with KYTY_HLX_PRERECORD; dmorazasanchez's): whether the shadow notes which CS holds each boundary

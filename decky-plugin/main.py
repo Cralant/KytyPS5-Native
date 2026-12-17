@@ -63,6 +63,8 @@ STREAM_GUARDS_MARK = b"KYTY_NATIVE_GPU_STREAM_GUARDS"
 ZAR_DONTNEED_MARK = b"KYTY_ZAR_DONTNEED"
 # A kyty_emulator with GTA VI's TAA-route inputs (KYTY_GTA_TEMPORAL) names the switch.
 GTA_TEMPORAL_MARK = b"KYTY_GTA_TEMPORAL"
+# A kyty_emulator that handles PSSR packets on the native GPU path (KYTY_NATIVE_PSSR) names the switch.
+NATIVE_PSSR_MARK = b"KYTY_NATIVE_PSSR"
 # The Render resolution rows (Game / Scale / Fixed), here and in the Home menu: KYTY_RENDER_RESOLUTION in the menu file,
 # "game", "scale:<percent>" or "fixed:<height>"; no line: the title default. A kyty_emulator that reads it logs the first
 # bytes; a wrapper that passes it on from the menu file names the second among the menu file's keys. Backends: PPSA38500
@@ -233,14 +235,16 @@ def _pad_maps(path, tid):
         elif tid and key.startswith(tid + ".map.") and value:
             game[key[len(tid) + 5:]] = value
     return every, game
-# Kyty's switches, and the one switch of the launch wrapper the flag manager offers: KYTYPS5_OOM_ADJ (kytyps5-run.sh
-# oom_adj, the OOM killer's oom_score_adj for Kyty; the wrapper's other KYTYPS5_ names stay with the env file).
-FLAG_NAME = re.compile(r"KYTY_[A-Z0-9_]{1,64}|KYTYPS5_OOM_ADJ")
+# Kyty's switches, and the two switches of the launch wrapper the flag manager offers: KYTYPS5_OOM_ADJ (kytyps5-run.sh
+# oom_adj, the OOM killer's oom_score_adj for Kyty) and KYTYPS5_TRINITY (PS5 Pro mode, --trinity; per game only); the
+# wrapper's other KYTYPS5_ names stay with the env file.
+FLAG_NAME = re.compile(r"KYTY_[A-Z0-9_]{1,64}|KYTYPS5_OOM_ADJ|KYTYPS5_TRINITY")
 OOM_ADJ_WRAPPER_MARK = "oom_adj() {"
+TRINITY_WRAPPER_MARK = "KYTYPS5_TRINITY"
 FLAG_VALUE = re.compile(r"[A-Za-z0-9_.,:/+-]{1,128}")
 # Names the wrapper sets itself and does not take from env-default.
 FLAG_WRAPPER_OWN = {"KYTY_UPSCALER", "KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT", "KYTY_UPSCALER_PROFILE", "KYTY_FRAMEGEN",
-                    "KYTY_FLIP_RATE", "KYTY_NATIVE_RT", "KYTY_MENU_SETTINGS", "KYTY_RENDER_PRESET_PATCH"}
+                    "KYTY_FLIP_RATE", "KYTY_NATIVE_RT", "KYTY_MENU_SETTINGS", "KYTY_RENDER_PRESET_PATCH", "KYTYPS5_TRINITY"}
 AUDIO_DIR = os.path.join(CONFIG_DIR, "audio")
 # The in-game menu's choices, ~/.config/KytyPS5-Native/menu/<title id>: KYTY_UPSCALER, KYTY_FRAMEGEN and
 # KYTY_FLIP_RATE lines Kyty writes when they are switched on its Upscaling page; the launch wrapper reads
@@ -1803,7 +1807,8 @@ def _flags(tid):
         # KYTY_LIVE_RENDER_SCALE=menu (runtimeLinker.cpp), KYTY_AMM_WINMAP (gemBacking.h),
         # KYTY_STATUS_SHM (performanceOverlay.cpp), KYTY_UPSCALER_FIT (nativeUpscaler.cpp), KYTY_DMEM_WINMAP and
         # KYTY_DMEM_WINMAP_RANGES (memoryAddressSpace.inc); KYTY_HLX_SKIP_GUARD (kytyps5-run.sh hlx_skip_guard),
-        # KYTY_HLX_SKIP_RETRY (hlx_skip_retry); KYTYPS5_OOM_ADJ (kytyps5-run.sh oom_adj).
+        # KYTY_HLX_SKIP_RETRY (hlx_skip_retry); KYTYPS5_OOM_ADJ (kytyps5-run.sh oom_adj); KYTY_NATIVE_PSSR (nativeUpscaler.cpp),
+        # KYTYPS5_TRINITY (kytyps5-run.sh).
         "supports": {"hlx_vulkan": _binary_has(HLX_HELPER, HLX_VULKAN_MARK),
                      "live_render_scale": _binary_has(_emulator(), LIVE_SCALE_MARK),
                      "live_render_scale_sync": _binary_has(_emulator(), LIVE_SCALE_SYNC_MARK),
@@ -1826,7 +1831,9 @@ def _flags(tid):
                      "menu_legacy": _binary_has(_emulator(), MENU_LEGACY_MARK),
                      "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK),
                      "hlx_skip_retry": _wrapper_has(HLX_SKIP_RETRY_MARK),
-                     "oom_adj": _wrapper_has(OOM_ADJ_WRAPPER_MARK)},
+                     "oom_adj": _wrapper_has(OOM_ADJ_WRAPPER_MARK),
+                     "native_pssr": _binary_has(_emulator(), NATIVE_PSSR_MARK),
+                     "trinity": _wrapper_has(TRINITY_WRAPPER_MARK)},
         # HLX FSR 4's skip list (the Upscaler tab's row while there is one).
         "hlx_skip": _hlx_skip(),
     }
@@ -3491,7 +3498,8 @@ class Plugin:
 
     async def set_flag(self, title_id, name, value):
         """Sets a Kyty switch (value None: no line for it) in the game's env file, or with no title id in
-        env-default. Only KYTY_ names (and KYTYPS5_OOM_ADJ) and plain values; env-default refuses the names the wrapper decides."""
+        env-default. Only KYTY_ names (and KYTYPS5_OOM_ADJ, KYTYPS5_TRINITY) and plain values; env-default refuses the names
+        the wrapper decides."""
         if not isinstance(name, str) or not FLAG_NAME.fullmatch(name) or \
                 (value is not None and (not isinstance(value, str) or not FLAG_VALUE.fullmatch(value))):
             return {"ok": False, "log": "not a Kyty switch and value"}
