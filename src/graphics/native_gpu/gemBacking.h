@@ -3260,7 +3260,11 @@ public:
 	// GPU writes to the range between the copy and the GPU remap still go to the old block buffer and
 	// are lost: registration comes before a buffer is first rendered, as on the PS5, and the old buffer
 	// stays valid, so nothing faults.
-	bool CarveGuestRange(uint64_t vaddr, uint64_t size, CarveInfo* out) {
+	// `gtt` (KYTY_PRESENT_IMPORT_GTT, the presenter's import carves only): the carve is a GTT buffer instead,
+	// for consumers that need one buffer but not scan-out; it takes system RAM rather than the VRAM carve-out
+	// (the block buffers under it stay, so the range is held twice). Budgeted apart from the VRAM carves, with
+	// the same cap. A VRAM carve is wanted over an existing GTT one: false (a GTT carve cannot scan out).
+	bool CarveGuestRange(uint64_t vaddr, uint64_t size, CarveInfo* out, bool gtt = false) {
 		VaJournal::Scope va_journal_scope(VaJournal::tCarve);
 		if (size == 0 || out == nullptr) {
 			return false;
@@ -3280,6 +3284,12 @@ public:
 			return false;
 		}
 		if (const auto c = FindCarveUnlocked(b); c != m_carves.end() && b + size <= c->first + c->second.size) {
+			if (c->second.gtt && !gtt) {
+				std::fprintf(stderr, "GemBacking: display buffer 0x%llx (+0x%llx) not carved into VRAM: it is carved in GTT for the "
+				                     "presenter's import (KYTY_PRESENT_IMPORT_GTT)\n",
+				             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size));
+				return false;
+			}
 			c->second.registered = true;
 			*out                 = CarveInfo {c->second.bo.dmabuf_fd, c->second.bo.handle, c->second.size, b - c->first};
 			return true;
@@ -3295,7 +3305,7 @@ public:
 						replaceable = false;
 					} else {
 						replaced.push_back(at);
-						replaced_bytes += carve.size;
+						replaced_bytes += carve.gtt == gtt ? carve.size : 0;
 					}
 				}
 			}
@@ -3322,15 +3332,17 @@ public:
 				return false;
 			}
 		}
-		if (m_carved_bytes - replaced_bytes + size > CarveBudget()) {
-			std::fprintf(stderr, "GemBacking: display buffer 0x%llx (+%llu MiB) not carved: %llu MiB carved already, budget %llu MiB "
+		const uint64_t carved_here = gtt ? m_carved_gtt_bytes : m_carved_bytes;
+		if (carved_here - replaced_bytes + size > CarveBudget()) {
+			std::fprintf(stderr, "GemBacking: display buffer 0x%llx (+%llu MiB) not carved: %llu MiB carved in %s already, budget %llu MiB "
 			                     "(KYTY_DIRECT_PRESENT_VRAM_MIB)\n",
 			             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size >> 20u),
-			             static_cast<unsigned long long>(m_carved_bytes >> 20u), static_cast<unsigned long long>(CarveBudget() >> 20u));
+			             static_cast<unsigned long long>(carved_here >> 20u), gtt ? "GTT" : "VRAM",
+			             static_cast<unsigned long long>(CarveBudget() >> 20u));
 			return false;
 		}
 		Bo bo;
-		if (!CreateScanoutBo(size, &bo)) {
+		if (!(gtt ? CreateCarveGttBo(size, &bo) : CreateScanoutBo(size, &bo))) {
 			return false;
 		}
 		// Sources: the block buffers, each mapped whole (cached GTT). Destination: the carve through its
@@ -3416,24 +3428,25 @@ public:
 		for (const uint64_t at: replaced) {
 			auto it = m_carves.find(at);
 			std::fprintf(stderr, "GemBacking: display buffer 0x%llx replaces the carve of a display buffer no longer registered "
-			                     "(backing 0x%llx +0x%llx, VRAM BO %u)\n",
+			                     "(backing 0x%llx +0x%llx, %s BO %u)\n",
 			             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(at),
-			             static_cast<unsigned long long>(it->second.size), it->second.bo.handle);
-			m_carved_bytes -= it->second.size;
+			             static_cast<unsigned long long>(it->second.size), it->second.gtt ? "GTT" : "VRAM", it->second.bo.handle);
+			(it->second.gtt ? m_carved_gtt_bytes : m_carved_bytes) -= it->second.size;
 			RetireBoUnlocked(it->second.bo);
 			m_carves.erase(it);
 		}
-		m_carves[b] = Carve {bo, size, true};
+		m_carves[b] = Carve {bo, size, true, gtt};
 		m_handles_gen.fetch_add(1, std::memory_order_release);
 		m_listed_handles_gen.fetch_add(1, std::memory_order_release);
-		m_carved_bytes += size;
+		(gtt ? m_carved_gtt_bytes : m_carved_bytes) += size;
 		uint64_t usable = 0;
 		uint64_t used   = 0;
 		VramHeapUnlocked(&usable, &used);
-		std::fprintf(stderr, "GemBacking: display buffer 0x%llx (+%llu MiB) carved into VRAM BO %u (VRAM used %llu/%llu MiB, %llu MiB carved)\n",
-		             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size >> 20u), bo.handle,
+		std::fprintf(stderr, "GemBacking: display buffer 0x%llx (+%llu MiB) carved into %s BO %u (VRAM used %llu/%llu MiB, %llu MiB carved "
+		                     "in VRAM, %llu MiB in GTT)\n",
+		             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size >> 20u), gtt ? "GTT" : "VRAM", bo.handle,
 		             static_cast<unsigned long long>(used >> 20u), static_cast<unsigned long long>(usable >> 20u),
-		             static_cast<unsigned long long>(m_carved_bytes >> 20u));
+		             static_cast<unsigned long long>(m_carved_bytes >> 20u), static_cast<unsigned long long>(m_carved_gtt_bytes >> 20u));
 		*out = CarveInfo {bo.dmabuf_fd, bo.handle, size, 0};
 		return true;
 	}
@@ -3494,9 +3507,10 @@ private:
 	// follows it: guest aliases, a later MapView of the same direct memory and the alias slot. The bytes
 	// of the block buffers under it are no longer mapped anywhere. Never undone.
 	struct Carve {
-		Bo       bo;                 // VRAM, explicit sync, exported (bo.dmabuf_fd >= 0), not always valid
+		Bo       bo;                 // VRAM (GTT when `gtt`), explicit sync, exported (bo.dmabuf_fd >= 0), not always valid
 		uint64_t size       = 0;     // the buffer's size
 		bool     registered = false; // a video-out display buffer right now
+		bool     gtt        = false; // a GTT carve for the presenter's import (KYTY_PRESENT_IMPORT_GTT), never scanned out
 	};
 	static constexpr uint64_t kCarvePage = 4096;
 	// A guest view: `size` bytes of the backing from `offset`, mapped at the key address; `gpu` when
@@ -4520,6 +4534,40 @@ private:
 		p.flags  = DRM_CLOEXEC | DRM_RDWR;
 		if ((r = Ioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD, &p)) != 0) {
 			std::fprintf(stderr, "GemBacking: dma-buf export of a scan-out buffer failed: %s\n", std::strerror(-r));
+			GemClose(c.out.handle);
+			return false;
+		}
+		VaJournal::NoteHandle(c.out.handle, VaJournal::cScanout);
+		out->handle    = c.out.handle;
+		out->dmabuf_fd = p.fd;
+		return true;
+	}
+
+	// A GTT carve's buffer (KYTY_PRESENT_IMPORT_GTT): as CreateScanoutBo, but in GTT, for the presenter's imports, which
+	// need the display buffer in one buffer object and never scan it out. Cached GTT like the block buffers.
+	bool CreateCarveGttBo(uint64_t size, Bo* out) const {
+		static const bool implicit = [] {
+			const char* v = std::getenv("KYTY_CARVE_IMPLICIT_SYNC");
+			return v != nullptr && v[0] == '1' && v[1] == '\0';
+		}();
+		union drm_amdgpu_gem_create c;
+		std::memset(&c, 0, sizeof(c));
+		c.in.bo_size      = size;
+		c.in.alignment    = 2ull * 1024 * 1024;
+		c.in.domains      = AMDGPU_GEM_DOMAIN_GTT;
+		c.in.domain_flags = implicit ? 0u : AMDGPU_GEM_CREATE_EXPLICIT_SYNC;
+		int r             = Ioctl(DRM_IOCTL_AMDGPU_GEM_CREATE, &c);
+		if (r != 0) {
+			std::fprintf(stderr, "GemBacking: GTT carve GEM_CREATE of %llu KiB failed: %s; the display buffer is not carved\n",
+			             static_cast<unsigned long long>(size >> 10u), std::strerror(-r));
+			return false;
+		}
+		struct drm_prime_handle p;
+		std::memset(&p, 0, sizeof(p));
+		p.handle = c.out.handle;
+		p.flags  = DRM_CLOEXEC | DRM_RDWR;
+		if ((r = Ioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD, &p)) != 0) {
+			std::fprintf(stderr, "GemBacking: dma-buf export of a GTT carve failed: %s\n", std::strerror(-r));
 			GemClose(c.out.handle);
 			return false;
 		}
@@ -5836,7 +5884,8 @@ private:
 	std::atomic<bool>             m_map_overflow {false}; // a block with GPU access stayed out of map-time residency
 	std::atomic<bool>             m_alloc_failed {false}; // PromoteBackingAtAlloc ran out of RAM: not the PS5 mode
 	std::map<uint64_t, Carve>     m_carves;             // backing start -> display buffer carve; disjoint (CarveGuestRange)
-	uint64_t                      m_carved_bytes = 0;   // their sizes summed (CarveBudget)
+	uint64_t                      m_carved_bytes = 0;   // their sizes summed (CarveBudget), VRAM carves
+	uint64_t                      m_carved_gtt_bytes = 0; // the same for GTT carves (KYTY_PRESENT_IMPORT_GTT), same cap
 	mutable TimedMutex            m_lock;     // guards blocks, views, m_external, the carves and the dummy (build L: timed)
 	// KYTY_AMM_WINMAP (EnableWindows): the windows, null when off. Their GPU queues are under m_lock; their CPU queues
 	// and piece tables under m_win_cpu_lock, taken after m_lock and by the fault handler (WinFaultRetry).

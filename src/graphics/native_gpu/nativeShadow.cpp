@@ -12183,6 +12183,23 @@ bool DccCompareCarveWanted() {
 	return true;
 }
 
+// KYTY_PRESENT_IMPORT_GTT=1 (read once; off by default; exactly "1"): the carves made for the presenter's imports
+// (KYTY_PRESENT_TILED_IMPORT, KYTY_PRESENT_DCC_IMPORT / _COMPARE) are GTT buffers instead of VRAM ones. The VRAM
+// carve-out (512 MiB on the BC-250) stays free for what must live there; the cost is system RAM: the block buffers
+// under a carve stay, so a carved display buffer is held twice (4 x 32 MiB at 4K). Direct presentation's carves
+// stay in VRAM (scan-out).
+static bool ImportCarveGtt() {
+	static const bool on = [] {
+		const char* v  = std::getenv("KYTY_PRESENT_IMPORT_GTT");
+		const bool  ok = v != nullptr && v[0] == '1' && v[1] == '\0';
+		if (ok) {
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_IMPORT_GTT=1: import carves are made in GTT\n");
+		}
+		return ok;
+	}();
+	return on;
+}
+
 bool ShadowCarveForTiledImport(uint64_t addr, uint64_t size) {
 #if KYTY_GEM_BACKING_SUPPORTED
 	if (addr == 0 || size == 0 || (!TiledImportCarveWanted() && !DccCompareCarveWanted())) {
@@ -12193,7 +12210,7 @@ bool ShadowCarveForTiledImport(uint64_t addr, uint64_t size) {
 		return false;
 	}
 	GemBacking::CarveInfo info;
-	return gem->CarveGuestRange(addr, size, &info);
+	return gem->CarveGuestRange(addr, size, &info, ImportCarveGtt());
 #else
 	(void)addr;
 	(void)size;
