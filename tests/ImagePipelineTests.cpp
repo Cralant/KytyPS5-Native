@@ -242,8 +242,8 @@ void GtaBlock() {
 	p           = R(cm, s);
 	CHECK(Why(p, RowKey::Source, "pssr") == "needs:framegen=off");
 	CHECK(Why(p, RowKey::MakoHudMask, "1") == "needs:mako_runtime=kyty");
-	// FSR 3 FG fixed 2x goes with PSSR (HLX FSR 4 and FSR 3.1); its dynamic or automatic cadence does not (G32); an
-	// output size blocks PSSR.
+	// FSR 3 FG goes with PSSR (HLX FSR 4 and FSR 3.1), at any cadence (fixed, dynamic, automatic); an output size
+	// blocks PSSR.
 	s           = ImageSettings {};
 	s.upscaler  = Upscaler::Fsr31;
 	s.framegen  = FrameGen::Fsr3;
@@ -251,15 +251,10 @@ void GtaBlock() {
 	CHECK(Ok(p, RowKey::Source, "pssr"));
 	s.upscaler = Upscaler::Fsr4Lite;
 	CHECK(Ok(R(c, s), RowKey::Source, "pssr"));
-	s.fg_not_fixed = true;
-	p              = R(c, s);
-	CHECK(Why(p, RowKey::Source, "pssr") == "fg_not_fixed");
-	CHECK(ReasonText("fg_not_fixed").find("fixed 2x only") != std::string::npos);
 	s.source = Source::Pssr;
 	CHECK(Ok(R(c, s), RowKey::FrameGen, "fsr3")); // (choosing FSR 3 (2x) writes fsr3: fixed)
-	s.source       = Source::Standard;
-	s.fg_not_fixed = false;
-	s.upscaler     = Upscaler::Fsr31;
+	s.source   = Source::Standard;
+	s.upscaler = Upscaler::Fsr31;
 	s.framegen = FrameGen::Off;
 	s.output   = 1440;
 	p          = R(c, s);

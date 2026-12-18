@@ -359,10 +359,9 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		r.selected = pssr ? 1 : 0;
 		for (auto& o: r.options) o.when = When::NextStart;
 		auto& o = Opt(r, RowKey::Source, "pssr");
-		// pssrUnlockInstall.h: frame generation off, FSR 3 fixed 2x, or MAKO FG with Kyty's runtime; no output size.
-		// FSR 3's dynamic cadence and its automatic start are not ported to the route (gaps.md G32).
+		// pssrUnlockInstall.h: frame generation off, FSR 3 (fixed, dynamic or automatic), or MAKO FG with Kyty's
+		// runtime; no output size.
 		if (s.framegen == FrameGen::Mako && !s.mako_kyty) Off(o, Code("needs", RowKey::FrameGen, "off"));
-		if (s.framegen == FrameGen::Fsr3 && s.fg_not_fixed) Off(o, "fg_not_fixed");
 		if (s.output != 0) Off(o, Code("needs", RowKey::Output, "game"));
 		if (!caps.pssr_path) Off(o, "no_hook");
 		memory(o, adds(s.upscaler, s.output, s.framegen, Source::Pssr));

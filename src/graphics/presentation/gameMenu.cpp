@@ -725,11 +725,6 @@ NativeUpscaler::UpscalerKind KindOf(IP::Upscaler u) {
 	}
 	return NativeUpscaler::UpscalerKind::Game;
 }
-// KYTY_FRAMEGEN values whose FSR 3 cadence is not fixed 2x (nativeUpscaler.cpp: auto starts when slow, fsr3_dynamic
-// changes the cadence): the PSSR route takes neither (pssrUnlockInstall.h; gaps.md G32).
-bool FgNotFixed(const char* v) {
-	return v != nullptr && (std::strcmp(v, "fsr3_dynamic") == 0 || std::strcmp(v, "auto") == 0);
-}
 IP::FrameGen IpFrameGen(NativeUpscaler::FrameGenMode m) {
 	using NativeUpscaler::FrameGenMode;
 	return m == FrameGenMode::Off ? IP::FrameGen::Off : m == FrameGenMode::Mako ? IP::FrameGen::Mako : IP::FrameGen::Fsr3;
@@ -822,7 +817,6 @@ V2Image V2ImageNow() {
 	n.sharpen             = Sharpen();
 	n.despeckle           = Despeckle();
 	n.framegen            = IpFrameGen(FrameGen());
-	n.fg_not_fixed        = n.framegen == IP::FrameGen::Fsr3 && FgNotFixed(std::getenv("KYTY_FRAMEGEN"));
 	n.output              = std::atoi(next.output.c_str());
 	n.fps_cap             = VideoOut::VideoOutFlipRateOverride();
 	n.hlx_vulkan          = HlxBackendNext() == "vulkan";
@@ -847,9 +841,6 @@ V2Image V2ImageNow() {
 	} else if (!next.framegen.empty()) {
 		im.want.framegen = IP::FrameGenOf(next.framegen);
 	}
-	// (a staged FSR 3 is fixed 2x; else the next-start line's cadence, else the start's KYTY_FRAMEGEN)
-	im.want.fg_not_fixed = im.want.framegen == IP::FrameGen::Fsr3 && !st.fg &&
-	                       (next.framegen.empty() ? im.now.fg_not_fixed : FgNotFixed(next.framegen.c_str()));
 	im.plan_now = IP::Resolve(c, n, im.disp, IP::MemBudget {});
 	im.plan     = IP::Resolve(c, im.want, im.disp, IP::MemBudget {});
 	return im;
