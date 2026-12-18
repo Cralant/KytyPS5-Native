@@ -146,6 +146,7 @@ struct Snapshot {
 	Temporal::CameraPlanes     camera {};
 	float                      pssr_range[2] {}; // (stage kPssrStage) the packet's depth_range, for FSR 3 FG's camera planes
 	uint32_t                   pssr_flags = 0; // (KYTY_NATIVE_PSSR=hlx-hdr, stage kPssrStage) the helper's creation flags
+	uint32_t                   pssr_pack  = 0; // (stage kPssrStage) pssr_pack.s's mode bits for the colour copy (PssrBridge::PackMode); 0 copy4
 	std::array<Resource, kResCount> res {};
 	std::array<std::array<uint32_t, 2>, kResCount> dims {}; // this frame's packed extent per resource
 	std::array<uint8_t, 0x730> p {};
@@ -452,8 +453,13 @@ constexpr uint64_t kCompositeWideBytes  = 320;
 // translator runs at most a few frames ahead).
 constexpr uint64_t kPssrTables     = 0x20000;
 constexpr uint32_t kPssrTableCount = 32;
-constexpr uint64_t kControlSize  = 0x21000;
-static_assert(kPssrTables + kPssrTableCount * 128u <= kControlSize);
+// (KYTY_NATIVE_PSSR=hlx-hdr, KYTY_PSSR_CB_SIL) pssr_pack.s, the route's colour copy with its opt-in repairs, and its
+// tables: one 128-byte table per slot {colour T#, HLX colour T#, depth T#, exposure T#} (kept with the slot until its
+// retire point, as the slot's own tables).
+constexpr uint64_t kCodePssrPack   = 0x21000; // (up to 0x800 bytes)
+constexpr uint64_t kPssrPackTables = 0x21800;
+constexpr uint64_t kControlSize  = 0x23800;
+static_assert(kPssrTables + kPssrTableCount * 128u <= kCodePssrPack && kPssrPackTables + kSlots * 128u <= kControlSize);
 // (KYTY_GTA_TEMPORAL) The early reactive-mask copy: one 64-byte table per slot, after the composite tables.
 constexpr uint64_t kEarlyMaskTables = 0x1F000;
 static_assert(kCompositeWideTables + kSlots * kCompositeWideBytes <= kEarlyMaskTables && kEarlyMaskTables + kSlots * 64u <= kControlSize);
@@ -1033,6 +1039,8 @@ bool EnsureControl() {
 	std::memcpy(control.cpu + kCodeFgHudless, k_upscaler_fg_hudless, sizeof(k_upscaler_fg_hudless));
 	static_assert(sizeof(k_upscaler_cal_luma) <= 0x200 && kCodeCalLuma + 0x200 <= kCalTables && kCalTables + 0x300 <= kControlSize);
 	std::memcpy(control.cpu + kCodeCalLuma, k_upscaler_cal_luma, sizeof(k_upscaler_cal_luma));
+	static_assert(sizeof(k_upscaler_pssr_pack) <= 0x800 && kCodePssrPack + 0x800 <= kPssrPackTables);
+	std::memcpy(control.cpu + kCodePssrPack, k_upscaler_pssr_pack, sizeof(k_upscaler_pssr_pack));
 	*reinterpret_cast<volatile uint32_t*>(control.cpu + kRefDone)      = 0;
 	*reinterpret_cast<volatile uint32_t*>(control.cpu + kRefDone + 4u) = 0;
 	__builtin_ia32_sfence();
@@ -1256,6 +1264,18 @@ void WriteCopyTable(uint64_t table_off, const ShaderTextureResource& src, const 
 	for (unsigned i = 0; i < 8; i++) {
 		p[i]     = src.fields[i];
 		p[8 + i] = dst.fields[i];
+	}
+}
+// Table for pssr_pack.s (128 bytes): source colour T# at +0, destination T# at +32, depth T# at +64 (read with mode
+// bit 0), exposure T# at +96 (read with mode bit 1). After David's c4afec49e (WritePssrPackTable).
+void WritePssrPackTable(uint64_t table_off, const ShaderTextureResource& src, const ShaderTextureResource& dst,
+                        const ShaderTextureResource& depth, const ShaderTextureResource& exposure) {
+	auto* p = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + table_off);
+	for (unsigned i = 0; i < 8; i++) {
+		p[i]      = src.fields[i];
+		p[8 + i]  = dst.fields[i];
+		p[16 + i] = depth.fields[i];
+		p[24 + i] = exposure.fields[i];
 	}
 }
 // Table for scale4_a0 (two 64-byte entries): source T#, destination T#, a bilinear clamp-to-edge S#, the scale.
@@ -6419,6 +6439,16 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 				EmitDispatch(out->before, kCodeClear1, t, g_dev.region[i], s->dims[kColor][0], s->dims[kColor][1], compute_ring);
 				continue;
 			}
+			if (pssr && i == kColor && s->pssr_pack != 0 && CopyCode(g_dev.region[i].format) == kCodeCopy4) {
+				// (KYTY_PSSR_CB_SIL) pssr_pack.s instead of copy4: the same copy, its mode bits in s4 (the region's
+				// pitch, which copy4 does not read). Its own 128-byte table per slot; the slot's table above stays unused.
+				const uint64_t pt = kPssrPackTables + slot * 128u;
+				WritePssrPackTable(pt, s->res[kColor].t, g_dev.hlx[kColor], s->res[kDepth].t, ShaderTextureResource {});
+				Region pr = g_dev.region[i];
+				pr.pitch  = s->pssr_pack;
+				EmitDispatch(out->before, kCodePssrPack, pt, pr, s->dims[i][0], s->dims[i][1], compute_ring, 28);
+				continue;
+			}
 			WriteCopyTable(t, s->res[i].t, g_dev.hlx[i]);
 			if (i == kColor && s->stage == 5 && Prof().taa_composite_table && !CompositeKeepsTaaEveryFrame() && !g_composite_kept_taa.load(std::memory_order_relaxed) && DespeckleWanted() &&
 			    CopyCode(g_dev.region[i].format) == kCodeCopy4) { // despeckle4 stores four channels, as copy4
@@ -6589,6 +6619,16 @@ bool PssrMakoFg() {
 bool PssrFrameGen() {
 	return PssrMakoFg() || (g_framegen.load(std::memory_order_relaxed) == static_cast<int>(FrameGenMode::Fsr3) && PssrSession());
 }
+// KYTY_PSSR_CB_SIL=1 (default off; David's c4afec49e has it on for GTA VI): the route's colour copy repairs GTA VI's
+// 960x1080 checkerboard direct-sun shadows where a horizontal {2k, 2k+1} pair straddles a depth silhouette (pssr_pack.s
+// bit 0). Where the pair's partner lies on a much farther surface (reversed Z: under half the centre's depth), the
+// three same-surface neighbours (above, below, the other side) agree on depth within 5 % and the centre is more than
+// 30 % darker than each of them, the centre takes the mean of the pixels above and below. Every other pixel is copied
+// as copy4 does. Only on this route (PssrSession: Pro mode or KYTY_PSSR_BASE), whichever upscaler the settings choose.
+bool PssrCbSilWanted() {
+	static const bool on = PssrBridge::SwitchOn(std::getenv("KYTY_PSSR_CB_SIL"));
+	return on;
+}
 std::atomic<bool> g_pssr_reverse_depth {true}; // the last queued packet's kReverseDepth (FgDepthFlags)
 struct PssrState {
 	std::mutex          m;
@@ -6632,6 +6672,12 @@ const char* QueuePssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs:
 	s->shader     = kPssrShaderKey;
 	s->stage      = kPssrStage;
 	s->pssr_flags = PssrBridge::HlxFlags(r);
+	s->pssr_pack  = PssrBridge::PackMode(PssrCbSilWanted(), false);
+	static std::atomic<int> told_pack {-1}; // (the mode in the log: at the first packet and when it changes)
+	if (told_pack.exchange(static_cast<int>(s->pssr_pack)) != static_cast<int>(s->pssr_pack)) {
+		LogJson("{\"event\":\"pssr_pack\",\"cb_sil\":%d,\"tonemap_bridge\":%d,\"flags\":%u}", (s->pssr_pack & PssrBridge::kPackCbSil) ? 1 : 0,
+		        (s->pssr_pack & PssrBridge::kPackTonemap) ? 1 : 0, s->pssr_flags);
+	}
 	s->res[kColor]  = {0, PssrBridge::Tex(r.input), true};
 	s->res[kDepth]  = {0, PssrBridge::Tex(r.depth), true};
 	s->res[kMotion] = {0, PssrBridge::Tex(r.motion), true};

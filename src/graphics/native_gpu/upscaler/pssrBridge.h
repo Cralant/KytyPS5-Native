@@ -228,6 +228,14 @@ inline bool HlxContract(const Pssr::Request& r, const Pssr::Extension& e, const 
 	return true;
 }
 
+// The opt-in switches of the hlx-hdr route's colour copy (pssr_pack.s, after David's c4afec49e, where they default on
+// for GTA VI; off here until measured on the BC-250): "1" turns one on; unset, empty or any other value leaves it off.
+inline bool SwitchOn(const char* v) { return v != nullptr && std::strcmp(v, "1") == 0; }
+// pssr_pack.s's mode bits (its user SGPR s4): bit 0 the depth-gated checkerboard silhouette repair (KYTY_PSSR_CB_SIL),
+// bit 1 the perceptual exposure compression of the tonemap bridge (KYTY_PSSR_TONEMAP_BRIDGE). 0: the plain copy4.
+constexpr uint32_t kPackCbSil = 1u, kPackTonemap = 2u;
+inline uint32_t PackMode(bool cb_sil, bool tonemap) { return (cb_sil ? kPackCbSil : 0u) | (tonemap ? kPackTonemap : 0u); }
+
 inline uint32_t HlxFlags(const Pssr::Request& r, bool auto_exposure_fallback = false, bool perceptual_bridge = false) {
 	// Explicit KHL2 exposure is mutually exclusive with automatic exposure.
 	// When the reversible perceptual exposure bridge compresses exposed HDR into [0, 1)

@@ -443,6 +443,13 @@ export const FLAG_TABS: FlagTab[] = [
             ]),
             needs: "native_pssr",
           },
+          {
+            ...f("KYTY_PSSR_CB_SIL", "PSSR: shadow edge repair", "Off", "Experimental, GTA VI on the HLX PSSR route only (the PSSR row on HLX, or PSSR inputs without Pro mode), any upscaler: repairs pixels of the game's half-width (checkerboard) sun shadows that come out dark where a thin object's edge splits a pixel pair, which the upscaler turns into a permanent vertical zipper along shadowed edges. Only pixels next to a depth edge that are much darker than their neighbours on the same surface change. Not yet checked on this machine. From David's fork", [
+              ["1", "On"],
+              ["0", "Off"],
+            ]),
+            needs: "pssr_cb_sil",
+          },
         ],
       },
       {
