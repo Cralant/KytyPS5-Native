@@ -272,13 +272,13 @@ class Launch(unittest.TestCase):
         ids, main._ids = main._ids, lambda: (os.getuid(), os.getgid())
         self.addCleanup(setattr, main, "_ids", ids)
         p = main.Plugin()
-        self.assertTrue(asyncio.run(p.set_upscale_output("PPSA00001", "1440"))["ok"])
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALE_OUTPUT", "1440"))["ok"])
         self.assertTrue(asyncio.run(p.set_upscale_preset("PPSA26344", "dynamic"))["ok"])
-        self.assertFalse(asyncio.run(p.set_upscale_output("PPSA00001", "2160"))["ok"])
-        self.assertFalse(asyncio.run(p.set_upscale_output("PPSA00001", "720"))["ok"])
+        self.assertFalse(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALE_OUTPUT", "2160"))["ok"])
+        self.assertFalse(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALE_OUTPUT", "720"))["ok"])
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["output"], "1440")
         self.assertEqual(main._launch_settings("PPSA26344", "01.000.000")["preset"], "dynamic")
-        self.assertTrue(asyncio.run(p.set_upscale_output("PPSA00001", "default"))["ok"])
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALE_OUTPUT", "default"))["ok"])
         self.assertFalse(os.path.exists(os.path.join(main.MENU_DIR, "PPSA00001")))
 
     def test_fsr3(self):
@@ -294,15 +294,13 @@ class Launch(unittest.TestCase):
         s = main._launch_settings("PPSA00001", "")
         self.assertEqual((s["fsr3_supported"], s["sharpness_supported"], s["sharpness"]), (False, False, "default"))
         p = main.Plugin()
-        self.assertFalse(asyncio.run(p.set_upscaler("PPSA00001", "fsr3"))["ok"])  # older Kyty
+        self.assertFalse(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALER", "fsr3"))["ok"])  # older Kyty
         with open(emu, "ab") as f:
             f.write(b"fsr3_context\0")
         os.utime(emu, ns=(1, 2))
         self.put("kyty/kytyps5-run.sh", "if k in ('KYTY_UPSCALER', 'KYTY_FRAMEGEN', 'KYTY_FLIP_RATE', 'KYTY_UPSCALE_PRESET', 'KYTY_UPSCALER_SHARPNESS')")
-        self.assertTrue(asyncio.run(p.set_upscaler("PPSA00001", "fsr3"))["ok"])
-        self.assertTrue(asyncio.run(p.set_upscaler_sharpness("PPSA00001", "0.3"))["ok"])
-        for bad in ("1.5", "0.35", "on"):
-            self.assertFalse(asyncio.run(p.set_upscaler_sharpness("PPSA00001", bad))["ok"], bad)
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALER", "fsr3"))["ok"])
+        main._keys_write(os.path.join(main.MENU_DIR, "PPSA00001"), "KYTY_UPSCALER_SHARPNESS", "0.3")  # (a former line)
         s = main._launch_settings("PPSA00001", "")
         self.assertEqual((s["fsr3_supported"], s["sharpness_supported"], s["upscaler"], s["sharpness"]), (True, True, "fsr3", "0.3"))
         self.put("menu/PPSA00001", "KYTY_UPSCALER_SHARPNESS=1.5\n")
@@ -327,17 +325,15 @@ class Launch(unittest.TestCase):
         ids, main._ids = main._ids, lambda: (os.getuid(), os.getgid())
         self.addCleanup(setattr, main, "_ids", ids)
         p = main.Plugin()
-        self.assertTrue(asyncio.run(p.set_despeckle("PPSA00001", "0"))["ok"])
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_HLX_DESPECKLE", "0"))["ok"])
         self.assertEqual(main._keys_read(os.path.join(self.root, "menu/PPSA00001")).get("KYTY_HLX_DESPECKLE"), "0")
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["despeckle"], "0")
-        self.assertTrue(asyncio.run(p.set_despeckle("PPSA00001", "2"))["ok"])
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_HLX_DESPECKLE", "2"))["ok"])
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["despeckle"], "2")
-        for gone in ("1", "default"):
-            self.assertTrue(asyncio.run(p.set_despeckle("PPSA00001", "2"))["ok"])
-            self.assertTrue(asyncio.run(p.set_despeckle("PPSA00001", gone))["ok"])
-            self.assertNotIn("KYTY_HLX_DESPECKLE", main._keys_read(os.path.join(self.root, "menu/PPSA00001")))
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_HLX_DESPECKLE", "default"))["ok"])
+        self.assertNotIn("KYTY_HLX_DESPECKLE", main._keys_read(os.path.join(self.root, "menu/PPSA00001")))
         for bad in ("3", "on", ""):
-            self.assertFalse(asyncio.run(p.set_despeckle("PPSA00001", bad))["ok"], bad)
+            self.assertFalse(asyncio.run(p.set_image_option("PPSA00001", "KYTY_HLX_DESPECKLE", bad))["ok"], bad)
         self.put("menu/PPSA00001", "KYTY_HLX_DESPECKLE=7\n")
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["despeckle"], "default")
         self.put("env/PPSA00001", "KYTY_HLX_DESPECKLE=0\n")
@@ -356,7 +352,7 @@ class Launch(unittest.TestCase):
         self.addCleanup(setattr, main, "HLX_FULL_DLL", dll)
         p = main.Plugin()
         self.assertFalse(main._launch_settings("PPSA00001", "")["hlx_full_supported"])
-        self.assertFalse(asyncio.run(p.set_upscaler("PPSA00001", "hlx_fsr4_full"))["ok"])  # older Kyty and wrapper
+        self.assertFalse(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALER", "hlx_fsr4_full"))["ok"])  # older Kyty and wrapper
         with open(emu, "ab") as f:
             f.write(b"hlx_fsr4_full\0")
         os.utime(emu, ns=(1, 2))
@@ -369,7 +365,7 @@ class Launch(unittest.TestCase):
         with zipfile.ZipFile(os.path.join(self.root, "kyty", "helixsr", "HelixSR-3.4.1.zip"), "w") as z:
             z.writestr("HelixSR-3.4.1/" + main.HLX_FULL_MEMBER, b"x")
         self.assertTrue(main._hlx_full_supported())  # the newest release has it
-        self.assertTrue(asyncio.run(p.set_upscaler("PPSA00001", "hlx_fsr4_full"))["ok"])
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALER", "hlx_fsr4_full"))["ok"])
         self.assertEqual(main._keys_read(os.path.join(main.MENU_DIR, "PPSA00001")), {"KYTY_UPSCALER": "hlx_fsr4_full"})
         s = main._launch_settings("PPSA00001", "")
         self.assertEqual((s["hlx_full_supported"], s["upscaler"]), (True, "hlx_fsr4_full"))
@@ -932,6 +928,15 @@ class RegionTest(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(main.TITLE_REGION_OF, cat)
         self.assertEqual(ast.literal_eval(m.group(1)), cat)
+
+    def test_old_setters_gone(self):
+        """The image rows' former setters are gone (G26): set_image_option writes every row."""
+        for n in ("set_upscaler", "set_upscale_output", "set_upscaler_sharpness", "set_despeckle", "set_flip_rate"):
+            self.assertFalse(hasattr(main.Plugin, n), n)
+        here = os.path.dirname(os.path.abspath(__file__))
+        api = open(os.path.join(here, "..", "src", "api.ts"), encoding="utf-8").read()
+        for n in ("set_upscaler", "set_upscale_output", "set_upscaler_sharpness", "set_despeckle", "set_flip_rate"):
+            self.assertNotIn('("%s")' % n, api, n)
 
     def test_mako_licence_link(self):
         """The MAKO FG licence opens from a button (G25): api.ts's URL is main.py's, both pages use it."""

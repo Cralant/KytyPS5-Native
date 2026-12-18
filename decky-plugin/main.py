@@ -3321,22 +3321,6 @@ class Plugin:
             return {"ok": False, "log": str(e)}
         return {"ok": True}
 
-    async def set_upscaler(self, title_id, upscaler):
-        """The game's upscaler, in the in-game menu's file; "default": none there (title-defaults decide)."""
-        if upscaler not in UPSCALERS + ("default",) or not _title_ok(title_id):
-            return {"ok": False, "log": "not an upscaler of a game"}
-        if upscaler == "fsr3" and not await asyncio.to_thread(_binary_has, _emulator(), FSR3_MARK):
-            return {"ok": False, "log": "the Kyty in use has no FSR 3.1 (Kyty)"}
-        if upscaler == "hlx_fsr4_full" and not await asyncio.to_thread(_hlx_full_supported):
-            return {"ok": False, "log": "HLX FSR 4 Full is not in the Kyty or HelixSR release in use"}
-        try:
-            await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), "KYTY_UPSCALER",
-                                    None if upscaler == "default" else upscaler)
-        except OSError as e:
-            decky.logger.exception("menu file")
-            return {"ok": False, "log": str(e)}
-        return {"ok": True}
-
     async def set_upscale_preset(self, title_id, preset):
         """The game's render preset, in the in-game menu's file (KYTY_UPSCALE_PRESET, which Kyty keeps when it
         rewrites the file); "default": none there, the game's own size."""
@@ -3454,19 +3438,6 @@ class Plugin:
             return {"ok": False, "log": str(e)}
         return {"ok": True}
 
-    async def set_upscale_output(self, title_id, output):
-        """The game's output resolution, in the in-game menu's file (KYTY_UPSCALE_OUTPUT: 1800, 1440 with HLX, 1080
-        with the game's own upscaler where checked); "default": no line, 4K (the game's own)."""
-        if output not in UPSCALE_OUTPUTS + ("default",) or not _title_ok(title_id):
-            return {"ok": False, "log": "not an output resolution of a game"}
-        try:
-            await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), "KYTY_UPSCALE_OUTPUT",
-                                    None if output == "default" else output)
-        except OSError as e:
-            decky.logger.exception("menu file")
-            return {"ok": False, "log": str(e)}
-        return {"ok": True}
-
     async def get_image_plan(self, title_id):
         if not _title_ok(title_id):
             return {"plan": None, "values": {}, "env_sets": {}}
@@ -3478,47 +3449,16 @@ class Plugin:
         allowed = IMAGE_KEYS.get(key) if isinstance(key, str) else None
         if not allowed or not _title_ok(title_id) or not (value == "default" or value in allowed):
             return {"ok": False, "log": "not an image setting of a game"}
+        # (the checks of the former set_upscaler: an upscaler the Kyty or HelixSR in use has)
+        if key == "KYTY_UPSCALER" and value == "fsr3" and not await asyncio.to_thread(_binary_has, _emulator(), FSR3_MARK):
+            return {"ok": False, "log": "the Kyty in use has no FSR 3.1 (Kyty)"}
+        if key == "KYTY_UPSCALER" and value == "hlx_fsr4_full" and not await asyncio.to_thread(_hlx_full_supported):
+            return {"ok": False, "log": "HLX FSR 4 Full is not in the Kyty or HelixSR release in use"}
         if key == "KYTY_UPSCALE_OUTPUT" and value == "":
             value = "2160"  # 4K as a line: a title default's output (Demon's Souls 1440) would apply without one (G41)
         try:
             await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), key,
                                     None if value in ("default", "") else value)
-        except OSError as e:
-            decky.logger.exception("menu file")
-            return {"ok": False, "log": str(e)}
-        return {"ok": True}
-
-    async def set_upscaler_sharpness(self, title_id, sharpness):
-        """FSR 3.1 (Kyty)'s sharpening, in the in-game menu's file; "default": none there (the game's choice)."""
-        if sharpness not in SHARPNESS + ("default",) or not _title_ok(title_id):
-            return {"ok": False, "log": "not a sharpness of a game"}
-        try:
-            await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), "KYTY_UPSCALER_SHARPNESS",
-                                    None if sharpness == "default" else sharpness)
-        except OSError as e:
-            decky.logger.exception("menu file")
-            return {"ok": False, "log": str(e)}
-        return {"ok": True}
-
-    async def set_despeckle(self, title_id, mode):
-        """The composite route's despeckle filter, in the in-game menu's file; "default": none there (1)."""
-        if mode not in DESPECKLE + ("default",) or not _title_ok(title_id):
-            return {"ok": False, "log": "not a despeckle mode of a game"}
-        try:
-            await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), "KYTY_HLX_DESPECKLE",
-                                    None if mode in ("default", "1") else mode)
-        except OSError as e:
-            decky.logger.exception("menu file")
-            return {"ok": False, "log": str(e)}
-        return {"ok": True}
-
-    async def set_flip_rate(self, title_id, rate):
-        """The game's flip rate cap, in the in-game menu's file; "default": none there."""
-        if rate not in FLIP_RATES + ("default",) or not _title_ok(title_id):
-            return {"ok": False, "log": "not a flip rate of a game"}
-        try:
-            await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), "KYTY_FLIP_RATE",
-                                    None if rate == "default" else rate)
         except OSError as e:
             decky.logger.exception("menu file")
             return {"ok": False, "log": str(e)}
