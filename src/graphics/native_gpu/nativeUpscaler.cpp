@@ -1685,8 +1685,34 @@ bool Calibrating(); // (taa_static_v1: the title's TAA is still being calibrated
 // Guide / calibration planes hold at most this many lines: the profile's (the open-world title 1080, full resolution for the
 // image-measured jitter) while calibrating; 720 for frame generation (its factor-2 path, tested on DeS and Wolverine;
 // the open-world title's full-resolution guides gave speckled generated frames, 11-27). The buffer is sized for the larger.
+//
+// KYTY_MAKO_FG_GUIDE_LINES=<360..2160> (off by default): with MAKO FG the planes hold at most this many lines instead
+// of 720 (the profile's guide_lines does not cap it). The factor stays a whole number, ceil(h / lines): a 1080p render
+// gets 960x540 guides at 720 and 1920x1080 at 1080. MAKO builds its flow at the guide size and warps the output-sized
+// frames with it, so the cap sets the flow's resolution. Costs: the guide buffer and MAKO's flow tensor grow with the
+// lines (1080p render, 1080 lines: planes 2.2x those at 540; the flow tensor 66 MB instead of 17 MB). Read once.
+uint32_t MakoGuideLinesEnv() {
+	static const uint32_t v = [] {
+		const char* e = std::getenv("KYTY_MAKO_FG_GUIDE_LINES");
+		const long  n = e != nullptr ? std::strtol(e, nullptr, 10) : 0;
+		return n >= 360 && n <= 2160 ? static_cast<uint32_t>(n) : 0u;
+	}();
+	return v;
+}
 inline uint32_t GuideLines() {
-	return Calibrating() ? Prof().taa_guide_lines : std::min<uint32_t>(720u, Prof().taa_guide_lines);
+	if (Calibrating()) return Prof().taa_guide_lines;
+	if (const uint32_t m = MakoGuideLinesEnv(); m != 0 && g_framegen.load(std::memory_order_relaxed) == static_cast<int>(FrameGenMode::Mako)) {
+		return m;
+	}
+	return std::min<uint32_t>(720u, Prof().taa_guide_lines);
+}
+// The whole-number reduction of a w x h render for the guide planes: ceil(h / GuideLines()), raised until it fits
+// the buffer made at FgInit (the lines can differ from then on: frame generation switched live between MAKO with
+// KYTY_MAKO_FG_GUIDE_LINES and another mode, or a calibration that finished).
+uint32_t GuideFactor(uint32_t w, uint32_t h) {
+	uint32_t f = std::max<uint32_t>(1, (h + GuideLines() - 1) / GuideLines());
+	while (f < 16 && g_fg.cap_h != 0 && ((w + f - 1) / f > g_fg.cap_w || (h + f - 1) / f > g_fg.cap_h)) f++;
+	return f;
 }
 // Frame generation for the presenter: on, not paused, and (a statically discovered TAA) calibrated.
 bool FgWanted() {
@@ -1722,7 +1748,8 @@ bool FgInit(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h
 		return false;
 	}
 	// Planes are 1/factor of the render size with factor = ceil(height / 720): never more than 720 lines, and
-	// never wider than 720 lines at the largest render size's aspect (a margin for the rounding up).
+	// never wider than 720 lines at the largest render size's aspect (a margin for the rounding up). (GuideLines():
+	// the profile's lines while calibrating, KYTY_MAKO_FG_GUIDE_LINES with MAKO FG.)
 	const uint32_t rw = std::clamp<uint32_t>(render_w, 64, 8192), rh = std::clamp<uint32_t>(render_h, 64, 8192);
 	const uint32_t lines = GuideLines(); // (720; the open-world title 1080 while calibrating: full-resolution planes for the image-measured jitter)
 	g_fg.cap_h       = std::min<uint32_t>(rh, lines);
@@ -1745,8 +1772,9 @@ bool FgInit(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h
 		return false;
 	}
 	g_fg.generation.fetch_add(1);
-	LogJson("{\"event\":\"framegen_guides\",\"sets\":%d,\"capacity\":[%u,%u],\"bytes\":%llu,\"va\":\"0x%llx\"}", kFgSets, g_fg.cap_w,
-	        g_fg.cap_h, static_cast<unsigned long long>(g_fg.buf.size), static_cast<unsigned long long>(g_fg.buf.va));
+	LogJson("{\"event\":\"framegen_guides\",\"sets\":%d,\"capacity\":[%u,%u],\"lines\":%u,\"planes\":%u,\"bytes\":%llu,\"va\":\"0x%llx\"}",
+	        kFgSets, g_fg.cap_w, g_fg.cap_h, lines, g_fg.planes, static_cast<unsigned long long>(g_fg.buf.size),
+	        static_cast<unsigned long long>(g_fg.buf.va));
 	return true;
 }
 // Never allocates on the translation worker (see DeviceReady): the buffer comes from its own thread.
@@ -1833,7 +1861,7 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 		return;
 	}
 	const uint32_t w = s.dims[kDepth][0], h = s.dims[kDepth][1];
-	const uint32_t fit_factor = std::max<uint32_t>(1, (h + GuideLines() - 1) / GuideLines());
+	const uint32_t fit_factor = GuideFactor(w, h);
 	if ((w + fit_factor - 1) / fit_factor > g_fg.cap_w || (h + fit_factor - 1) / fit_factor > g_fg.cap_h || s.dims[kMotion] != s.dims[kDepth] ||
 	    table + 2 > kTablesPerSlot) {
 		static std::atomic<unsigned> told {0};
@@ -1882,7 +1910,7 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 	if (k < 0) {
 		return;
 	}
-	const uint32_t factor = std::max<uint32_t>(1, (h + GuideLines() - 1) / GuideLines());
+	const uint32_t factor = GuideFactor(w, h);
 	const uint32_t ow = (w + factor - 1) / factor, oh = (h + factor - 1) / factor;
 	const uint64_t depth_off = static_cast<uint64_t>(g_fg.planes) * k * g_fg.plane_bytes, motion_off = depth_off + g_fg.plane_bytes;
 	// Table (two slots): depth T#, motion T#, then a V# over each plane (4-byte elements, untyped stores).

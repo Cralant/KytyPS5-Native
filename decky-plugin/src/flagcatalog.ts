@@ -457,6 +457,13 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "mako_fg",
           },
           {
+            ...f("KYTY_MAKO_FG_GUIDE_LINES", "MAKO FG motion detail", "720 lines", "MAKO FG builds its motion field from the game's depth and motion vectors, reduced by a whole number to at most this many lines (default 720: a 1080p render gives 960x540). More lines: finer motion edges, more memory and GPU time (1080p render at 1080 lines: about 160 MB more for the guides and the motion field, about 105 MB with the calibration planes trimmed). Not measured yet", [
+              ["1080", "1080 lines"],
+              ["1440", "1440 lines"],
+            ]),
+            needs: "mako_fg",
+          },
+          {
             ...f("KYTY_MAKO_FG_PACE_LEAD", "MAKO FG pacing lead", "Off", "MAKO FG pacing: the real frame is handed over early by how late it has been so far (up to 2 ms), so it reaches the screen at its time. GTA VI with draw-ahead: even 9-12.5 ms refreshes 57.3 -> 61.7 %, total at 8.33 ms unchanged (n=3)", [
               ["1", "On"],
             ]),
