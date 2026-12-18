@@ -8,8 +8,10 @@
 #include <cstdlib>
 #include <iterator>
 #include <cstring>
+#include <mutex>
 
-// The resolver (imagePipeline.h). Pure: no engine state, no environment. The rules mirror the engine's
+// The resolver (imagePipeline.h). Pure: no engine state, no environment (the fallback store below is the one exception:
+// a bounded list Kyty's parts report into). The rules mirror the engine's
 // (image-pipeline-design.md section 4); where each one lives today is named at the rule.
 namespace ImagePipeline {
 
@@ -510,6 +512,80 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 }
 
 // ---- text ----
+std::vector<Fallback> ParseFallbacks(const char* v) {
+	std::vector<Fallback> out;
+	const std::string     all = v != nullptr ? v : "";
+	size_t                at  = 0;
+	while (at < all.size() && out.size() < kMaxFallbacks) {
+		size_t end = all.find(';', at);
+		if (end == std::string::npos) end = all.size();
+		const std::string e = all.substr(at, end - at);
+		at                  = end + 1;
+		std::string f[4];
+		size_t      n = 0, p = 0;
+		for (; n < 4; n++) {
+			const size_t q = e.find('|', p);
+			f[n]           = e.substr(p, q == std::string::npos ? std::string::npos : q - p);
+			if (q == std::string::npos) break;
+			p = q + 1;
+		}
+		if (n != 3 || f[0].empty() || f[1].empty() || f[2].empty() || f[0].size() > 32 || e.size() > 400) continue; // (exactly 4 fields)
+		out.push_back({f[0], f[1], f[2], f[3], "start"});
+	}
+	return out;
+}
+
+namespace {
+std::mutex            g_fb_mutex;
+std::vector<Fallback> g_fb;       // (g_fb_mutex) at most kMaxFallbacks
+unsigned              g_fb_rev = 0; // (g_fb_mutex)
+} // namespace
+void ReportFallback(const std::string& row, const std::string& asked, const std::string& running, const std::string& why) {
+	Fallback f {row, asked, running, why, "kyty"};
+	{
+		std::scoped_lock lock(g_fb_mutex);
+		auto             it = std::find_if(g_fb.begin(), g_fb.end(), [&](const Fallback& x) { return x.row == row; });
+		if (it != g_fb.end()) {
+			if (it->asked == asked && it->running == running && it->why == why) return; // (no news: no line, no notice)
+			g_fb.erase(it);
+		}
+		if (g_fb.size() >= kMaxFallbacks) g_fb.erase(g_fb.begin());
+		g_fb.push_back(f);
+		g_fb_rev++;
+	}
+	std::fprintf(stderr, "[image] fallback %s: %s\n", row.c_str(), FallbackText(f).c_str());
+}
+void ClearFallback(const std::string& row) {
+	std::scoped_lock lock(g_fb_mutex);
+	auto             it = std::find_if(g_fb.begin(), g_fb.end(), [&](const Fallback& x) { return x.row == row; });
+	if (it == g_fb.end()) return;
+	g_fb.erase(it);
+	g_fb_rev++;
+	std::fprintf(stderr, "[image] fallback %s: runs as asked again\n", row.c_str());
+}
+std::vector<Fallback> Fallbacks() {
+	std::scoped_lock lock(g_fb_mutex);
+	return g_fb;
+}
+unsigned FallbackRevision() {
+	std::scoped_lock lock(g_fb_mutex);
+	return g_fb_rev;
+}
+std::vector<Fallback> MergeFallbacks(const std::vector<Fallback>& start, const std::vector<Fallback>& kyty) {
+	std::vector<Fallback> out;
+	for (const auto& f: start) {
+		const bool newer = std::any_of(kyty.begin(), kyty.end(), [&](const Fallback& k) { return k.row == f.row; });
+		if (!newer && out.size() < kMaxFallbacks) out.push_back(f);
+	}
+	for (const auto& f: kyty) {
+		if (out.size() < kMaxFallbacks) out.push_back(f);
+	}
+	return out;
+}
+std::string FallbackText(const Fallback& f) {
+	return "asked " + f.asked + ", running " + f.running + (f.why.empty() ? std::string() : ": " + f.why);
+}
+
 std::string StatusLine(const Plan& plan, const TitleCaps& caps, const ImageSettings& s, const DisplayState& disp) {
 	std::string line = "Renders ";
 	const bool  drs  = caps.backend == Backend::Table || caps.backend == Backend::Step || caps.backend == Backend::Bounds;
@@ -540,6 +616,9 @@ std::string StatusLine(const Plan& plan, const TitleCaps& caps, const ImageSetti
 	} else { // (the refresh rate not known: the catalog's words)
 		line += std::string(" \xc2\xb7 cap: ") + OptionLabel(RowKey::FpsCap, 1 + std::min(s.fps_cap, 2));
 	}
+	// What does not run as asked (G47): the first two, then a count
+	for (size_t i = 0; i < plan.fallbacks.size() && i < 2; i++) line += " \xc2\xb7 " + FallbackText(plan.fallbacks[i]);
+	if (plan.fallbacks.size() > 2) line += " \xc2\xb7 +" + std::to_string(plan.fallbacks.size() - 2) + " more";
 	return line;
 }
 
@@ -621,6 +700,12 @@ std::string PlanJson(const Plan& plan, const TitleCaps& caps, const ImageSetting
 			j += std::string(i == 0 ? "" : ", ") + "{\"value\": " + Json(r.values[i].value) + ", \"label\": " + Json(r.values[i].label) + "}";
 		}
 		j += "]}";
+	}
+	j += "], \"fallbacks\": [";
+	for (size_t i = 0; i < plan.fallbacks.size() && i < kMaxFallbacks; i++) {
+		const auto& f = plan.fallbacks[i];
+		j += std::string(i == 0 ? "" : ", ") + "{\"row\": " + Json(f.row) + ", \"asked\": " + Json(f.asked) + ", \"running\": " +
+		     Json(f.running) + ", \"why\": " + Json(f.why) + ", \"source\": " + Json(f.source) + ", \"text\": " + Json(FallbackText(f)) + "}";
 	}
 	return j + "]}\n";
 }

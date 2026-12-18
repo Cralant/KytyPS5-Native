@@ -127,8 +127,18 @@ struct RowPlan {
 	std::vector<OptionState> options;       // one per catalog option
 	std::vector<Value>       values;        // render_value, lowest
 };
+// A choice that does not run as asked (gaps.md G47; design decision 9, no silent fallbacks): the status line says
+// "asked X, running Y: why", the plan file lists it for Decky, and the menu shows a notice when Kyty reports one.
+struct Fallback {
+	std::string row;            // the catalog row key ("upscaler", "render", ...), or "hdr", "present_mode"
+	std::string asked, running; // as the player reads them ("HLX FSR 4.1.2 Full", "Game's own")
+	std::string why;            // the reason, as text
+	std::string source;         // "start" (the run script's KYTY_FALLBACKS) or "kyty" (reported at run time)
+};
+constexpr size_t kMaxFallbacks = 16;
 struct Plan {
 	std::array<RowPlan, kRowCount> rows {};
+	std::vector<Fallback>          fallbacks; // what runs other than asked (the caller fills it: KYTY_FALLBACKS, Fallbacks())
 	int  upscaler_mib = 0, framegen_mib = 0, source_mib = 0; // Kyty's additions for the settings (known parts)
 	int  kyty_mib     = 0;
 	bool mib_partial  = false; // a part is not measured
@@ -139,6 +149,22 @@ struct Plan {
 };
 
 Plan Resolve(const TitleCaps& caps, const ImageSettings& want, const DisplayState& disp, const MemBudget& mem);
+
+// ---- fallbacks ----
+// The run script's KYTY_FALLBACKS: entries "row|asked|running|why" separated by ';' (the run script keeps '|' and ';'
+// out of the fields). Malformed entries are skipped; at most kMaxFallbacks; source "start".
+std::vector<Fallback> ParseFallbacks(const char* v);
+// Kyty's own at run time (any thread): one per row (a newer report replaces it), at most kMaxFallbacks (the oldest
+// goes), source "kyty"; each report or clear bumps FallbackRevision and writes one stderr line. ClearFallback: the row
+// runs as asked again.
+void                  ReportFallback(const std::string& row, const std::string& asked, const std::string& running, const std::string& why);
+void                  ClearFallback(const std::string& row);
+std::vector<Fallback> Fallbacks();
+unsigned              FallbackRevision();
+// The start's and Kyty's, Kyty's winning for a row both name; bounded.
+std::vector<Fallback> MergeFallbacks(const std::vector<Fallback>& start, const std::vector<Fallback>& kyty);
+// One fallback as the status line and the notice say it: "asked X, running Y: why".
+std::string FallbackText(const Fallback& f);
 
 // ---- catalog helpers ----
 const char* RowName(RowKey k);         // the catalog key ("render", ...)

@@ -668,6 +668,45 @@ void ProModeBlock() {
 	CHECK(p.Row(RowKey::ProMode).reason.empty() && p.Row(RowKey::ProMode).options[1].ok);
 }
 
+// Fallbacks (G47): the run script's list, Kyty's store (one per row, bounded), the status line and the plan file.
+void FallbackBlock() {
+	using namespace ImagePipeline;
+	auto s = ParseFallbacks("upscaler|HLX FSR 4.1.2 Lite|Game's own|no Proton 11.0;bad;render|a||x;hdr|HDR|SDR|gamescope is not HDR");
+	CHECK(s.size() == 2 && s[0].row == "upscaler" && s[0].running == "Game's own" && s[0].why == "no Proton 11.0" && s[0].source == "start");
+	CHECK(s[1].row == "hdr");
+	CHECK(ParseFallbacks(nullptr).empty() && ParseFallbacks("").empty() && ParseFallbacks("a|b|c").empty() && ParseFallbacks("a|b|c|d|e").empty());
+	std::string many;
+	for (int i = 0; i < 40; i++) many += "r" + std::to_string(i) + "|a|b|c;";
+	CHECK(ParseFallbacks(many.c_str()).size() == kMaxFallbacks);
+	const unsigned r0 = FallbackRevision();
+	ReportFallback("upscaler", "HLX FSR 4.1.2 Full", "HLX FSR 4.1.2 Lite", "not in this HelixSR release");
+	ReportFallback("upscaler", "HLX FSR 4.1.2 Full", "HLX FSR 4.1.2 Lite", "not in this HelixSR release"); // (no news)
+	CHECK(FallbackRevision() == r0 + 1 && Fallbacks().size() == 1 && Fallbacks()[0].source == "kyty");
+	ReportFallback("upscaler", "HLX FSR 4.1.2 Lite", "Game's own", "the helper stopped"); // replaces the row's
+	CHECK(Fallbacks().size() == 1 && Fallbacks()[0].running == "Game's own");
+	for (int i = 0; i < 40; i++) ReportFallback("x" + std::to_string(i), "a", "b", "c");
+	CHECK(Fallbacks().size() == kMaxFallbacks);
+	for (int i = 0; i < 40; i++) ClearFallback("x" + std::to_string(i));
+	CHECK(Fallbacks().size() == 0); // (the upscaler one went as the oldest)
+	ReportFallback("upscaler", "HLX FSR 4.1.2 Lite", "Game's own", "the helper stopped");
+	const auto m = MergeFallbacks(s, Fallbacks());
+	CHECK(m.size() == 2 && m[0].row == "hdr" && m[1].row == "upscaler" && m[1].source == "kyty"); // (Kyty's wins for its row)
+	TitleCaps c;
+	c.title_id = "PPSA38500";
+	c.profile  = true;
+	Plan p     = Resolve(c, ImageSettings {}, DisplayState {}, MemBudget {});
+	p.fallbacks = m;
+	const std::string line = StatusLine(p, c, ImageSettings {}, DisplayState {});
+	CHECK(line.find("asked HDR, running SDR: gamescope is not HDR") != std::string::npos);
+	CHECK(line.find("asked HLX FSR 4.1.2 Lite, running Game's own: the helper stopped") != std::string::npos);
+	const auto j = nlohmann::json::parse(PlanJson(p, c, ImageSettings {}, DisplayState {}, 0), nullptr, false);
+	CHECK(!j.is_discarded() && j["fallbacks"].size() == 2 && j["fallbacks"][1]["running"] == "Game's own");
+	ClearFallback("upscaler");
+	p.fallbacks = MergeFallbacks(s, Fallbacks());
+	p.fallbacks.push_back({"a", "1", "2", "", "kyty"});
+	CHECK(StatusLine(p, c, ImageSettings {}, DisplayState {}).find("+1 more") != std::string::npos);
+}
+
 int main() {
 	CatalogMatchesJson();
 	GtaBlock();
@@ -682,6 +721,7 @@ int main() {
 	MigrationBlock();
 	RegionBlock();
 	PresetRowsBlock();
+	FallbackBlock();
 	ProModeBlock();
 	PlanValuesBlock();
 	EnvSetBlock();
