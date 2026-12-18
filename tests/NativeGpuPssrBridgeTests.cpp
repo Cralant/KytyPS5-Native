@@ -362,6 +362,13 @@ void TestBaseViews() {
 	static const U::Session session {0, U::Find("PPSA38500", "01.002.001"), 1920, 1080, 12800 * U::kMiB, nullptr};
 	U::g_active.store(&session);
 	Check(base().TemporalReady() && HlxContract(p.r, p.e, base()), "the title's mfsr2 views with a session");
+	// KYTY_PSSR_LIVE: the live height is clamped to the path's range and becomes the load's scale.
+	Check(U::WantedRenderHeight() == 1080, "the start's height until a live request");
+	Check(U::SetLiveHeight(500) == 720 && U::WantedRenderHeight() == 720 && U::g_scale == U::ScaleFor(*session.title, 720),
+	      "a live request below 720p is clamped, the scale follows");
+	Check(U::SetLiveHeight(1441) == 1440 && U::SetLiveHeight(1297) == 1296, "above 1440p clamped; odd heights made even");
+	U::g_live_h.store(0);
+	U::g_scale = 0.5f;
 	Check(!AssessGpu(p).LinearReady(), "and still refused by the Pro-mode contract");
 	Packet q = p; // 720p (the lower end of the session's range)
 	q.r.width  = 1280;

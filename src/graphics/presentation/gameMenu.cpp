@@ -823,6 +823,7 @@ V2Image V2ImageNow() {
 		if (std::find(o.begin(), o.end(), h) == o.end()) o.push_back(h);
 	}
 	c.pssr_path           = std::string(IP::Catalog::CanonicalTitle(t.id.c_str())) == "PPSA38500" && t.version == "01.002.001"; // (pssrUnlock.h)
+	c.pssr_live           = Loader::LiveRenderScale::Pssr();
 	c.fg_guides           = c.profile; // (the menu offers FSR 3 on every title with a profile)
 	c.hudless             = FgHasHudless();
 	c.mako_package        = MakoPackage();

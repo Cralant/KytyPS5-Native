@@ -20,6 +20,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -162,6 +163,10 @@ inline std::atomic<const Session*> g_active {};
 // The scale the replaced load reads (data, never code).
 alignas(4) inline float g_scale = 0.5f;
 
+// KYTY_PSSR_LIVE (on by default): the render height asked for during play (0: the one at start, Session::render_h). Written by the
+// live render scale's thread before it asks the title for its reset, read by the stage checks.
+inline std::atomic<uint32_t> g_live_h {0};
+
 inline const Session* Active() {
 	return g_active.load(std::memory_order_acquire);
 }
@@ -187,6 +192,23 @@ inline uint64_t DirectTotal() {
 inline bool OutputIs(uint32_t w, uint32_t h) {
 	const auto* s = Active();
 	return s != nullptr && w == s->title->output_w && h == s->title->output_h;
+}
+inline uint32_t WantedRenderHeight() {
+	const auto*    s = Active();
+	const uint32_t h = g_live_h.load(std::memory_order_acquire);
+	return h != 0 ? h : s != nullptr ? s->render_h : 0;
+}
+// The render height h (clamped to the path's range, even) becomes the scale the replaced load reads; the title applies
+// it at its next render-size reset. Returns the height set, 0 without a session.
+inline uint32_t SetLiveHeight(uint32_t h) {
+	const auto* s = Active();
+	if (s == nullptr) return 0;
+	if (h < s->title->min_render_h) h = s->title->min_render_h;
+	if (h > s->title->max_render_h) h = s->title->max_render_h;
+	h &= ~1u;
+	g_live_h.store(h, std::memory_order_release);
+	__atomic_store_n(reinterpret_cast<uint32_t*>(&g_scale), std::bit_cast<uint32_t>(ScaleFor(*s->title, h)), __ATOMIC_RELEASE);
+	return h;
 }
 inline bool SessionRenderSizeOk(uint32_t w, uint32_t h) {
 	const auto* s = Active();

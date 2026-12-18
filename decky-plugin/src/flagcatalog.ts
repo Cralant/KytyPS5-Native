@@ -422,7 +422,7 @@ export const FLAG_TABS: FlagTab[] = [
         title: "PSSR (the PS5 Pro upscaler)",
         flags: [
           {
-            ...f("KYTY_PSSR_BASE", "PSSR inputs without Pro mode", "Off", "Experimental, GTA VI 01.002.001 only: the game takes its PS5 Pro PSSR path while keeping its PS5 graphics settings, and its own PSSR inputs (colour, depth, motion vectors, jitter) go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1.4 (Kyty)). No Pro mode and no extra memory. The render size comes from the preset (Performance 1080p, Quality 1440p, ...) or the Render resolution row, 720p to 1440p. Needs that upscaler at start, frame generation off, FSR 3 (fixed, not dynamic) or MAKO FG with its Kyty runtime and no output size; otherwise the game runs as without this row (the log says why). Live Render resolution changes are off with it. From David's fork", [
+            ...f("KYTY_PSSR_BASE", "PSSR inputs without Pro mode", "Off", "Experimental, GTA VI 01.002.001 only: the game takes its PS5 Pro PSSR path while keeping its PS5 graphics settings, and its own PSSR inputs (colour, depth, motion vectors, jitter) go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1.4 (Kyty)). No Pro mode and no extra memory. The render size comes from the preset (Performance 1080p, Quality 1440p, ...) or the Render resolution row, 720p to 1440p. Needs that upscaler at start, frame generation off, FSR 3 (fixed, not dynamic) or MAKO FG with its Kyty runtime and no output size; otherwise the game runs as without this row (the log says why). Render resolution changes apply during play while \"PSSR: live render size\" is on (the default). From David's fork", [
               ["1", "On"],
               ["0", "Off"],
             ]),
@@ -434,6 +434,18 @@ export const FLAG_TABS: FlagTab[] = [
               ["0", "Off"],
             ]),
             needs: "pssr_base",
+          },
+          {
+            ...f("KYTY_PSSR_LIVE", "PSSR: live render size", "On", "On by default since 2026-12-18, acts only with \"PSSR inputs without Pro mode\" (GTA VI 01.002.001): the Render resolution rows change the render size while the game runs (720p to 1440p), through the same reset the game uses without PSSR; the upscaler restarts for the new size (a few seconds of a plain upscale). Off: the render size is set at start", [
+              ["0", "Off"],
+            ]),
+            needs: "pssr_live",
+          },
+          {
+            ...f("KYTY_PSSR_BASE_FREE", "PSSR: give back its unused memory", "On", "On by default since 2026-12-18, acts only with \"PSSR inputs without Pro mode\" (GTA VI 01.002.001): the game reserves about 310 MiB for the PS5 Pro's PSSR library; Kyty's PSSR does not use it, so that memory goes back to the system (the log's [pssr-base] lines say how much: 272 MiB on a 1080p run). Off: the memory stays taken", [
+              ["0", "Off"],
+            ]),
+            needs: "pssr_base_free",
           },
           {
             ...f("KYTYPS5_TRINITY", "PS5 Pro mode", "Off", "Experimental, set per game: the game starts as on a PS5 Pro (--trinity) if it supports it (the game's log says \"Trinity support=yes\"). Pro mode uses more memory (Kyty adds 1216 MiB to the game's) and GPU time, and no game has been checked in it on this machine yet. On the native GPU path the game's PSSR upscale is only written with the PSSR row below", [

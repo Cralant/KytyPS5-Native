@@ -43,6 +43,8 @@
 #include "loader/x64InstructionEmulator.h"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -132,6 +134,7 @@ float                   g_live_game    = 0.0f; // the setter's own at start (the
 float                   g_live_target  = 0.0f; // the last request
 float                   g_live_applied = 0.0f; // the last one stored with a reset asked for
 bool                    g_live_busy    = false;
+bool                    g_live_pssr    = false; // KYTY_PSSR_LIVE: the scale is PssrUnlock::g_scale (set once at setup)
 
 // KYTY_LIVE_RENDER_SCALE_SYNC (on with the live render scale; 0: off, the reset flag is written from Kyty's thread as
 // before): the frame check above jumps to a stub that, on the render loop's own thread, turns Kyty's pending request into
@@ -238,7 +241,14 @@ void LiveScaleWorker(uint64_t base) {
 		}
 		wait_clear(); // a reset the title asked for itself runs first
 		const uint32_t w0 = size[0], h0 = size[1];
-		g_live_scale      = LiveScalePair(s);
+		if (g_live_pssr) {
+			const auto*    ps = PssrUnlock::Active();
+			const uint32_t h  = PssrUnlock::SetLiveHeight(static_cast<uint32_t>(std::lround(s * static_cast<float>(ps->title->output_h))));
+			::printf("live render scale: PSSR path, scale %.7f asks for %u lines (the path's range %u..%u)\n", s, h,
+			         ps->title->min_render_h, ps->title->max_render_h);
+		} else {
+			g_live_scale = LiveScalePair(s);
+		}
 		if (g_live_pending != nullptr) {
 			std::atomic_thread_fence(std::memory_order_seq_cst);
 			*g_live_pending = 1;
@@ -268,10 +278,22 @@ void LiveRenderScaleSetup(const Program* program) {
 	const char* v = std::getenv("KYTY_LIVE_RENDER_SCALE");
 	if (v == nullptr || *v == '\0' || std::strcmp(v, "0") == 0 || program == nullptr) return;
 #if defined(__linux__) && defined(__x86_64__)
-	if (PssrUnlock::Enabled()) { // (the PSSR path has its own render-scale load; the TAA scaler's setter is not used)
-		::printf("live render scale: off, the base-console PSSR path (KYTY_PSSR_BASE) sets the render size at start\n");
-		return;
+	// The base-console PSSR path has its own render-scale load (pssrUnlock.h ScaleLoad, read by the PSSR object's render
+	// method at each reset); the TAA scaler's setter is not used there. KYTY_PSSR_LIVE (on by default since 2026-12-18;
+	// unset, empty or 1: on; any other value, 0 included: off): the requests change that load's scale and ask for the
+	// same reset.
+	const bool pssr = PssrUnlock::Enabled();
+	if (pssr) {
+		const char* pl = std::getenv("KYTY_PSSR_LIVE");
+		if (pl != nullptr && *pl != '\0' && std::strcmp(pl, "1") != 0) {
+			::printf("live render scale: KYTY_PSSR_LIVE=%s: off, the base-console PSSR path (KYTY_PSSR_BASE) sets the "
+			         "render size at start\n",
+			         pl);
+			return;
+		}
 	}
+#else
+	const bool pssr = false;
 #endif
 	std::vector<std::pair<double, float>> steps;
 	char*       end  = nullptr;
@@ -304,7 +326,7 @@ void LiveRenderScaleSetup(const Program* program) {
 	std::memcpy(&rel, flag_fn + 2, 4);
 	const bool load      = std::memcmp(setter, kLoadHead, 5) == 0 && std::memcmp(setter + 5 + 4, kLoadTail, 9) == 0;
 	const bool imm       = setter[0] == 0xb8 && std::memcmp(setter + 5, kPresetTail, 13) == 0;
-	const bool setter_ok = load || imm;
+	const bool setter_ok = load || imm || pssr; // (the setter is not touched on the PSSR path)
 	const bool flag_ok   = flag_fn[0] == 0xc6 && flag_fn[1] == 0x05 && flag_fn[6] == 0x01 && flag_fn[7] == 0xc3 &&
 	                     base + kLiveFlagFn + 7 + static_cast<int64_t>(rel) == base + kLiveFlag;
 	if (!setter_ok || !flag_ok) {
@@ -313,7 +335,10 @@ void LiveRenderScaleSetup(const Program* program) {
 		return;
 	}
 	float game = s0;
-	if (menu) { // the scale the setter stores now: the game's own or the render preset's
+	if (pssr) { // the PSSR path's scale at start (the player's render choice, set by the installer)
+		s0   = std::bit_cast<float>(__atomic_load_n(reinterpret_cast<const uint32_t*>(&PssrUnlock::g_scale), __ATOMIC_ACQUIRE));
+		game = s0;
+	} else if (menu) { // the scale the setter stores now: the game's own or the render preset's
 		int32_t disp = 0;
 		std::memcpy(&disp, setter + 5, 4);
 		std::memcpy(&s0, load ? reinterpret_cast<const uint8_t*>(base + kLiveSetter + 9 + static_cast<int64_t>(disp)) : setter + 1, 4);
@@ -353,21 +378,26 @@ void LiveRenderScaleSetup(const Program* program) {
 		}
 	}
 	g_live_scale         = LiveScalePair(s0);
-	const uint64_t where = reinterpret_cast<uint64_t>(&g_live_scale);
-	uint8_t        code[18] {0x48, 0xa1}; // mov rax, [moffs64]
-	std::memcpy(code + 2, &where, 8);
-	const uint8_t store[8] = {0x48, 0x89, 0x87, 0x90, 0x00, 0x00, 0x00, 0xc3}; // mov [rdi+0x90], rax; ret
-	std::memcpy(code + 10, store, 8);
-	std::memcpy(setter, code, 18);
-	Common::VirtualMemory::FlushInstructionCache(base + kLiveSetter, 18);
+	const uint64_t where = pssr ? reinterpret_cast<uint64_t>(&PssrUnlock::g_scale) : reinterpret_cast<uint64_t>(&g_live_scale);
+	if (!pssr) {
+		uint8_t code[18] {0x48, 0xa1}; // mov rax, [moffs64]
+		std::memcpy(code + 2, &where, 8);
+		const uint8_t store[8] = {0x48, 0x89, 0x87, 0x90, 0x00, 0x00, 0x00, 0xc3}; // mov [rdi+0x90], rax; ret
+		std::memcpy(code + 10, store, 8);
+		std::memcpy(setter, code, 18);
+		Common::VirtualMemory::FlushInstructionCache(base + kLiveSetter, 18);
+	}
 	{
 		std::scoped_lock lock(g_live_mutex);
+		g_live_pssr  = pssr;
 		g_live_base  = base;
 		g_live_game  = game;
 		g_live_start = g_live_target = g_live_applied = s0;
 	}
-	::printf("live render scale: setter at 0x%llx reads 0x%llx, scale %.7f at start%s, %zu step(s)\n",
-	         static_cast<unsigned long long>(base + kLiveSetter), static_cast<unsigned long long>(where), s0,
+	::printf("live render scale: %s at 0x%llx reads 0x%llx, scale %.7f at start%s, %zu step(s)\n",
+	         pssr ? "the PSSR render method (KYTY_PSSR_LIVE)" : "setter",
+	         static_cast<unsigned long long>(pssr ? base + PssrUnlock::Active()->title->scale_site : base + kLiveSetter),
+	         static_cast<unsigned long long>(where), s0,
 	         menu ? " (the game's; live render scale: menu row on)" : "", steps.size());
 	LiveInstallFrameCheck(base);
 	std::thread(LiveScaleWorker, base).detach();
@@ -420,6 +450,10 @@ std::pair<uint32_t, uint32_t> RenderSize() {
 	const auto* size = reinterpret_cast<const volatile uint32_t*>(g_live_base + kLiveSize);
 	return {size[0], size[1]};
 }
+bool Pssr() {
+	std::scoped_lock lock(g_live_mutex);
+	return g_live_base != 0 && g_live_pssr;
+}
 void Request(float scale) {
 	{
 		std::scoped_lock lock(g_live_mutex);
@@ -438,6 +472,7 @@ float Scale() { return 0.0f; }
 bool Busy() { return false; }
 std::pair<uint32_t, uint32_t> RenderSize() { return {0, 0}; }
 void Request(float /*scale*/) {}
+bool Pssr() { return false; }
 #endif
 } // namespace LiveRenderScale
 
