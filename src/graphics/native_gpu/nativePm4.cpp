@@ -8565,7 +8565,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				// once over that copy and the display copied as the HUD-less frame, then the title's composite (full screen,
 				// no blending) draws over the display again.
 				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && bptr[0] == 3 &&
-				    NativeUpscaler::FgHudlessDisplayWanted()) {
+				    (NativeUpscaler::FgHudlessDisplayWanted() || NativeUpscaler::FgHdrReplayWanted())) {
 					const uint32_t info = reg(cx, kCbColor0Info), a2 = reg(cx, kCbColor0Attrib2), a3 = reg(cx, kCbColor0Attrib3);
 					const uint64_t cb0  = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
 					                     (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u);

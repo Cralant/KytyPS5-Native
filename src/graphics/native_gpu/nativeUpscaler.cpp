@@ -4890,12 +4890,17 @@ void NoteKeepTaaShader(uint64_t shader, bool dispatch) {
 // The display-copy route: the title composites its own scene into the video-out buffer (an 8_8_8_8 surface, its
 // pixels already encoded) and blends its UI on afterwards, and HLX's composite route is not the one drawing it (then
 // TakeComposite saves the HUD-less frame itself, from HLX's output).
-bool FgHudlessDisplayWanted() {
+namespace {
+bool HudlessDisplayEnv() {
 	static const bool on = [] { // KYTY_FRAMEGEN_HUDLESS=0 (A/B runs): the display copy off, the frames as without it
 		const char* v = std::getenv("KYTY_FRAMEGEN_HUDLESS");
 		return v == nullptr || v[0] != '0';
 	}();
-	return on && Prof().taa_hl_rgba8 && !CompositeRouteWanted() && FgHudlessWanted();
+	return on;
+}
+} // namespace
+bool FgHudlessDisplayWanted() {
+	return HudlessDisplayEnv() && Prof().taa_hl_rgba8 && !CompositeRouteWanted() && FgHudlessWanted();
 }
 namespace {
 // rgba8: pack as an 8_8_8_8 display (1), as 2_10_10_10 (0), or as the profile says (-1, taa.hudless rgba8_composite).
@@ -4987,7 +4992,7 @@ bool FgHudlessReplayCopy(uint64_t display, uint32_t w, uint32_t h, uint32_t tile
 }
 
 bool FgHudlessDisplayCopy(const HudlessDisplay::DisplayTarget& target, std::vector<uint32_t>& ib) {
-	if (!FgHudlessDisplayWanted()) return false;
+	if (!FgHudlessDisplayWanted() && !FgHdrReplayWanted()) return false;
 	if (const char* why = HudlessDisplay::Refuse(target, g_fg.hl_w, g_fg.hl_h, !Prof().taa_hl_hashes_hdr.empty()); why != nullptr) {
 		static std::atomic<unsigned> refused {0};
 		if (refused.fetch_add(1) < 3) {
@@ -5044,6 +5049,16 @@ struct HdrUi {
 bool HdrUiConfigured() {
 	return !Prof().taa_hl_hashes_hdr_ui.empty() && !Prof().taa_hl_hashes_hdr.empty();
 }
+} // namespace
+
+// Not FgHudlessDisplayWanted: HLX's composite route (CompositeRouteWanted) needs the replay too. There TakeComposite
+// replaces only the scene of the HDR upscale composite (upscale_composite.hdr); the UI blend and the HDR composite run
+// after it as on the title's own path, and TakeComposite saves no HUD-less frame from HLX's scene-referred HDR output.
+bool FgHdrReplayWanted() {
+	return HudlessDisplayEnv() && Prof().taa_hl_rgba8 && FgHudlessWanted() && HdrUiConfigured() && CompositeHdr();
+}
+
+namespace {
 // (g_hdr_ui.mutex held)
 bool HdrUiBlendShader(uint64_t ps) {
 	auto it = g_hdr_ui.shaders.find(ps);
@@ -5082,7 +5097,7 @@ ShaderTextureResource HdrUiIdentity(const ShaderTextureResource& t) {
 } // namespace
 
 bool FgHdrUiSnapshot(uint64_t ps, uint64_t target, uint32_t w, uint32_t h, uint32_t format, bool dcc, std::vector<uint32_t>& ib) {
-	if (ps == 0 || target == 0 || !HdrUiConfigured() || !CompositeHdr() || !FgHudlessDisplayWanted()) return false;
+	if (ps == 0 || target == 0 || !FgHdrReplayWanted()) return false;
 	const uint64_t id = g_fg_translated.load(std::memory_order_acquire);
 	if (id == 0) return false;
 	std::lock_guard lock(g_hdr_ui.mutex);
@@ -5183,7 +5198,7 @@ bool FgHdrUiBlendReplay(const uint32_t* ud, uint32_t have, std::vector<uint32_t>
 }
 
 bool FgHdrReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib) {
-	if (ps == 0 || (have & 3u) != 3u || !HdrUiConfigured() || !CompositeHdr() || !FgHudlessDisplayWanted()) return false;
+	if (ps == 0 || (have & 3u) != 3u || !FgHdrReplayWanted()) return false;
 	const uint64_t id = g_fg_translated.load(std::memory_order_acquire);
 	if (id == 0 || g_fg.hl_last.load(std::memory_order_relaxed) == id) return false;
 	const uint64_t table = (static_cast<uint64_t>(ud[0]) | (static_cast<uint64_t>(ud[1]) << 32u)) & 0xffffffffffffull;
@@ -7046,7 +7061,8 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	}
 	// This composite's explicit U transform cancels the vertex shader's X
 	// reversal. Its displayed scene and guides use the native render orientation.
-	// (A display-referred scene, the open-world title's, is already encoded: the HUD-less copy takes it as it is.)
+	// (A display-referred scene, the open-world title's, is already encoded: the HUD-less copy takes it as it is. The HDR
+	// scene is scene-referred: there the HUD-less frame comes from the composite replay, FgHdrReplayWanted.)
 	if (!CompositeHdr()) EmitHudless(g_dev.hlx[kOutput], frame.id, out->after, false, CompositeLdr());
 	static std::atomic<unsigned> logged {0};
 	if (logged.fetch_add(1) < 3 || frame.id % 600 == 0) {
@@ -7617,6 +7633,7 @@ bool FgHudlessReplayCopy(uint64_t, uint32_t, uint32_t, uint32_t, std::vector<uin
 bool FgHdrUiSnapshot(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, bool, std::vector<uint32_t>&) { return false; }
 bool FgHdrReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHdrUiBlendReplay(const uint32_t*, uint32_t, std::vector<uint32_t>&, uint64_t*) { return false; }
+bool FgHdrReplayWanted() { return false; }
 bool FgHudlessDisplayWanted() {
 	return false;
 }
