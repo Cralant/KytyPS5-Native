@@ -422,7 +422,7 @@ export const FLAG_TABS: FlagTab[] = [
         title: "PSSR (the PS5 Pro upscaler)",
         flags: [
           {
-            ...f("KYTY_PSSR_BASE", "PSSR inputs without Pro mode", "Off", "Experimental, GTA VI 01.002.001 only: the game takes its PS5 Pro PSSR path while keeping its PS5 graphics settings, and its own PSSR inputs (colour, depth, motion vectors, jitter) go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1 (Kyty)). No Pro mode and no extra memory. The render size comes from the preset (Performance 1080p, Quality 1440p, ...) or the Render resolution row, 720p to 1440p. Needs that upscaler at start, frame generation off, FSR 3 (fixed, not dynamic) or MAKO FG with its Kyty runtime and no output size; otherwise the game runs as without this row (the log says why). Live Render resolution changes are off with it. From David's fork", [
+            ...f("KYTY_PSSR_BASE", "PSSR inputs without Pro mode", "Off", "Experimental, GTA VI 01.002.001 only: the game takes its PS5 Pro PSSR path while keeping its PS5 graphics settings, and its own PSSR inputs (colour, depth, motion vectors, jitter) go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1 (Kyty)). No Pro mode and no extra memory. The render size comes from the preset (Performance 1080p, Quality 1440p, ...) or the Render resolution row, 720p to 1440p. Needs that upscaler at start, frame generation off, FSR 3 (fixed, dynamic or automatic) or MAKO FG with its Kyty runtime and no output size; otherwise the game runs as without this row (the log says why). Live Render resolution changes are off with it. From David's fork", [
               ["1", "On"],
               ["0", "Off"],
             ]),
