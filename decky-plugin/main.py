@@ -70,6 +70,8 @@ NATIVE_PSSR_MARK = b"KYTY_NATIVE_PSSR"
 PSSR_BASE_MARK = b"KYTY_PSSR_BASE"
 # A kyty_emulator with the PSSR route's checkerboard shadow edge repair (KYTY_PSSR_CB_SIL, pssr_pack.s) names the switch.
 PSSR_CB_SIL_MARK = b"KYTY_PSSR_CB_SIL"
+# A kyty_emulator with the PSSR route's reversible tonemap bridge for HLX DLSS (KYTY_PSSR_TONEMAP_BRIDGE) names the switch.
+PSSR_TONEMAP_BRIDGE_MARK = b"KYTY_PSSR_TONEMAP_BRIDGE"
 # The Render resolution rows (Game / Scale / Fixed), here and in the Home menu: KYTY_RENDER_RESOLUTION in the menu file,
 # "game", "scale:<percent>" or "fixed:<height>"; no line: the title default. A kyty_emulator that reads it logs the first
 # bytes; a wrapper that passes it on from the menu file names the second among the menu file's keys. Backends: PPSA38500
@@ -2007,6 +2009,7 @@ def _flags(tid):
                      "native_pssr": _binary_has(_emulator(), NATIVE_PSSR_MARK),
                      "pssr_base": _binary_has(_emulator(), PSSR_BASE_MARK),
                      "pssr_cb_sil": _binary_has(_emulator(), PSSR_CB_SIL_MARK),
+                     "pssr_tonemap_bridge": _binary_has(_emulator(), PSSR_TONEMAP_BRIDGE_MARK),
                      "trinity": _wrapper_has(TRINITY_WRAPPER_MARK),
                      "mako_fg": _binary_has(_emulator(), MAKO_FG_MARK)},
         # HLX FSR 4's skip list (the Upscaler tab's row while there is one).
