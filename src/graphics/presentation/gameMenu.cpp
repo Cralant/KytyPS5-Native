@@ -2207,8 +2207,8 @@ void V2GameRows(V2Page& p) {
 	if (!snap.last_action_message.empty()) p.status.push_back(snap.last_action_message);
 }
 
-// Controller prompts (KYTY_PAD_GLYPHS, loader/padGlyphs.h): the button pictures the game shows. Only for a title with
-// a recipe (GTA VI 01.002.001). Live when the run started with them on; otherwise at the next start.
+// Controller prompts (KYTY_PAD_GLYPHS, loader/padGlyphs.h; auto by default): the button pictures the game shows. Only for
+// a title with a recipe (GTA VI 01.002.001). Live when the run started with them on; otherwise at the next start.
 struct PadPromptChoice {
 	const char* value;
 	const char* label;
@@ -2242,8 +2242,9 @@ void V2PadPromptsRow(V2Page& p) {
 		r.desc    = "Not available: " + info.message;
 	} else {
 		r.next = Loader::PadGlyphs::NeedsRestart();
-		r.desc = "The button pictures in the game's prompts and menus. Auto follows player 1's controller; the others "
-		         "keep one set. Xbox, Steam Controller and Switch Pro pictures come from your Steam install.";
+		r.desc = "The button pictures in the game's prompts and menus. Auto (the default) follows player 1's controller: "
+		         "a DualSense gets the game's own; the others keep one set; Off leaves the game's own. Xbox, Steam "
+		         "Controller and Switch Pro pictures come from your Steam install.";
 		if (info.status == 0) r.desc += " Takes effect at the next start.";
 		if (r.next && RestartExitCode() != 0) r.desc += " Main page, Restart game applies it now.";
 	}

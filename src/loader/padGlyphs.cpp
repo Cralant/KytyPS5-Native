@@ -62,9 +62,9 @@ Choice ParseChoice(const char* value) {
 	Choice      c;
 	std::string v = value != nullptr ? value : "";
 	for (auto& ch: v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-	if (v.empty() || v == "0" || v == "off") return c;
+	if (v == "0" || v == "off") return c;
 	c.on = true;
-	if (v == "1" || v == "auto") c.follow = true;
+	if (v.empty() || v == "1" || v == "auto") c.follow = true;
 	else if (v == "ps")
 		c.pad = Pad::Ps;
 	else if (v == "xbox")
