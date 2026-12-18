@@ -4,7 +4,6 @@ import {
   DialogBody,
   DialogButton,
   DialogControlsSection,
-  DialogControlsSectionHeader,
   DropdownItem,
   Field,
   Focusable,
@@ -17,6 +16,7 @@ import {
   useParams,
 } from "@decky/ui";
 import { Dispatch, SetStateAction, useEffect, useRef, useState } from "react";
+import { ImagePipelineSection } from "./imagepipeline";
 import {
   GameInfo,
   Patches,
@@ -28,16 +28,11 @@ import {
   gigabytes,
   setAddon,
   setAudio,
-  setFlipRate,
   setGameHdr,
   setNativeRt,
   setPatch,
   setPresentMode,
   setRenderResolution,
-  setUpscaler,
-  setUpscaleOutput,
-  setUpscalerSharpness,
-  setDespeckle,
   setUpscalePreset,
   setVblank,
   toast,
@@ -88,23 +83,7 @@ function dlssName(height: number, target: number): string {
   const hit = DLSS_RATIOS.find(([ratio]) => Math.abs(r / ratio - 1) <= 0.03);
   return hit ? hit[1] : "";
 }
-const OUTPUT_NAMES: Record<string, string> = { "1800": "3200x1800", "1440": "2560x1440", "1080": "1920x1080" };
-const UPSCALER_NAMES: Record<string, string> = {
-  game: "Game default",
-  hlx_fsr4: "HLX FSR 4.1.2 Lite",
-  hlx_fsr4_full: "HLX FSR 4.1.2 Full",
-  hlx_dlss_e: "HLX DLSS",
-  fsr3: "FSR 3.1 (Kyty)",
-};
 
-// KYTY_FLIP_RATE: how many vblanks a frame stays at least, at the game's refresh rate.
-function flipRateName(rate: string, hz: number): string {
-  if (rate === "title") return "The game's own";
-  const n = Number(rate) + 1;
-  if (!hz) return n === 1 ? "Every refresh" : `Every ${n === 2 ? "2nd" : "3rd"} refresh`;  // the screen's rate
-  const fps = Math.round(hz / n);
-  return n === 1 ? `Every refresh (up to ${fps} fps)` : `Every ${n === 2 ? "2nd" : "3rd"} refresh (${fps} fps)`;
-}
 
 // Sizes and colours are those of Steam's page of a game, so the two read as one.
 const CSS = `
@@ -721,49 +700,6 @@ function SettingsTab(props: {
       />
     );
   };
-  // Output resolution (a wrapper that reads KYTY_UPSCALE_OUTPUT): what the frame is upscaled to before Kyty shows it.
-  // HLX offers 3200x1800 and 2560x1440; the game's own upscaler only the sizes a check run showed to work.
-  const outputRow = () => {
-    if (!game.output_supported) return null;
-    const up = game.upscaler === "default" ? game.upscaler_default : game.upscaler;
-    // FSR 3.1 (Kyty) takes the output sizes HLX does (Kyty's HLX output path; not yet tried in a game with it).
-    const fsr3 = up === "fsr3";
-    const hlx = (up.startsWith("hlx_") || fsr3) && game.upscaler_supported;
-    const offered = hlx ? game.outputs_hlx : game.outputs_game;
-    const options = [
-      { data: "default", label: hlx ? "3840x2160 (4K, default)" : "3840x2160 (4K, the game's own)" },
-      ...offered.map((h) => ({ data: h, label: OUTPUT_NAMES[h] || h })),
-    ];
-    if (game.output !== "default" && !offered.includes(game.output))
-      options.push({ data: game.output, label: `${OUTPUT_NAMES[game.output] || game.output} (not used with this upscaler)` });
-    return (
-      <DropdownItem
-        label="Output resolution"
-        description={
-          (hlx
-            ? `The size ${fsr3 ? "FSR 3.1 (Kyty)" : "HLX"} upscales to; the screen shows it scaled. Smaller costs less ` +
-              "GPU time and looks softer. Only with a fixed render resolution (not Dynamic). " +
-              (!offered.length
-                ? "Other output sizes are not offered for this game yet. "
-                : fsr3
-                  ? "3200x1800 and 2560x1440 are not tried in a game with FSR 3.1 yet. "
-                  : "")
-            : offered.length
-              ? "The output size the game is told of; it sizes its frame for it. "
-              : "1080p not checked for this game yet. ") +
-          "Takes effect when the game is started again" +
-          envNote("KYTY_UPSCALE_OUTPUT")
-        }
-        rgOptions={options}
-        selectedOption={game.output}
-        disabled={options.length < 2}
-        onChange={(option) => apply({ output: option.data }, () => setUpscaleOutput(game.title_id, option.data))}
-      />
-    );
-  };
-  // "Game default", with what it is when the game's upscaler profile says (as the Home menu shows it).
-  const upscalerName = (id: string) =>
-    id === "game" && game.upscaler_game_kind ? `Game default (${game.upscaler_game_kind})` : UPSCALER_NAMES[id] || id;
   const changeAudio = async (mode: string) => {
     setGame((g) => g && { ...g, audio: mode });
     const r = await setAudio(game.title_id, mode);
@@ -772,102 +708,10 @@ function SettingsTab(props: {
       setGame(await getGame(game.title_id));
     }
   };
-  // The Graphics tab's upscaling rows, in the Home menu's order (its Graphics page): upscaler, sharpening, frame rate
-  // cap, render and output resolution.
+  // The Graphics tab: the image pipeline's rows (imagepipeline.tsx; the Home menu's Graphics tab), with the Render
+  // resolution rows first.
   if (props.part === "graphics")
-    return (
-      <DialogControlsSection>
-        <DialogControlsSectionHeader>Upscaling</DialogControlsSectionHeader>
-        {game.upscaler_supported ? (
-          <DropdownItem
-            label="Upscaler"
-            description={
-              "Renders the game smaller and upscales it to the output. HLX needs its helper files (HLX DLSS also " +
-              "its one-time DLSS setup); without them the game default upscaler runs. " +
-              (game.hlx_full_supported
-                ? "HLX FSR 4 Full is HelixSR's full FSR 4 network: sharper and slower than HLX FSR 4. "
-                : "") +
-              (game.fsr3_supported ? "FSR 3.1 (Kyty) is AMD's FSR 3.1 run by Kyty itself, with no helper files. " : "") +
-              "The in-game menu (Graphics page) " +
-              "changes this too: the last change wins. Applies from the game's next start" +
-              envNote("KYTY_UPSCALER")
-            }
-            rgOptions={[
-              { data: "default", label: `Default (${upscalerName(game.upscaler_default)})` },
-              ...Object.keys(UPSCALER_NAMES)
-                .filter((data) => data !== "fsr3" || game.fsr3_supported || game.upscaler === "fsr3")
-                .filter((data) => data !== "hlx_fsr4_full" || game.hlx_full_supported || game.upscaler === "hlx_fsr4_full")
-                .map((data) => ({ data, label: upscalerName(data) })),
-            ]}
-            selectedOption={game.upscaler}
-            onChange={(option) => apply({ upscaler: option.data }, () => setUpscaler(game.title_id, option.data))}
-          />
-        ) : game.upscaler_versions.length ? (
-          <Field
-            label="Upscaler"
-            description={`Tested for version ${game.upscaler_versions.join(", ")}; this copy is ${game.version || "of another version"}`}
-            focusable
-          />
-        ) : null}
-        {game.upscaler_supported && game.sharpness_supported &&
-        (game.upscaler === "default" ? game.upscaler_default : game.upscaler) === "fsr3" ? (
-          <DropdownItem
-            label="Sharpening"
-            description={
-              "FSR 3.1 (Kyty)'s sharpening (RCAS). The game's choice is what the game itself asks for (off for the TAA " +
-              "games). The in-game menu (Graphics page) changes this too: the last change wins. Applies from the " +
-              "game's next start" +
-              envNote("KYTY_UPSCALER_SHARPNESS")
-            }
-            rgOptions={[
-              { data: "default", label: "The game's" },
-              { data: "off", label: "Off" },
-              ...Array.from({ length: 11 }, (_, i) => `${Math.floor(i / 10)}.${i % 10}`).map((v) => ({ data: v, label: v })),
-            ]}
-            selectedOption={game.sharpness}
-            onChange={(option) => apply({ sharpness: option.data }, () => setUpscalerSharpness(game.title_id, option.data))}
-          />
-        ) : null}
-        {game.upscaler_supported && game.despeckle_supported &&
-        (game.upscaler === "default" ? game.upscaler_default : game.upscaler) !== "game" ? (
-          <DropdownItem
-            label="Despeckle"
-            description={
-              "Cleans the game's picture before the upscaler. Off keeps 1-pixel detail (wires, leaves, highlights) but " +
-              "can leave black specks on water; Specks clamps single pixels to their neighbours; Specks and glints also " +
-              "tames sparkling highlights. The in-game menu (Graphics page) changes this live too: the last change " +
-              "wins. Applies from the game's next start" +
-              envNote("KYTY_HLX_DESPECKLE")
-            }
-            rgOptions={[
-              { data: "default", label: "Specks (default)" },
-              { data: "0", label: "Off" },
-              { data: "2", label: "Specks and glints" },
-            ]}
-            selectedOption={game.despeckle === "1" ? "default" : game.despeckle}
-            onChange={(option) => apply({ despeckle: option.data }, () => setDespeckle(game.title_id, option.data))}
-          />
-        ) : null}
-        <DropdownItem
-          label="Frame rate cap"
-          description={
-            "How often the game may show a new frame. The game's own is the rate it asks for (often 30 fps); a " +
-            "faster one lets a capped game run higher, but a game whose timing follows its frames may then run " +
-            "too fast. The in-game menu (Graphics page) changes this too: the last change wins. Applies from " +
-            "the game's next start" +
-            envNote("KYTY_FLIP_RATE")
-          }
-          rgOptions={[
-            { data: "default", label: `Default (${flipRateName(game.flip_rate_default, game.refresh_hz)})` },
-            ...["title", "0", "1", "2"].map((data) => ({ data, label: flipRateName(data, game.refresh_hz) })),
-          ]}
-          selectedOption={game.flip_rate}
-          onChange={(option) => apply({ flip_rate: option.data }, () => setFlipRate(game.title_id, option.data))}
-        />
-        {renderRow()}
-        {outputRow()}
-      </DialogControlsSection>
-    );
+    return <ImagePipelineSection titleId={game.title_id} name={game.name} renderRows={renderRow()} toast={toast} />;
   return (
     <DialogControlsSection>
       <DropdownItem
