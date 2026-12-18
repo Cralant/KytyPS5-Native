@@ -6,6 +6,7 @@
 #include "graphics/presentation/exitVideo.h"
 #include "loader/gamePatch.h"
 #include "loader/graphicsSettings.h"
+#include "loader/padGlyphs.h"
 #include "loader/liveRenderScale.h"
 #include "loader/renderResolution.h"
 #include "loader/renderDrsBounds.h"
@@ -1085,6 +1086,10 @@ bool g_flip_rate_title = [] {
 	return v != nullptr && std::string(v) == "title";
 }();
 
+// The Controller prompts row (Controllers tab; loader/padGlyphs.h): once it changed the choice, the menu file gets a
+// KYTY_PAD_GLYPHS line (the run script passes it at the next start; the title's env file wins over it).
+std::atomic<bool> g_pad_prompts_set {false};
+
 // The run script passes KYTY_MENU_SETTINGS (~/.config/KytyPS5-Native/menu/<title id>): the upscaler, frame
 // generation and flip rate cap chosen on the Upscaling page are written there, and the next start uses them.
 // Every change calls SaveMenuChoice (below); with menu V2 the file is written once, when the menu closes.
@@ -1121,6 +1126,7 @@ void SaveMenuChoiceNow() {
 			if (key.rfind("KYTY_POSTFX_", 0) == 0 && key != "KYTY_POSTFX_LUT") continue; // (PostFx::SaveLines writes them)
 			// (the former "Audio reflections" row's lines: AudioPropagation is always on now)
 			if (key == "KYTY_AUDIO_PROPAGATION" || key == "KYTY_AUDIO_PROPAGATION_GAIN") continue;
+			if (key == "KYTY_PAD_GLYPHS" && g_pad_prompts_set.load()) continue;
 			kept.push_back(l);
 		}
 		std::fclose(old);
@@ -1169,6 +1175,9 @@ void SaveMenuChoiceNow() {
 			std::fprintf(f, "KYTY_RENDER_RESOLUTION=%s\n", next.render.c_str());
 		}
 		std::fputs(PostFx::SaveLines().c_str(), f);
+		if (g_pad_prompts_set.load()) {
+			std::fprintf(f, "KYTY_PAD_GLYPHS=%s\n", Loader::PadGlyphs::ChoiceValue(Loader::PadGlyphs::CurrentChoice()));
+		}
 		if (std::fclose(f) == 0) {
 			std::rename(tmp.c_str(), path);
 		}
@@ -1778,6 +1787,7 @@ int NextStartChanges() {
 			c += s.pending_restart ? 1 : 0;
 		}
 	}
+	c += Loader::PadGlyphs::NeedsRestart() ? 1 : 0; // (Controller prompts chosen in a run that started without them)
 	return c;
 }
 
@@ -2187,6 +2197,49 @@ void V2GameRows(V2Page& p) {
 	if (!snap.last_action_message.empty()) p.status.push_back(snap.last_action_message);
 }
 
+// Controller prompts (KYTY_PAD_GLYPHS, loader/padGlyphs.h): the button pictures the game shows. Only for a title with
+// a recipe (GTA VI 01.002.001). Live when the run started with them on; otherwise at the next start.
+struct PadPromptChoice {
+	const char* value;
+	const char* label;
+};
+constexpr PadPromptChoice kPadPrompts[] = {{"0", "Off"},   {"auto", "Auto"}, {"ps", "DualSense"}, {"xbox", "Xbox"},
+                                           {"steam", "Steam Controller"}, {"switch", "Switch Pro"}};
+
+void StepPadPrompts(int at) {
+	if (at < 0 || at >= static_cast<int>(std::size(kPadPrompts))) return;
+	Loader::PadGlyphs::SetChoice(Loader::PadGlyphs::ParseChoice(kPadPrompts[at].value));
+	g_pad_prompts_set.store(true);
+	SaveMenuChoice();
+}
+
+void V2PadPromptsRow(V2Page& p) {
+	if (!Loader::PadGlyphs::TitleSupported()) return;
+	const auto        info = Loader::PadGlyphs::State();
+	const std::string cur  = Loader::PadGlyphs::ChoiceValue(Loader::PadGlyphs::CurrentChoice());
+	int               at   = 0;
+	for (int i = 0; i < static_cast<int>(std::size(kPadPrompts)); i++) {
+		if (cur == kPadPrompts[i].value) at = i;
+	}
+	V2Row r;
+	r.label = "Controller prompts";
+	r.value = kPadPrompts[at].label;
+	V2Sides(r, at, static_cast<int>(std::size(kPadPrompts)));
+	r.step  = [at](int d) { StepPadPrompts(at + d); };
+	r.reset = [] { StepPadPrompts(0); };
+	if (info.status == -1) {
+		r.enabled = false;
+		r.desc    = "Not available: " + info.message;
+	} else {
+		r.next = Loader::PadGlyphs::NeedsRestart();
+		r.desc = "The button pictures in the game's prompts and menus. Auto follows player 1's controller; the others "
+		         "keep one set. Xbox, Steam Controller and Switch Pro pictures come from your Steam install.";
+		if (info.status == 0) r.desc += " Takes effect at the next start.";
+		if (r.next && RestartExitCode() != 0) r.desc += " Main page, Restart game applies it now.";
+	}
+	p.rows.push_back(std::move(r));
+}
+
 void V2ControllerRows(V2Page& p, const MenuState& state) {
 	const PadRows rows = ReadPadRows();
 	for (int i = 0; i < rows.n; i++) {
@@ -2228,6 +2281,7 @@ void V2ControllerRows(V2Page& p, const MenuState& state) {
 	const int at = rows.Keyboard();
 	kb.step      = [at](int d) { ActivateControllers(at, d); };
 	p.rows.push_back(std::move(kb));
+	V2PadPromptsRow(p);
 }
 
 void V2PadRows(V2Page& p, const MenuState& state) {
