@@ -187,6 +187,14 @@ int SharpenFromUpscalerSharpness(const std::string& value) { // as nativeUpscale
 	if (value.empty() || end == value.c_str() || !std::isfinite(x) || x < 0.0 || x > 1.0) return -1;
 	return static_cast<int>(std::lround(x * 10.0));
 }
+int StartSharpen(const char* sharpen, const char* upscaler, const char* up_sharpness, const char* postfx) {
+	const auto set = [](const char* v) { return v != nullptr && *v != '\0'; };
+	if (set(sharpen)) return SharpenOf(sharpen);
+	const bool kyty = set(upscaler) && UpscalerOf(upscaler) != Upscaler::Game;
+	if (set(up_sharpness) && (kyty || !set(postfx))) return SharpenFromUpscalerSharpness(up_sharpness);
+	if (set(postfx)) return SharpenFromPostFx(std::atoi(postfx));
+	return -1;
+}
 int SharpenFromPostFx(int v) {
 	return v <= 0 ? -1 : std::clamp(static_cast<int>(std::lround(v / 10.0)), 1, 10);
 }
@@ -223,15 +231,9 @@ bool MigrateMenu(MenuLines* lines, int ps5_h) {
 	if (up_sharp == nullptr && cas == nullptr && preset == nullptr) return false;
 	MenuLines add;
 	if (find("KYTY_SHARPEN") == nullptr && (up_sharp != nullptr || cas != nullptr)) {
-		const std::string* up   = find("KYTY_UPSCALER");
-		const bool         kyty = up != nullptr && UpscalerOf(*up) != Upscaler::Game;
-		int                s    = -1;
-		if (up_sharp != nullptr && (kyty || cas == nullptr)) {
-			s = SharpenFromUpscalerSharpness(*up_sharp);
-		} else if (cas != nullptr) {
-			s = SharpenFromPostFx(std::atoi(cas->c_str()));
-		}
-		add.emplace_back("KYTY_SHARPEN", SharpenValue(s));
+		const std::string* up = find("KYTY_UPSCALER");
+		const auto         c  = [](const std::string* v) { return v != nullptr ? v->c_str() : nullptr; };
+		add.emplace_back("KYTY_SHARPEN", SharpenValue(StartSharpen(nullptr, c(up), c(up_sharp), c(cas))));
 	}
 	if (preset != nullptr && find("KYTY_RENDER_RESOLUTION") == nullptr) {
 		std::vector<int> scales(std::begin(RR::kScaleSteps), std::end(RR::kScaleSteps));

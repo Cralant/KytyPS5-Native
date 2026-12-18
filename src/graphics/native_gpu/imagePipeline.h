@@ -160,6 +160,9 @@ int         SharpenOf(const std::string& value);  // "game" -1, "off" 0, "1".."1
 std::string SharpenValue(int s);
 // KYTY_UPSCALER_SHARPNESS's value (game | off | 0.1 .. 1.0) as a sharpen step (-1 game, 0 off, 1..10).
 int         SharpenFromUpscalerSharpness(const std::string& value);
+// The Sharpening row's value at start: KYTY_SHARPEN when set, else the former keys as MigrateMenu moves them
+// (KYTY_UPSCALER_SHARPNESS with a Kyty upscaler or alone, else KYTY_POSTFX_SHARPEN); -1 (Game) without any. nullptr: unset.
+int         StartSharpen(const char* sharpen, const char* upscaler, const char* up_sharpness, const char* postfx);
 // KYTY_POSTFX_SHARPEN (0..100, steps of 10) as a sharpen step: 0 is Game (no CAS), else round(v / 10).
 int         SharpenFromPostFx(int v);
 int         PostFxSharpen(int sharpen); // the CAS strength (0..100) a sharpen step gives without a Kyty upscaler
