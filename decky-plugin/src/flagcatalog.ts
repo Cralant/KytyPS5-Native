@@ -475,14 +475,14 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "mako_fg",
           },
           {
-            ...f("KYTY_MAKO_FG_PACE_LEAD", "MAKO FG pacing lead", "Off", "MAKO FG pacing: the real frame is handed over early by how late it has been so far (up to 2 ms), so it reaches the screen at its time. GTA VI with draw-ahead: even 9-12.5 ms refreshes 57.3 -> 61.7 %, total at 8.33 ms unchanged (n=3)", [
-              ["1", "On"],
+            ...f("KYTY_MAKO_FG_PACE_LEAD", "MAKO FG pacing lead", "On", "MAKO FG pacing: the real frame is handed over early by how late it has been so far (up to 2 ms), so it reaches the screen at its time. GTA VI with draw-ahead: even 9-12.5 ms refreshes 57.3 -> 61.7 %, total at 8.33 ms unchanged (n=3)", [
+              ["0", "Off"],
             ]),
             needs: "mako_fg",
           },
           {
-            ...f("KYTY_MAKO_FG_DRAW_AHEAD", "MAKO FG real frame drawn ahead", "Off", "MAKO FG pacing: the real frame's screen image is drawn right after the generated frame, so at its time it only has to be handed over. Without it the real frame can reach the screen late and get the shortest refresh. GTA VI: refreshes at the shortest 8.33 ms 36.9 -> 28.4 %, fps not lower (n=3)", [
-              ["1", "On"],
+            ...f("KYTY_MAKO_FG_DRAW_AHEAD", "MAKO FG real frame drawn ahead", "On", "MAKO FG pacing: the real frame's screen image is drawn right after the generated frame, so at its time it only has to be handed over. Without it the real frame can reach the screen late and get the shortest refresh. GTA VI: refreshes at the shortest 8.33 ms 36.9 -> 28.4 %, fps 47.39 against 47.62 (n=3+3)", [
+              ["0", "Off"],
             ]),
             needs: "mako_fg",
           },
@@ -491,14 +491,15 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "mako_fg",
           },
           {
-            ...f("KYTY_MAKO_FG_RUNTIME", "MAKO FG runtime", "MAKO FG's program", "Kyty: Kyty runs MAKO FG's frame blend itself, from MAKO FG's model files (KYTY_MAKO_FG_PACKAGE, else the model downloaded on the Setup tab), with the title's own motion vectors in place of MAKO's motion search. Only for titles with a frame generation profile (GTA VI). Fixed HUD text can look doubled unless MAKO FG HUD mask is on. Measured on GTA VI only", [
+            ...f("KYTY_MAKO_FG_RUNTIME", "MAKO FG runtime", "Kyty (the program when KYTY_MAKO_FG_HOST is set)", "Kyty: Kyty runs MAKO FG's frame blend itself, from MAKO FG's model files (KYTY_MAKO_FG_PACKAGE, else the model downloaded on the Setup tab), with the title's own motion vectors in place of MAKO's motion search. Only for titles with a frame generation profile (GTA VI). Fixed HUD text can look doubled unless MAKO FG HUD mask is on. GTA VI: 46.70 against 46.53 fps with the program, without its 327-356 MB (n=3+3). Without the model files MAKO FG stays off. Measured on GTA VI only", [
               ["kyty", "Kyty"],
+              ["host", "MAKO FG's program"],
             ]),
             needs: "mako_fg",
           },
           {
-            ...f("KYTY_MAKO_FG_HUD_MASK", "MAKO FG HUD mask", "Off", "With MAKO FG runtime Kyty: finds the HUD by comparing each frame with the title's HUD-less frame, and keeps it in place in the generated frames instead of moving it with the scene (fixed HUD text no longer looks doubled). Needs a title profile with a HUD-less frame (GTA VI). GTA VI: no measurable fps cost, about 0.4 ms GPU per frame (n=3)", [
-              ["1", "On"],
+            ...f("KYTY_MAKO_FG_HUD_MASK", "MAKO FG HUD mask", "On", "With MAKO FG runtime Kyty: finds the HUD by comparing each frame with the title's HUD-less frame, and keeps it in place in the generated frames instead of moving it with the scene (fixed HUD text no longer looks doubled). Needs a title profile with a HUD-less frame (GTA VI). GTA VI: no measurable fps cost, about 0.4 ms GPU per frame (n=3)", [
+              ["0", "Off"],
             ]),
             needs: "mako_fg",
           },
