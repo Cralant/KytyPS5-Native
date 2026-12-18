@@ -101,6 +101,7 @@ const char*                   UpscalerName(UpscalerKind u);
 // Whether the upscaler's files are on this PC: false for HlxFull without dlls/hlx-full (a HelixSR release without it),
 // true for the others (their own checks: HLX DLSS's one-time setup, the status line).
 bool                          UpscalerAvailable(UpscalerKind u);
+bool                          HlxDlssBuilt(); // HLX DLSS's network on this PC (KYTY_HLX_HOME/dlls/hlx-dlss; true without HLX)
 int                         PresetLevel(Preset p); // -1 dynamic; relative to the current upscaler's output
 std::pair<uint32_t, uint32_t> LevelSize(int level);   // internal resolution of a level
 std::pair<uint32_t, uint32_t> OutputSize();           // the title's output (its FSR3's)

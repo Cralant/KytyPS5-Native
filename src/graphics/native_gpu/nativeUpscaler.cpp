@@ -3526,6 +3526,9 @@ const char* UpscalerName(UpscalerKind u) {
 bool UpscalerAvailable(UpscalerKind u) {
 	return u != UpscalerKind::HlxFull || !HlxFullMissing();
 }
+bool HlxDlssBuilt() {
+	return !HlxDlssMissing(); // (checked at each call: the Decky plugin may build it before a game)
+}
 namespace {
 // The output height presets are relative to: HLX's chosen output resolution, else the title's (4K) output.
 // The title's FSR3 always outputs at the title's resolution.
@@ -7915,6 +7918,9 @@ const char* UpscalerName(UpscalerKind) {
 }
 bool UpscalerAvailable(UpscalerKind u) {
 	return u != UpscalerKind::HlxFull; // (Game always is: the menu's cycle ends)
+}
+bool HlxDlssBuilt() {
+	return true;
 }
 int PresetLevel(Preset) {
 	return -1;

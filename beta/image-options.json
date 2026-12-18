@@ -524,6 +524,10 @@
       "text": "Not in this HelixSR release"
     },
     {
+      "code": "missing:hlx_dlss",
+      "text": "Not built on this PC yet: build it with no game running, in the Decky plugin's Setup tab or with --setup-helix-dlss"
+    },
+    {
       "code": "missing:hlx_helper",
       "text": "The HLX helper is not on this PC"
     },
