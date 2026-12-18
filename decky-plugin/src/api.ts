@@ -214,6 +214,8 @@ export const latestRelease = callable<[channel?: Channel], Release>("latest_rele
 export const setChannel = callable<[channel: Channel], Release>("set_channel");
 export const installKyty = callable<[url: string, tag: string], Result>("install_kyty");
 export const rollbackKyty = callable<[], Result & { tag?: string }>("rollback_kyty");
+// MAKO FG's licence (main.py MAKO_LICENSE_URL; a test compares them): opened with a button, reachable with a pad (G25).
+export const MAKO_LICENSE_URL = "https://creativecommons.org/licenses/by-nc/4.0/";
 // MAKO FG's model (by Eugenio Segala, CC BY-NC 4.0): downloaded only after the user accepts its licence.
 export interface MakoModel {
   installed: boolean;
