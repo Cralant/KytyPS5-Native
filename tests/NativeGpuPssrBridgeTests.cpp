@@ -389,6 +389,17 @@ void TestBaseViews() {
 	}
 }
 
+// The colour copy's opt-in switches (KYTY_PSSR_CB_SIL, KYTY_PSSR_TONEMAP_BRIDGE) and pssr_pack.s's mode bits.
+void TestPackSwitches() {
+	Check(SwitchOn("1"), "1 turns a switch on");
+	Check(!SwitchOn(nullptr) && !SwitchOn("") && !SwitchOn("0") && !SwitchOn("10") && !SwitchOn("on") && !SwitchOn(" 1"),
+	      "unset, empty and anything but 1 leave it off (default off)");
+	Check(PackMode(false, false) == 0, "neither: the plain copy4");
+	Check(PackMode(true, false) == kPackCbSil && kPackCbSil == 1, "silhouette repair is pssr_pack.s bit 0");
+	Check(PackMode(false, true) == kPackTonemap && kPackTonemap == 2, "exposure compression is bit 1");
+	Check(PackMode(true, true) == 3, "both");
+}
+
 } // namespace
 
 int main() {
@@ -399,6 +410,7 @@ int main() {
 	TestModeAndLogGate();
 	TestPssrUnlock();
 	TestBaseViews();
+	TestPackSwitches();
 	std::printf("NativeGpuPssrBridgeTests: %d checks passed\n", g_checks);
 	return 0;
 }
