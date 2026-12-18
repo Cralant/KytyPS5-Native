@@ -348,6 +348,8 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 			// The PSSR route serves Kyty's upscalers only (pssrUnlockInstall.h): the game's own leaves nothing to take it.
 			if (u == Upscaler::Game && pssr && caps.pssr_path) Off(o, Code("not_with", RowKey::Source, "pssr"));
 			if (u != Upscaler::Game) memory(o, adds(u, s.output, s.framegen, s.source));
+			// A profile shipped for another region's copy without a check there: usable, marked (gaps.md G18, G29).
+			if (u != Upscaler::Game && caps.profile && caps.profile_untested && o.ok) o.note = "untested";
 		}
 	}
 
@@ -402,6 +404,7 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		if (!caps.mako_package) Off(mk, "missing:mako_package");
 		if (pssr && caps.pssr_path && kyty && !s.mako_kyty) Off(mk, Code("not_with", RowKey::Source, "pssr"));
 		memory(f3, adds(s.upscaler, s.output, FrameGen::Fsr3, s.source));
+		if (fsr3 && caps.profile_untested && f3.ok) f3.note = "untested"; // (the profile's guides, as the upscalers)
 		memory(mk, adds(s.upscaler, s.output, FrameGen::Mako, s.source));
 	}
 
@@ -583,6 +586,7 @@ std::string PlanJson(const Plan& plan, const TitleCaps& caps, const ImageSetting
 			const auto& o = r.options[i];
 			j += std::string(i == 0 ? "" : ", ") + "{\"value\": " + Json(OptionValue(rk, static_cast<int>(i))) + ", \"ok\": " +
 			     (o.ok ? "true" : "false") + ", \"reason\": " + Json(o.reason) + ", \"hint\": " + Json(o.ok ? "" : ReasonText(o.reason)) +
+			     ", \"note\": " + Json(o.note) + ", \"note_text\": " + Json(o.note.empty() ? "" : ReasonText(o.note)) +
 			     ", \"mib\": " + (o.mib >= 0 ? std::to_string(o.mib) : std::string("null")) + ", \"when\": " + Json(WhenKey(o.when)) + "}";
 		}
 		j += "], \"values\": [";

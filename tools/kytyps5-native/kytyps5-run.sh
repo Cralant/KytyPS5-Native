@@ -956,6 +956,11 @@ td_preset = defaults.get('upscale_preset', '') if isinstance(defaults, dict) and
 render_default = E.get('KYTY_UPSCALE_PRESET', '') if title == 'PPSA26344' else (td_preset if td_preset in fixed else 'quality') if hlx_run and presets else ''
 export('KYTY_MENU_RENDER_DEFAULT', render_default, force=True)
 export('KYTY_MENU_OUTPUT_GAME', ','.join(h for h in out_game if h != '2160'), force=True)
+# A shipped profile lists in game.untested_title_ids the IDs it was not checked on (another region's copy, shipped on
+# its author's word: gaps.md G18, G29). Kyty's own checks of the executable still run; the menu and Decky mark the
+# upscaler and frame generation options "Not checked on this game yet" (imagePipeline.cpp, the `untested` note).
+untested = (((load(shipped) or {}).get('game') or {}).get('untested_title_ids') or []) if shipped else []
+export('KYTY_MENU_PROFILE_UNTESTED', '1' if title in untested else '', force=True)
 # HLX output below 4K is offered where the render size comes from a mapped table (Ghost of Yotei), or from startup
 # render patches with the profile's final composite (PPSA38500: HLX's output is the composite's scene; an output at or
 # above the preset's render height applies, one below it keeps 4K and logs hlx_output_kept).
