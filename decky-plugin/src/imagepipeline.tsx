@@ -70,13 +70,17 @@ export function ImagePipelineSection(props: {
     // An option whose value is "" is the default (no line), except Output's 4K; else "Default" leaves the line out.
     const mapped = row.options.map((o) => {
       const po = pr?.options.find((x) => x.value === o.value);
-      return { data: o.value === "" && !isOut ? "default" : o.value, label: po && !po.ok ? `${o.label} (${po.hint || reasonText(po.reason)})` : o.label };
+      // A usable option with a note (a profile not checked on this copy) keeps it in its label.
+      const label = po && !po.ok ? `${o.label} (${po.hint || reasonText(po.reason)})`
+        : po && po.note ? `${o.label} (${po.note_text || reasonText(po.note)})` : o.label;
+      return { data: o.value === "" && !isOut ? "default" : o.value, label };
     });
     const opts = mapped.some((o) => o.data === "default") ? mapped : [{ data: "default", label: "Default" }, ...mapped];
     const env = info.env_sets[row.menu_key];
     const po = pr?.options.find((x) => x.value === (selected?.value ?? ""));
     const description =
       (pr?.reason ? reasonText(pr.reason) + ". " : "") +
+      (po?.note ? (po.note_text || reasonText(po.note)) + ". " : "") +
       row.description +
       (selected ? " " + selected.description : "") +
       (po ? " " + whenText(po.when) + "." : pr ? " " + whenText(pr.when) + "." : " " + whenText("next_start") + ".") +

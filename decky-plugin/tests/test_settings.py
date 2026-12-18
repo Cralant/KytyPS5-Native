@@ -1073,6 +1073,9 @@ class RegionTest(unittest.TestCase):
             for rid in (g or {}).get("title_ids") or []:
                 if rid != g["title_id"]:
                     self.assertEqual(main.TITLE_REGION_OF.get(rid), g["title_id"], name)
+            # The IDs it was not checked on (gaps.md G18, G29) are its own: the run script marks those starts untested.
+            for rid in (g or {}).get("untested_title_ids") or []:
+                self.assertIn(rid, [g["title_id"]] + list(g.get("title_ids") or []), name)
 
     def test_rows_of_a_regional_copy(self):
         self.assertEqual(main._render_resolution("PPSA01342", "01.007.000", {}, {}, {})["rr_backend"], "mode")

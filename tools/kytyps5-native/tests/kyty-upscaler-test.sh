@@ -178,5 +178,70 @@ check "logged" 'grep -q "render preset quality from the Render resolution choice
 rm -rf "$T"
 ID=TEST00001
 
+echo "== a profile not checked on this title ID (game.untested_title_ids): the menu marks it; others unmarked"
+setup fsr3 0
+run
+check "checked profile: no mark" '[ -z "$(envv KYTY_MENU_PROFILE_UNTESTED)" ]'
+sed -i 's/"version": "01.000.000"}/"version": "01.000.000", "title_ids": ["TEST00009", "'"$ID"'"], "untested_title_ids": ["'"$ID"'"]}/' "$T/bin/title-profiles/$ID-01.000.000.json"
+run
+check "untested ID: marked" '[ "$(envv KYTY_MENU_PROFILE_UNTESTED)" = 1 ]'
+sed -i 's/"untested_title_ids": \["'"$ID"'"\]/"untested_title_ids": ["TEST00009"]/' "$T/bin/title-profiles/$ID-01.000.000.json"
+run
+check "another ID untested: not marked" '[ -z "$(envv KYTY_MENU_PROFILE_UNTESTED)" ]'
+rm -rf "$T"
+
+echo "== Demon's Souls EU (PPSA01342) with the shipped files: the PPSA01341 profile, marked, the route's hang fixes"
+REPO=$(cd "$(dirname "$SRC")/../.." && pwd)
+if [ -f "$REPO/beta/title-defaults/PPSA01342.json" ]; then
+	ID=PPSA01342
+	setup game 0
+	rm -f "$T/bin/title-profiles/"*.json
+	cp "$REPO/beta/title-profiles/PPSA01341-01.007.000-"*.json "$T/bin/title-profiles/"
+	cp "$REPO/beta/title-defaults/PPSA01342.json" "$T/bin/title-defaults/"
+	printf '{"titleId": "%s", "contentVersion": "01.007.000"}\n' "$ID" > "$T/game/sce_sys/param.json"
+	run
+	check "profile picked" 'basename "$(envv KYTY_UPSCALER_PROFILE)" | grep -q "^PPSA01341-01.007.000-"'
+	check "marked untested" '[ "$(envv KYTY_MENU_PROFILE_UNTESTED)" = 1 ]'
+	check "deferred free on" '[ "$(envv KYTY_HLX_DEFER_FREE)" = 1 ]'
+	check "composite route on" '[ "$(envv KYTY_UPSCALER_RR_COMPOSITE)" = 1 ]'
+	rm -rf "$T"
+	ID=TEST00001
+fi
+
+echo "== ASTRO BOT EU (PPSA21567) with the shipped files: David's EU profile, marked, presets offered; a patch only for an executable that has its bytes"
+if [ -f "$REPO/beta/title-defaults/PPSA21567.json" ]; then
+	ID=PPSA21567
+	setup game 0
+	rm -f "$T/bin/title-profiles/"*.json
+	cp "$REPO/beta/title-profiles/PPSA21567-"*.json "$T/bin/title-profiles/"
+	cp "$REPO/beta/title-defaults/PPSA21567.json" "$T/bin/title-defaults/"
+	printf '{"titleId": "%s", "contentVersion": "01.018.000"}\n' "$ID" > "$T/game/sce_sys/param.json"
+	printf 'KYTY_UPSCALER=fsr3\n' > "$C/menu/$ID"
+	run
+	check "profile picked" 'basename "$(envv KYTY_UPSCALER_PROFILE)" | grep -q "^PPSA21567-01.018.000-"'
+	check "marked untested" '[ "$(envv KYTY_MENU_PROFILE_UNTESTED)" = 1 ]'
+	check "title-defaults preset" '[ "$(envv KYTY_UPSCALE_PRESET)" = performance ]'
+	check "patch left out: its original bytes are not in this executable" '[ -z "$(envv KYTY_RENDER_PRESET_PATCH)" ]'
+	check "every preset offered" '[ "$(envv KYTY_MENU_RENDER_PRESETS)" = dlaa,ultra_quality,quality,balanced,performance,ultra_performance ]'
+	rm -rf "$T"
+	ID=TEST00001
+fi
+
+echo "== Silksong (PPSA12544) with the shipped title-defaults: the player's output 1080 tells the game 1080 (no profile)"
+if [ -f "$REPO/beta/title-defaults/PPSA12544.json" ]; then
+	ID=PPSA12544
+	setup game 0
+	rm -f "$T/bin/title-profiles/"*.json
+	cp "$REPO/beta/title-defaults/PPSA12544.json" "$T/bin/title-defaults/"
+	run
+	check "no line: 4K" '[ -z "$(envv KYTY_VIDEO_OUT_RESOLUTION)" ]'
+	check "1080 offered" '[ "$(envv KYTY_MENU_OUTPUT_GAME)" = 1080 ]'
+	printf 'KYTY_UPSCALE_OUTPUT=1080\n' > "$C/menu/$ID"
+	run
+	check "player's 1080: told 1080" '[ "$(envv KYTY_VIDEO_OUT_RESOLUTION)" = 1080 ]'
+	rm -rf "$T"
+	ID=TEST00001
+fi
+
 echo "fails: $FAILS"
 [ "$FAILS" = 0 ]
