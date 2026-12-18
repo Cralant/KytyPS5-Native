@@ -213,6 +213,20 @@ export const latestRelease = callable<[channel?: Channel], Release>("latest_rele
 export const setChannel = callable<[channel: Channel], Release>("set_channel");
 export const installKyty = callable<[url: string, tag: string], Result>("install_kyty");
 export const rollbackKyty = callable<[], Result & { tag?: string }>("rollback_kyty");
+// MAKO FG's model (by Eugenio Segala, CC BY-NC 4.0): downloaded only after the user accepts its licence.
+export interface MakoModel {
+  installed: boolean;
+  ok: boolean;
+  version: string;
+  path: string;
+  source: string;
+  commit: string;
+  license_url: string;
+  size: number;
+}
+export const makoModelStatus = callable<[], MakoModel>("mako_model_status");
+export const installMakoModel = callable<[], Result>("install_mako_model");
+export const removeMakoModel = callable<[], Result>("remove_mako_model");
 const installPlugin = callable<[url: string, tag: string], Result>("install_plugin");
 export const kernelApply = callable<[], Result>("kernel_apply");
 export const kernelRevert = callable<[], Result>("kernel_revert");
