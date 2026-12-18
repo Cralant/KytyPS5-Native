@@ -94,7 +94,7 @@ inline bool Install(Program* p) {
 	if (t == nullptr) return refuse("no entry for this title and version: ", (id + " " + ver).c_str());
 	// The route's own conditions (what TryPssrHlx needs at the first packet; checked here so a refusal leaves the title
 	// on its base path, where the PSSR output is never left unwritten).
-	// (the upscalers served through the native boundary: HLX FSR 4, HLX DLSS, FSR 3.1 (Kyty); nativeUpscaler.cpp
+	// (the upscalers served through the native boundary: HLX FSR 4, HLX DLSS, FSR 3.1.4 (Kyty); nativeUpscaler.cpp
 	// UpscalerFromKey. With the game's own upscaler nothing would take the PSSR inputs.)
 	const char* up = std::getenv("KYTY_UPSCALER");
 	if (up == nullptr || (std::strcmp(up, "hlx_fsr4") != 0 && std::strcmp(up, "hlx_dlss_e") != 0 &&

@@ -77,8 +77,8 @@
         {
           "key": "fsr31",
           "value": "fsr3",
-          "label": "FSR 3.1 (Kyty)",
-          "description": "AMD FSR 3.1 run by Kyty itself, no helper program."
+          "label": "FSR 3.1.4 (Kyty)",
+          "description": "AMD FSR 3.1.4 upscaler (FidelityFX SDK 1.1.4) run by Kyty itself, with Kyty's fixes; no helper program."
         },
         {
           "key": "fsr4_lite",
@@ -126,7 +126,7 @@
       "label": "Sharpening",
       "group": "graphics",
       "menu_key": "KYTY_SHARPEN",
-      "description": "One sharpening for the picture: the upscaler's own with a Kyty upscaler (RCAS in FSR 3.1, the helper's in HLX), AMD CAS otherwise. Never both.",
+      "description": "One sharpening for the picture: the upscaler's own with a Kyty upscaler (RCAS in FSR 3.1.4, the helper's in HLX), AMD CAS otherwise. Never both.",
       "options": [
         {
           "key": "game",
@@ -245,8 +245,8 @@
         {
           "key": "fsr3",
           "value": "fsr3",
-          "label": "FSR 3 (2x)",
-          "description": "AMD FSR 3 frame interpolation from the game's depth and motion."
+          "label": "FSR 3.1.4 FG (2x)",
+          "description": "AMD FSR 3.1.4 frame generation (FidelityFX SDK 1.1.4) run by Kyty, with Kyty's fixes, from the game's depth and motion."
         },
         {
           "key": "mako",
@@ -529,7 +529,7 @@
     },
     {
       "code": "fg_not_fixed",
-      "text": "Not with FSR 3 frame generation's dynamic or automatic cadence: the PSSR route takes fixed 2x only"
+      "text": "Not with FSR 3.1.4 FG's dynamic or automatic cadence: the PSSR route takes fixed 2x only"
     },
     {
       "code": "start_once",

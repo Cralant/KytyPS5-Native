@@ -70,7 +70,7 @@ inline constexpr Option kOptions_render[] = {
 };
 inline constexpr Option kOptions_upscaler[] = {
     {"game", "game", "Game's own", "The game's own upscaler (its TAA or FSR), as on a PS5."},
-    {"fsr31", "fsr3", "FSR 3.1 (Kyty)", "AMD FSR 3.1 run by Kyty itself, no helper program."},
+    {"fsr31", "fsr3", "FSR 3.1.4 (Kyty)", "AMD FSR 3.1.4 upscaler (FidelityFX SDK 1.1.4) run by Kyty itself, with Kyty's fixes; no helper program."},
     {"fsr4_lite", "hlx_fsr4", "HLX FSR 4.1.2 Lite", "AMD FSR 4 (Lite network) in the HLX helper."},
     {"fsr4_full", "hlx_fsr4_full", "HLX FSR 4.1.2 Full", "AMD FSR 4 (full network) in the HLX helper: sharper and slower than Lite."},
     {"dlss", "hlx_dlss_e", "HLX DLSS (Model E)", "NVIDIA DLSS Model E in the HLX helper (needs its one-time setup)."},
@@ -100,7 +100,7 @@ inline constexpr Option kOptions_despeckle[] = {
 };
 inline constexpr Option kOptions_framegen[] = {
     {"off", "off", "Off", "Only the game's own frames."},
-    {"fsr3", "fsr3", "FSR 3 (2x)", "AMD FSR 3 frame interpolation from the game's depth and motion."},
+    {"fsr3", "fsr3", "FSR 3.1.4 FG (2x)", "AMD FSR 3.1.4 frame generation (FidelityFX SDK 1.1.4) run by Kyty, with Kyty's fixes, from the game's depth and motion."},
     {"mako", "mako", "MAKO FG (2x)", "MAKO FG by Eugenio Segala, CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/), non-commercial; its model files come from your own MAKO FG package. Runs in Kyty with the real frame drawn ahead, the HUD mask and the pacing lead (each under Advanced)."},
 };
 inline constexpr Option kOptions_output[] = {
@@ -149,7 +149,7 @@ inline constexpr Row kRows[] = {
     {"lowest", "Lowest", nullptr, "graphics", "KYTY_RENDER_RESOLUTION", "The smallest size the game's dynamic resolution may drop to in a heavy scene (900p on a PS5). Never above the upper limit.", nullptr, 0},
     {"upscaler", "Upscaler", nullptr, "graphics", "KYTY_UPSCALER", "Which upscaler rebuilds the image from the render size to the output.", kOptions_upscaler, 5},
     {"source", "Image source", nullptr, "graphics", "KYTY_IMAGE_SOURCE", "What the upscaler is fed. Standard: the game's TAA inputs. PSSR: the game's PS5 Pro image path (colour, depth, motion, jitter); the chosen upscaler runs on it.", kOptions_source, 2},
-    {"sharpen", "Sharpening", nullptr, "graphics", "KYTY_SHARPEN", "One sharpening for the picture: the upscaler's own with a Kyty upscaler (RCAS in FSR 3.1, the helper's in HLX), AMD CAS otherwise. Never both.", kOptions_sharpen, 12},
+    {"sharpen", "Sharpening", nullptr, "graphics", "KYTY_SHARPEN", "One sharpening for the picture: the upscaler's own with a Kyty upscaler (RCAS in FSR 3.1.4, the helper's in HLX), AMD CAS otherwise. Never both.", kOptions_sharpen, 12},
     {"despeckle", "Despeckle", nullptr, "graphics", "KYTY_HLX_DESPECKLE", "Cleans the game's picture before the upscaler on the composite route.", kOptions_despeckle, 3},
     {"framegen", "Frame generation", nullptr, "graphics", "KYTY_FRAMEGEN", "One generated frame between two real ones: the screen shows twice the game's frame rate.", kOptions_framegen, 3},
     {"output", "Output", nullptr, "display", "KYTY_UPSCALE_OUTPUT", "How big the upscaled image is before Kyty shows it; the screen shows it scaled.", kOptions_output, 4},
@@ -177,7 +177,7 @@ inline constexpr Text kReasons[] = {
     {"missing:proton", "Needs Proton 11.0 on this PC"},
     {"below_render", "Smaller than the render size"},
     {"set_by_env", "Set by the env file"},
-    {"fg_not_fixed", "Not with FSR 3 frame generation's dynamic or automatic cadence: the PSSR route takes fixed 2x only"},
+    {"fg_not_fixed", "Not with FSR 3.1.4 FG's dynamic or automatic cadence: the PSSR route takes fixed 2x only"},
     {"start_once", "Start the game once to check what this game supports"},
     {"pro_unchecked", "Pro mode has not started a game on Kyty's native path yet"},
 };

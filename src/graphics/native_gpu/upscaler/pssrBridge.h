@@ -10,7 +10,7 @@
 //   probe      that, plus a bounded log line per packet kind: every input's descriptor and this file's verdict
 //   linear     probe, plus a spatial upscale of the colour into the output on the GPU when the linear checks pass
 //              (scale4_a0: the existing 5-tap bicubic, through the title's own T#s, behind full barriers)
-//   hlx-hdr    experimental: the packet's inputs to the HLX helper (HLX FSR 4, DLSS, FSR 3.1 (Kyty), whichever upscaler
+//   hlx-hdr    experimental: the packet's inputs to the HLX helper (HLX FSR 4, DLSS, FSR 3.1.4 (Kyty), whichever upscaler
 //              the settings choose) when HlxContract holds: mfsr2, a 4K context, reversed depth, no inputs whose meaning
 //              is unknown, the colour taken as linear HDR. GTA VI PPSA38500 01.002.001, in Pro mode (--trinity; this
 //              switch never turns Pro mode on) or on the base console's PSSR path (KYTY_PSSR_BASE=1,

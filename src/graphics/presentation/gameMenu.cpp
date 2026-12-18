@@ -329,10 +329,10 @@ std::string OutputChoiceName(const std::string& h) {
 //   graphics reset (a short pause). Scale is a percent of the scale the game started with (its own: 2560 x 1440 at the
 //   4K output, as on a PS5), Fixed a height at the output; both up to what its render memory plan takes (2560 x 1440
 //   at 4K: 728 MiB asserts above it; the ultra-quality preset's patch raises it). It has no graphics modes that change
-//   it. The same with HLX and FSR 3.1 (Kyty), live (RrWhich).
+//   it. The same with HLX and FSR 3.1.4 (Kyty), live (RrWhich).
 // - A mapped dynamic-resolution table (Ghost of Yotei): the level override (nativeUpscaler.cpp). Scale is a percent of
 //   the best level the game's current graphics mode allows, Fixed a height; both upper limits (the mode can clamp
-//   them). Live with the game's own FSR3 at the 4K output; with HLX or FSR 3.1 (Kyty) for the next start: a level change
+//   them). Live with the game's own FSR3 at the 4K output; with HLX or FSR 3.1.4 (Kyty) for the next start: a level change
 //   restarts their helper, which sizes its textures and network for the render size.
 // - Wolverine 01.001.005 (loader/renderStepTable.h): the game's own fixed path holds a step of its resolution table
 //   against its DRS. Live with any upscaler. Scale is a percent of the current graphics mode's best step, Fixed a height
@@ -918,7 +918,7 @@ std::string UpscalingNote(UpscalingItem item) {
 		           : "Changes from the next frame; kept for the next start.";
 	}
 	if (item == UpItemSharpness) {
-		return "Used by FSR 3.1 (Kyty) only: the game's TAA and HLX keep their own. Changes now; kept for the next start.";
+		return "Used by FSR 3.1.4 (Kyty) only: the game's TAA and HLX keep their own. Changes now; kept for the next start.";
 	}
 	if (item == UpItemDespeckle) {
 		return "Clamps lone pixels before the upscaler. Off keeps 1-pixel detail but can leave black specks on water; Specks "
@@ -990,7 +990,7 @@ std::string UpscalingNote(UpscalingItem item) {
 			     "mode. ";
 			n += v.live ? "Changes now." :
 			     !TableAt4k() ? "Applies at the 4K output only." :
-			                    "With HLX or FSR 3.1 (Kyty) it applies at the next start: a change during play would restart the upscaler.";
+			                    "With HLX or FSR 3.1.4 (Kyty) it applies at the next start: a change during play would restart the upscaler.";
 		}
 		return n;
 	}
@@ -1558,7 +1558,7 @@ void StepUpscaling(UpscalingItem item, int step) {
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
 		return;
 	}
-	if (item == UpItemFrameGen) { // Off <-> FSR 3 (2x), live: the next flip
+	if (item == UpItemFrameGen) { // Off <-> FSR 3.1.4 FG (2x), live: the next flip
 		// (Dynamic uses the same memory as 2x and is not offered: development only, KYTY_FRAMEGEN=fsr3_dynamic.)
 		const Staged       st   = StagedNow();
 		const FrameGenMode from = MenuV2() && st.fg ? st.framegen : FrameGen();
@@ -1606,7 +1606,7 @@ void StepUpscaling(UpscalingItem item, int step) {
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
 		return;
 	}
-	if (item == UpItemSharpness) { // FSR 3.1 (Kyty)'s RCAS, live: the game's -> off -> 0.1 -> .. -> 1.0 -> the game's
+	if (item == UpItemSharpness) { // FSR 3.1.4 (Kyty)'s RCAS, live: the game's -> off -> 0.1 -> .. -> 1.0 -> the game's
 		auto s      = CurrentSettings();
 		const int n = 12; // -1 .. 10
 		s.sharpness = (s.sharpness + 1 + (step < 0 ? n - 1 : 1)) % n - 1;
@@ -1619,7 +1619,7 @@ void StepUpscaling(UpscalingItem item, int step) {
 		return;
 	}
 	auto s = CurrentSettings();
-	// Game FSR3 -> HLX FSR 4 -> HLX FSR 4 Full -> HLX DLSS (Model E) -> FSR 3.1 (Kyty) -> ...; one whose files are not on
+	// Game FSR3 -> HLX FSR 4 -> HLX FSR 4 Full -> HLX DLSS (Model E) -> FSR 3.1.4 (Kyty) -> ...; one whose files are not on
 	// this PC (UpscalerAvailable: HLX FSR 4 Full from a release without it) is skipped.
 	static const UpscalerKind kOrder[] = {UpscalerKind::Game, UpscalerKind::Hlx, UpscalerKind::HlxFull, UpscalerKind::HlxDlss, UpscalerKind::Fsr3};
 	static_assert(std::size(kOrder) == static_cast<size_t>(UpscalerKind::Count));
@@ -4671,7 +4671,7 @@ void DrawGameMenu(vk::Extent2D extent) {
             } else {
                 std::snprintf(sharp, sizeof(sharp), "< %d.%d >", s.sharpness / 10, s.sharpness % 10);
             }
-            row(UpItemSharpness, "FSR 3.1 sharpening", sharp);
+            row(UpItemSharpness, "FSR 3.1.4 sharpening", sharp);
             const std::string fg = staged.fg ? std::string("< ") + FrameGenName(staged.framegen) + " > *"
                                              : std::string("< ") + FrameGenName(FrameGen()) + " >";
             row(UpItemFrameGen, "Frame generation", fg.c_str());
@@ -4707,9 +4707,9 @@ void DrawGameMenu(vk::Extent2D extent) {
             if (const std::string fg_status = FrameGenStatus(); !fg_status.empty()) {
                 ImGui::TextWrapped("%s", fg_status.c_str());
             } else if (FrameGen() == FrameGenMode::Fsr3) {
-                ImGui::TextWrapped("Frame generation: one interpolated frame between real frames (FSR 3.1); the game runs at half the refresh rate.");
+                ImGui::TextWrapped("Frame generation: one interpolated frame between real frames (FSR 3.1.4 FG); the game runs at half the refresh rate.");
             } else if (FrameGen() == FrameGenMode::Fsr3Dynamic) {
-                ImGui::TextWrapped("Frame generation: interpolated frames (FSR 3.1) only for the refreshes the game misses; none at 60 FPS.");
+                ImGui::TextWrapped("Frame generation: interpolated frames (FSR 3.1.4 FG) only for the refreshes the game misses; none at 60 FPS.");
             } else if (FrameGen() == FrameGenMode::Mako) {
                 ImGui::TextWrapped("Frame generation: one interpolated frame between real frames (MAKO FG by Eugenio Segala, its own program); the game runs at half the refresh rate.");
             }

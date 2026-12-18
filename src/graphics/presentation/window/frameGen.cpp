@@ -72,7 +72,8 @@ void Report(const char* format, ...) {
 	std::string why(line);
 	while (!why.empty() && why.back() == '\n') why.pop_back();
 	if (why.size() > 5 && why.compare(why.size() - 5, 5, "; off") == 0) {
-		ImagePipeline::ReportFallback("framegen", "FSR 3", "Off", "FSR 3 frame generation: " + why.substr(0, why.size() - 5));
+		ImagePipeline::ReportFallback("framegen", NativeUpscaler::FrameGenName(NativeUpscaler::FrameGen()), "Off",
+		                              "FSR 3.1.4 FG: " + why.substr(0, why.size() - 5));
 	}
 }
 
@@ -764,8 +765,8 @@ struct Generator::Impl {
 			// (inventory C4: every frame, silently) once per format and size; the frames show without generated ones
 			if (static_cast<int>(real.format) != told_format || real.extent.width != told_w || real.extent.height != told_h) {
 				told_format = static_cast<int>(real.format), told_w = real.extent.width, told_h = real.extent.height;
-				ImagePipeline::ReportFallback("framegen", "FSR 3", "Off",
-				                              !Supported(real.format) ? "the swapchain format " + vk::to_string(real.format) + " is not one FSR 3 takes"
+				ImagePipeline::ReportFallback("framegen", NativeUpscaler::FrameGenName(NativeUpscaler::FrameGen()), "Off",
+				                              !Supported(real.format) ? "the swapchain format " + vk::to_string(real.format) + " is not one FSR 3.1.4 FG takes"
 				                                                      : "the frame is below 64 px");
 			}
 			return false;
