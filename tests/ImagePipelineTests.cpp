@@ -705,6 +705,16 @@ void FallbackBlock() {
 	p.fallbacks = MergeFallbacks(s, Fallbacks());
 	p.fallbacks.push_back({"a", "1", "2", "", "kyty"});
 	CHECK(StatusLine(p, c, ImageSettings {}, DisplayState {}).find("+1 more") != std::string::npos);
+	// PSSR refused at start (G47 D2): the status line drops "PSSR" and says what runs
+	ImageSettings ps;
+	ps.upscaler = Upscaler::Fsr4Lite;
+	ps.source   = Source::Pssr;
+	c.pssr_path = true;
+	p           = Resolve(c, ps, DisplayState {}, MemBudget {});
+	CHECK(StatusLine(p, c, ps, DisplayState {}).find("PSSR") != std::string::npos);
+	p.fallbacks = ParseFallbacks("source|PSSR (as on PS5 Pro)|Standard|an output size is set: 1440");
+	const std::string pl = StatusLine(p, c, ps, DisplayState {});
+	CHECK(pl.find("\xc2\xb7 PSSR") == std::string::npos && pl.find("asked PSSR (as on PS5 Pro), running Standard: an output size is set") != std::string::npos);
 }
 
 // G47 commit 3: what the start cannot run is greyed beforehand with its reason (A1, A2, B8, B9).
