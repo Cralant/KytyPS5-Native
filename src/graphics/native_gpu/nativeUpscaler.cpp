@@ -1661,8 +1661,17 @@ bool GpuRoomFor(const MemState& m, long need_mib) {
 	return m.gpu < 0 || m.gpu_limit <= 0 || m.gpu + need_mib <= m.gpu_limit - 256;
 }
 void SetFgStatus(const std::string& s) {
-	std::lock_guard lock(g_fg_status_mutex);
-	g_fg_status = s;
+	{
+		std::lock_guard lock(g_fg_status_mutex);
+		if (g_fg_status == s) return;
+		g_fg_status = s;
+	}
+	// A pause (memory, pressure, HLX starting: inventory C1) is a fallback while it lasts (G47)
+	if (s.empty()) {
+		ImagePipeline::ClearFallback("framegen");
+	} else {
+		ImagePipeline::ReportFallback("framegen", FrameGenName(static_cast<FrameGenMode>(g_framegen.load())), "paused", s);
+	}
 }
 struct FgState {
 	std::atomic<int>                      state {0}; // 0 none, 1 allocating (own thread), 2 ready, -1 failed
@@ -1796,7 +1805,14 @@ bool FgReady(const Snapshot& s) {
 			w = level.first;
 			h = level.second;
 		}
-		std::thread([w, h, out_w, out_h] { g_fg.state.store(FgInit(w, h, out_w, out_h) ? 2 : -1, std::memory_order_release); }).detach();
+		std::thread([w, h, out_w, out_h] {
+			const bool ok = FgInit(w, h, out_w, out_h);
+			g_fg.state.store(ok ? 2 : -1, std::memory_order_release);
+			if (!ok) { // (inventory C2: off for the session, the menu still showed it on)
+				ImagePipeline::ReportFallback("framegen", FrameGenName(static_cast<FrameGenMode>(g_framegen.load())), "Off",
+				                              "its guide buffer could not be set up (see the log)");
+			}
+		}).detach();
 	}
 	return st == 2;
 }

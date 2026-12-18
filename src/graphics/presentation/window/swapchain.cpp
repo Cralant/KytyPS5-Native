@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/native_gpu/imagePipeline.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -3288,6 +3289,11 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 		mako = std::make_unique<MakoFrameGen::Generator>(window.graphic_ctx, present_scheduler);
 	}
 	if (mako->Failed()) {
+		static bool told = false; // (inventory C6/C7: MAKO off for the session; its reason is in the log above)
+		if (!told) {
+			told = true;
+			ImagePipeline::ReportFallback("framegen", "MAKO FG (2x)", "Off", "MAKO FG did not start (its program or model: see the log)");
+		}
 		return false;
 	}
 	if (real.blank || !(real.image.usage & vk::ImageUsageFlagBits::eSampled)) {
