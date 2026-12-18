@@ -9,6 +9,8 @@
 //   hdr_only, sdr_only        only in that display mode
 //   untested                  not checked on this title
 //   missing:<what>            files not on this PC (missing:mako_package, missing:hlx_full)
+// An option that stays usable can carry a note, a code from the same list: `untested` where the upscaler profile is
+// shipped for this title ID without a check on it (another region's copy, the profile's game.untested_title_ids).
 // A row whose options make no sense in a state is hidden (Image source without a Kyty upscaler or a PSSR path); an
 // option blocked by another row is greyed with the reason naming that row (decided 2026-12-18).
 //
@@ -64,6 +66,7 @@ struct TitleCaps {
 	bool             backend_unavailable = false; // another version than the one the backend's controls were found in
 	bool             backend_live        = false; // the backend changes the size during play (with the upscaler in use)
 	bool             profile             = false; // an upscaler profile for this executable (the upscaler rows)
+	bool             profile_untested    = false; // that profile was not checked on this title ID (run script KYTY_MENU_PROFILE_UNTESTED)
 	bool             despeckle_route     = false; // the composite route's scene clean-up applies (NativeUpscaler::DespeckleApplies)
 	std::vector<int> outputs_kyty;                // output heights a Kyty upscaler takes here (1800, 1440)
 	std::vector<int> outputs_game;                // output heights checked with the game's own upscaler (1080)
@@ -117,6 +120,7 @@ struct MemBudget {
 struct OptionState {
 	bool        ok = true;
 	std::string reason;          // a code (above); empty when ok
+	std::string note;            // a code (above) on an option that is ok: shown with it, does not grey it (untested)
 	int         mib  = -1;       // Kyty's additions with this option (upscaler, source, framegen, output rows); -1 none
 	When        when = When::Live;
 };

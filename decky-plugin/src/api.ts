@@ -302,7 +302,8 @@ export const setPostfx = callable<[titleId: string, key: string | null, value: n
 // "default": off (no line); "50", "100", "150": on at that level.
 // The image pipeline's rows (imagepipeline.tsx): Kyty's plan file for the game (null before its first start with it),
 // the menu file's values of the rows' keys and the ones the env file sets.
-export type PlanOption = { value: string; ok: boolean; reason: string; hint: string; mib: number | null; when: string };
+// note: a code on a usable option (untested: the profile was not checked on this title ID), note_text its words.
+export type PlanOption = { value: string; ok: boolean; reason: string; hint: string; note?: string; note_text?: string; mib: number | null; when: string };
 export type PlanRow = { key: string; visible: boolean; when: string; selected: string | null; reason: string; options: PlanOption[] };
 // A choice that did not run as asked (G47): the row, what was asked, what runs, why; "start" from the launch wrapper,
 // "kyty" from the emulator; text is "asked X, running Y: why".

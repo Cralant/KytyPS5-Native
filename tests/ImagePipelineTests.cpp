@@ -828,6 +828,26 @@ void MakoDynamicBlock() {
 	CHECK(!p.Row(RowKey::FrameGen).options[4].ok);
 }
 
+// A profile shipped for a title ID it was not checked on (game.untested_title_ids: gaps.md G18, G29): usable, marked.
+void UntestedBlock() {
+	using namespace ImagePipeline;
+	TitleCaps c = Des();
+	c.fg_guides = true; // (the menu offers FSR 3 on every title with a profile)
+	ImageSettings s;
+	Plan p = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(O(p, RowKey::Upscaler, "hlx_fsr4").note.empty() && O(p, RowKey::FrameGen, "fsr3").note.empty());
+	c.profile_untested = true;
+	p                  = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(Ok(p, RowKey::Upscaler, "hlx_fsr4") && O(p, RowKey::Upscaler, "hlx_fsr4").note == "untested");
+	CHECK(Ok(p, RowKey::Upscaler, "fsr3") && O(p, RowKey::Upscaler, "fsr3").note == "untested");
+	CHECK(O(p, RowKey::Upscaler, "game").note.empty()); // (the game's own runs without the profile)
+	CHECK(Ok(p, RowKey::FrameGen, "fsr3") && O(p, RowKey::FrameGen, "fsr3").note == "untested");
+	CHECK(PlanJson(p, c, s, DisplayState {}, 0).find("\"note_text\": \"Not checked on this game yet\"") != std::string::npos);
+	c.profile = false; // (no profile: no upscaler row to mark)
+	p         = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(O(p, RowKey::Upscaler, "hlx_fsr4").note.empty());
+}
+
 int main() {
 	CatalogMatchesJson();
 	DynamicFgBlock();
@@ -844,6 +864,7 @@ int main() {
 	ValuesAndEngineBlock();
 	MigrationBlock();
 	RegionBlock();
+	UntestedBlock();
 	PresetRowsBlock();
 	FallbackBlock();
 	ProModeBlock();
