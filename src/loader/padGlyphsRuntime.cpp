@@ -182,7 +182,7 @@ void Setup(uint64_t base, uint64_t size) {
 	const auto t0 = std::chrono::steady_clock::now();
 	const Recipe& r = GtaVi01002001();
 	if (TitleOfMenu() != r.title) {
-		Say("no recipe for this title: off");
+		if (env != nullptr && *env != '\0') Say("no recipe for this title: off"); // (the default auto: silent)
 		return;
 	}
 #if !defined(__linux__)

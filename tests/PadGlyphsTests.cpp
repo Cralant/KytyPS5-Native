@@ -46,7 +46,11 @@ void TestPicture() {
 void TestChoice() {
 	using PadGlyphs::Pad;
 	auto c = PadGlyphs::ParseChoice(nullptr);
-	Check(!c.on && c.valid, "unset: off");
+	Check(c.on && c.follow && c.valid, "unset: auto (the default)");
+	c = PadGlyphs::ParseChoice("");
+	Check(c.on && c.follow && c.valid, "empty: auto");
+	c = PadGlyphs::ParseChoice("off");
+	Check(!c.on && c.valid, "off: off");
 	c = PadGlyphs::ParseChoice("0");
 	Check(!c.on && c.valid, "0: off");
 	c = PadGlyphs::ParseChoice("auto");
