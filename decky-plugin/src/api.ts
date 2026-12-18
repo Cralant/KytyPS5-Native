@@ -260,7 +260,6 @@ export const setAddon = callable<[titleId: string, label: string, on: boolean], 
 export const findAddons = callable<[titleId: string], Result>("find_addons");
 export const setPresentMode = callable<[titleId: string, mode: string], Result>("set_present_mode");
 export const setVblank = callable<[titleId: string, rate: string], Result>("set_vblank");
-export const setUpscaler = callable<[titleId: string, upscaler: string], Result>("set_upscaler");
 // PPSA38500 graphics settings (David Mora Sanchez's engine).
 export interface GfxDef {
   id: string;
@@ -301,8 +300,6 @@ export const setGraphicsValue = callable<[titleId: string, key: string | null, v
 // key null: every KYTY_POSTFX_ line of the game (Reset); value null or neutral: no line.
 export const setPostfx = callable<[titleId: string, key: string | null, value: number | null], Result>("set_postfx");
 // "default": off (no line); "50", "100", "150": on at that level.
-export const setUpscalerSharpness = callable<[titleId: string, sharpness: string], Result>("set_upscaler_sharpness");
-export const setDespeckle = callable<[titleId: string, mode: string], Result>("set_despeckle");
 // The image pipeline's rows (imagepipeline.tsx): Kyty's plan file for the game (null before its first start with it),
 // the menu file's values of the rows' keys and the ones the env file sets.
 export type PlanOption = { value: string; ok: boolean; reason: string; hint: string; mib: number | null; when: string };
@@ -311,13 +308,11 @@ export type ImagePlan = { schema: string; title: string; status: string; memory:
 export type ImagePlanInfo = { plan: ImagePlan | null; values: Record<string, string>; env_sets: Record<string, string> };
 export const getImagePlan = callable<[titleId: string], ImagePlanInfo>("get_image_plan");
 export const setImageOption = callable<[titleId: string, key: string, value: string], Result>("set_image_option");
-export const setUpscaleOutput = callable<[titleId: string, output: string], Result>("set_upscale_output");
 export const setUpscalePreset = callable<[titleId: string, preset: string], Result>("set_upscale_preset");
 // "default" (no line: the title default), "game", "scale:<percent>" or "fixed:<height>", Saros also with ",min:<height>"
 // (the Lowest row); refused while a game runs.
 export const setRenderResolution = callable<[titleId: string, value: string], Result>("set_render_resolution");
 export const setShortcutGames = callable<[shortcuts: { path: string; appid: number }[]], Result>("set_shortcut_games");
-export const setFlipRate = callable<[titleId: string, rate: string], Result>("set_flip_rate");
 export const setNativeRt = callable<[titleId: string, on: boolean], Result>("set_native_rt");
 export const setGameHdr = callable<[titleId: string, mode: string], Result>("set_game_hdr");
 export const setVblankDefault = callable<[rate: string], Result>("set_vblank_default");
