@@ -171,5 +171,21 @@ if [ -f "$REPO/beta/title-defaults/PPSA21567.json" ]; then
 	ID=TEST00001
 fi
 
+echo "== Silksong (PPSA12544) with the shipped title-defaults: the player's output 1080 tells the game 1080 (no profile)"
+if [ -f "$REPO/beta/title-defaults/PPSA12544.json" ]; then
+	ID=PPSA12544
+	setup game 0
+	rm -f "$T/bin/title-profiles/"*.json
+	cp "$REPO/beta/title-defaults/PPSA12544.json" "$T/bin/title-defaults/"
+	run
+	check "no line: 4K" '[ -z "$(envv KYTY_VIDEO_OUT_RESOLUTION)" ]'
+	check "1080 offered" '[ "$(envv KYTY_MENU_OUTPUT_GAME)" = 1080 ]'
+	printf 'KYTY_UPSCALE_OUTPUT=1080\n' > "$C/menu/$ID"
+	run
+	check "player's 1080: told 1080" '[ "$(envv KYTY_VIDEO_OUT_RESOLUTION)" = 1080 ]'
+	rm -rf "$T"
+	ID=TEST00001
+fi
+
 echo "fails: $FAILS"
 [ "$FAILS" = 0 ]
