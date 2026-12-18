@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import tarfile
@@ -727,6 +728,141 @@ MAKO_COMMIT = _mako.COMMIT
 MAKO_VERSION = _mako.VERSION
 MAKO_LICENSE_URL = _mako.LICENSE_URL
 MAKO_FILES = dict(_mako.FILES)  # repository path: (file name, size, SHA-256)
+
+
+# HLX DLSS's set-up (gaps.md G65): HelixSR's own setup (by Lonewolf) builds HLX DLSS's network on this PC from NVIDIA's
+# DLSS DLL, which it downloads from NVIDIA under NVIDIA's licence; the built files are never shipped. The run script
+# does it before a game when they are missing; this plugin's Setup tab does it after its dialog, with no game running
+# (during GTA VI it took the game from 31 to 27 fps and the box to 65 MB free for 25+ minutes; Kyty's menu greys HLX
+# DLSS until it is built and names this tab). kytyps5-setup-helix-dlss.sh (next to kyty_emulator, or the package's)
+# runs as the user at nice 19 in a session of its own, its progress in HLX_DLSS_STATUS ("title=", "state=", "percent=",
+# "text=" lines) and its pid next to it (the run script starts no second one beside it).
+HLX_DLSS_STATUS = os.path.join(SHARE, "hlx-dlss-setup.status")
+HLX_DLSS_DLL = os.path.join(SHARE, "hlx/dlls/hlx-dlss/helixsr.dll")
+HLX_DLSS_HELPER = os.path.join(SHARE, "hlx/helper/hlx_server.exe.so")
+HLX_DLSS_LOG = os.path.join(SHARE, "hlx/logs/helix-dlss-setup.log")
+
+
+def _hlx_dlss_script():
+    program = os.path.dirname(_kyty()["emulator"])
+    for p in (os.path.join(program, "kytyps5-setup-helix-dlss.sh"), os.path.join(PACKAGE_DIR, "kytyps5-setup-helix-dlss.sh")):
+        if os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def _hlx_dlss_parse(content):
+    """The progress file's lines: job ("" for none), percent (-1: unknown) and text."""
+    v = {}
+    for line in (content or "").splitlines():
+        k, eq, val = line.rstrip("\r").partition("=")
+        if eq:
+            v[k] = val
+    job = v.get("state", "")
+    try:
+        percent = int(v.get("percent", "-1"))
+    except ValueError:
+        percent = -1
+    return {"job": job if job in ("running", "done", "failed", "cancelled") else "",
+            "percent": percent if 0 <= percent <= 100 else -1, "text": v.get("text", "")}
+
+
+def _hlx_dlss_pid():
+    """The running set-up's pid (its pid file names a live kytyps5-setup-helix-dlss.sh), else 0."""
+    try:
+        pid = int(_read(HLX_DLSS_STATUS + ".pid").strip() or 0)
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return pid if pid > 1 and b"kytyps5-setup-helix-dlss" in f.read() else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def _hlx_dlss_session(pid):
+    out = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % name) as f:
+                fields = f.read().rpartition(")")[2].split()
+            if int(fields[3]) == pid:
+                out.append(int(name))
+        except (OSError, ValueError, IndexError):
+            pass
+    return out
+
+
+def _hlx_dlss_status():
+    st = _hlx_dlss_parse(_read(HLX_DLSS_STATUS))
+    pid = _hlx_dlss_pid()
+    if st["job"] == "running" and not pid:
+        st["job"] = "stopped"  # (ended without a result: killed, power off)
+    try:
+        when = time.strftime("%H:%M", time.localtime(os.path.getmtime(HLX_DLSS_STATUS))) if st["job"] else ""
+        if st["job"] not in ("", "running") and time.time() - os.path.getmtime(HLX_DLSS_STATUS) > 24 * 3600:
+            st["job"] = ""  # (a result older than a day is not shown)
+    except OSError:
+        when = ""
+    script = _hlx_dlss_script()
+    return {**st, "time": when, "running": bool(pid), "installed": os.path.isfile(HLX_DLSS_DLL), "game_running": _game_running(),
+            "available": bool(script) and os.path.exists(HLX_DLSS_HELPER),
+            "why": "" if script and os.path.exists(HLX_DLSS_HELPER) else
+            "no kytyps5-setup-helix-dlss.sh in this Kyty" if not script else
+            "HLX is set up at the first game start with an HLX upscaler: start a game once"}
+
+
+def _hlx_dlss_start(popen=None):
+    """Starts the set-up as the user (nice 19, a session of its own). Refused while one runs."""
+    s = _hlx_dlss_status()
+    if not s["available"]:
+        return {"ok": False, "log": s["why"]}
+    if s["running"]:
+        return {"ok": False, "log": "the set-up runs already"}
+    if s["game_running"]:
+        return {"ok": False, "log": "a game is running: close it first (the set-up takes the CPU and memory the game needs)"}
+    uid, gid = _ids()
+    _mkdir_user(os.path.dirname(HLX_DLSS_LOG))
+    with open(HLX_DLSS_STATUS + ".tmp", "w") as f:
+        f.write("title=HLX DLSS\nstate=running\npercent=-1\ntext=Starting...\nnote=\n")
+    os.replace(HLX_DLSS_STATUS + ".tmp", HLX_DLSS_STATUS)
+    os.lchown(HLX_DLSS_STATUS, uid, gid)
+    env = {"HOME": HOME, "USER": USER, "LOGNAME": USER, "PATH": "/usr/local/bin:/usr/bin:/bin",
+           "XDG_RUNTIME_DIR": "/run/user/%d" % uid, "LANG": os.environ.get("LANG", "C.UTF-8")}
+    log = open(HLX_DLSS_LOG, "a")
+    try:
+        (popen or subprocess.Popen)(["nice", "-n", "19", _hlx_dlss_script(), "--auto", "--status", HLX_DLSS_STATUS],
+                                    cwd=HOME, env=env, user=uid, group=gid, extra_groups=[], start_new_session=True,
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    finally:
+        log.close()
+    return {"ok": True, "log": ""}
+
+
+def _hlx_dlss_cancel(kill=None):
+    pid = _hlx_dlss_pid()
+    if not pid:
+        return {"ok": False, "log": "no set-up runs"}
+    kill = kill or os.kill
+    for p in _hlx_dlss_session(pid) or [pid]:
+        try:
+            kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+
+    def later():
+        time.sleep(3)
+        for p in _hlx_dlss_session(pid):
+            try:
+                kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+        with open(HLX_DLSS_STATUS + ".tmp", "w") as f:
+            f.write("title=HLX DLSS\nstate=cancelled\npercent=-1\ntext=Cancelled: nothing was changed.\nnote=\n")
+        os.replace(HLX_DLSS_STATUS + ".tmp", HLX_DLSS_STATUS)
+        uid, gid = _ids()
+        os.lchown(HLX_DLSS_STATUS, uid, gid)
+    threading.Thread(target=later, daemon=True).start()
+    return {"ok": True, "log": ""}
 
 
 def _mako_dir():
@@ -3033,6 +3169,24 @@ class Plugin:
             return {"ok": False, "log": str(e)}
         decky.logger.info("MAKO FG model %s from %s at %s (licence accepted by the user)", MAKO_VERSION, MAKO_REPO, MAKO_COMMIT)
         return {"ok": m["ok"], "log": "" if m["ok"] else "the files do not match after the download"}
+
+    async def hlx_dlss_status(self):
+        """HLX DLSS's set-up: available, installed, running, job, percent, text, time, why."""
+        return await asyncio.to_thread(_hlx_dlss_status)
+
+    async def start_hlx_dlss_setup(self):
+        """Starts HLX DLSS's set-up. The Setup tab calls it only after the user accepted what it downloads."""
+        try:
+            r = await asyncio.to_thread(_hlx_dlss_start)
+        except Exception as e:
+            decky.logger.exception("hlx dlss setup")
+            return {"ok": False, "log": str(e)}
+        if r["ok"]:
+            decky.logger.info("HLX DLSS set-up started (NVIDIA's DLSS DLL licence accepted by the user)")
+        return r
+
+    async def cancel_hlx_dlss_setup(self):
+        return await asyncio.to_thread(_hlx_dlss_cancel)
 
     async def remove_mako_model(self):
         m = await asyncio.to_thread(_mako_remove)

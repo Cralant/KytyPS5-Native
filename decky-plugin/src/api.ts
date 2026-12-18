@@ -230,6 +230,21 @@ export interface MakoModel {
 export const makoModelStatus = callable<[], MakoModel>("mako_model_status");
 export const installMakoModel = callable<[], Result>("install_mako_model");
 export const removeMakoModel = callable<[], Result>("remove_mako_model");
+// HLX DLSS's set-up (main.py _hlx_dlss_status): built on this PC by HelixSR's setup from NVIDIA's DLSS DLL.
+export interface HlxDlss {
+  available: boolean;
+  installed: boolean;
+  running: boolean;
+  game_running: boolean;
+  job: "" | "running" | "done" | "failed" | "cancelled" | "stopped";
+  percent: number;
+  text: string;
+  time: string;
+  why: string;
+}
+export const hlxDlssStatus = callable<[], HlxDlss>("hlx_dlss_status");
+export const startHlxDlssSetup = callable<[], Result>("start_hlx_dlss_setup");
+export const cancelHlxDlssSetup = callable<[], Result>("cancel_hlx_dlss_setup");
 const installPlugin = callable<[url: string, tag: string], Result>("install_plugin");
 export const kernelApply = callable<[], Result>("kernel_apply");
 export const kernelRevert = callable<[], Result>("kernel_revert");

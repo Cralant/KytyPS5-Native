@@ -1084,6 +1084,12 @@ helix_dlss_first_start() {
 	[ "${KYTYPS5_HLX_DLSS_AUTO:-1}" = 0 ] && return 0
 	local hlx=$SHARE/hlx script status rc
 	[ -f "$hlx/helper/hlx_server.exe.so" ] || return 0     # HLX is not set up here (no helper, release or Proton)
+	# The Decky plugin's Setup tab builds it (pid next to its status file): not a second one beside it
+	local pid; pid=$(cat "$SHARE/hlx-dlss-setup.status.pid" 2>/dev/null) || pid=
+	if [ -n "$pid" ] && grep -qs kytyps5-setup-helix-dlss "/proc/$pid/cmdline"; then
+		echo "== $(date) HLX DLSS: the Decky plugin's set-up runs (pid $pid): not started here" >> "$LOG"
+		return 0
+	fi
 	local args=() stamp=$hlx/.vulkan-build-failed title='Setting up HLX DLSS (one time)'
 	if [ -f "$hlx/dlls/hlx-dlss/helixsr.dll" ]; then        # built already
 		# KYTY_HLX_BACKEND=vulkan needs HelixSR's Vulkan kernels: built once more with --vulkan when its
