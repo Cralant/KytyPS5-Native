@@ -33,6 +33,15 @@ inline Renderer ReadRenderer(uintptr_t base, const Title& t) {
 	        u32(t.post_w),     u32(t.post_h),  u32(t.display_w), u32(t.display_h), u32(t.pool)};
 }
 
+// KYTY_PSSR_BASE_FREE=1 (experimental, off by default; only with KYTY_PSSR_BASE=1): see CheckStage.
+inline bool FreeWanted() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PSSR_BASE_FREE");
+		return v != nullptr && std::strcmp(v, "1") == 0;
+	}();
+	return on;
+}
+
 // libPsml's calls on this path: the renderer is on its PSSR mode at the chosen size, and (shared, context) the blocks
 // are one direct-memory allocation of the type the title uses, inside its direct memory. The title ignores allocation
 // errors, so the kernel's own record is checked. One log line per stage call (they are few: init, two allocations, the
@@ -57,14 +66,24 @@ inline bool CheckStage(Stage stage, uint64_t addr, uint64_t bytes) {
 	if (stage == Stage::Shared || stage == Stage::Context || stage == Stage::Dispatch) {
 		ok = ok && Ready(*s->title, state, s->render_h);
 	}
+	// KYTY_PSSR_BASE_FREE=1: the library's blocks are the title's direct memory, resident from their allocation, and
+	// Kyty's PSSR library never reads or writes them (the packets go to the native upscaler): their host pages go back.
+	uint64_t released = 0;
+	if (ok && (stage == Stage::Shared || stage == Stage::Context) && FreeWanted()) {
+		released = Mem::ReleaseUnusedDirectBacking(addr, bytes);
+	}
+	char freed[40] = "";
+	if (FreeWanted() && (stage == Stage::Shared || stage == Stage::Context)) {
+		std::snprintf(freed, sizeof(freed), " released_MiB=%llu", static_cast<unsigned long long>(released / kMiB));
+	}
 	static constexpr const char* kNames[] = {"init", "shared", "context", "dispatch", "release_context", "release_shared"};
 	std::fprintf(stderr,
 	             "[pssr-base] %s ok=%d soc=%u support=%x mode=%u render=%ux%u post=%ux%u display=%ux%u pool=%u "
-	             "block_MiB=%llu used_MiB=%llu direct_MiB=%llu\n",
+	             "block_MiB=%llu used_MiB=%llu direct_MiB=%llu%s\n",
 	             kNames[static_cast<unsigned>(stage)], ok ? 1 : 0, state.soc, state.support, state.mode, state.render_w,
 	             state.render_h, state.post_w, state.post_h, state.display_w, state.display_h, state.pages,
 	             static_cast<unsigned long long>(bytes / kMiB), static_cast<unsigned long long>(used / kMiB),
-	             static_cast<unsigned long long>(stats.direct_total / kMiB));
+	             static_cast<unsigned long long>(stats.direct_total / kMiB), freed);
 	return ok;
 }
 

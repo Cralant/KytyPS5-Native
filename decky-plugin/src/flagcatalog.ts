@@ -429,6 +429,13 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "pssr_base",
           },
           {
+            ...f("KYTY_PSSR_BASE_FREE", "PSSR: give back its unused memory", "Off", "Experimental, with \"PSSR inputs without Pro mode\": the game reserves about 310 MiB for the PS5 Pro's PSSR library; Kyty's PSSR does not use it, so this row gives that memory back to the system (the log's [pssr-base] lines say how much)", [
+              ["1", "On"],
+              ["0", "Off"],
+            ]),
+            needs: "pssr_base_free",
+          },
+          {
             ...f("KYTYPS5_TRINITY", "PS5 Pro mode", "Off", "Experimental, set per game: the game starts as on a PS5 Pro (--trinity) if it supports it (the game's log says \"Trinity support=yes\"). Pro mode uses more memory (Kyty adds 1216 MiB to the game's) and GPU time, and no game has been checked in it on this machine yet. On the native GPU path the game's PSSR upscale is only written with the PSSR row below", [
               ["1", "On"],
               ["0", "Off"],
