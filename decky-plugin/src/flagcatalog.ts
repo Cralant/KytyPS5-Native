@@ -1,6 +1,7 @@
 // Kyty's switches the flag manager offers: those of the README's switch reference (checked against the
 // source there), in tabs and sections. Each has the values it is offered with; "default" is what Kyty
-// does without the switch. Frame generation and the switches that take a path (hang dump directory,
+// does without the switch. Frame generation (KYTY_FRAMEGEN, the Home menu's row) and the switches that take a path
+// (MAKO FG's program and model, hang dump directory,
 // write-watch file, black-box directory, grip dump directory, a frame-times file other than the default) are left to the
 // env file.
 
@@ -431,6 +432,57 @@ export const FLAG_TABS: FlagTab[] = [
               ["hlx-hdr", "HLX"],
             ]),
             needs: "native_pssr",
+          },
+        ],
+      },
+      {
+        // KYTY_FRAMEGEN=mako with KYTY_MAKO_FG_HOST=<mako-fg-host> in the env file turns it on (MAKO FG's own terms:
+        // binary-only, non-commercial; the setting names "MAKO FG").
+        title: "Frame generation: MAKO FG",
+        flags: [
+          {
+            ...f("KYTY_MAKO_FG_MODE", "MAKO FG mode", "Balanced", "MAKO FG by Eugenio Segala (KYTY_FRAMEGEN=mako in the env file): how often it searches for motion, every pair of real frames (Quality) to every 4th (Extra performance); less costs less GPU time. Not measured in Kyty", [
+              ["quality", "Quality"],
+              ["balanced", "Balanced"],
+              ["performance", "Performance"],
+              ["extra-performance", "Extra performance"],
+            ]),
+            needs: "mako_fg",
+          },
+          {
+            ...f("KYTY_MAKO_FG_PACE", "MAKO FG pacing", "Midpoint", "MAKO FG with VRR: the real frame is shown midway between the generated frame and the next one's predicted time, so both stay about as long on screen. Half interval: half a real-frame interval after the generated frame is done. Off: the real frame waits for the next flip, as FSR 3's 2x. Needs KYTY_NATIVE_GPU_STREAM_SLICE=1 in titles that stream their command buffers (GTA VI), or the generated frame arrives a frame late", [
+              ["0", "Off"],
+              ["1", "Half interval"],
+            ]),
+            needs: "mako_fg",
+          },
+          {
+            ...f("KYTY_MAKO_FG_PACE_LEAD", "MAKO FG pacing lead", "Off", "MAKO FG pacing: the real frame is handed over early by how late it has been so far (up to 2 ms), so it reaches the screen at its time. GTA VI with draw-ahead: even 9-12.5 ms refreshes 57.3 -> 61.7 %, total at 8.33 ms unchanged (n=3)", [
+              ["1", "On"],
+            ]),
+            needs: "mako_fg",
+          },
+          {
+            ...f("KYTY_MAKO_FG_DRAW_AHEAD", "MAKO FG real frame drawn ahead", "Off", "MAKO FG pacing: the real frame's screen image is drawn right after the generated frame, so at its time it only has to be handed over. Without it the real frame can reach the screen late and get the shortest refresh. GTA VI: refreshes at the shortest 8.33 ms 36.9 -> 28.4 %, fps not lower (n=3)", [
+              ["1", "On"],
+            ]),
+            needs: "mako_fg",
+          },
+          {
+            ...f("KYTY_MAKO_FG_FLOW", "MAKO FG motion resolution (%)", "80, less above 1440 lines", "MAKO FG: the resolution its motion search runs at, as a share of the frame. Lower costs less GPU time and misses small motion. Not measured in Kyty", nums("50", "60", "70", "80", "100")),
+            needs: "mako_fg",
+          },
+          {
+            ...f("KYTY_MAKO_FG_RUNTIME", "MAKO FG runtime", "MAKO FG's program", "Kyty: Kyty runs MAKO FG's frame blend itself, from the model files in KYTY_MAKO_FG_PACKAGE, with the title's own motion vectors in place of MAKO's motion search. Only for titles with a frame generation profile (GTA VI). Fixed HUD text can look doubled unless MAKO FG HUD mask is on. Measured on GTA VI only", [
+              ["kyty", "Kyty"],
+            ]),
+            needs: "mako_fg",
+          },
+          {
+            ...f("KYTY_MAKO_FG_HUD_MASK", "MAKO FG HUD mask", "Off", "With MAKO FG runtime Kyty: finds the HUD by comparing each frame with the title's HUD-less frame, and keeps it in place in the generated frames instead of moving it with the scene (fixed HUD text no longer looks doubled). Needs a title profile with a HUD-less frame (GTA VI). GTA VI: no measurable fps cost, about 0.4 ms GPU per frame (n=3)", [
+              ["1", "On"],
+            ]),
+            needs: "mako_fg",
           },
         ],
       },
