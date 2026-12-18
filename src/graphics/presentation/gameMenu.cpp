@@ -453,7 +453,8 @@ RrView RrViewNow() {
 	v.live    = RrLive(v.backend);
 	if (v.backend == RrBackend::Live) {
 		v.output_h = v.target_h = GtaOutputHeight();
-		v.game     = Live::GameScale();
+		const char* patch = std::getenv("KYTY_RENDER_PRESET_PATCH"); // (a Kyty upscaler's startup preset: G61)
+		v.game     = RR::BaseScale(Live::GameScale(), Live::Ps5Scale(), patch != nullptr && *patch != '\0');
 		v.max      = Live::MaxScale();
 		v.ps5_h    = RR::HeightOf(Live::Ps5Scale(), v.output_h);
 		v.scales   = RR::ScaleSteps(RR::MaxPercent(v.game, v.max));

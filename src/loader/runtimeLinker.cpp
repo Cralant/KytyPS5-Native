@@ -370,7 +370,12 @@ void LiveRenderScaleSetup(const Program* program) {
 			for (const auto& e: ImagePipeline::Catalog::kPresetHeights) {
 				if (pre != nullptr && std::strcmp(pre, e.preset) == 0) ph = e.height;
 			}
-			if (!taa && !(c.kind == RenderResolution::Kind::Fixed && c.value == ph)) {
+			// A Scale the preset matches is no fallback: Scale is a percent of the PS5's own size here, not of the patched
+			// setter (gaps.md G61; Scale 50 % = 720p = ultra_performance).
+			const char*  patch = std::getenv("KYTY_RENDER_PRESET_PATCH");
+			const double base  = RenderResolution::BaseScale(game, kLivePs5Scale, patch != nullptr && *patch != '\0');
+			const int    want  = c.kind == RenderResolution::Kind::Fixed ? c.value : RenderResolution::HeightOf(RenderResolution::ScaleFor(c, base, top, out), out);
+			if (!taa && want != ph) {
 				const std::string asked = c.kind == RenderResolution::Kind::Fixed ? std::to_string(c.value) + "p" : "Scale " + std::to_string(c.value) + " %";
 				ImagePipeline::ReportFallback("render", asked, ph > 0 ? std::to_string(ph) + "p (the " + pre + " preset)" : "the upscaler's preset size",
 				                              "with Kyty's upscalers the render size is a preset's, set at start");
