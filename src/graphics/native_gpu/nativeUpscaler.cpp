@@ -65,6 +65,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <spawn.h>
 #include <nlohmann/json.hpp>
 
@@ -79,7 +80,8 @@ bool CompositeRouteWanted();               // (the startup-preset composite rout
 bool GtaTemporalWanted();                  // (KYTY_GTA_TEMPORAL; defined with TakeComposite's helpers)
 bool PssrSession();                        // (KYTY_NATIVE_PSSR=hlx-hdr in Pro mode on GTA VI; defined with PssrPacket)
 bool PssrMakoFg();                         // (KYTY_FRAMEGEN=mako on that route; defined with PssrSession)
-bool PssrFrameGen();                       // (PssrMakoFg or KYTY_FRAMEGEN=fsr3 on that route; defined with PssrSession)
+bool PssrFrameGen();                       // (PssrMakoFg or FSR 3 FG on that route; defined with PssrSession)
+void FgWhenSlow(int fg, const std::atomic<int>& frames); // (KYTY_FRAMEGEN=auto; defined before OnVerified)
 int  DespeckleMode();                      // (the composite route's colour copy; defined with TakeComposite's helpers)
 void DespeckleStore(int mode);
 int  TargetHeight(UpscalerKind u, int output_h); // (the composite route's HLX output)
@@ -146,6 +148,7 @@ struct Snapshot {
 	bool                       early_guides = false, live_camera = false;
 	Temporal::CameraPlanes     camera {};
 	float                      pssr_range[2] {}; // (stage kPssrStage) the packet's depth_range, for FSR 3 FG's camera planes
+	float                      pssr_fov = 0;     // (stage kPssrStage, KYTY_PSSR_FG_LIVE_FOV) the matched projection's vertical FOV
 	uint32_t                   pssr_flags = 0; // (KYTY_NATIVE_PSSR=hlx-hdr, stage kPssrStage) the helper's creation flags
 	std::array<Resource, kResCount> res {};
 	std::array<std::array<uint32_t, 2>, kResCount> dims {}; // this frame's packed extent per resource
@@ -1554,7 +1557,9 @@ void PoolPromoteAsync() {
 
 // ---- Frame generation guides --------------------------------------------------------------------------
 // (KYTY_FRAMEGEN=mako is set here: it needs no title profile, so LoadSettings may never run.)
-std::atomic<int> g_framegen {Libs::Graphics::MakoFrameGen::Selected() ? static_cast<int>(FrameGenMode::Mako) : 0}; // FrameGenMode
+std::atomic<int> g_framegen {Libs::Graphics::MakoFrameGen::Selected()
+                                 ? static_cast<int>(Libs::Graphics::MakoFrameGen::DynamicSelected() ? FrameGenMode::MakoDynamic : FrameGenMode::Mako)
+                                 : 0}; // FrameGenMode
 // Memory guard. On the BC-250 the GPU's memory is the system's: Yotei holds ~12.7 GB of 15.2. Running out
 // makes the kernel evict GPU buffers under the native rings (GPU page fault, reset) and kill processes.
 // Frame generation needs about 260 MB (FidelityFX 145, guides 50, images 30, one more 4K frame 33).
@@ -1728,7 +1733,7 @@ uint32_t MakoGuideLinesEnv() {
 }
 inline uint32_t GuideLines() {
 	if (Calibrating()) return Prof().taa_guide_lines;
-	if (const uint32_t m = MakoGuideLinesEnv(); m != 0 && g_framegen.load(std::memory_order_relaxed) == static_cast<int>(FrameGenMode::Mako)) {
+	if (const uint32_t m = MakoGuideLinesEnv(); m != 0 && IsMako(static_cast<FrameGenMode>(g_framegen.load(std::memory_order_relaxed)))) {
 		return m;
 	}
 	return std::min<uint32_t>(720u, Prof().taa_guide_lines);
@@ -1745,12 +1750,12 @@ uint32_t GuideFactor(uint32_t w, uint32_t h) {
 bool FgWanted() {
 	const int m = g_framegen.load(std::memory_order_relaxed);
 	return m != static_cast<int>(FrameGenMode::Off) && !g_fg_paused.load(std::memory_order_relaxed) &&
-	       (m == static_cast<int>(FrameGenMode::Mako) || !Calibrating());
+	       (IsMako(static_cast<FrameGenMode>(m)) || !Calibrating());
 }
 // The guide planes: for frame generation, or for the calibration (which reads them itself). MAKO FG's program reads
 // none; Kyty's MAKO FG runtime (KYTY_MAKO_FG_RUNTIME=kyty) reads the depth and motion vectors.
 bool FgGuidesWanted() {
-	return (FgWanted() && (g_framegen.load(std::memory_order_relaxed) != static_cast<int>(FrameGenMode::Mako) ||
+	return (FgWanted() && (!IsMako(static_cast<FrameGenMode>(g_framegen.load(std::memory_order_relaxed))) ||
 	                       Libs::Graphics::MakoFrameGen::LocalSelected())) ||
 	       Calibrating();
 }
@@ -2030,6 +2035,7 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 		f.near_plane = s.pssr_range[0];
 		f.far_plane  = s.pssr_range[1];
 	}
+	if (s.stage == kPssrStage && s.pssr_fov > 0.0f) f.fov_y = s.pssr_fov; // (KYTY_PSSR_FG_LIVE_FOV: the scene's projection)
 	{
 		std::lock_guard lock(g_fg.mutex);
 		g_fg.frame[k]      = f;
@@ -3299,10 +3305,11 @@ void LoadSettings() {
 			             c.kind == RR::Kind::Scale ? " (the game's own until the mode's best level is found)" : "");
 		}
 	}
-	if (const char* f = std::getenv("KYTY_FRAMEGEN")) { // per-game profile: off | fsr3 | auto | fsr3_dynamic | mako
+	if (const char* f = std::getenv("KYTY_FRAMEGEN")) { // per-game profile: off | fsr3 | auto | fsr3_dynamic | mako | mako_dynamic
 		g_framegen = std::strcmp(f, "fsr3") == 0 || std::strcmp(f, "auto") == 0 ? static_cast<int>(FrameGenMode::Fsr3)
 		             : std::strcmp(f, "fsr3_dynamic") == 0                      ? static_cast<int>(FrameGenMode::Fsr3Dynamic)
 		             : std::strcmp(f, "mako") == 0                              ? static_cast<int>(FrameGenMode::Mako)
+		             : std::strcmp(f, "mako_dynamic") == 0                      ? static_cast<int>(FrameGenMode::MakoDynamic)
 		                                                                        : 0;
 		g_fg_when_slow = std::strcmp(f, "auto") == 0;
 	}
@@ -3335,7 +3342,7 @@ void LoadSettings() {
 		g_output_h = 0;
 	}
 	if (g_auto.load()) g_upscaler = static_cast<int>(UpscalerKind::Game); // the game's upscaler until the self-check passes
-	if ((g_auto.load() || g_fg_when_slow.load()) && g_framegen.load() != static_cast<int>(FrameGenMode::Mako)) { // frame generation starts from OnVerified
+	if ((g_auto.load() || g_fg_when_slow.load()) && !IsMako(static_cast<FrameGenMode>(g_framegen.load()))) { // frame generation starts from OnVerified
 		g_auto_framegen = g_framegen.load();
 		g_framegen      = static_cast<int>(FrameGenMode::Off);
 	}
@@ -3943,6 +3950,28 @@ void WriteRuntimeResults(bool verified) {
 	}
 }
 
+// KYTY_FRAMEGEN=auto: frame generation `fg` starts once the title runs slow. `frames` counts completed real frames
+// (TAA route: verified upscaler invocations; PSSR route: packets handed to the upscaler). Blocks: run on its own thread.
+void FgWhenSlow(int fg, const std::atomic<int>& frames) {
+	// Real frames a second = completed upscaler invocations a second (one per frame). Measured once the
+	// upscaler has settled (an HLX start takes ~10 s), then every 10 s until the title is slow or the menu
+	// changes frame generation; once on, it stays on.
+	const int changes = g_fg_changes.load();
+	std::this_thread::sleep_for(std::chrono::seconds(15));
+	for (int window = 0; g_fg_changes.load() == changes; window++) {
+		const int    n0 = frames.load();
+		const double t0 = MonoSec();
+		std::this_thread::sleep_for(std::chrono::seconds(10));
+		const double fps = (frames.load() - n0) / (MonoSec() - t0);
+		if (window < 3 || window % 30 == 0) LogJson("{\"event\":\"auto_framegen\",\"real_fps\":%.1f}", fps);
+		if (fps > 1.0 && fps < kFgAutoBelowFps && g_fg_changes.load() == changes) {
+			SetFrameGen(static_cast<FrameGenMode>(fg));
+			LogJson("{\"event\":\"auto\",\"framegen\":\"%s\",\"real_fps\":%.1f}", FrameGenName(static_cast<FrameGenMode>(fg)), fps);
+			break;
+		}
+	}
+}
+
 void OnVerified() {
 	LogJson("{\"event\":\"runtime_check\",\"verified\":1,\"invocations\":%d,\"rejected\":%d,\"mismatches\":%d}", g_verified_n.load(),
 	        g_rejected_n.load(), g_mismatch_n.load());
@@ -3961,23 +3990,7 @@ void OnVerified() {
 			SetFrameGen(static_cast<FrameGenMode>(fg));
 			LogJson("{\"event\":\"auto\",\"framegen\":\"%s\"}", FrameGenName(static_cast<FrameGenMode>(fg)));
 		} else if (fg != 0) {
-			// Real frames a second = completed upscaler invocations a second (one per frame). Measured once the
-			// upscaler has settled (an HLX start takes ~10 s), then every 10 s until the title is slow or the menu
-			// changes frame generation; once on, it stays on.
-			const int changes = g_fg_changes.load();
-			std::this_thread::sleep_for(std::chrono::seconds(15));
-			for (int window = 0; g_fg_changes.load() == changes; window++) {
-				const int    n0 = g_verified_n.load();
-				const double t0 = MonoSec();
-				std::this_thread::sleep_for(std::chrono::seconds(10));
-				const double fps = (g_verified_n.load() - n0) / (MonoSec() - t0);
-				if (window < 3 || window % 30 == 0) LogJson("{\"event\":\"auto_framegen\",\"real_fps\":%.1f}", fps);
-				if (fps > 1.0 && fps < kFgAutoBelowFps && g_fg_changes.load() == changes) {
-					SetFrameGen(static_cast<FrameGenMode>(fg));
-					LogJson("{\"event\":\"auto\",\"framegen\":\"%s\",\"real_fps\":%.1f}", FrameGenName(static_cast<FrameGenMode>(fg)), fps);
-					break;
-				}
-			}
+			FgWhenSlow(fg, g_verified_n);
 		}
 	}).detach();
 }
@@ -6706,15 +6719,19 @@ bool PssrSession() {
 // profile's composite hashes, FgHudlessShaderMatch, as on the TAA route). After David's 8b5f492d9, which does this for FSR 3 2x; MAKO needs no camera (makoFlow.comp
 // uses depth only to order surfaces), so the projection match his guides wait for is not needed here.
 bool PssrMakoFg() {
-	return g_framegen.load(std::memory_order_relaxed) == static_cast<int>(FrameGenMode::Mako) &&
+	return IsMako(static_cast<FrameGenMode>(g_framegen.load(std::memory_order_relaxed))) &&
 	       Libs::Graphics::MakoFrameGen::LocalSelected() && PssrSession();
 }
-// FSR 3 FG on the PSSR route (KYTY_FRAMEGEN=fsr3, fixed 2x; the dynamic cadence is not taken): the same guides and
+// FSR 3 FG on the PSSR route (KYTY_FRAMEGEN=fsr3, fsr3_dynamic, or auto once it starts): the same guides and
 // HUD-less frame as PssrMakoFg, its camera planes from the packet's depth_range (FgEmit). After David's 8b5f492d9
-// (KYTY_PSSR_FRAMEGEN on his gtaPssrInstall.h route).
+// (KYTY_PSSR_FRAMEGEN on his gtaPssrInstall.h route, fixed 2x only).
 bool PssrFrameGen() {
-	return PssrMakoFg() || (g_framegen.load(std::memory_order_relaxed) == static_cast<int>(FrameGenMode::Fsr3) && PssrSession());
+	const int m = g_framegen.load(std::memory_order_relaxed);
+	return PssrMakoFg() || ((m == static_cast<int>(FrameGenMode::Fsr3) || m == static_cast<int>(FrameGenMode::Fsr3Dynamic)) && PssrSession());
 }
+// (KYTY_FRAMEGEN=auto on the PSSR route) Packets handed to the upscaler: the real frames FgWhenSlow counts there (the
+// TAA self-check that starts it on the TAA route never runs on this route).
+std::atomic<int> g_pssr_frames {0};
 std::atomic<bool> g_pssr_reverse_depth {true}; // the last queued packet's kReverseDepth (FgDepthFlags)
 struct PssrState {
 	std::mutex          m;
@@ -6723,8 +6740,26 @@ struct PssrState {
 	Temporal::History   history;       // the last packet handed to the helper
 	uint32_t            context_generation = 0;
 	uint64_t            seen = 0, linear = 0, refused = 0, hlx = 0, table = 0;
+	float               projection[16] {}; // (KYTY_PSSR_FG_LIVE_FOV) the scene pass's projection, until the next packet
+	bool                projection_valid = false;
+	uint64_t            projection_matched = 0, projection_missed = 0;
 };
 PssrState g_pssr;
+// KYTY_PSSR_FG_LIVE_FOV=1 (default off): FSR 3 FG on the PSSR route takes its vertical FOV from the scene's live
+// projection instead of the profile's placeholder (GTA VI has none: 1.0 rad), when that projection matches the packet
+// (PssrBridge::MatchProjection: depth_range = its near/far, the packet's jitter = its offsets). After David's
+// 1c53e545a / 8b5f492d9 (ObservePssrPass). Read once.
+bool PssrLiveFovWanted() {
+	static const bool v = [] {
+		const char* e = std::getenv("KYTY_PSSR_FG_LIVE_FOV");
+		return e != nullptr && std::strcmp(e, "1") == 0;
+	}();
+	const int m = g_framegen.load(std::memory_order_relaxed);
+	return v && (m == static_cast<int>(FrameGenMode::Fsr3) || m == static_cast<int>(FrameGenMode::Fsr3Dynamic)) && PssrSession();
+}
+// GTA VI 01.002.001, PSSR route: the scene compute pass whose descriptor table (user data 2-3) holds at +0xd0 a pointer
+// to a constant block with this frame's projection at dwords 16..31 (David's capture, 1c53e545a).
+constexpr uint64_t kPssrSceneCsHash = 0x9de67a7435960e6aull;
 // A descriptor's shape for the log: no address (only whether it is present), nothing read from guest memory.
 std::string PssrDescribe(const uint32_t (&words)[8]) {
 	const auto t = PssrBridge::Tex(words);
@@ -6785,6 +6820,18 @@ const char* QueuePssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs:
 		s->pssr_range[0] = e.depth_range[0]; // (frame generation only; the upscaler keeps the profile's planes)
 		s->pssr_range[1] = e.depth_range[1];
 	}
+	if (g_pssr.projection_valid && PssrLiveFovWanted()) {
+		Temporal::CameraPlanes camera;
+		const bool matched = PssrBridge::MatchProjection(r, e, g_pssr.projection, &camera);
+		if (matched) s->pssr_fov = camera.fov_y;
+		const uint64_t n = matched ? ++g_pssr.projection_matched : ++g_pssr.projection_missed;
+		if (n <= 2 || (g_pssr.projection_matched + g_pssr.projection_missed) % 1800 == 0) {
+			LogJson("{\"event\":\"pssr_live_fov\",\"matched\":%d,\"fov\":%.6g,\"near\":%.6g,\"far\":%.6g,\"matches\":%llu,\"misses\":%llu}",
+			        matched ? 1 : 0, camera.fov_y, camera.near_plane, camera.far_plane,
+			        static_cast<unsigned long long>(g_pssr.projection_matched), static_cast<unsigned long long>(g_pssr.projection_missed));
+		}
+	}
+	g_pssr.projection_valid = false; // (one packet per scene pass)
 	SetField<float>(*s, 0x724, Prof().taa_fov);
 	SetField<float>(*s, 0x728, 1.0f);
 	SetField<float>(*s, 0x72c, 1.0f);
@@ -6802,6 +6849,29 @@ const char* QueuePssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs:
 	return nullptr;
 }
 } // namespace
+
+// (KYTY_PSSR_FG_LIVE_FOV) A compute dispatch on the gfx ring: the scene pass's projection, kept for the next packet.
+// Shader hashes are cached per thread (bounded: cleared past 4096 addresses).
+void PssrObserveDispatch(uint64_t shader, uint64_t table) {
+	if (shader == 0 || table < 0x10000 || !PssrLiveFovWanted()) return;
+	thread_local std::unordered_map<uint64_t, bool> scene;
+	auto it = scene.find(shader);
+	if (it == scene.end()) {
+		const uint64_t hash = CodeHash64(shader);
+		if (hash == 0) return;
+		if (scene.size() >= 4096) scene.clear();
+		it = scene.emplace(shader, hash == kPssrSceneCsHash).first;
+	}
+	if (!it->second) return;
+	uint64_t base = 0;
+	float    projection[16] {};
+	if (TryRead(table + 0xd0, &base, 8) != 8 || base < 0x10000 || base > 0x7fffffffff80ull ||
+	    TryRead(base + 64, projection, sizeof(projection)) != sizeof(projection))
+		return;
+	std::lock_guard lock(g_pssr.m);
+	std::memcpy(g_pssr.projection, projection, sizeof(projection));
+	g_pssr.projection_valid = true;
+}
 
 void PreparePssr() {
 	// The control buffer, here and not on the translation thread (a KFD allocation there can wait behind its own GPU work).
@@ -6859,6 +6929,11 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 					g_pssr.history            = next;
 					g_pssr.context_generation = e.context_generation;
 					g_pssr.hlx++;
+					if (g_pssr_frames.fetch_add(1) == 0 && g_fg_when_slow.load()) {
+						if (const int fg = g_auto_framegen.exchange(0); fg != 0) {
+							std::thread([fg] { FgWhenSlow(fg, g_pssr_frames); }).detach();
+						}
+					}
 				} else {
 					reason = "pack";
 				}
@@ -7211,7 +7286,7 @@ uint32_t FgDepthFlags() {
 }
 void SetFrameGen(FrameGenMode m) {
 	// MAKO FG (chosen at start) needs no profile: Off and Mako only. FSR 3 needs the title's profile.
-	if (Libs::Graphics::MakoFrameGen::Selected() ? m != FrameGenMode::Off && m != FrameGenMode::Mako : !TitleSupported()) return;
+	if (Libs::Graphics::MakoFrameGen::Selected() ? m != FrameGenMode::Off && !IsMako(m) : !TitleSupported()) return;
 	if (!(Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3)) ImagePipeline::ClearFallback("framegen_cadence"); // (runs as asked)
 	if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) {
 		m = FrameGenMode::Fsr3Dynamic;
@@ -7316,7 +7391,7 @@ bool FgMemoryTick() {
 	return FgWanted();
 }
 bool FrameGenActive() {
-	return (TitleSupported() || FrameGen() == FrameGenMode::Mako) && FgWanted();
+	return (TitleSupported() || IsMako(FrameGen())) && FgWanted();
 }
 std::string FrameGenStatus() {
 	std::lock_guard lock(g_fg_status_mutex);
@@ -7328,6 +7403,7 @@ const char* FrameGenName(FrameGenMode m) {
 		case FrameGenMode::Fsr3: return "FSR 3.1.4 FG (2x)";
 		case FrameGenMode::Fsr3Dynamic: return "FSR 3.1.4 FG (dynamic 60)";
 		case FrameGenMode::Mako: return "MAKO FG (2x)"; // (MAKO FG's terms: the setting names it)
+		case FrameGenMode::MakoDynamic: return "MAKO FG (dynamic 60)";
 		default: return "?";
 	}
 }
@@ -7752,6 +7828,7 @@ bool FgHudlessWanted() {
 }
 bool FgHudlessShaderMatch(uint64_t) { return false; }
 void FgPssrDisplayDraw(uint64_t, uint64_t, uint32_t) {}
+void PssrObserveDispatch(uint64_t, uint64_t) {}
 void NoteKeepTaaShader(uint64_t, bool) {}
 bool FgHudlessReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHudlessReplayCopy(uint64_t, uint32_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }
