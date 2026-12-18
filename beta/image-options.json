@@ -447,6 +447,27 @@
           "description": "Handed over at its time."
         }
       ]
+    },
+    {
+      "key": "pro_mode",
+      "label": "Pro console mode",
+      "group": "advanced",
+      "menu_key": "KYTYPS5_TRINITY",
+      "description": "PS5 Pro mode (--trinity) for a game whose param.sfo allows it: the game takes its PS5 Pro paths (PSSR among them) and Kyty adds 1216 MiB to its memory. The game's env file sets it (KYTYPS5_TRINITY=1).",
+      "options": [
+        {
+          "key": "off",
+          "value": "0",
+          "label": "Off",
+          "description": "The base PS5, as the game runs today."
+        },
+        {
+          "key": "on",
+          "value": "1",
+          "label": "On",
+          "description": "PS5 Pro mode from the next start."
+        }
+      ]
     }
   ],
   "reasons": [
@@ -497,6 +518,10 @@
     {
       "code": "start_once",
       "text": "Start the game once to check what this game supports"
+    },
+    {
+      "code": "pro_unchecked",
+      "text": "Pro mode has not started a game on Kyty's native path yet"
     }
   ],
   "when": [

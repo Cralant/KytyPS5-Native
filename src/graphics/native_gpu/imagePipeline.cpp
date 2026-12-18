@@ -484,6 +484,21 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		row(RowKey::MakoPaceLead, s.mako_pace_lead);
 	}
 
+	// -- Advanced, Pro console mode (KYTYPS5_TRINITY, the run script's --trinity; next start): shown on every title, greyed
+	//    with its reason until Pro mode starts a game on the native path (gaps.md G28; ISSUES.md "native PSSR"). The env
+	//    file sets it; a menu-file line is not read by the run script. --
+	{
+		auto& r    = p.Row(RowKey::ProMode);
+		r.visible  = true;
+		r.when     = When::NextStart;
+		r.selected = s.pro_mode ? 1 : 0;
+		for (auto& o: r.options) o.when = When::NextStart;
+		if (!caps.pro_mode_ok) {
+			Off(Opt(r, RowKey::ProMode, "1"), "pro_unchecked");
+			if ((s.env_set & (1u << static_cast<unsigned>(RowKey::ProMode))) == 0) r.reason = "pro_unchecked";
+		}
+	}
+
 	// A row the env file sets: greyed, the env file wins at every start.
 	for (int k = 0; k < kRowCount; k++) {
 		if ((s.env_set & (1u << static_cast<unsigned>(k))) != 0 && p.rows[static_cast<size_t>(k)].reason.empty()) {

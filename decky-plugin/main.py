@@ -461,6 +461,7 @@ IMAGE_KEYS = {
     "KYTY_MAKO_FG_DRAW_AHEAD": ("1", "0"),
     "KYTY_MAKO_FG_HUD_MASK": ("1", "0"),
     "KYTY_MAKO_FG_PACE_LEAD": ("1", "0"),
+    "KYTYPS5_TRINITY": None,  # (Pro console mode: the game page's PS5 Pro mode row writes the env file; G28)
 }
 PLAN_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "KytyPS5-Native", "plan")
 PLAN_MAX = 256 * 1024  # bytes read from a plan file at most

@@ -95,7 +95,8 @@ export function ImagePipelineSection(props: {
   };
   const rows = (group: string) =>
     catalog.rows
-      .filter((r) => r.group === group && r.options.length > 0 && r.menu_key !== "KYTY_RENDER_RESOLUTION" && shown(r.key))
+      // (Pro console mode: the game page's PS5 Pro mode row, which writes the env file)
+      .filter((r) => r.group === group && r.options.length > 0 && r.menu_key !== "KYTY_RENDER_RESOLUTION" && r.menu_key !== "KYTYPS5_TRINITY" && shown(r.key))
       .map(item);
   const advanced = rows("advanced");
   return (

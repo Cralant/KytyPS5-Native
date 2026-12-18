@@ -139,6 +139,10 @@ inline constexpr Option kOptions_mako_pace_lead[] = {
     {"on", "1", "On", "Default."},
     {"off", "0", "Off", "Handed over at its time."},
 };
+inline constexpr Option kOptions_pro_mode[] = {
+    {"off", "0", "Off", "The base PS5, as the game runs today."},
+    {"on", "1", "On", "PS5 Pro mode from the next start."},
+};
 inline constexpr Row kRows[] = {
     {"render", "Render resolution", nullptr, "graphics", "KYTY_RENDER_RESOLUTION", "How big the game renders. Game: what it renders on a PS5. Scale: a share of that, in the game's current mode. Fixed: one height.", kOptions_render, 3},
     {"render_value", "Scale", "Height", "graphics", "KYTY_RENDER_RESOLUTION", "The render size: the row shows the height it comes to, and with a Kyty upscaler the DLSS ratio name for the output.", nullptr, 0},
@@ -156,6 +160,7 @@ inline constexpr Row kRows[] = {
     {"mako_draw_ahead", "MAKO FG real frame drawn ahead", nullptr, "advanced", "KYTY_MAKO_FG_DRAW_AHEAD", "The real frame's screen image is drawn right after the generated frame, so at its time it only has to be handed over. GTA VI: refreshes at the shortest 8.33 ms 36.9 -> 28.4 %, fps 47.39 against 47.62 (n=3+3).", kOptions_mako_draw_ahead, 2},
     {"mako_hud_mask", "MAKO FG HUD mask", nullptr, "advanced", "KYTY_MAKO_FG_HUD_MASK", "With Kyty's runtime: keeps the HUD in place in generated frames, found by comparing each frame with the game's HUD-less frame (fixed HUD text no longer looks doubled). Needs a profile with a HUD-less frame (GTA VI). No measurable fps cost, +0.4 ms to ready (n=3).", kOptions_mako_hud_mask, 2},
     {"mako_pace_lead", "MAKO FG pacing lead", nullptr, "advanced", "KYTY_MAKO_FG_PACE_LEAD", "The real frame is handed over early by how late it has been so far (up to 2 ms), so it reaches the screen at its time. GTA VI with draw-ahead: even 9-12.5 ms refreshes 57.3 -> 61.7 % (n=1).", kOptions_mako_pace_lead, 2},
+    {"pro_mode", "Pro console mode", nullptr, "advanced", "KYTYPS5_TRINITY", "PS5 Pro mode (--trinity) for a game whose param.sfo allows it: the game takes its PS5 Pro paths (PSSR among them) and Kyty adds 1216 MiB to its memory. The game's env file sets it (KYTYPS5_TRINITY=1).", kOptions_pro_mode, 2},
 };
 inline constexpr Text kReasons[] = {
     {"no_hook", "Not available for this game"},
@@ -170,6 +175,7 @@ inline constexpr Text kReasons[] = {
     {"set_by_env", "Set by the env file"},
     {"fg_not_fixed", "Not with FSR 3 frame generation's dynamic or automatic cadence: the PSSR route takes fixed 2x only"},
     {"start_once", "Start the game once to check what this game supports"},
+    {"pro_unchecked", "Pro mode has not started a game on Kyty's native path yet"},
 };
 inline constexpr Text kWhen[] = {
     {"live", "Changes now"},

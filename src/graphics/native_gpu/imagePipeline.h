@@ -45,6 +45,7 @@ enum class RowKey : uint8_t {
 	MakoDrawAhead,
 	MakoHudMask,
 	MakoPaceLead,
+	ProMode,
 	Count
 };
 constexpr int kRowCount = static_cast<int>(RowKey::Count);
@@ -76,6 +77,7 @@ struct TitleCaps {
 	bool             preset_rows     = false;     // no backend, but render preset patches for the next start (gaps.md G15)
 	int              ps5_h           = 0;         // the game's own render height now (0 unknown)
 	int              output_h        = 2160;      // the title's output height
+	bool             pro_mode_ok     = false;     // PS5 Pro mode (--trinity) started a game on the native path: none yet (G28)
 };
 
 struct ImageSettings {
@@ -95,6 +97,7 @@ struct ImageSettings {
 	bool                     mako_draw_ahead = true; // KYTY_MAKO_FG_DRAW_AHEAD, _HUD_MASK, _PACE_LEAD (on by default)
 	bool                     mako_hud_mask   = true;
 	bool                     mako_pace_lead  = true;
+	bool                     pro_mode        = false; // KYTYPS5_TRINITY=1 (the env file; Pro console mode row)
 	unsigned                 env_set    = 0;  // bit (1 << RowKey): the env file sets that row (greyed, it wins)
 };
 

@@ -851,6 +851,7 @@ V2Image V2ImageNow() {
 	n.fps_cap             = VideoOut::VideoOutFlipRateOverride();
 	n.hlx_vulkan          = HlxBackendNext() == "vulkan";
 	n.env_set             = IP::EnvSetRows(std::getenv("KYTY_ENV_FILE_KEYS")); // (greyed: the env file wins; G21)
+	if (const char* tr = std::getenv("KYTYPS5_TRINITY")) n.pro_mode = std::strcmp(tr, "1") == 0; // (this start's; G28)
 	if (!next.fit.empty()) {
 		n.fit = next.fit == "1";
 	} else {
@@ -2494,7 +2495,8 @@ void V2GraphicsRows(V2Page& p, const MenuState& /*state*/) {
 
 	// -- Advanced --
 	bool advanced = false;
-	for (const RowKey k: {RowKey::HlxBackend, RowKey::Fit, RowKey::MakoRuntime, RowKey::MakoDrawAhead, RowKey::MakoHudMask, RowKey::MakoPaceLead}) {
+	for (const RowKey k: {RowKey::HlxBackend, RowKey::Fit, RowKey::MakoRuntime, RowKey::MakoDrawAhead, RowKey::MakoHudMask, RowKey::MakoPaceLead,
+	                      RowKey::ProMode}) {
 		if (!shown(k)) continue;
 		if (!advanced) heading("advanced");
 		advanced = true;
@@ -2508,6 +2510,7 @@ void V2GraphicsRows(V2Page& p, const MenuState& /*state*/) {
 		                : k == RowKey::MakoRuntime   ? (im.want.mako_kyty ? 0 : 1)
 		                : k == RowKey::MakoDrawAhead ? (im.want.mako_draw_ahead ? 0 : 1)
 		                : k == RowKey::MakoHudMask   ? (im.want.mako_hud_mask ? 0 : 1)
+		                : k == RowKey::ProMode       ? (im.want.pro_mode ? 1 : 0)
 		                                             : (im.want.mako_pace_lead ? 0 : 1);
 		push(cat_row(k, sel));
 	}
