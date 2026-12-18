@@ -797,6 +797,7 @@ struct V2Image {
 	IP::DisplayState  disp;
 	IP::Plan          plan_now, plan;
 };
+std::string V2Strip(std::string v); // (below)
 V2Image V2ImageNow() {
 	using namespace NativeUpscaler;
 	V2Image          im;
@@ -876,6 +877,21 @@ V2Image V2ImageNow() {
 	                       (next.framegen.empty() ? im.now.fg_not_fixed : FgNotFixed(next.framegen.c_str()));
 	im.plan_now = IP::Resolve(c, n, im.disp, IP::MemBudget {});
 	im.plan     = IP::Resolve(c, im.want, im.disp, IP::MemBudget {});
+	// The render rows' steps as this backend offers them now, for the plan file: Decky's rows use them instead of its own
+	// lists (gaps.md G27). Value row: "scale:<N>" then "fixed:<H>", with the menu's text; Lowest: the floor heights.
+	if (v.backend != RrBackend::None && !v.unavailable) {
+		auto& rv = im.plan.rows[static_cast<size_t>(IP::RowKey::RenderValue)].values;
+		for (const int pct: v.scales) {
+			if (rv.size() < 32) rv.push_back({"scale:" + std::to_string(pct), V2Strip(RrValueText(v, RrShown {RR::Choice {RR::Kind::Scale, pct}}))});
+		}
+		for (const int h: v.heights) {
+			if (rv.size() < 32) rv.push_back({"fixed:" + std::to_string(h), V2Strip(RrValueText(v, RrShown {RR::Choice {RR::Kind::Fixed, h}}))});
+		}
+		auto& lo = im.plan.rows[static_cast<size_t>(IP::RowKey::Lowest)].values;
+		for (const int h: RrFloorHeights(v, im.want.render)) {
+			if (lo.size() < 32) lo.push_back({std::to_string(h), std::to_string(h) + "p"});
+		}
+	}
 	return im;
 }
 // The option `i` of row `k` as the plan has it (ok, reason, when).

@@ -627,6 +627,24 @@ void EnvSetBlock() {
 	CHECK(p.Row(RowKey::Sharpen).reason.empty());
 }
 
+// The render rows' steps in the plan file (G27: the menu fills them, Decky reads them), bounded at 32.
+void PlanValuesBlock() {
+	using namespace ImagePipeline;
+	TitleCaps c;
+	c.title_id = "PPSA07631";
+	c.backend  = Backend::Bounds;
+	Plan p     = Resolve(c, ImageSettings {}, DisplayState {}, MemBudget {});
+	auto& rv   = p.rows[static_cast<size_t>(RowKey::RenderValue)].values;
+	for (int i = 0; i < 40; i++) rv.push_back({"scale:" + std::to_string(100 - i), std::to_string(100 - i) + " %"});
+	p.rows[static_cast<size_t>(RowKey::Lowest)].values.push_back({"720", "720p"});
+	const auto j = nlohmann::json::parse(PlanJson(p, c, ImageSettings {}, DisplayState {}, 0), nullptr, false);
+	CHECK(!j.is_discarded() && j["backend"] == "bounds");
+	for (const auto& r: j["rows"]) {
+		if (r["key"] == "render_value") CHECK(r["values"].size() == 32 && r["values"][0]["value"] == "scale:100");
+		if (r["key"] == "lowest") CHECK(r["values"].size() == 1 && r["values"][0]["value"] == "720");
+	}
+}
+
 int main() {
 	CatalogMatchesJson();
 	GtaBlock();
@@ -641,6 +659,7 @@ int main() {
 	MigrationBlock();
 	RegionBlock();
 	PresetRowsBlock();
+	PlanValuesBlock();
 	EnvSetBlock();
 	StartOutputBlock();
 	DisplayHdrBlock();
