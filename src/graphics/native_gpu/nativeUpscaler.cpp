@@ -1,5 +1,6 @@
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/native_gpu/imageOptionsCatalog.h"
+#include "graphics/native_gpu/imagePipeline.h"
 #include "graphics/presentation/postFx.h" // (the Sharpening row in both branches)
 
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
@@ -3207,6 +3208,11 @@ void ApplySharpen() {
 	const bool kyty = g_upscaler.load() != static_cast<int>(UpscalerKind::Game);
 	g_sharpness     = kyty ? step : -1;
 	Libs::Graphics::PostFx::SetSharpenStep(step, kyty);
+	// Where the Sharpening row's step went (gaps.md G40): the upscaler's own (FSR 3.1's RCAS, HLX's), PostFX CAS (0..100),
+	// off, or none of ours (Game: what the game asks for). Logged at start and on each change of the row or the upscaler.
+	LogJson("{\"event\":\"sharpen\",\"step\":%d,\"to\":\"%s\",\"upscaler\":\"%s\",\"cas\":%d}", step,
+	        ImagePipeline::SharpenTarget(step, kyty), UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())),
+	        !kyty && step > 0 ? step * 10 : 0);
 }
 
 void LoadSettings() {
@@ -3301,11 +3307,11 @@ void LoadSettings() {
 		g_auto_framegen = g_framegen.load();
 		g_framegen      = static_cast<int>(FrameGenMode::Off);
 	}
+	ApplySharpen(); // (before the settings line, so its "sharpness" is the step in effect: G40)
 	LogJson("{\"event\":\"settings\",\"upscaler\":\"%s\",\"auto\":%d,\"preset\":\"%s\",\"level\":%d,\"output_h\":%d,\"sharpness\":%d,\"framegen\":\"%s\"}",
 	        UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())), g_auto.load() ? 1 : 0, PresetName(static_cast<Preset>(g_preset.load())),
 	        g_level.load(), g_output_h.load(), g_sharpness.load(),
 	        FrameGenName(static_cast<FrameGenMode>(g_auto.load() ? g_auto_framegen.load() : g_framegen.load())));
-	ApplySharpen();
 }
 // Writes the title's own fixed-level override every frame (game thread, at prepare_inputs). A level below the
 // title's table (16+: 1792x1008 .. 768x432, same 128x72 grid) replaces level 15's entry while selected, and

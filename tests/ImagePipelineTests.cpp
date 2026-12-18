@@ -536,6 +536,33 @@ void RegionBlock() {
 	CHECK(CostText(RowKey::Upscaler, "fsr3", "PPSA01342").rfind("Measured here:", 0) == 0);
 }
 
+// The Sharpening step's target, as the log names it (G40), and the plan's HDR flag (G38: the menu fills it).
+void SharpenTargetAndHdrBlock() {
+	using namespace ImagePipeline;
+	CHECK(std::string(SharpenTarget(-1, true)) == "game");
+	CHECK(std::string(SharpenTarget(0, false)) == "off");
+	CHECK(std::string(SharpenTarget(5, true)) == "upscaler");
+	CHECK(std::string(SharpenTarget(5, false)) == "cas");
+	// The user's GTA VI file after migration: KYTY_SHARPEN=5 with the game's own upscaler goes to CAS 50.
+	CHECK(StartSharpen("5", "game", nullptr, nullptr) == 5 && std::string(SharpenTarget(5, false)) == "cas");
+	TitleCaps c;
+	c.title_id = "PPSA38500";
+	const Plan p = Resolve(c, ImageSettings {}, DisplayState {true, 60}, MemBudget {});
+	CHECK(PlanJson(p, c, ImageSettings {}, DisplayState {true, 60}, 0).find("\"hdr\": true") != std::string::npos);
+	CHECK(PlanJson(p, c, ImageSettings {}, DisplayState {}, 0).find("\"hdr\": false") != std::string::npos);
+}
+
+// The Sharpening step's target, as the log names it (G40).
+void SharpenTargetBlock() {
+	using namespace ImagePipeline;
+	CHECK(std::string(SharpenTarget(-1, true)) == "game");
+	CHECK(std::string(SharpenTarget(0, false)) == "off");
+	CHECK(std::string(SharpenTarget(5, true)) == "upscaler");
+	CHECK(std::string(SharpenTarget(5, false)) == "cas");
+	// KYTY_SHARPEN=5 with the game's own upscaler goes to CAS (50).
+	CHECK(StartSharpen("5", "game", nullptr, nullptr) == 5 && std::string(SharpenTarget(5, false)) == "cas");
+}
+
 int main() {
 	CatalogMatchesJson();
 	GtaBlock();
@@ -550,6 +577,8 @@ int main() {
 	MigrationBlock();
 	RegionBlock();
 	PresetRowsBlock();
+	SharpenTargetBlock();
+	SharpenTargetAndHdrBlock();
 	if (g_failed != 0) {
 		std::fprintf(stderr, "ImagePipelineTests: %d failed\n", g_failed);
 		return 1;
