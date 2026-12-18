@@ -7,6 +7,7 @@
 // 1c53e545a, e3c55e44e, bf81e0d2a (gtaPssrInstall.h).
 
 #include "common/virtualMemory.h"
+#include "graphics/native_gpu/imagePipeline.h"
 #include "graphics/native_gpu/imageOptionsCatalog.h"
 #include "kernel/memory.h"
 #include "loader/elf.h"
@@ -74,6 +75,8 @@ inline bool Install(Program* p) {
 	if (opt == nullptr || std::strcmp(opt, "1") != 0 || Enabled()) return true;
 	const auto refuse = [](const char* why, const char* detail = "") {
 		std::fprintf(stderr, "[pssr-base] not installed: %s%s (the title runs as without KYTY_PSSR_BASE)\n", why, detail);
+		// The Image source row's fallback (gaps.md G47 D2): the status line, a notice and the plan file say it
+		ImagePipeline::ReportFallback("source", "PSSR (as on PS5 Pro)", "Standard", std::string(why) + detail);
 		return true;
 	};
 	const auto eq = [](const char* key, const char* value) {

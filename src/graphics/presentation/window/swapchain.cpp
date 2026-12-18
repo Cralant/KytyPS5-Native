@@ -726,6 +726,9 @@ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
 	if (Config::HdrEnabled() && !IsHdrSupported()) {
 		LOGF("HDR10 surface unavailable; using SDR output\n");
 	}
+	if (m_hdr_requested && !m_hdr_active) { // (G47 E2: the status line, a notice, the plan file)
+		ImagePipeline::ReportFallback("hdr", "HDR", "SDR", "the display surface offers no HDR10 format");
+	}
 	if (formats.size() == 1 && formats.front().format == vk::Format::eUndefined) {
 		return {vk::Format::eR8G8B8A8Unorm, vk::ColorSpaceKHR::eSrgbNonlinear};
 	}
@@ -820,6 +823,8 @@ void Swapchain::Create() {
 	if (std::find(surface.present_modes.begin(), surface.present_modes.end(),
 	              create_info.presentMode) == surface.present_modes.end()) {
 		LOGF("warning: requested present mode is unavailable; falling back to Fifo\n");
+		ImagePipeline::ReportFallback("present_mode", vk::to_string(create_info.presentMode), "Fifo",
+		                              "the display does not offer it"); // (G47 E4)
 		create_info.presentMode = vk::PresentModeKHR::eFifo;
 	}
 	create_info.clipped = VK_TRUE;

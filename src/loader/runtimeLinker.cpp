@@ -10,6 +10,7 @@
 #include "loader/demonsScreamRecovery.h"
 #include "common/logging/log.h"
 #include "common/platform/sysDbg.h"
+#include "graphics/native_gpu/imagePipeline.h"
 #include "common/profiler.h"
 #include "common/singleton.h"
 #include "common/stringUtils.h"
@@ -337,6 +338,18 @@ void LiveRenderScaleSetup(const Program* program) {
 			}
 			::printf("render resolution: KYTY_RENDER_RESOLUTION=%s: %s (the game's scale %.7f, up to %.7f, output %d lines)\n", rr,
 			         taa ? "applied at start" : "not applied: the start's upscaler is not the game's TAA", game, top, out);
+			// With a Kyty upscaler the render size is its startup preset's (the run script picks the preset nearest the
+			// choice: G39): said when it is not the size asked (gaps.md G47 B5).
+			const char* pre = std::getenv("KYTY_UPSCALE_PRESET");
+			int         ph  = 0;
+			for (const auto& e: ImagePipeline::Catalog::kPresetHeights) {
+				if (pre != nullptr && std::strcmp(pre, e.preset) == 0) ph = e.height;
+			}
+			if (!taa && !(c.kind == RenderResolution::Kind::Fixed && c.value == ph)) {
+				const std::string asked = c.kind == RenderResolution::Kind::Fixed ? std::to_string(c.value) + "p" : "Scale " + std::to_string(c.value) + " %";
+				ImagePipeline::ReportFallback("render", asked, ph > 0 ? std::to_string(ph) + "p (the " + pre + " preset)" : "the upscaler's preset size",
+				                              "with Kyty's upscalers the render size is a preset's, set at start");
+			}
 		}
 	}
 	g_live_scale         = LiveScalePair(s0);

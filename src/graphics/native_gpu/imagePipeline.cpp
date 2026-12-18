@@ -615,7 +615,8 @@ std::string StatusLine(const Plan& plan, const TitleCaps& caps, const ImageSetti
 		line += "the game's size";
 	}
 	const bool kyty = caps.profile && s.upscaler != Upscaler::Game;
-	if (kyty && s.source == Source::Pssr && caps.pssr_path) line += " \xc2\xb7 PSSR";
+	const bool pssr_refused = std::any_of(plan.fallbacks.begin(), plan.fallbacks.end(), [](const Fallback& f) { return f.row == "source"; });
+	if (kyty && s.source == Source::Pssr && caps.pssr_path && !pssr_refused) line += " \xc2\xb7 PSSR"; // (refused: its fallback says so)
 	line += std::string(" \xe2\x86\x92 ") + (caps.profile ? OptionLabel(RowKey::Upscaler, static_cast<int>(s.upscaler)) : "the game's upscaler");
 	line += " \xe2\x86\x92 " + std::to_string(plan.output_h) + "p";
 	line += std::string(" \xc2\xb7 FG ") + (s.framegen == FrameGen::Off ? "off" : OptionLabel(RowKey::FrameGen, static_cast<int>(s.framegen)));
