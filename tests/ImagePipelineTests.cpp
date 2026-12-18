@@ -372,6 +372,9 @@ void Gt7AndPlainBlock() {
 	p = R(Plain(), s);
 	CHECK(!Shown(p, RowKey::Render) && !Shown(p, RowKey::Upscaler) && !Shown(p, RowKey::FrameGen) && !Shown(p, RowKey::Output));
 	CHECK(Shown(p, RowKey::Sharpen) && Shown(p, RowKey::FpsCap));
+	s.fps_cap = 1;
+	CHECK(StatusLine(p, Plain(), s, DisplayState {}).find("cap: Every 2nd refresh") != std::string::npos);
+	s.fps_cap = -1;
 	CHECK(StatusLine(p, Plain(), s, DisplayState {false, 60}) ==
 	      "Renders the game's size \xe2\x86\x92 the game's upscaler \xe2\x86\x92 2160p \xc2\xb7 FG off \xc2\xb7 cap: game");
 }

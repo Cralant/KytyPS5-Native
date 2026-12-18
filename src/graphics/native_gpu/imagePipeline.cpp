@@ -502,8 +502,10 @@ std::string StatusLine(const Plan& plan, const TitleCaps& caps, const ImageSetti
 	line += std::string(" \xc2\xb7 FG ") + (s.framegen == FrameGen::Off ? "off" : OptionLabel(RowKey::FrameGen, static_cast<int>(s.framegen)));
 	if (s.fps_cap < 0) {
 		line += " \xc2\xb7 cap: game";
-	} else {
-		line += " \xc2\xb7 cap " + std::to_string(disp.refresh_hz > 0 ? disp.refresh_hz / (s.fps_cap + 1) : 0);
+	} else if (disp.refresh_hz > 0) {
+		line += " \xc2\xb7 cap " + std::to_string(disp.refresh_hz / (s.fps_cap + 1));
+	} else { // (the refresh rate not known: the catalog's words)
+		line += std::string(" \xc2\xb7 cap: ") + OptionLabel(RowKey::FpsCap, 1 + std::min(s.fps_cap, 2));
 	}
 	return line;
 }
