@@ -563,6 +563,16 @@ void SharpenTargetBlock() {
 	CHECK(StartSharpen("5", "game", nullptr, nullptr) == 5 && std::string(SharpenTarget(5, false)) == "cas");
 }
 
+// The plan's HDR flag comes from DisplayState (G38: the menu fills it from the presentation).
+void DisplayHdrBlock() {
+	using namespace ImagePipeline;
+	TitleCaps c;
+	c.title_id = "PPSA38500";
+	const Plan p = Resolve(c, ImageSettings {}, DisplayState {true, 60}, MemBudget {});
+	CHECK(PlanJson(p, c, ImageSettings {}, DisplayState {true, 60}, 0).find("\"hdr\": true") != std::string::npos);
+	CHECK(PlanJson(p, c, ImageSettings {}, DisplayState {}, 0).find("\"hdr\": false") != std::string::npos);
+}
+
 int main() {
 	CatalogMatchesJson();
 	GtaBlock();
@@ -577,6 +587,7 @@ int main() {
 	MigrationBlock();
 	RegionBlock();
 	PresetRowsBlock();
+	DisplayHdrBlock();
 	SharpenTargetBlock();
 	SharpenTargetAndHdrBlock();
 	if (g_failed != 0) {
