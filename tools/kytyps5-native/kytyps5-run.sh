@@ -515,6 +515,9 @@ def load(path):
 # upscaler's shared textures and context to the job (upscaler memory diet); no line: off. KYTY_HLX_DESPECKLE (0 or 2):
 # the menu's and the plugin's Despeckle row (the composite route's scene clean-up; Kyty's menu changes it live); no line: 1.
 # KYTY_PAD_GLYPHS (0, auto, ps, xbox, steam, switch): the menu's Controller prompts row; no line: auto (the default).
+# The image pipeline's rows (beta/image-options.json): KYTY_SHARPEN (game, off, 1..10; Kyty moves the former
+# KYTY_UPSCALER_SHARPNESS / KYTY_POSTFX_SHARPEN lines to it at the first start), KYTY_IMAGE_SOURCE (standard, pssr: below),
+# and the MAKO FG rows under Advanced (KYTY_MAKO_FG_RUNTIME, _DRAW_AHEAD, _HUD_MASK, _PACE_LEAD).
 user_output = E.get('KYTY_UPSCALE_OUTPUT', '')  # the env file's output resolution (title-defaults' is not the player's)
 menu = os.path.join(config, 'menu', title)
 export('KYTY_MENU_SETTINGS', menu, force=True)
@@ -525,7 +528,9 @@ try:
             k, _, v = line.strip().partition('=')
             if (k in ('KYTY_UPSCALER', 'KYTY_FRAMEGEN', 'KYTY_FLIP_RATE', 'KYTY_UPSCALE_PRESET', 'KYTY_UPSCALE_OUTPUT',
                      'KYTY_UPSCALER_SHARPNESS', 'KYTY_HLX_BACKEND', 'KYTY_RENDER_RESOLUTION',
-                     'KYTY_UPSCALER_FIT', 'KYTY_HLX_DESPECKLE', 'KYTY_PAD_GLYPHS') or k.startswith('KYTY_POSTFX_')) \
+                     'KYTY_UPSCALER_FIT', 'KYTY_HLX_DESPECKLE', 'KYTY_PAD_GLYPHS', 'KYTY_SHARPEN', 'KYTY_IMAGE_SOURCE',
+                     'KYTY_MAKO_FG_RUNTIME', 'KYTY_MAKO_FG_DRAW_AHEAD', 'KYTY_MAKO_FG_HUD_MASK', 'KYTY_MAKO_FG_PACE_LEAD')
+                    or k.startswith('KYTY_POSTFX_')) \
                     and v and not E.get(k):
                 export(k, v)
                 menu_set.add(k)
@@ -538,6 +543,11 @@ lut = os.path.join(config, 'lut', title + '.cube')
 if os.path.isfile(lut): export('KYTY_POSTFX_LUT', lut)
 try: version = json.loads(sys.argv[1]).get('contentVersion', '')
 except ValueError: version = ''
+# Image source PSSR (the menu's and Decky's row, KYTY_IMAGE_SOURCE=pssr): the PSSR route for a title that has one
+# (loader/pssrUnlock.h: GTA VI PPSA38500 01.002.001). Kyty checks the rest at start (pssrUnlockInstall.h) and logs why
+# it refuses. An env file's KYTY_PSSR_BASE wins.
+if E.get('KYTY_IMAGE_SOURCE') == 'pssr' and title == 'PPSA38500' and version == '01.002.001':
+    export('KYTY_PSSR_BASE', '1')
 _exe = []
 def executable():  # the game's eboot.bin (read once, only when needed)
     if not _exe:
