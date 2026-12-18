@@ -436,8 +436,7 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "pssr_live",
           },
           {
-            ...f("KYTY_PSSR_BASE_FREE", "PSSR: give back its unused memory", "Off", "Experimental, with \"PSSR inputs without Pro mode\": the game reserves about 310 MiB for the PS5 Pro's PSSR library; Kyty's PSSR does not use it, so this row gives that memory back to the system (the log's [pssr-base] lines say how much)", [
-              ["1", "On"],
+            ...f("KYTY_PSSR_BASE_FREE", "PSSR: give back its unused memory", "On", "On by default since 2026-12-18, acts only with \"PSSR inputs without Pro mode\" (GTA VI 01.002.001): the game reserves about 310 MiB for the PS5 Pro's PSSR library; Kyty's PSSR does not use it, so that memory goes back to the system (the log's [pssr-base] lines say how much: 272 MiB on a 1080p run). Off: the memory stays taken", [
               ["0", "Off"],
             ]),
             needs: "pssr_base_free",

@@ -33,11 +33,14 @@ inline Renderer ReadRenderer(uintptr_t base, const Title& t) {
 	        u32(t.post_w),     u32(t.post_h),  u32(t.display_w), u32(t.display_h), u32(t.pool)};
 }
 
-// KYTY_PSSR_BASE_FREE=1 (experimental, off by default; only with KYTY_PSSR_BASE=1): see CheckStage.
+// KYTY_PSSR_BASE_FREE (on by default since 2026-12-18; acts only on the KYTY_PSSR_BASE path, GTA VI 01.002.001): unset,
+// empty or 1: on; any other value, 0 included: off. See CheckStage.
 inline bool FreeWanted() {
 	static const bool on = [] {
-		const char* v = std::getenv("KYTY_PSSR_BASE_FREE");
-		return v != nullptr && std::strcmp(v, "1") == 0;
+		const char* v  = std::getenv("KYTY_PSSR_BASE_FREE");
+		const bool  r  = v == nullptr || *v == '\0' || std::strcmp(v, "1") == 0;
+		if (!r) std::fprintf(stderr, "[pssr-base] KYTY_PSSR_BASE_FREE=%s: off, the PSSR library's unused direct memory stays taken\n", v);
+		return r;
 	}();
 	return on;
 }
@@ -66,7 +69,7 @@ inline bool CheckStage(Stage stage, uint64_t addr, uint64_t bytes) {
 	if (stage == Stage::Shared || stage == Stage::Context || stage == Stage::Dispatch) {
 		ok = ok && Ready(*s->title, state, WantedRenderHeight());
 	}
-	// KYTY_PSSR_BASE_FREE=1: the library's blocks are the title's direct memory, resident from their allocation, and
+	// KYTY_PSSR_BASE_FREE (on by default): the library's blocks are the title's direct memory, resident from their allocation, and
 	// Kyty's PSSR library never reads or writes them (the packets go to the native upscaler): their host pages go back.
 	uint64_t released = 0;
 	if (ok && (stage == Stage::Shared || stage == Stage::Context) && FreeWanted()) {
