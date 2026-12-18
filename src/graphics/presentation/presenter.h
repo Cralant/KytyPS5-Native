@@ -81,6 +81,10 @@ private:
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;
 };
+// Whether the Vulkan presentation is HDR10 (PQ) now: the last swapchain made (any thread). The Home menu's status line
+// and the plan file read it (gaps.md G38).
+[[nodiscard]] bool PresentationHdr() noexcept;
+
 } // namespace Libs::Graphics
 
 #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_PRESENTER_H_

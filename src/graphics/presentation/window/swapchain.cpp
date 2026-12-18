@@ -48,6 +48,8 @@
 
 namespace Libs::Graphics {
 
+std::atomic<bool> g_presentation_hdr {false}; // (PresentationHdr: the last swapchain made is HDR10)
+
 struct Presenter::Frame {
 	VulkanImage   image;
 	vk::ImageView view         = nullptr;
@@ -552,6 +554,7 @@ struct Presenter::Impl {
 	// An HDR10 swapchain ends direct flips for the session: gamescope stops taking the X window's own
 	// commits once the window has had a non-sRGB colour space, and a DRI3 pixmap carries no HDR metadata.
 	void NoteSwapchain() {
+		g_presentation_hdr.store(swapchain.HdrActive(), std::memory_order_relaxed);
 		if (swapchain.HdrActive() && !hdr_ever.exchange(true) && direct != nullptr) {
 			direct->Disable("HDR");
 		}
@@ -3427,6 +3430,10 @@ void Presenter::SetMainLayer(Frame& frame) {
 		m_impl->frames.Release(main.frame);
 	}
 	main = {&frame, 0, false};
+}
+
+bool PresentationHdr() noexcept {
+	return g_presentation_hdr.load(std::memory_order_relaxed);
 }
 
 bool Presenter::HdrSwapchainEverUsed() const noexcept {

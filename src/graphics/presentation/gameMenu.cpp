@@ -3,6 +3,7 @@
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/imageOptionsCatalog.h"
 #include "graphics/native_gpu/imagePipeline.h"
+#include "graphics/presentation/presenter.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/deckyBundle.h"
 #include "graphics/presentation/exitVideo.h"
@@ -809,6 +810,7 @@ V2Image V2ImageNow() {
 	c.preset_rows         = v.backend == RrBackend::None && RenderChoices().size() > 1; // (the preset patches: G15)
 	c.ps5_h               = v.ps5_h;
 	c.output_h            = v.output_h > 0 ? v.output_h : 2160;
+	im.disp.hdr           = PresentationHdr(); // (the presenter's swapchain: HDR10 or SDR; G38)
 	auto& n               = im.now;
 	n.render              = RrShownChoice(v).c;
 	n.render_h            = v.backend != RrBackend::None ? RrHeight(v, n.render) : 0;
