@@ -898,6 +898,71 @@ class WrapperOwnTest(unittest.TestCase):
         self.assertEqual(main.FLAG_WRAPPER_OWN, ast.literal_eval(m.group(1)))
 
 
+class ImagePipelineTest(unittest.TestCase):
+    def catalog(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "beta", "image-options.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_bundled_copy(self):
+        """The plugin bundles src/imageOptions.json: the catalog's copy (gen_image_options.py writes it)."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "src", "imageOptions.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), self.catalog())
+
+    def test_keys_match_catalog(self):
+        """Every catalog row with options writes a key the backend takes, with exactly the catalog's values."""
+        for row in self.catalog()["rows"]:
+            self.assertIn(row["menu_key"], main.IMAGE_KEYS, row["key"])
+            if row["options"] and row["menu_key"] != "KYTY_RENDER_RESOLUTION":  # (its own setter)
+                self.assertEqual(tuple(o["value"] for o in row["options"]), main.IMAGE_KEYS[row["menu_key"]], row["key"])
+
+    def test_sharpen_start(self):
+        """As ImagePipeline::StartSharpen (tests/ImagePipelineTests.cpp), with the GTA VI menu file of 2026-12-18."""
+        gta = {"KYTY_UPSCALER": "game", "KYTY_FRAMEGEN": "off", "KYTY_FLIP_RATE": "0", "KYTY_UPSCALE_PRESET": "quality",
+               "KYTY_HLX_BACKEND": "d3d12", "KYTY_RENDER_RESOLUTION": "scale:50", "KYTY_POSTFX_SHARPEN": "50"}
+        self.assertEqual(main._sharpen_start(gta), "5")
+        self.assertEqual(main._sharpen_start({"KYTY_UPSCALER": "fsr3", "KYTY_UPSCALER_SHARPNESS": "0.3", "KYTY_POSTFX_SHARPEN": "80"}), "3")
+        self.assertEqual(main._sharpen_start({"KYTY_UPSCALER": "game", "KYTY_UPSCALER_SHARPNESS": "0.3", "KYTY_POSTFX_SHARPEN": "80"}), "8")
+        self.assertEqual(main._sharpen_start({"KYTY_UPSCALER_SHARPNESS": "off"}), "off")
+        self.assertEqual(main._sharpen_start({"KYTY_SHARPEN": "2", "KYTY_POSTFX_SHARPEN": "90"}), "2")
+        self.assertEqual(main._sharpen_start({}), "game")
+
+    def test_plan_file(self):
+        tid = "PPSA38500"
+        os.makedirs(main.PLAN_DIR, exist_ok=True)
+        path = os.path.join(main.PLAN_DIR, tid + ".json")
+        try:
+            self.assertIsNone(main._image_plan(tid)["plan"])
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"schema": "kyty-image-plan", "version": 1, "title": tid, "rows": []}, f)
+            self.assertEqual(main._image_plan(tid)["plan"]["title"], tid)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"schema": "kyty-image-plan", "title": "PPSA00000"}, f)
+            self.assertIsNone(main._image_plan(tid)["plan"])  # another game's
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+
+    def test_set_image_option(self):
+        tid = "PPSA38500"
+        main._title_ok, ok = (lambda t: True), main._title_ok
+        main._ids, ids = (lambda: (os.getuid(), os.getgid())), main._ids
+        try:
+            run = asyncio.run
+            p = main.Plugin()
+            self.assertTrue(run(p.set_image_option(tid, "KYTY_SHARPEN", "7"))["ok"])
+            self.assertEqual(main._keys_read(os.path.join(main.MENU_DIR, tid)).get("KYTY_SHARPEN"), "7")
+            self.assertFalse(run(p.set_image_option(tid, "KYTY_SHARPEN", "11"))["ok"])
+            self.assertFalse(run(p.set_image_option(tid, "KYTY_RENDER_RESOLUTION", "game"))["ok"])
+            self.assertFalse(run(p.set_image_option(tid, "KYTY_NATIVE_RT", "0"))["ok"])
+            self.assertTrue(run(p.set_image_option(tid, "KYTY_SHARPEN", "default"))["ok"])
+            self.assertIsNone(main._keys_read(os.path.join(main.MENU_DIR, tid)).get("KYTY_SHARPEN"))
+        finally:
+            main._title_ok = ok
+            main._ids = ids
+
+
 if __name__ == "__main__":
     unittest.main()
 

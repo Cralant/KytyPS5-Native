@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Writes src/graphics/native_gpu/imageOptionsCatalog.h from beta/image-options.json (the image pipeline's catalog:
+"""Writes src/graphics/native_gpu/imageOptionsCatalog.h and the Decky plugin's copy (decky-plugin/src/imageOptions.json)
+from beta/image-options.json (the image pipeline's catalog:
 rows, options, labels, texts, measured costs; image-pipeline-design.md section 5, "One catalog").
 
 Usage: gen_image_options.py [repository root]      (default: two levels above this script)
@@ -13,6 +14,7 @@ import sys
 
 HEADER = "src/graphics/native_gpu/imageOptionsCatalog.h"
 SOURCE = "beta/image-options.json"
+DECKY = "decky-plugin/src/imageOptions.json"  # the Decky plugin's copy (rollup bundles files under its src only)
 
 
 def cstr(s):
@@ -165,19 +167,23 @@ def main(argv):
     args = [a for a in argv if a != "--check"]
     root = args[0] if args else os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
     with open(os.path.join(root, SOURCE), encoding="utf-8") as f:
-        text = generate(json.load(f))
-    path = os.path.join(root, HEADER)
+        source = f.read()
+    outputs = {HEADER: generate(json.loads(source)), DECKY: source}
     if check:
-        try:
-            with open(path, encoding="utf-8") as f:
-                same = f.read() == text
-        except OSError:
-            same = False
-        print("%s: %s" % (HEADER, "matches" if same else "differs from %s: run %s" % (SOURCE, os.path.basename(__file__))))
-        return 0 if same else 1
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-    print("wrote " + HEADER)
+        bad = 0
+        for name, text in outputs.items():
+            try:
+                with open(os.path.join(root, name), encoding="utf-8") as f:
+                    same = f.read() == text
+            except OSError:
+                same = False
+            bad += 0 if same else 1
+            print("%s: %s" % (name, "matches" if same else "differs from %s: run %s" % (SOURCE, os.path.basename(__file__))))
+        return 1 if bad else 0
+    for name, text in outputs.items():
+        with open(os.path.join(root, name), "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        print("wrote " + name)
     return 0
 
 

@@ -434,6 +434,67 @@ RESOLUTION_WRAPPER_MARK = "KYTY_MENU_OUTPUT_HLX"
 # composite route at or above the render height).
 RESOLUTION_COMPOSITE_MARK = "hlx_comp = bool("
 UPSCALE_OUTPUTS = ("1800", "1440", "1080")
+# The image pipeline (beta/image-options.json, bundled into the game page; image-pipeline-design.md): the menu-file keys
+# its rows write and their values (an option's "" value is no line). tests/test_settings.py checks them against the
+# catalog. Kyty writes what its resolver decided for a game to PLAN_DIR/<title id>.json (graphics/presentation/gameMenu.cpp
+# PlanFileTick); the page greys options from it and, without it, asks to start the game once.
+IMAGE_KEYS = {
+    "KYTY_RENDER_RESOLUTION": None,  # (its own setter, set_render_resolution)
+    "KYTY_UPSCALER": ("game", "fsr3", "hlx_fsr4", "hlx_fsr4_full", "hlx_dlss_e"),
+    "KYTY_IMAGE_SOURCE": ("standard", "pssr"),
+    "KYTY_SHARPEN": ("game", "off") + tuple(str(i) for i in range(1, 11)),
+    "KYTY_HLX_DESPECKLE": ("0", "1", "2"),
+    "KYTY_FRAMEGEN": ("off", "fsr3", "mako"),
+    "KYTY_UPSCALE_OUTPUT": ("", "1800", "1440", "1080"),
+    "KYTY_FLIP_RATE": ("title", "0", "1", "2"),
+    "KYTY_HLX_BACKEND": ("d3d12", "vulkan"),
+    "KYTY_UPSCALER_FIT": ("0", "1"),
+    "KYTY_MAKO_FG_RUNTIME": ("kyty", "host"),
+    "KYTY_MAKO_FG_DRAW_AHEAD": ("1", "0"),
+    "KYTY_MAKO_FG_HUD_MASK": ("1", "0"),
+    "KYTY_MAKO_FG_PACE_LEAD": ("1", "0"),
+}
+PLAN_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "KytyPS5-Native", "plan")
+PLAN_MAX = 256 * 1024  # bytes read from a plan file at most
+
+
+def _sharpen_start(menu):
+    """The Sharpening row's value as Kyty reads it at start (ImagePipeline::StartSharpen): KYTY_SHARPEN, else the
+    former KYTY_UPSCALER_SHARPNESS (with a Kyty upscaler, or alone) or KYTY_POSTFX_SHARPEN (CAS), as steps 1-10."""
+    if menu.get("KYTY_SHARPEN") in IMAGE_KEYS["KYTY_SHARPEN"]:
+        return menu["KYTY_SHARPEN"]
+    up, cas = menu.get("KYTY_UPSCALER_SHARPNESS"), menu.get("KYTY_POSTFX_SHARPEN")
+    kyty = menu.get("KYTY_UPSCALER", "game") not in ("", "game")
+    try:
+        if up and (kyty or not cas):
+            if up == "off":
+                return "off"
+            v = float(up)
+            return "game" if not 0.0 <= v <= 1.0 else ("off" if round(v * 10) == 0 else str(round(v * 10)))
+        if cas:
+            v = int(cas)
+            return "game" if v <= 0 else str(min(max(int(v / 10.0 + 0.5), 1), 10))
+    except ValueError:
+        pass
+    return "game"
+
+
+def _image_plan(tid):
+    """The game page's image pipeline rows: Kyty's plan file for the game (None before its first start with a Kyty that
+    writes one), the menu file's values of the rows' keys and the ones its env file sets (which win)."""
+    plan = None
+    try:
+        with open(os.path.join(PLAN_DIR, tid + ".json"), encoding="utf-8") as f:
+            data = json.loads(f.read(PLAN_MAX))
+        if isinstance(data, dict) and data.get("schema") == "kyty-image-plan" and data.get("title") == tid:
+            plan = data
+    except (OSError, ValueError):
+        pass
+    menu = _keys_read(os.path.join(MENU_DIR, tid))
+    env = _keys_read(os.path.join(ENV_DIR, tid))
+    values = {k: menu[k] for k in IMAGE_KEYS if k in menu}
+    values["KYTY_SHARPEN"] = _sharpen_start(menu)
+    return {"plan": plan, "values": values, "env_sets": {k: env[k] for k in IMAGE_KEYS if k in env}}
 # ~/.config/KytyPS5-Native/env/<title id>: the game's own variables (NAME=VALUE lines, # comments), read
 # last by the launch wrapper, so they win over everything above.
 ENV_DIR = os.path.join(CONFIG_DIR, "env")
@@ -3385,6 +3446,25 @@ class Plugin:
         try:
             await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), "KYTY_UPSCALE_OUTPUT",
                                     None if output == "default" else output)
+        except OSError as e:
+            decky.logger.exception("menu file")
+            return {"ok": False, "log": str(e)}
+        return {"ok": True}
+
+    async def get_image_plan(self, title_id):
+        if not _title_ok(title_id):
+            return {"plan": None, "values": {}, "env_sets": {}}
+        return await asyncio.to_thread(_image_plan, title_id)
+
+    async def set_image_option(self, title_id, key, value):
+        """An image pipeline row's value in the in-game menu's file (IMAGE_KEYS); "default": no line (the env file's or
+        Kyty's default). Kyty reads it at the game's next start; its Home menu shows and changes the same lines."""
+        allowed = IMAGE_KEYS.get(key) if isinstance(key, str) else None
+        if not allowed or not _title_ok(title_id) or not (value == "default" or value in allowed):
+            return {"ok": False, "log": "not an image setting of a game"}
+        try:
+            await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), key,
+                                    None if value in ("default", "") else value)
         except OSError as e:
             decky.logger.exception("menu file")
             return {"ok": False, "log": str(e)}
