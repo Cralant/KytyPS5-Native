@@ -105,6 +105,7 @@ std::pair<uint32_t, uint32_t> OutputSize();           // the title's output (its
 // the title's output), else OutputSize().
 std::pair<uint32_t, uint32_t> TargetSize();
 std::string                   Status(); // one line for the menu
+void                          FallbackTick(); // the upscaler row's fallback into ImagePipeline's store (window thread)
 
 bool Enabled();
 // From AgcCbDispatch: `pc` its return address, `frame` its frame address, `packet` the guest command
