@@ -175,6 +175,7 @@ inline constexpr Text kReasons[] = {
     {"missing:mako_package", "Needs MAKO FG's model: the MAKO FG model row gets it (in-game Graphics tab, or the Decky plugin's Setup tab)"},
     {"missing:mako_dynamic", "Not in this Kyty build"},
     {"missing:hlx_full", "Not in this HelixSR release"},
+    {"missing:hlx_dlss", "Not built on this PC yet: build it with no game running, in the Decky plugin's Setup tab or with --setup-helix-dlss"},
     {"missing:hlx_helper", "The HLX helper is not on this PC"},
     {"missing:helixsr", "No HelixSR release on this PC"},
     {"missing:proton", "Needs Proton 11.0 on this PC"},

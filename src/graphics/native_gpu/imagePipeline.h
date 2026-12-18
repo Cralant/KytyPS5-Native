@@ -8,7 +8,7 @@
 //   not_with:<row>=<value>    another row's value blocks it
 //   hdr_only, sdr_only        only in that display mode
 //   untested                  not checked on this title
-//   missing:<what>            files not on this PC (missing:mako_package, missing:hlx_full)
+//   missing:<what>            files not on this PC (missing:mako_package, missing:hlx_full, missing:hlx_dlss)
 // An option that stays usable can carry a note, a code from the same list: `untested` where the upscaler profile is
 // shipped for this title ID without a check on it (another region's copy, the profile's game.untested_title_ids).
 // A row whose options make no sense in a state is hidden (Image source without a Kyty upscaler or a PSSR path); an
@@ -79,6 +79,7 @@ struct TitleCaps {
 	bool             mako_dynamic    = false;     // this Kyty runs MAKO FG at the dynamic cadence (KYTY_MAKO_DYNAMIC; gaps.md G52)
 	bool             fg_dynamic_only = false;     // the profile sets framegen_cadence: dynamic_only (none today; G37)
 	bool             hlx_full        = true;      // HLX FSR 4.1.2 Full's DLL is in the HelixSR release
+	bool             hlx_dlss        = true;      // HLX DLSS's network is built on this PC (dlls/hlx-dlss/helixsr.dll)
 	std::string      hlx_missing;                 // the run script could not set HLX up: its reason code (KYTY_HLX_MISSING)
 	bool             sdr_composite_only = false;  // the profile's composite route has no HDR pass (upscale_composite.hdr)
 	bool             hlx_backend_row = false;     // the HLX helper has its Vulkan route (the HLX DLSS backend row)

@@ -746,6 +746,16 @@ void GreyBeforehandBlock() {
 	const auto& u = p.Row(RowKey::Upscaler).options;
 	CHECK(u[0].ok && u[1].ok && !u[2].ok && u[2].reason == "missing:proton" && !u[3].ok && !u[4].ok);
 	CHECK(ReasonText("missing:proton") == "Needs Proton 11.0 on this PC");
+	c.hlx_missing = "";
+	c.hlx_dlss    = false; // G65: HLX DLSS not built here: greyed with where to build it, the other HLX ones offered
+	{
+		const Plan  pd = Resolve(c, s, DisplayState {}, MemBudget {});
+		const auto& d  = pd.Row(RowKey::Upscaler).options;
+		CHECK(d[2].ok && d[3].ok && !d[4].ok && d[4].reason == "missing:hlx_dlss");
+		CHECK(ReasonText("missing:hlx_dlss").find("Decky") != std::string::npos);
+	}
+	c.hlx_dlss    = true;
+	c.hlx_missing = "missing:proton";
 	CHECK(ReasonText("missing:hlx_helper").find("HLX helper") != std::string::npos && ReasonText("missing:helixsr").find("HelixSR") != std::string::npos);
 	c.hlx_missing        = "";
 	c.sdr_composite_only = true;

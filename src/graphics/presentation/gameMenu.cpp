@@ -832,6 +832,7 @@ V2Image V2ImageNow() {
 #endif
 	c.fg_dynamic_only     = FgDynamicOnly();
 	c.hlx_full            = UpscalerAvailable(UpscalerKind::HlxFull);
+	c.hlx_dlss            = HlxDlssBuilt();
 	if (const char* m = std::getenv("KYTY_HLX_MISSING")) c.hlx_missing = m; // (run script: HLX not set up; G47)
 	c.sdr_composite_only  = CompositeSdrOnly();
 	c.hlx_backend_row     = HlxBackendOffered();
