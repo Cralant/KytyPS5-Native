@@ -8,6 +8,7 @@
 #include "graphics/native_gpu/nativeBlackbox.h"
 #include "graphics/native_gpu/nativeJobsAhead.h"
 #include "graphics/native_gpu/nativePm4.h"
+#include "graphics/native_gpu/nativeSafeFormsAudit.h"
 #include "graphics/native_gpu/nativeStreamFlush.h"
 #include "graphics/native_gpu/nativeSubmit.h" // KYTY_GEM_BACKING_SUPPORTED + NativeSubmitter
 #include "graphics/native_gpu/nativeWatch.h"
@@ -9562,6 +9563,11 @@ namespace {
 // produces still follow the GPU work they stand for.
 thread_local bool t_pipeline_thread = false;
 
+// KYTY_NATIVE_GPU_SAFEFORMS_AUDIT's reads of guest memory (IB targets, tables): through the backing, as the translator's.
+size_t SafeFormsAuditReader(uint64_t va, void* dst, size_t bytes) {
+	return static_cast<size_t>(Shadow::Instance().ReadGuest(va, dst, bytes));
+}
+
 class Pipeline {
 public:
 	static Pipeline& Instance() {
@@ -10375,6 +10381,11 @@ private:
 			m_pending[kGuestAgrQueue].push_back(Piece {{}, {}, done});
 		}
 		const bool compute = IsGuestComputeQueue(job.queue);
+		// KYTY_NATIVE_GPU_SAFEFORMS_AUDIT=1: what superkeka's direct path would make of the buffer (read only).
+		if (SafeFormsAudit::On() && job.buffer != nullptr && m_native) {
+			SafeFormsAudit::Note(std::span<const uint32_t>(job.buffer, job.size_dw), compute, compute ? nullptr : job.flatten_stop,
+			                     SafeFormsAuditReader);
+		}
 		done->gfx      = !compute && job.buffer != nullptr;
 		done->acb      = compute && job.buffer != nullptr;
 		auto& queue    = m_pending[job.queue];
@@ -10536,6 +10547,9 @@ private:
 		ready.done    = std::move(done);
 		ready.made    = m_emits.load(std::memory_order_relaxed);
 		Shadow::Instance().UseAcbTracker(SlotOf(job.queue), job.queue);
+		if (SafeFormsAudit::On() && job.buffer != nullptr) { // KYTY_NATIVE_GPU_SAFEFORMS_AUDIT=1 (read only)
+			SafeFormsAudit::Note(std::span<const uint32_t>(job.buffer, job.size_dw), true, nullptr, SafeFormsAuditReader);
+		}
 		ready.translated = Shadow::Instance().TranslateAcb(std::span<const uint32_t>(job.buffer, job.size_dw), &ready.t);
 		return ready;
 	}
