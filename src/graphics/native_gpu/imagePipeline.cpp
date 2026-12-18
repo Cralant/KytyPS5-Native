@@ -56,6 +56,15 @@ static_assert(std::size(kUpscalerValues) == static_cast<size_t>(Upscaler::Count)
 } // namespace
 
 // ---- catalog helpers ----
+unsigned EnvSetRows(const char* keys) {
+	unsigned          bits = 0;
+	const std::string list = std::string(",") + (keys != nullptr ? keys : "") + ",";
+	for (int k = 0; k < kRowCount; k++) {
+		const char* m = CatRow(static_cast<RowKey>(k)).menu_key;
+		if (m != nullptr && *m != '\0' && list.find(std::string(",") + m + ",") != std::string::npos) bits |= 1u << static_cast<unsigned>(k);
+	}
+	return bits;
+}
 const char* RowName(RowKey k) {
 	return k < RowKey::Count ? CatRow(k).key : "";
 }

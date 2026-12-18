@@ -528,6 +528,13 @@ user_output = E.get('KYTY_UPSCALE_OUTPUT', '')  # the env file's output resoluti
 menu = os.path.join(config, 'menu', title)
 export('KYTY_MENU_SETTINGS', menu, force=True)
 menu_set = set()  # the keys taken from the menu file
+# The image pipeline rows' keys (beta/image-options.json menu_key; a Decky test compares them) that the env file (or the
+# launcher) sets before the menu file is read: those win over the menu file at every start, so the Home menu greys their
+# rows with "Set by the env file" (gaps.md G21). Names only.
+IMAGE_ROW_KEYS = ('KYTY_RENDER_RESOLUTION', 'KYTY_UPSCALER', 'KYTY_IMAGE_SOURCE', 'KYTY_SHARPEN', 'KYTY_HLX_DESPECKLE',
+                  'KYTY_FRAMEGEN', 'KYTY_UPSCALE_OUTPUT', 'KYTY_FLIP_RATE', 'KYTY_HLX_BACKEND', 'KYTY_UPSCALER_FIT',
+                  'KYTY_MAKO_FG_RUNTIME', 'KYTY_MAKO_FG_DRAW_AHEAD', 'KYTY_MAKO_FG_HUD_MASK', 'KYTY_MAKO_FG_PACE_LEAD')
+export('KYTY_ENV_FILE_KEYS', ','.join(k for k in IMAGE_ROW_KEYS if E.get(k)), force=True)
 try:
     with open(menu, encoding='utf-8') as f:
         for line in f:

@@ -139,6 +139,9 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& want, const DisplayStat
 
 // ---- catalog helpers ----
 const char* RowName(RowKey k);         // the catalog key ("render", ...)
+// The rows whose menu key is in `keys` (comma-separated names, the run script's KYTY_ENV_FILE_KEYS): ImageSettings::env_set
+// bits (gaps.md G21). nullptr or "": none.
+unsigned EnvSetRows(const char* keys);
 const char* RowLabel(RowKey k);        // "Render resolution", ...
 const char* RowGroup(RowKey k);        // "graphics", "display", "advanced"
 const char* RowDescription(RowKey k);
