@@ -152,5 +152,24 @@ if [ -f "$REPO/beta/title-defaults/PPSA01342.json" ]; then
 	ID=TEST00001
 fi
 
+echo "== ASTRO BOT EU (PPSA21567) with the shipped files: David's EU profile, marked, presets offered; a patch only for an executable that has its bytes"
+if [ -f "$REPO/beta/title-defaults/PPSA21567.json" ]; then
+	ID=PPSA21567
+	setup game 0
+	rm -f "$T/bin/title-profiles/"*.json
+	cp "$REPO/beta/title-profiles/PPSA21567-"*.json "$T/bin/title-profiles/"
+	cp "$REPO/beta/title-defaults/PPSA21567.json" "$T/bin/title-defaults/"
+	printf '{"titleId": "%s", "contentVersion": "01.018.000"}\n' "$ID" > "$T/game/sce_sys/param.json"
+	printf 'KYTY_UPSCALER=fsr3\n' > "$C/menu/$ID"
+	run
+	check "profile picked" 'basename "$(envv KYTY_UPSCALER_PROFILE)" | grep -q "^PPSA21567-01.018.000-"'
+	check "marked untested" '[ "$(envv KYTY_MENU_PROFILE_UNTESTED)" = 1 ]'
+	check "title-defaults preset" '[ "$(envv KYTY_UPSCALE_PRESET)" = performance ]'
+	check "patch left out: its original bytes are not in this executable" '[ -z "$(envv KYTY_RENDER_PRESET_PATCH)" ]'
+	check "every preset offered" '[ "$(envv KYTY_MENU_RENDER_PRESETS)" = dlaa,ultra_quality,quality,balanced,performance,ultra_performance ]'
+	rm -rf "$T"
+	ID=TEST00001
+fi
+
 echo "fails: $FAILS"
 [ "$FAILS" = 0 ]
