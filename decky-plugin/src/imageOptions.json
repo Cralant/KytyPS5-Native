@@ -259,6 +259,12 @@
           "value": "mako",
           "label": "MAKO FG (2x)",
           "description": "MAKO FG by Eugenio Segala, CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/), non-commercial; its model files come from your own MAKO FG package. Runs in Kyty with the real frame drawn ahead, the HUD mask and the pacing lead (each under Advanced)."
+        },
+        {
+          "key": "mako_dynamic",
+          "value": "mako_dynamic",
+          "label": "MAKO FG (dynamic 60)",
+          "description": "Generates only the frames the game misses for a steady 60, at the time each refresh shows: none at 60 fps, 15 a second at 45, one per real frame at 30, two at 20. Less generated picture near 60 than 2x, but less even pacing. MAKO FG by Eugenio Segala, CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/), non-commercial; its model files come from your own MAKO FG package. Kyty's runtime only."
         }
       ]
     },
@@ -508,6 +514,10 @@
     {
       "code": "missing:mako_package",
       "text": "Needs the MAKO FG package"
+    },
+    {
+      "code": "missing:mako_dynamic",
+      "text": "Not in this Kyty build"
     },
     {
       "code": "missing:hlx_full",
