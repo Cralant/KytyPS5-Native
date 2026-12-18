@@ -76,6 +76,7 @@ bool CompositeRouteWanted();               // (the startup-preset composite rout
 bool GtaTemporalWanted();                  // (KYTY_GTA_TEMPORAL; defined with TakeComposite's helpers)
 bool PssrSession();                        // (KYTY_NATIVE_PSSR=hlx-hdr in Pro mode on GTA VI; defined with PssrPacket)
 bool PssrMakoFg();                         // (KYTY_FRAMEGEN=mako on that route; defined with PssrSession)
+bool PssrFrameGen();                       // (PssrMakoFg or KYTY_FRAMEGEN=fsr3 on that route; defined with PssrSession)
 int  DespeckleMode();                      // (the composite route's colour copy; defined with TakeComposite's helpers)
 void DespeckleStore(int mode);
 int  TargetHeight(UpscalerKind u, int output_h); // (the composite route's HLX output)
@@ -141,6 +142,7 @@ struct Snapshot {
 	uint64_t                   source_id    = 0;
 	bool                       early_guides = false, live_camera = false;
 	Temporal::CameraPlanes     camera {};
+	float                      pssr_range[2] {}; // (stage kPssrStage) the packet's depth_range, for FSR 3 FG's camera planes
 	uint32_t                   pssr_flags = 0; // (KYTY_NATIVE_PSSR=hlx-hdr, stage kPssrStage) the helper's creation flags
 	std::array<Resource, kResCount> res {};
 	std::array<std::array<uint32_t, 2>, kResCount> dims {}; // this frame's packed extent per resource
@@ -1990,6 +1992,12 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 	f.near_plane = s.Field<float>(0x71c);
 	f.far_plane  = s.Field<float>(0x720);
 	f.fov_y      = s.Field<float>(0x724);
+	if (s.stage == kPssrStage && s.pssr_range[0] > 0.0f && s.pssr_range[1] > s.pssr_range[0]) {
+		// (PSSR route) The packet's depth_range: GTA VI's projection near and far planes (David's 1c53e545a matched them
+		// against the scene's projection matrix). The FOV stays the profile's: the packet carries none.
+		f.near_plane = s.pssr_range[0];
+		f.far_plane  = s.pssr_range[1];
+	}
 	{
 		std::lock_guard lock(g_fg.mutex);
 		g_fg.frame[k]      = f;
@@ -6252,10 +6260,10 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 	// (a statically discovered TAA still calibrating: guide and luminance planes only; the title's TAA stays)
 	// (KYTY_NATIVE_PSSR=hlx-hdr) A PSSR packet's boundary has no title TAA for RuntimeVerified/Decide: PssrPacket has checked
 	// the packet's contract and the helper's layout. No calibration or FSR3 pool on it; frame generation guides only for
-	// MAKO FG (PssrMakoFg), from the packet's own depth and motion.
+	// MAKO FG or fixed FSR 3 FG (PssrFrameGen), from the packet's own depth and motion.
 	const bool pssr        = s->stage == kPssrStage;
 	const bool calibrating = !pssr && Calibrating();
-	const bool fg      = (pssr ? PssrMakoFg() : RuntimeVerified()) && FgGuidesWanted() && FgReady(*s) && g_dev.control.cpu != nullptr;
+	const bool fg      = (pssr ? PssrFrameGen() : RuntimeVerified()) && FgGuidesWanted() && FgReady(*s) && g_dev.control.cpu != nullptr;
 	// (and, for a resolve with two outputs, until the displayed one is known)
 	const bool upscale = pssr ? mode == Mode::Hlx
 	                     : calibrating || !OutputsDecided() || mode == Mode::Off ? false
@@ -6561,6 +6569,12 @@ bool PssrMakoFg() {
 	return g_framegen.load(std::memory_order_relaxed) == static_cast<int>(FrameGenMode::Mako) &&
 	       Libs::Graphics::MakoFrameGen::LocalSelected() && PssrSession();
 }
+// FSR 3 FG on the PSSR route (KYTY_FRAMEGEN=fsr3, fixed 2x; the dynamic cadence is not taken): the same guides and
+// HUD-less frame as PssrMakoFg, its camera planes from the packet's depth_range (FgEmit). After David's 8b5f492d9
+// (KYTY_PSSR_FRAMEGEN on his gtaPssrInstall.h route).
+bool PssrFrameGen() {
+	return PssrMakoFg() || (g_framegen.load(std::memory_order_relaxed) == static_cast<int>(FrameGenMode::Fsr3) && PssrSession());
+}
 std::atomic<bool> g_pssr_reverse_depth {true}; // the last queued packet's kReverseDepth (FgDepthFlags)
 struct PssrState {
 	std::mutex          m;
@@ -6588,7 +6602,7 @@ constexpr uint64_t kPssrShaderKey = ~0ull;
 // else why not (the caller writes the spatial output instead).
 const char* QueuePssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::Graphics::Pssr::Request& r,
                          const Libs::Graphics::Pssr::Extension& e, bool* reset_out, Temporal::History* next_out) {
-	if (GetMode() != Mode::Hlx || (g_framegen.load() != static_cast<int>(FrameGenMode::Off) && !PssrMakoFg()) || g_output_h.load() != 0)
+	if (GetMode() != Mode::Hlx || (g_framegen.load() != static_cast<int>(FrameGenMode::Off) && !PssrFrameGen()) || g_output_h.load() != 0)
 		return "settings";
 	g_pssr_reverse_depth.store((r.flags & Libs::Graphics::Pssr::kReverseDepth) != 0, std::memory_order_relaxed);
 	if (!g_hlx_healthy.load() || g_hlx_retire.load() || g_dev.state.load() < 0) return "unavailable";
@@ -6626,6 +6640,11 @@ const char* QueuePssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs:
 	// reversed order of the inverted-depth flag.
 	SetField<float>(*s, 0x71c, Prof().taa_far);
 	SetField<float>(*s, 0x720, Prof().taa_near);
+	if ((e.present & Libs::Graphics::Pssr::kHasDepthRange) != 0 && (r.flags & Libs::Graphics::Pssr::kReverseDepth) != 0 &&
+	    Libs::Graphics::Pssr::Finite2(e.depth_range)) {
+		s->pssr_range[0] = e.depth_range[0]; // (frame generation only; the upscaler keeps the profile's planes)
+		s->pssr_range[1] = e.depth_range[1];
+	}
 	SetField<float>(*s, 0x724, Prof().taa_fov);
 	SetField<float>(*s, 0x728, 1.0f);
 	SetField<float>(*s, 0x72c, 1.0f);
@@ -7039,7 +7058,7 @@ bool FgHasHudless() {
 	return Prof().taa_hl_hash != 0;
 }
 uint32_t FgDepthFlags() {
-	if (PssrMakoFg()) return g_pssr_reverse_depth.load(std::memory_order_relaxed) ? 1u : 0u; // (the packet's: finite)
+	if (PssrFrameGen()) return g_pssr_reverse_depth.load(std::memory_order_relaxed) ? 1u : 0u; // (the packet's: finite)
 	const TitleProfile& P = Prof();
 	if (P.taa && P.taa_depth_linear) return 3u; // converted to reversed Z, infinite far (copy1_rz.s, fg_guides.s)
 	if (uint32_t f = 0; CalibratedHlxFlags(&f)) {
@@ -7282,13 +7301,13 @@ bool FgNoteDisplayWrite(uint64_t target) {
 	r->n++;
 	return true;
 }
-// (MAKO FG on the PSSR route, diagnostic) The first 8 distinct shaders that draw a full-screen triangle into a registered
+// (frame generation on the PSSR route, diagnostic) The first 8 distinct shaders that draw a full-screen triangle into a registered
 // video-out buffer, with the target's CB format: which final pass the HUD-less frame can come from (on GTA VI the
 // profile's own composite hashes match it, FgHudlessShaderMatch: 0x8331313a188faafa in SDR, 0x7012ebb0c0343d64 in
 // HDR). Ends after 8 lines; at most 64 shader addresses looked at.
 void FgPssrDisplayDraw(uint64_t ps, uint64_t target, uint32_t format) {
 	static std::atomic<bool> done {false};
-	if (done.load(std::memory_order_relaxed) || ps == 0 || target == 0 || !PssrMakoFg()) return;
+	if (done.load(std::memory_order_relaxed) || ps == 0 || target == 0 || !PssrFrameGen()) return;
 	bool registered = false;
 	for (unsigned i = 0; i < g_disp_addr.size() && !registered; i++) registered = g_disp_addr[i].load(std::memory_order_acquire) == target;
 	if (!registered) return;
