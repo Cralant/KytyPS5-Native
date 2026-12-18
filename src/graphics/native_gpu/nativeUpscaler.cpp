@@ -168,7 +168,7 @@ std::atomic<bool> g_full_missing {false};     // HLX FSR 4 Full asked for at sta
 std::atomic<uint32_t> g_hlx_runs {0};         // the helper's backend from its layout reply (Wire::Runs; 0 unknown: G50)
 std::mutex            g_hlx_runs_mutex;
 std::string           g_hlx_runs_why;         // (g_hlx_runs_mutex) why not the backend asked for
-std::atomic<int> g_sharpness {-1}; // FSR 3.1 (Kyty) RCAS sharpness in tenths (0 off .. 10); -1 what the title passes
+std::atomic<int> g_sharpness {-1}; // FSR 3.1.4 (Kyty) RCAS sharpness in tenths (0 off .. 10); -1 what the title passes
 std::atomic<bool> g_hlx_reset {true}; // the next HLX frame starts a new history (activation, resolution change)
 // KYTY_NATIVE_UPSCALER: test modes (probe/roundtrip/passthrough) fix the mode; "hlx" only sets the initial choice.
 Mode EnvMode() {
@@ -192,7 +192,7 @@ Mode GetMode() {
 		return env;
 	}
 	const int u = g_upscaler.load(std::memory_order_relaxed);
-	// (FSR 3.1 (Kyty) is served through the same boundary as HLX: Mode::Hlx, an in-process server.)
+	// (FSR 3.1.4 (Kyty) is served through the same boundary as HLX: Mode::Hlx, an in-process server.)
 	return u == static_cast<int>(UpscalerKind::Hlx) || u == static_cast<int>(UpscalerKind::HlxDlss) || u == static_cast<int>(UpscalerKind::Fsr3) ||
 	               u == static_cast<int>(UpscalerKind::HlxFull)
 	           ? Mode::Hlx
@@ -297,7 +297,7 @@ const TitleProfile& Prof() {
 // KYTY_UPSCALER_RR_COMPOSITE=1 (the title's env file; off by default): a Render resolution choice that the start-only
 // backend wrote (renderModeTable.cpp, Demon's Souls 01.007.000: Fixed, every display mode) counts as a startup render
 // preset for the profile's composite route. That title's TAA writes at its render size (render = output, 1920x1080 at
-// fixed:1080, measured 2026-12-12), so HLX / FSR 3.1 (Kyty) placed at the TAA would upscale nothing; on the composite
+// fixed:1080, measured 2026-12-12), so HLX / FSR 3.1.4 (Kyty) placed at the TAA would upscale nothing; on the composite
 // route they take the post-processed render-size scene at the final composite (upscale_composite) and write the
 // composite's scene at the output size, as PPSA38500's startup presets do. Before this, only a KYTY_RENDER_PRESET_PATCH
 // plan (taa_startup_presets) opened the route. The grid level of the written size (> 0), or -1; decided once, after the
@@ -635,7 +635,7 @@ std::string HlxTierNote() { // from Status() (the menu), never per frame
 // KYTY_UPSCALER_FIT=1 (default off; upscaler memory diet, upscaler-memory-diet.md): the six shared textures, and with
 // them every server's context (all three size theirs from the layout), take the job's extents instead of
 // max(extent, output, 3840x2160): inputs the title's own render target (a dynamic-resolution title moves its viewport
-// inside it), the output its output target. Measured, no game (native_fsr3_bench, 2026-12-12): FSR 3.1 (Kyty)
+// inside it), the output its output target. Measured, no game (native_fsr3_bench, 2026-12-12): FSR 3.1.4 (Kyty)
 // 706 -> 334 MiB, HLX FSR 4 677 -> 477 MiB for Demon's Souls' 2560x1440 job.
 // A later frame larger than the layout keeps the title's own output (as without the switch) and is counted; after
 // kFitMisses consecutive ones the server is retired (TeardownHlx frees everything first) and the next invocation sets
@@ -872,7 +872,7 @@ bool ConnectHlx(uint64_t total, uint32_t pssr_flags) {
 		~Result() { g_server_state = ok ? 2 : -1; }
 	} result;
 	if (g_upscaler.load() == static_cast<int>(UpscalerKind::Fsr3)) {
-		// FSR 3.1 (Kyty): the in-process server, the same protocol over a socketpair.
+		// FSR 3.1.4 (Kyty): the in-process server, the same protocol over a socketpair.
 		s = Fsr3::Start([](const char* line) { LogJson("%s", line); });
 		if (s < 0) {
 			return false;
@@ -917,7 +917,7 @@ bool ConnectHlx(uint64_t total, uint32_t pssr_flags) {
 	if (GtaTemporalWanted() && CompositeLdr() && CompositeRouteWanted()) {
 		// (KYTY_GTA_TEMPORAL) The display-referred scene is gamma-encoded; FidelityFX's LDR default is linear. FSR 4 (HLX FSR 4
 		// and Full) gets the perceptual-colour flag: GTA VI's calibrated 0x79 becomes 0x158. DLSS (its LDR mode expects
-		// encoded colour already) and FSR 3.1 (Kyty) get 0x58, as without the switch. (David's 68c0ce0f5.)
+		// encoded colour already) and FSR 3.1.4 (Kyty) get 0x58, as without the switch. (David's 68c0ce0f5.)
 		const auto backend = static_cast<UpscalerKind>(g_upscaler.load());
 		l.flags = Temporal::DisplayFlags(l.flags, backend == UpscalerKind::Hlx || backend == UpscalerKind::HlxFull);
 	} else if (CompositeLdr() && CompositeRouteWanted()) {
@@ -3319,7 +3319,7 @@ void LoadSettings() {
 	if (Prof().taa_dynamic_framegen_only && g_framegen.load() == static_cast<int>(FrameGenMode::Fsr3)) {
 		g_framegen = static_cast<int>(FrameGenMode::Fsr3Dynamic);
 		ImagePipeline::ReportFallback("framegen_cadence", FrameGenName(FrameGenMode::Fsr3), FrameGenName(FrameGenMode::Fsr3Dynamic),
-		                              "this game's profile takes FSR 3 frame generation in the dynamic mode only"); // (G47 C9)
+		                              "this game's profile takes FSR 3.1.4 FG in the dynamic mode only"); // (G47 C9)
 	}
 	if (const int l = RrCompositeLevel(); l > 0) { // the render mode table's size, whatever a preset line asked
 		g_level  = l;
@@ -3466,7 +3466,7 @@ const char* UpscalerName(UpscalerKind u) {
 	// taa_paths_v1 profile, else the FSR3 passes the profile matched. Without a profile Kyty does not know.
 	if (u == UpscalerKind::Hlx) return "HLX FSR 4.1.2 Lite";
 	if (u == UpscalerKind::HlxDlss) return "HLX DLSS (Model E)";
-	if (u == UpscalerKind::Fsr3) return "FSR 3.1 (Kyty)";
+	if (u == UpscalerKind::Fsr3) return "FSR 3.1.4 (Kyty)";
 	if (u == UpscalerKind::HlxFull) return "HLX FSR 4.1.2 Full";
 	return !Prof().usable ? "Game default" : Prof().taa ? "Game default (TAA)" : "Game default (FSR3)";
 }
@@ -6959,7 +6959,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	}
 	// (Matched before HLX runs: its start waits for the first one, DeviceReady, so its colour flags fit the pass.)
 	// Only while the helper is up: after a failed frame (g_hlx_healthy), a retire, or the teardown that unmaps its
-	// textures, the composite keeps the title's scene. Demon's Souls 2026-12-12 13:46 (FSR 3.1 (Kyty) failed for memory
+	// textures, the composite keeps the title's scene. Demon's Souls 2026-12-12 13:46 (FSR 3.1.4 (Kyty) failed for memory
 	// at fixed:1080): the composite kept sampling HLX's unmapped output (GPU page faults at its address), then the gfx
 	// ring timed out. (After the variant is recorded above: PPSA38500's helper start waits for it.)
 	if (!RuntimeVerified() || Calibrating() || g_dev.state.load() != 2 || !g_hlx_healthy.load() || g_hlx_retire.load() || cu + 1u >= 16u ||
@@ -7212,7 +7212,7 @@ void SetFrameGen(FrameGenMode m) {
 	if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) {
 		m = FrameGenMode::Fsr3Dynamic;
 		ImagePipeline::ReportFallback("framegen_cadence", FrameGenName(FrameGenMode::Fsr3), FrameGenName(FrameGenMode::Fsr3Dynamic),
-		                              "this game's profile takes FSR 3 frame generation in the dynamic mode only"); // (G47 C9)
+		                              "this game's profile takes FSR 3.1.4 FG in the dynamic mode only"); // (G47 C9)
 	}
 	g_auto_framegen.store(0); // (the menu's choice replaces a pending automatic start)
 	g_fg_changes.fetch_add(1);
@@ -7321,8 +7321,8 @@ std::string FrameGenStatus() {
 const char* FrameGenName(FrameGenMode m) {
 	switch (m) {
 		case FrameGenMode::Off: return "Off";
-		case FrameGenMode::Fsr3: return "FSR 3 (2x)";
-		case FrameGenMode::Fsr3Dynamic: return "FSR 3 (dynamic 60)";
+		case FrameGenMode::Fsr3: return "FSR 3.1.4 FG (2x)";
+		case FrameGenMode::Fsr3Dynamic: return "FSR 3.1.4 FG (dynamic 60)";
 		case FrameGenMode::Mako: return "MAKO FG (2x)"; // (MAKO FG's terms: the setting names it)
 		default: return "?";
 	}

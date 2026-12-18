@@ -186,11 +186,11 @@ void CatalogMatchesJson() {
 	}
 	// Decided labels (image-pipeline-design.md section 5).
 	CHECK(Eq(RowLabel(RowKey::Render), "Render resolution"));
-	CHECK(Eq(OptionLabel(RowKey::Upscaler, 0), "Game's own") && Eq(OptionLabel(RowKey::Upscaler, 1), "FSR 3.1 (Kyty)") &&
+	CHECK(Eq(OptionLabel(RowKey::Upscaler, 0), "Game's own") && Eq(OptionLabel(RowKey::Upscaler, 1), "FSR 3.1.4 (Kyty)") &&
 	      Eq(OptionLabel(RowKey::Upscaler, 2), "HLX FSR 4.1.2 Lite") && Eq(OptionLabel(RowKey::Upscaler, 3), "HLX FSR 4.1.2 Full") &&
 	      Eq(OptionLabel(RowKey::Upscaler, 4), "HLX DLSS (Model E)"));
 	CHECK(Eq(OptionLabel(RowKey::Source, 1), "PSSR (as on PS5 Pro)"));
-	CHECK(Eq(OptionLabel(RowKey::FrameGen, 1), "FSR 3 (2x)") && Eq(OptionLabel(RowKey::FrameGen, 2), "MAKO FG (2x)"));
+	CHECK(Eq(OptionLabel(RowKey::FrameGen, 1), "FSR 3.1.4 FG (2x)") && Eq(OptionLabel(RowKey::FrameGen, 2), "MAKO FG (2x)"));
 	CHECK(std::strstr(OptionDescription(RowKey::FrameGen, 2), "MAKO FG by Eugenio Segala") != nullptr);
 	CHECK(std::strstr(OptionDescription(RowKey::FrameGen, 2), "https://creativecommons.org/licenses/by-nc/4.0/") != nullptr);
 	CHECK(OptionCount(RowKey::Sharpen) == 12 && Eq(OptionLabel(RowKey::Sharpen, 0), "Game") && Eq(OptionLabel(RowKey::Sharpen, 1), "Off"));
@@ -257,7 +257,7 @@ void GtaBlock() {
 	CHECK(Why(p, RowKey::Source, "pssr") == "fg_not_fixed");
 	CHECK(ReasonText("fg_not_fixed").find("fixed 2x only") != std::string::npos);
 	s.source = Source::Pssr;
-	CHECK(Ok(R(c, s), RowKey::FrameGen, "fsr3")); // (choosing FSR 3 (2x) writes fsr3: fixed)
+	CHECK(Ok(R(c, s), RowKey::FrameGen, "fsr3")); // (choosing FSR 3.1.4 FG (2x) writes fsr3: fixed)
 	s.source       = Source::Standard;
 	s.fg_not_fixed = false;
 	s.upscaler     = Upscaler::Fsr31;

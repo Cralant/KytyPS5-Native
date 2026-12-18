@@ -503,7 +503,7 @@ user_preset = E.get('KYTY_UPSCALE_PRESET', '')  # likewise: the env file's (or t
 env_preset = user_preset  # (the env file's alone: the menu file's is added to user_preset below)
 here, config, share, title, game = E['HERE'], E['CONFIG'], E['SHARE'], E['TITLE'], E['GAME']
 out = []
-# An upscaler of Kyty's: HLX's (helper) or FSR 3.1 (Kyty), both served at the profile's composite (nativeUpscaler.cpp
+# An upscaler of Kyty's: HLX's (helper) or FSR 3.1.4 (Kyty), both served at the profile's composite (nativeUpscaler.cpp
 # GetMode, Mode::Hlx). The render presets, the title's output and the HDR check below are theirs alike.
 def kyty_upscaler(v): return v.startswith('hlx_') or v == 'fsr3'
 
@@ -515,7 +515,7 @@ def export(name, value, force=False):
 # No silent fallbacks (gaps.md G47, design decision 9): a choice that does not run as asked is logged, shown as a notice
 # once the game is up, and passed to Kyty as KYTY_FALLBACKS ("row|asked|running|why;...", imagePipeline.h
 # ParseFallbacks), whose menu status line and plan file (Decky) say it. Labels as the catalog's (a Decky test compares).
-UPSCALER_LABEL = {'game': "Game's own", 'fsr3': 'FSR 3.1 (Kyty)', 'hlx_fsr4': 'HLX FSR 4.1.2 Lite',
+UPSCALER_LABEL = {'game': "Game's own", 'fsr3': 'FSR 3.1.4 (Kyty)', 'hlx_fsr4': 'HLX FSR 4.1.2 Lite',
                   'hlx_fsr4_full': 'HLX FSR 4.1.2 Full', 'hlx_dlss_e': 'HLX DLSS (Model E)'}
 FALLBACKS = []
 def fallback(row, asked, running, why):
@@ -526,7 +526,7 @@ def load(path):
     try:
         with open(path, encoding='utf-8') as f: return json.load(f)
     except (OSError, ValueError): return None
-# The in-game menu's last choice of upscaler, FSR 3.1 sharpening, frame generation and flip rate cap (Kyty writes $CONFIG/menu/<title id> when they are
+# The in-game menu's last choice of upscaler, FSR 3.1.4 sharpening, frame generation and flip rate cap (Kyty writes $CONFIG/menu/<title id> when they are
 # switched there): it wins over title-defaults; the env file wins over it. KYTY_UPSCALE_PRESET (render resolution) and
 # KYTY_UPSCALE_OUTPUT (output resolution) lines there are the player's choices, from the menu's rows for the next start
 # or the Decky plugin; no line = the game's own size (as on a PS5). KYTY_HLX_BACKEND (d3d12 or vulkan): the menu's HLX

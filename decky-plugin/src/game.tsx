@@ -677,7 +677,7 @@ function SettingsTab(props: {
               : "The size the game renders at before it is upscaled. Presets above the game's default give a sharper " +
                 "picture at a lower frame rate. ") +
             "Sizes below the PS5's give a softer picture for a higher frame rate, if you want that. " +
-            (hlx ? "With an HLX upscaler or FSR 3.1 (Kyty) this is the size it upscales from. " : "") +
+            (hlx ? "With an HLX upscaler or FSR 3.1.4 (Kyty) this is the size it upscales from. " : "") +
             "Takes effect when the game is started again" +
             envNote("KYTY_UPSCALE_PRESET")
           }

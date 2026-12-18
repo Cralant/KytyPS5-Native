@@ -1,5 +1,5 @@
 #!/bin/bash
-# kytyps5-run.sh: FSR 3.1 (Kyty) gets what HLX gets at the profile's composite (kyty_upscaler: HLX or fsr3): title-defaults'
+# kytyps5-run.sh: FSR 3.1.4 (Kyty) gets what HLX gets at the profile's composite (kyty_upscaler: HLX or fsr3): title-defaults'
 # render preset and output, the shipped render preset patch, the HLX output sizes for the menu, and the HDR check (a
 # profile without an HDR composite keeps the game's own TAA). Runs the real script with a fake kyty_emulator that keeps
 # the environment it was started with, a test title (TEST00001), its title-defaults and a profile with a render preset
@@ -92,7 +92,7 @@ echo "== Dynamic preset with FSR 3.1 runs Quality, said (G47)"
 setup fsr3 0 KYTY_UPSCALE_PRESET=dynamic
 run
 check "quality patch" 'patch_is quality'
-check "said" 'envv KYTY_FALLBACKS | grep -q "^render|Dynamic (the game.s own)|Quality|FSR 3.1 (Kyty) needs a fixed render size"'
+check "said" 'envv KYTY_FALLBACKS | grep -q "^render|Dynamic (the game.s own)|Quality|FSR 3.1.4 (Kyty) needs a fixed render size"'
 rm -rf "$T"
 
 echo "== title-defaults game (unchanged)"
