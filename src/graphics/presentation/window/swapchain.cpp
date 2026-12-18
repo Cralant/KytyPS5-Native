@@ -697,6 +697,9 @@ struct Presenter::Impl {
 	// KYTY_MAKO_FG_PACE_LEAD=1: how much earlier than its time the real frame is asked for, so that Present() has
 	// returned at that time (wake-up and Present() itself); smoothed from each paced real frame, 0..2 ms.
 	double                               mako_lead    = 0;
+	// The real frame's shortest wait behind the generated one: the display's shortest frame plus 0.1 ms (so the
+	// generated frame is never cut to less than a refresh), from Vrr::Timing::min_frame; 8.4 ms until it is known.
+	double                               mako_min_wait = 0.0084;
 	// Last, so it is destroyed first: its event thread stops before anything else goes.
 	std::unique_ptr<DirectPresenter> direct;
 };
@@ -3332,7 +3335,7 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 	fg_real = &real;
 	// Paced: half an interval from the generated frame's completion (mode 2 sets the midpoint once it is done, in
 	// PendingFrameIn), at least a 120 Hz refresh, at most 50 ms.
-	fg_real_wait = MakoFrameGen::Paced() && mako_interval > 0 ? std::clamp(mako_interval * 0.5, 0.0084, 0.05) : 0;
+	fg_real_wait = MakoFrameGen::Paced() && mako_interval > 0 ? std::clamp(mako_interval * 0.5, mako_min_wait, 0.05) : 0;
 	fg_gen_tick  = tick;
 	fg_gen_ready = 0;
 	if (fg_real_wait != 0 && MakoDrawAhead()) {
@@ -3341,9 +3344,17 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 	return true;
 }
 
-double Presenter::PendingFrameIn() {
+double Presenter::PendingFrameIn(double min_frame) {
 	Common::LockGuard lock(m_impl->present_mutex);
 	auto& impl = *m_impl;
+	if (min_frame > 0) {
+		const double w = std::clamp(min_frame + 0.0001, 0.004, 0.025);
+		if (w != impl.mako_min_wait && MakoFrameGen::Selected()) {
+			std::fprintf(stderr, "[MAKO FG] pacing: shortest wait %.2f ms (the display's shortest frame %.2f ms + 0.1)\n", w * 1000.0,
+			             min_frame * 1000.0);
+		}
+		impl.mako_min_wait = w;
+	}
 	if (impl.fg_real == nullptr || impl.fg_real_wait == 0) {
 		return std::numeric_limits<double>::infinity();
 	}
@@ -3356,7 +3367,7 @@ double Presenter::PendingFrameIn() {
 		const double latency = now - impl.fg_flip_t;
 		if (MakoFrameGen::PaceMode() == 2 && impl.mako_latency > 0 && impl.mako_interval > 0) {
 			// Midway to the next generated frame: (interval + its latency - this latency) / 2, at least a 120 Hz refresh.
-			impl.fg_real_wait = std::clamp((impl.mako_interval + impl.mako_latency - latency) * 0.5, 0.0084, 0.05);
+			impl.fg_real_wait = std::clamp((impl.mako_interval + impl.mako_latency - latency) * 0.5, impl.mako_min_wait, 0.05);
 		}
 		if (latency > 0 && latency < 0.1) {
 			impl.mako_latency = impl.mako_latency == 0 ? latency : 0.9 * impl.mako_latency + 0.1 * latency;

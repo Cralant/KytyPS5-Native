@@ -1305,7 +1305,7 @@ double VideoOutDriver::Impl::VrrWaitForVblank(std::stop_token& token, double las
 		}
 		// MAKO FG's paced 2x (makoFrameGen.h KYTY_MAKO_FG_PACE): the real frame behind a generated one, at its time,
 		// between flips; not a vblank for the title. (+inf otherwise: nothing changes.)
-		const double real_in = m_presenter.PendingFrameIn();
+		const double real_in = m_presenter.PendingFrameIn(timing.min_frame);
 		if (real_in <= 0) {
 			(void)m_presenter.PresentPendingFrame();
 			continue;

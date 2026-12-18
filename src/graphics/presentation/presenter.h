@@ -50,7 +50,9 @@ public:
 	// VideoOut PresentThread, VRR path (it has no ticks between flips): seconds until the real frame a generated frame
 	// went ahead of is due, +inf when none is waiting or its time is not paced (only MAKO FG's 2x is, makoFrameGen.h
 	// KYTY_MAKO_FG_PACE). Due: PresentPendingFrame then shows it, with no vblank for the title.
-	[[nodiscard]] double         PendingFrameIn();
+	// min_frame: the display's shortest frame (Vrr::Timing::min_frame, 0 when not known); the real frame then stays at
+	// least that long behind the generated one.
+	[[nodiscard]] double         PendingFrameIn(double min_frame);
 	// VideoOut PresentThread, each tick after its flips: dynamic frame generation presents what this vblank shows (a
 	// queued real frame or one generated between two). True when it presented.
 	[[nodiscard]] bool           FrameGenTick();
