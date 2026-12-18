@@ -34,6 +34,8 @@
 #include <array>
 #include <atomic>
 #include <cfloat>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -121,6 +123,7 @@ std::mutex            g_mutex;
 MenuState             g_state;
 std::atomic<bool>     g_open {false};
 std::atomic<uint64_t> g_revision {0};
+std::atomic<bool>     g_plan_dirty {false}; // the plan file: write at the next overlay frame (PlanFileTick)
 std::string g_cheat_message;
 
 // Window thread only: Share and Options held, for the combination.
@@ -1945,6 +1948,7 @@ void ApplyStaged(MenuState after) {
 	if (g_repeat_event != 0) {
 		g_keep_timer = SDL_AddTimer(1000, KeepTick, nullptr);
 	}
+	g_plan_dirty.store(true); // (the plan file: at the next overlay frame)
 	std::fprintf(stderr, "game menu: applied%s%s%s; keep or revert within %llu s\n", st.up ? " upscaler" : "",
 	             st.fg ? " frame-generation" : "", st.rr ? " render-resolution" : "", static_cast<unsigned long long>(kKeepSeconds));
 	SetState({Page::ConfirmKeep, KeepKeep});
@@ -4122,9 +4126,53 @@ void MigrateMenuFile() {
 	}
 }
 
+// The plan file (image-pipeline-design.md section 7): what the image pipeline resolved for this title, as JSON
+// (ImagePipeline::PlanJson), for the Decky plugin's game page: $XDG_STATE_HOME (else ~/.local/state)
+// /KytyPS5-Native/plan/<title id>.json, one file per title, overwritten. Checked every 5 s from 10 s after the first
+// overlay frame (the title's profile and render size are known by then) and at once after an Apply; written only when
+// it changed.
+std::string PlanPath(const std::string& id) {
+	std::string dir;
+	if (const char* x = std::getenv("XDG_STATE_HOME"); x != nullptr && x[0] == '/') {
+		dir = x;
+	} else if (const char* h = std::getenv("HOME"); h != nullptr && h[0] == '/') {
+		dir = std::string(h) + "/.local/state";
+	} else {
+		return "";
+	}
+	for (const char ch: id) {
+		if (!std::isalnum(static_cast<unsigned char>(ch))) return ""; // (a title ID only: no path from elsewhere)
+	}
+	return id.empty() ? "" : dir + "/KytyPS5-Native/plan/" + id + ".json";
+}
+void PlanFileTick() {
+	using Clock = std::chrono::steady_clock;
+	static Clock::time_point first {}, last {};
+	static std::string       written; // the last content (without its time)
+	const auto               now = Clock::now();
+	if (first == Clock::time_point {}) first = now;
+	const bool dirty = g_plan_dirty.exchange(false);
+	if (!dirty && (now - first < std::chrono::seconds(10) || now - last < std::chrono::seconds(5))) return;
+	last                 = now;
+	const auto&       t  = RunningTitle();
+	const std::string to = PlanPath(t.id);
+	if (to.empty()) return;
+	const V2Image     im      = V2ImageNow();
+	const std::string content = IP::PlanJson(im.plan, im.caps, im.want, im.disp, 0);
+	if (content == written) return;
+	std::error_code ec;
+	std::filesystem::create_directories(std::filesystem::path(to).parent_path(), ec);
+	const std::string tmp = to + ".new";
+	if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+		std::fputs(IP::PlanJson(im.plan, im.caps, im.want, im.disp, static_cast<long long>(std::time(nullptr))).c_str(), f);
+		if (std::fclose(f) == 0 && std::rename(tmp.c_str(), to.c_str()) == 0) written = content;
+	}
+}
+
 void GameMenuTick() noexcept {
 	static std::once_flag migrated;
 	std::call_once(migrated, [] { MigrateMenuFile(); });
+	PlanFileTick();
 }
 
 bool GameMenuWantsFrame() noexcept {
