@@ -2916,6 +2916,10 @@ static std::atomic<int> g_flip_rate_override {[] {
 	return v != nullptr && v[0] >= '0' && v[0] <= '2' && v[1] == '\0' ? v[0] - '0' : -1;
 }()};
 
+uint32_t VideoOutVblankHz() {
+	return TitleVblankHzNow();
+}
+
 int VideoOutFlipRateOverride() {
 	return g_flip_rate_override.load(std::memory_order_acquire);
 }
