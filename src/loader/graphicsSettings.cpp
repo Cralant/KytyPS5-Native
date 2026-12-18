@@ -1,5 +1,7 @@
 #include "loader/graphicsSettings.h"
 
+#include "graphics/native_gpu/imageOptionsCatalog.h"
+
 // See graphicsSettings.h for what this is, where it comes from (David's fork, e1dbd8364) and what differs from it.
 
 #include "common/stringUtils.h"
@@ -1000,7 +1002,8 @@ void Initialize(Program* main_program) {
 		g_state.status = "Off: title metadata unavailable";
 		return;
 	}
-	if (!Common::EqualNoCase(title_id, kTitleId) || version != kVersion) {
+	// (its other regions' IDs too, gaps.md G17: the fingerprints below decide; the settings file stays kTitleId's)
+	if (!Common::EqualNoCase(ImagePipeline::Catalog::CanonicalTitle(title_id.c_str()), kTitleId) || version != kVersion) {
 		g_state.status = "Off: no graphics settings for " + title_id + " " + version + " (PPSA38500 " + kVersion + " only)";
 		::printf("[GraphicsSettings] %s\n", g_state.status.c_str());
 		return;

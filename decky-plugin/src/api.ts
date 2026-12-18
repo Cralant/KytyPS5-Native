@@ -146,6 +146,7 @@ export interface GameInfo {
   // else game | scale:<percent> | fixed:<height>), the steps offered, the game's own height where known (0: not
   // without the game running), whether the value is an upper limit (dynamic resolution), Yotei's title-default preset.
   rr_backend: string;
+  title_key: string; // the ID the title's rows are keyed by: another region's copy gives the title's (gaps.md G17)
   rr_supported: boolean;
   rr: string;
   rr_scales: number[];

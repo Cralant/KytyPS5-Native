@@ -918,6 +918,44 @@ class YoteiDefaultTest(unittest.TestCase):
         self.assertEqual(self.rr({"KYTY_UPSCALER": "fsr3"}, {"KYTY_UPSCALE_PRESET": "performance"}), "performance")
 
 
+class RegionTest(unittest.TestCase):
+    """Another region's ID gets the title's rows (gaps.md G17); the catalog, the run script and the plugin agree."""
+
+    def test_tables_agree(self):
+        import ast
+        import re
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "beta", "image-options.json"), encoding="utf-8") as f:
+            cat = {t["title"]: t["region_of"] for t in json.load(f)["titles"] if t.get("region_of")}
+        with open(os.path.join(here, "..", "..", "tools", "kytyps5-native", "kytyps5-run.sh"), encoding="utf-8") as f:
+            m = re.search(r"^REGION_OF = (\{[^}]*\})", f.read(), re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(main.TITLE_REGION_OF, cat)
+        self.assertEqual(ast.literal_eval(m.group(1)), cat)
+
+    def test_profiles_list_the_regions(self):
+        """A profile shipped for a title lists its regions' IDs (GTA VI): those are in the table."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        d = os.path.join(here, "..", "..", "beta", "title-profiles")
+        for name in os.listdir(d):
+            if not name.endswith(".json"):
+                continue
+            with open(os.path.join(d, name), encoding="utf-8") as f:
+                prof = json.load(f)
+            g = prof.get("game") if isinstance(prof, dict) and prof.get("schema") == "kyty-upscaler-profile" else None
+            for rid in (g or {}).get("title_ids") or []:
+                if rid != g["title_id"]:
+                    self.assertEqual(main.TITLE_REGION_OF.get(rid), g["title_id"], name)
+
+    def test_rows_of_a_regional_copy(self):
+        self.assertEqual(main._render_resolution("PPSA01342", "01.007.000", {}, {}, {})["rr_backend"], "mode")
+        self.assertEqual(main._render_resolution("PPSA01342", "01.007.000", {}, {}, {})["title_key"], "PPSA01341")
+        self.assertEqual(main._render_resolution("PPSA01547", "01.002.001", {"env": {"KYTY_LIVE_RENDER_SCALE": "menu"}}, {}, {})["rr_backend"], "live")
+        self.assertEqual(main._render_resolution("PPSA29660", "01.002.001", {}, {}, {})["title_key"], "PPSA38500")
+        self.assertEqual(main._render_resolution("PPSA01342", "01.004.000", {}, {}, {})["rr_backend"], "")
+        self.assertTrue(main._gfx_path("PPSA01547")[0].endswith("PPSA38500.graphics.json"))
+
+
 class ImagePipelineTest(unittest.TestCase):
     def catalog(self):
         here = os.path.dirname(os.path.abspath(__file__))

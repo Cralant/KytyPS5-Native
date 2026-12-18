@@ -488,6 +488,19 @@ void MigrationBlock() {
 
 } // namespace
 
+// Another region's ID gets the title's features and costs (gaps.md G17; catalog "region_of").
+void RegionBlock() {
+	using namespace ImagePipeline;
+	CHECK(std::string(Catalog::CanonicalTitle("PPSA01547")) == "PPSA38500");
+	CHECK(std::string(Catalog::CanonicalTitle("PPSA29660")) == "PPSA38500");
+	CHECK(std::string(Catalog::CanonicalTitle("PPSA01342")) == "PPSA01341");
+	CHECK(std::string(Catalog::CanonicalTitle("PPSA38500")) == "PPSA38500");
+	CHECK(std::string(Catalog::CanonicalTitle("PPSA0154")) == "PPSA0154"); // (a prefix is not a match)
+	CHECK(std::string(Catalog::CanonicalTitle("")) == "");
+	CHECK(CostText(RowKey::Upscaler, "hlx_fsr4", "PPSA29660").rfind("Measured here:", 0) == 0);
+	CHECK(CostText(RowKey::Upscaler, "fsr3", "PPSA01342").rfind("Measured here:", 0) == 0);
+}
+
 int main() {
 	CatalogMatchesJson();
 	GtaBlock();
@@ -500,6 +513,7 @@ int main() {
 	MemoryBlock();
 	ValuesAndEngineBlock();
 	MigrationBlock();
+	RegionBlock();
 	if (g_failed != 0) {
 		std::fprintf(stderr, "ImagePipelineTests: %d failed\n", g_failed);
 		return 1;

@@ -1,4 +1,5 @@
 #include "common/virtualMemory.h"
+#include "graphics/native_gpu/imageOptionsCatalog.h"
 #include "kernel/fileSystem.h"
 #include "loader/padGlyphs.h"
 #include "loader/renderGuestMemory.h"
@@ -181,7 +182,7 @@ void Setup(uint64_t base, uint64_t size) {
 	}
 	const auto t0 = std::chrono::steady_clock::now();
 	const Recipe& r = GtaVi01002001();
-	if (TitleOfMenu() != r.title) {
+	if (std::strcmp(ImagePipeline::Catalog::CanonicalTitle(TitleOfMenu().c_str()), r.title) != 0) { // (other regions too: G17)
 		if (env != nullptr && *env != '\0') Say("no recipe for this title: off"); // (the default auto: silent)
 		return;
 	}
@@ -322,7 +323,7 @@ void PatchAprRead(uint32_t id, uint64_t file_offset, uint64_t destination, uint6
 }
 
 bool TitleSupported() {
-	return TitleOfMenu() == GtaVi01002001().title;
+	return std::strcmp(ImagePipeline::Catalog::CanonicalTitle(TitleOfMenu().c_str()), GtaVi01002001().title) == 0;
 }
 
 Choice CurrentChoice() {

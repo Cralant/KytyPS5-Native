@@ -551,7 +551,10 @@ except ValueError: version = ''
 # Image source PSSR (the menu's and Decky's row, KYTY_IMAGE_SOURCE=pssr): the PSSR route for a title that has one
 # (loader/pssrUnlock.h: GTA VI PPSA38500 01.002.001). Kyty checks the rest at start (pssrUnlockInstall.h) and logs why
 # it refuses. An env file's KYTY_PSSR_BASE wins.
-if E.get('KYTY_IMAGE_SOURCE') == 'pssr' and title == 'PPSA38500' and version == '01.002.001':
+# Another region's ID of a title Kyty's features are keyed by (beta/image-options.json "region_of"; the Decky tests check
+# this copy): gaps.md G17. Each feature checks the version and the executable's bytes itself.
+REGION_OF = {'PPSA01547': 'PPSA38500', 'PPSA29660': 'PPSA38500', 'PPSA01342': 'PPSA01341'}
+if E.get('KYTY_IMAGE_SOURCE') == 'pssr' and REGION_OF.get(title, title) == 'PPSA38500' and version == '01.002.001':
     export('KYTY_PSSR_BASE', '1')
 _exe = []
 def executable():  # the game's eboot.bin (read once, only when needed)

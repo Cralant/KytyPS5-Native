@@ -689,11 +689,13 @@
     },
     {
       "title": "PPSA01547",
+      "region_of": "PPSA38500",
       "name": "GTA VI",
       "budget_mib": null
     },
     {
       "title": "PPSA29660",
+      "region_of": "PPSA38500",
       "name": "GTA VI",
       "budget_mib": null
     },
@@ -704,6 +706,7 @@
     },
     {
       "title": "PPSA01342",
+      "region_of": "PPSA01341",
       "name": "Demon's Souls",
       "budget_mib": null
     },
