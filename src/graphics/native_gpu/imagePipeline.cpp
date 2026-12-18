@@ -497,6 +497,10 @@ std::string StatusLine(const Plan& plan, const TitleCaps& caps, const ImageSetti
 		} else if (caps.ps5_h > 0) {
 			line += " (" + std::to_string(static_cast<int>(std::lround(100.0 * h / caps.ps5_h))) + " %)";
 		}
+	} else if (s.render.kind == RenderResolution::Kind::Scale && caps.backend != Backend::None) {
+		// Scale before its base size is known (Ghost of Yotei: the mode's best size, found by a probe): the game's size
+		// renders until then, and the line says which choice waits (gaps.md G42)
+		line += "the game's size (Scale " + std::to_string(s.render.value) + " % once the mode's best size is known)";
 	} else {
 		line += "the game's size";
 	}
