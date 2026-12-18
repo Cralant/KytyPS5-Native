@@ -964,6 +964,18 @@ class RegionTest(unittest.TestCase):
             self.assertIn("Navigation.NavigateToExternalWeb(", src(page), page)
             self.assertIn("MAKO_LICENSE_URL", src(page), page)
 
+    def test_fallback_labels(self):
+        """The run script's UPSCALER_LABEL (KYTY_FALLBACKS, G47) is the catalog's upscaler labels."""
+        import ast
+        import re
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "beta", "image-options.json"), encoding="utf-8") as f:
+            row = [r for r in json.load(f)["rows"] if r["key"] == "upscaler"][0]
+        with open(os.path.join(here, "..", "..", "tools", "kytyps5-native", "kytyps5-run.sh"), encoding="utf-8") as f:
+            m = re.search(r"^UPSCALER_LABEL = (\{[^}]*\})", f.read(), re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(ast.literal_eval(m.group(1)), {o["value"]: o["label"] for o in row["options"]})
+
     def test_env_file_row_keys(self):
         """The run script's IMAGE_ROW_KEYS (KYTY_ENV_FILE_KEYS, G21) are the catalog's menu keys."""
         import ast
