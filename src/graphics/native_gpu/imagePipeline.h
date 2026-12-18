@@ -98,7 +98,7 @@ struct ImageSettings {
 
 struct DisplayState {
 	bool hdr        = false;
-	int  refresh_hz = 60;
+	int  refresh_hz = 0; // 0: not known (the status line names the cap in words)
 };
 
 struct MemBudget {
