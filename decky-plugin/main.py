@@ -68,7 +68,7 @@ GTA_TEMPORAL_MARK = b"KYTY_GTA_TEMPORAL"
 NATIVE_PSSR_MARK = b"KYTY_NATIVE_PSSR"
 # A kyty_emulator with the base-console PSSR path (KYTY_PSSR_BASE, loader/pssrUnlock.h) names the switch.
 PSSR_BASE_MARK = b"KYTY_PSSR_BASE"
-PSSR_LIVE_MARK = b"KYTY_PSSR_LIVE"
+PSSR_LIVE_MARK = b"live render scale: KYTY_PSSR_LIVE=%s: off"  # builds where the switch is on by default (2026-12-18)
 PSSR_BASE_FREE_MARK = b"KYTY_PSSR_BASE_FREE=%s: off"  # builds where the switch is on by default (2026-12-18)
 # The Render resolution rows (Game / Scale / Fixed), here and in the Home menu: KYTY_RENDER_RESOLUTION in the menu file,
 # "game", "scale:<percent>" or "fixed:<height>"; no line: the title default. A kyty_emulator that reads it logs the first

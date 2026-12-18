@@ -318,7 +318,7 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		const bool shown   = caps.backend != Backend::None || presets;
 		// Live where the backend changes the size during play (staged until Apply in the menu); the PSSR route takes
 		// its render size at start (pssrUnlockInstall.h: the scale is written before guest entry), unless the live
-		// render scale runs on it (KYTY_PSSR_LIVE=1).
+		// render scale runs on it (KYTY_PSSR_LIVE, on by default; =0 turns it off).
 		const When when = caps.backend_live && !(pssr && caps.pssr_path && kyty && !caps.pssr_live) ? When::Apply : When::NextStart;
 		r.visible       = shown;
 		r.when          = when;
