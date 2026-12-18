@@ -875,7 +875,10 @@ private:
 			Fail("mask buffer");
 			return false;
 		}
-		if (Hud().on) {
+		// The HUD mask's state (two planes of the frame size, about 9 MiB each at 4K): only for a title whose profile names a
+		// HUD-less frame (NativeUpscaler::FgHasHudless); without one the mask could never be made (RecordHud keeps it
+		// empty with hud_now false, and hud_now needs m_state[0]).
+		if (Hud().on && NativeUpscaler::FgHasHudless()) {
 			const vk::DeviceSize state_words = w4 * m_extent.height + m_extent.height * w32;
 			for (auto& b: m_state) {
 				if (!MakeBuffer(b, state_words * 4, vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst, false)) {
