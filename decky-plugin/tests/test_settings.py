@@ -886,6 +886,18 @@ class TrophiesSwitch(unittest.TestCase):
         self.assertFalse(main._trophies_on({"trophies_in_steam": False}))
 
 
+class WrapperOwnTest(unittest.TestCase):
+    def test_matches_run_script(self):
+        """The flag manager refuses for env-default exactly the names the run script does not take from it."""
+        import ast
+        import re
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "tools", "kytyps5-native", "kytyps5-run.sh"), encoding="utf-8") as f:
+            m = re.search(r"^OWN = (\{[^}]*\})", f.read(), re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(main.FLAG_WRAPPER_OWN, ast.literal_eval(m.group(1)))
+
+
 if __name__ == "__main__":
     unittest.main()
 
