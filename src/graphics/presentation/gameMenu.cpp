@@ -190,6 +190,7 @@ struct NextStart {
 	bool        loaded = false;
 	std::string preset; // KYTY_UPSCALE_PRESET line ("" none: the game's own size)
 	std::string output; // KYTY_UPSCALE_OUTPUT line ("" none: the 4K the PS5 reports)
+	std::string output_start; // without a line: the start's KYTY_UPSCALE_OUTPUT (title-defaults or env file), shown as the choice
 	std::string hlx_backend; // KYTY_HLX_BACKEND line ("" none: the env file's, else D3D12)
 	std::string render; // KYTY_RENDER_RESOLUTION line ("" none: the title default; loader/renderResolution.h)
 	// The image pipeline's next-start rows (menu V2, imagePipeline.h); "" none: the env file's or Kyty's default.
@@ -202,6 +203,14 @@ constexpr const char* kMakoKeys[4] = {"KYTY_MAKO_FG_RUNTIME", "KYTY_MAKO_FG_DRAW
 std::mutex g_next_mutex;
 NextStart  g_next;
 NextStart  g_next0; // the menu file's choices as this start read them (menu V2's restart count)
+
+// The start's KYTY_UPSCALE_OUTPUT as an Output row height (1800, 1440 or 1080; "2560x1440" counts as 1440), else 0.
+int StartOutputHeight() {
+	const char* e = std::getenv("KYTY_UPSCALE_OUTPUT");
+	const char* x = e != nullptr ? std::strrchr(e, 'x') : nullptr;
+	const int   h = e != nullptr ? std::atoi(x != nullptr ? x + 1 : e) : 0;
+	return h == 1800 || h == 1440 || h == 1080 ? h : 0;
+}
 
 // Window thread; the menu file's player choices, read once.
 NextStart NextStartChoice() {
@@ -227,7 +236,11 @@ NextStart NextStartChoice() {
 			}
 			std::fclose(f);
 		}
+		bool output_line = !g_next.output.empty();
 		if (g_next.output == "2160" || g_next.output == "2160p") g_next.output.clear();
+		// No line: the output this start runs at (title-defaults' upscale_output with a Kyty upscaler, or the env file's)
+		// is what the Output row, the status line and the plan show, and what the next start keeps (gaps.md G41).
+		if (const int h = StartOutputHeight(); !output_line && h > 0) g_next.output = g_next.output_start = std::to_string(h);
 		g_next0 = g_next;
 	}
 	return g_next;
@@ -800,6 +813,10 @@ V2Image V2ImageNow() {
 	c.despeckle_route     = DespeckleApplies(UpscalerKind::Hlx);
 	c.outputs_kyty        = EnvHeights("KYTY_MENU_OUTPUT_HLX");
 	c.outputs_game        = EnvHeights("KYTY_MENU_OUTPUT_GAME");
+	if (const int h = StartOutputHeight(); h > 0) { // the output this start runs at is one the title takes (G41)
+		auto& o = h == 1080 ? c.outputs_game : c.outputs_kyty;
+		if (std::find(o.begin(), o.end(), h) == o.end()) o.push_back(h);
+	}
 	c.pssr_path           = std::string(IP::Catalog::CanonicalTitle(t.id.c_str())) == "PPSA38500" && t.version == "01.002.001"; // (pssrUnlock.h)
 	c.fg_guides           = c.profile; // (the menu offers FSR 3 on every title with a profile)
 	c.hudless             = FgHasHudless();
@@ -1365,8 +1382,8 @@ void SaveMenuChoiceNow() {
 		if (!next.preset.empty()) {
 			std::fprintf(f, "KYTY_UPSCALE_PRESET=%s\n", next.preset.c_str());
 		}
-		if (!next.output.empty()) {
-			std::fprintf(f, "KYTY_UPSCALE_OUTPUT=%s\n", next.output.c_str());
+		if (next.output != next.output_start) { // (4K over the start's own: a 2160 line, which the run script keeps)
+			std::fprintf(f, "KYTY_UPSCALE_OUTPUT=%s\n", next.output.empty() ? "2160" : next.output.c_str());
 		}
 		if (!next.hlx_backend.empty()) {
 			std::fprintf(f, "KYTY_HLX_BACKEND=%s\n", next.hlx_backend.c_str());

@@ -573,6 +573,28 @@ void DisplayHdrBlock() {
 	CHECK(PlanJson(p, c, ImageSettings {}, DisplayState {}, 0).find("\"hdr\": false") != std::string::npos);
 }
 
+// Demon's Souls with FSR 3.1 at title-defaults' upscale_output 2560x1440 (G41): the menu passes the start's output as
+// the choice and as an output the title takes; the plan, the Output row and the status line say 1440p.
+void StartOutputBlock() {
+	using namespace ImagePipeline;
+	TitleCaps c;
+	c.title_id     = "PPSA01341";
+	c.profile      = true;
+	c.backend      = Backend::Mode;
+	c.ps5_h        = 1440;
+	c.outputs_kyty = {1440};
+	ImageSettings s;
+	s.upscaler = Upscaler::Fsr31;
+	s.output   = 1440;
+	const Plan p = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(p.output_h == 1440);
+	CHECK(p.Row(RowKey::Output).visible && p.Row(RowKey::Output).selected == OptionIndex(RowKey::Output, "1440"));
+	CHECK(p.Row(RowKey::Output).options[static_cast<size_t>(OptionIndex(RowKey::Output, "1440"))].ok);
+	CHECK(StatusLine(p, c, s, DisplayState {}).find("\xe2\x86\x92 1440p") != std::string::npos);
+	s.output = 0; // (before: the 4K the PS5 reports)
+	CHECK(StatusLine(Resolve(c, s, DisplayState {}, MemBudget {}), c, s, DisplayState {}).find("\xe2\x86\x92 2160p") != std::string::npos);
+}
+
 int main() {
 	CatalogMatchesJson();
 	GtaBlock();
@@ -587,6 +609,7 @@ int main() {
 	MigrationBlock();
 	RegionBlock();
 	PresetRowsBlock();
+	StartOutputBlock();
 	DisplayHdrBlock();
 	SharpenTargetBlock();
 	SharpenTargetAndHdrBlock();

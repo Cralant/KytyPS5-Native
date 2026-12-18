@@ -3478,6 +3478,8 @@ class Plugin:
         allowed = IMAGE_KEYS.get(key) if isinstance(key, str) else None
         if not allowed or not _title_ok(title_id) or not (value == "default" or value in allowed):
             return {"ok": False, "log": "not an image setting of a game"}
+        if key == "KYTY_UPSCALE_OUTPUT" and value == "":
+            value = "2160"  # 4K as a line: a title default's output (Demon's Souls 1440) would apply without one (G41)
         try:
             await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), key,
                                     None if value in ("default", "") else value)
