@@ -1,4 +1,6 @@
 #include "graphics/native_gpu/nativeUpscaler.h"
+#include "graphics/native_gpu/imageOptionsCatalog.h"
+#include "graphics/presentation/postFx.h" // (the Sharpening row in both branches)
 
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 #include "graphics/native_gpu/gemBacking.h"
@@ -2788,9 +2790,10 @@ void Worker() {
 		f.meters_per_unit = s.Field<float>(0x728);
 		f.sharpen         = s.Field<uint8_t>(0x708);
 		f.sharpness       = s.Field<float>(0x70c);
-		// FSR 3.1 (Kyty): the player's RCAS sharpness for this game, else (-1) what the title passes its own upscaler
-		// (a TAA title passes none: TaaCapture fills its description with sharpening off).
-		if (const int sharp = g_sharpness.load(); up == static_cast<int>(UpscalerKind::Fsr3) && sharp >= 0) {
+		// A Kyty upscaler (FSR 3.1's RCAS, the HLX helper's FSR 4 and DLSS sharpening, hlx_server.cpp): the Sharpening
+		// row's for this game, else (-1, Game) what the title passes its own upscaler (a TAA title passes none:
+		// TaaCapture fills its description with sharpening off).
+		if (const int sharp = g_sharpness.load(); up != static_cast<int>(UpscalerKind::Game) && sharp >= 0) {
 			f.sharpen   = sharp > 0 ? 1u : 0u;
 			f.sharpness = static_cast<float>(sharp) / 10.0f;
 		}
@@ -3183,13 +3186,6 @@ UpscalerKind UpscalerFromKey(const char* k) {
 	       : std::strcmp(k, "hlx_fsr4_full") == 0 ? UpscalerKind::HlxFull
 	                                              : UpscalerKind::Game;
 }
-int SharpnessFromKey(const char* v) {
-	if (std::strcmp(v, "off") == 0) return 0;
-	char*        end = nullptr;
-	const double x   = std::strtod(v, &end);
-	if (end == v || !std::isfinite(x) || x < 0.0 || x > 1.0) return -1; // "game", or anything else
-	return static_cast<int>(std::lround(x * 10.0));
-}
 // ---- The Home menu's Render resolution rows on a mapped table (loader/renderResolution.h) ----
 // The choice in effect (KYTY_RENDER_RESOLUTION at start, or the menu's), the current graphics mode's best level as a
 // probe saw it, and what ApplyLevel saw the game render (for the menu's status line).
@@ -3205,6 +3201,14 @@ RR::Choice RrChoice() {
 int  RrLevel(const RR::Choice& c); // (after TargetHeight)
 int  PresetOfLevel(int level);
 void RrResolve(uint32_t h, int32_t index, bool steady);
+// The Sharpening row to the upscaler in use: its own sharpening (g_sharpness, the frame message) and CAS off, or CAS.
+void ApplySharpen() {
+	const int  step = Libs::Graphics::PostFx::SharpenStep();
+	const bool kyty = g_upscaler.load() != static_cast<int>(UpscalerKind::Game);
+	g_sharpness     = kyty ? step : -1;
+	Libs::Graphics::PostFx::SetSharpenStep(step, kyty);
+}
+
 void LoadSettings() {
 	if (const char* u = std::getenv("KYTY_UPSCALER")) {
 		g_upscaler = static_cast<int>(UpscalerFromKey(u));
@@ -3222,10 +3226,8 @@ void LoadSettings() {
 			}
 		}
 	}
-	// KYTY_UPSCALER_SHARPNESS (the menu file): game | off | 0.1 .. 1.0, FSR 3.1 (Kyty)'s RCAS sharpness for this game.
-	if (const char* v = std::getenv("KYTY_UPSCALER_SHARPNESS")) {
-		g_sharpness = SharpnessFromKey(v);
-	}
+	// The Sharpening row (KYTY_SHARPEN, else the former KYTY_UPSCALER_SHARPNESS: PostFx::SharpenStep) goes to the
+	// upscaler in use (ApplySharpen, at the end).
 	if (const char* o = std::getenv("KYTY_UPSCALE_OUTPUT")) { // 2160 (or native) | 1800 | 1440: HLX's output resolution
 		const int h = std::atoi(o);
 		g_output_h  = h == 1800 || h == 1440 ? h : 0;
@@ -3303,6 +3305,7 @@ void LoadSettings() {
 	        UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())), g_auto.load() ? 1 : 0, PresetName(static_cast<Preset>(g_preset.load())),
 	        g_level.load(), g_output_h.load(), g_sharpness.load(),
 	        FrameGenName(static_cast<FrameGenMode>(g_auto.load() ? g_auto_framegen.load() : g_framegen.load())));
+	ApplySharpen();
 }
 // Writes the title's own fixed-level override every frame (game thread, at prepare_inputs). A level below the
 // title's table (16+: 1792x1008 .. 768x432, same 128x72 grid) replaces level 15's entry while selected, and
@@ -3662,6 +3665,13 @@ Settings CurrentSettings() {
 	return {static_cast<UpscalerKind>(g_upscaler.load()), static_cast<Preset>(g_preset.load()), g_level.load(), g_output_h.load(),
 	        g_sharpness.load()};
 }
+int Sharpen() {
+	return Libs::Graphics::PostFx::SharpenStep();
+}
+void SetSharpen(int step) {
+	Libs::Graphics::PostFx::SetSharpenStep(step, false);
+	ApplySharpen(); // (to the upscaler in use; the game's own on a title without a profile)
+}
 int Despeckle() {
 	return DespeckleMode();
 }
@@ -3764,7 +3774,9 @@ void ApplySettings(const Settings& in) {
 	g_preset    = static_cast<int>(in.preset);
 	g_level     = level;
 	g_output_h  = output_h;
-	g_sharpness = in.sharpness >= 0 && in.sharpness <= 10 ? in.sharpness : -1; // (live: the next frame's)
+	// (live: the next frame's) A sharpness other than the one in use is the former menu's FSR 3.1 row (KYTY_MENU_LEGACY).
+	if (in.sharpness != g_sharpness.load()) Libs::Graphics::PostFx::SetSharpenStep(in.sharpness >= 0 && in.sharpness <= 10 ? in.sharpness : -1, false);
+	ApplySharpen();
 	LogJson("{\"event\":\"settings\",\"upscaler\":\"%s\",\"preset\":\"%s\",\"level\":%d,\"output_h\":%d,\"sharpness\":%d}",
 	        UpscalerName(in.upscaler), PresetName(in.preset), level, output_h, g_sharpness.load());
 }
@@ -4619,7 +4631,8 @@ bool GtaTemporalWanted() {
 	if (!env) return false;
 	static const bool title = [] {
 		std::string id, version;
-		return Loader::SystemContentParamSfoGetString("TITLE_ID", &id) && id == "PPSA38500" &&
+		return Loader::SystemContentParamSfoGetString("TITLE_ID", &id) && // (its other regions' IDs too: G17)
+		       std::strcmp(ImagePipeline::Catalog::CanonicalTitle(id.c_str()), "PPSA38500") == 0 &&
 		       Loader::SystemContentParamSfoGetString("APP_VER", &version) && version == "01.002.001";
 	}();
 	return title && Prof().taa_composite_table && Prof().taa_hash == 0xbe611ec637b50b49ull && !PssrSession();
@@ -6548,7 +6561,8 @@ bool PssrTitle() {
 	static const bool matches = [] {
 		std::string id, version;
 		return Prof().taa_composite_table && Prof().taa_hash == 0xbe611ec637b50b49ull &&
-		       Loader::SystemContentParamSfoGetString("TITLE_ID", &id) && id == "PPSA38500" &&
+		       Loader::SystemContentParamSfoGetString("TITLE_ID", &id) && // (its other regions' IDs too: G17)
+		       std::strcmp(ImagePipeline::Catalog::CanonicalTitle(id.c_str()), "PPSA38500") == 0 &&
 		       Loader::SystemContentParamSfoGetString("APP_VER", &version) && version == "01.002.001";
 	}();
 	return matches;
@@ -7508,6 +7522,12 @@ Settings CurrentSettings() {
 	return {};
 }
 void        ApplySettings(const Settings&) {}
+int Sharpen() {
+	return Libs::Graphics::PostFx::SharpenStep();
+}
+void SetSharpen(int step) {
+	Libs::Graphics::PostFx::SetSharpenStep(step, false);
+}
 int Despeckle() {
 	return 1;
 }
