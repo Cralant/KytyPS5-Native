@@ -1,7 +1,7 @@
-import { DialogControlsSection, DialogControlsSectionHeader, DropdownItem, Field } from "@decky/ui";
+import { DialogButton, DialogControlsSection, DialogControlsSectionHeader, DropdownItem, Field, Navigation } from "@decky/ui";
 import { ReactNode, useEffect, useState } from "react";
 import catalog from "./imageOptions.json"; // (beta/image-options.json, copied by tools/image-options/gen_image_options.py)
-import { getImagePlan, ImagePlanInfo, PlanOption, PlanRow, Result, setImageOption } from "./api";
+import { getImagePlan, ImagePlanInfo, MAKO_LICENSE_URL, PlanOption, PlanRow, Result, setImageOption } from "./api";
 
 // The game page's image pipeline rows (image-pipeline-design.md section 7): the same rows, groups, labels and
 // descriptions as Kyty's Home menu (Graphics tab), from the one catalog (beta/image-options.json; its copy here is
@@ -109,6 +109,13 @@ export function ImagePipelineSection(props: {
         )}
         {shown("render") ? props.renderRows : null}
         {rows("graphics")}
+        {shown("framegen") ? (
+          <Field label="MAKO FG licence" description="MAKO FG by Eugenio Segala, CC BY-NC 4.0: non-commercial use, with credit to the author" childrenContainerWidth="fixed">
+            <DialogButton onClick={() => Navigation.NavigateToExternalWeb(MAKO_LICENSE_URL)} style={{ minWidth: "11em" }}>
+              Open licence
+            </DialogButton>
+          </Field>
+        ) : null}
       </DialogControlsSection>
       <DialogControlsSection>
         <DialogControlsSectionHeader>{catalog.groups.find((g) => g.key === "display")?.label}</DialogControlsSectionHeader>

@@ -933,6 +933,15 @@ class RegionTest(unittest.TestCase):
         self.assertEqual(main.TITLE_REGION_OF, cat)
         self.assertEqual(ast.literal_eval(m.group(1)), cat)
 
+    def test_mako_licence_link(self):
+        """The MAKO FG licence opens from a button (G25): api.ts's URL is main.py's, both pages use it."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        src = lambda n: open(os.path.join(here, "..", "src", n), encoding="utf-8").read()
+        self.assertIn('export const MAKO_LICENSE_URL = "%s";' % main.MAKO_LICENSE_URL, src("api.ts"))
+        for page in ("imagepipeline.tsx", "setup.tsx"):
+            self.assertIn("Navigation.NavigateToExternalWeb(", src(page), page)
+            self.assertIn("MAKO_LICENSE_URL", src(page), page)
+
     def test_env_file_row_keys(self):
         """The run script's IMAGE_ROW_KEYS (KYTY_ENV_FILE_KEYS, G21) are the catalog's menu keys."""
         import ast
