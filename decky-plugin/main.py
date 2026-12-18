@@ -252,8 +252,10 @@ OOM_ADJ_WRAPPER_MARK = "oom_adj() {"
 TRINITY_WRAPPER_MARK = "KYTYPS5_TRINITY"
 FLAG_VALUE = re.compile(r"[A-Za-z0-9_.,:/+-]{1,128}")
 # Names the wrapper sets itself and does not take from env-default.
+# (The run script's OWN set; tests/test_settings.py WrapperOwnTest checks that the two agree.)
 FLAG_WRAPPER_OWN = {"KYTY_UPSCALER", "KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT", "KYTY_UPSCALER_PROFILE", "KYTY_FRAMEGEN",
-                    "KYTY_FLIP_RATE", "KYTY_NATIVE_RT", "KYTY_MENU_SETTINGS", "KYTY_RENDER_PRESET_PATCH", "KYTYPS5_TRINITY"}
+                    "KYTY_FLIP_RATE", "KYTY_NATIVE_RT", "KYTY_MENU_SETTINGS", "KYTY_RENDER_PRESET_PATCH",
+                    "KYTY_RENDER_RESOLUTION", "KYTYPS5_TRINITY"}
 AUDIO_DIR = os.path.join(CONFIG_DIR, "audio")
 # The in-game menu's choices, ~/.config/KytyPS5-Native/menu/<title id>: KYTY_UPSCALER, KYTY_FRAMEGEN and
 # KYTY_FLIP_RATE lines Kyty writes when they are switched on its Upscaling page; the launch wrapper reads
