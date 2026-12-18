@@ -786,7 +786,7 @@ V2Image V2ImageNow() {
 	c.despeckle_route     = DespeckleApplies(UpscalerKind::Hlx);
 	c.outputs_kyty        = EnvHeights("KYTY_MENU_OUTPUT_HLX");
 	c.outputs_game        = EnvHeights("KYTY_MENU_OUTPUT_GAME");
-	c.pssr_path           = t.id == "PPSA38500" && t.version == "01.002.001"; // (loader/pssrUnlock.h kTitles)
+	c.pssr_path           = std::string(IP::Catalog::CanonicalTitle(t.id.c_str())) == "PPSA38500" && t.version == "01.002.001"; // (pssrUnlock.h)
 	c.fg_guides           = c.profile; // (the menu offers FSR 3 on every title with a profile)
 	c.hudless             = FgHasHudless();
 	c.mako_package        = MakoPackage();
@@ -4105,7 +4105,7 @@ void MigrateMenuFile() {
 	std::fclose(f);
 	// A former render preset becomes a Scale step only where Kyty knows the PS5 render height: PPSA38500's 1440p at its
 	// 4K output (liveRenderScale.h Ps5Scale). Elsewhere it stays.
-	const int ps5_h = RunningTitle().id == "PPSA38500" ? 1440 : 0;
+	const int ps5_h = std::string(ImagePipeline::Catalog::CanonicalTitle(RunningTitle().id.c_str())) == "PPSA38500" ? 1440 : 0;
 	if (!ImagePipeline::MigrateMenu(&lines, ps5_h)) return;
 	const std::string bak = std::string(path) + ".bak-imagepipeline";
 	std::error_code   ec;

@@ -148,7 +148,7 @@ std::string CostText(RowKey k, const char* value, const std::string& title_id) {
 			if (std::strcmp(t.title, c.title) == 0) name = t.name;
 		}
 		std::snprintf(line, sizeof(line), "%s (%s, %s, n=%d)", what.c_str(), name.c_str(), c.what, c.n);
-		std::string& to = title_id == c.title ? here : other;
+		std::string& to = C::CanonicalTitle(title_id.c_str()) == std::string(c.title) ? here : other; // (a region's copy too)
 		if (to.empty()) to = line; // the first entry per title (bounded text)
 	}
 	if (!here.empty()) return "Measured here: " + here + ".";

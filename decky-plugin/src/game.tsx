@@ -506,7 +506,7 @@ function SettingsTab(props: {
     // Demon's Souls 01.007.000 / GT7 01.710.000: a render size written at start; Scale of the game's own height
     // (Demon's Souls: its Performance mode's 1440p; GT7 2160p).
     const mode = game.rr_backend === "mode";
-    const gt7 = mode && game.title_id === "PPSA01317";
+    const gt7 = mode && game.title_key === "PPSA01317";
     // Saros 01.005.002: Unreal Engine's dynamic-resolution bounds (900p .. 1296p on a PS5), live.
     const bounds = game.rr_backend === "bounds";
     // Astro Bot 01.019.000: its own Fixed Resolution setting, its tiers (and tier 3 resized at start); no Scale.
@@ -646,7 +646,7 @@ function SettingsTab(props: {
     if (game.preset_supported) {
       const up = game.upscaler === "default" ? game.upscaler_default : game.upscaler;
       const hlx = up.startsWith("hlx_") || up === "fsr3"; // an upscaler of Kyty's: HLX's or FSR 3.1
-      const p38500 = game.title_id === "PPSA38500";
+      const p38500 = game.title_key === "PPSA38500";
       const yotei = game.title_id === "PPSA26344";
       const name = (p: string) => (p38500 && PPSA38500_PRESETS[p]) || PRESET_NAMES[p] || p;
       // Without HLX a profile's quality is the game's own size, the default row itself: listed only when the menu

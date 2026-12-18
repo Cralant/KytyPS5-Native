@@ -283,6 +283,14 @@ POSTFX = {
 # game's own value. Kyty writes <file>.status.json while the game runs, for a file the env file names only. A Kyty
 # with the engine holds the schema name.
 GFX_TITLE, GFX_VERSION = "PPSA38500", "01.002.001"
+# Another region's ID of a title whose Kyty features are keyed by one ID (beta/image-options.json "region_of"; the run
+# script's REGION_OF; tests compare all three): its rows and files are that title's (gaps.md G17). Kyty checks the
+# version and the executable's bytes itself; the plan file then says what works.
+TITLE_REGION_OF = {"PPSA01547": "PPSA38500", "PPSA29660": "PPSA38500", "PPSA01342": "PPSA01341"}
+
+
+def _canon(tid):
+    return TITLE_REGION_OF.get(tid, tid)
 GFX_SCHEMA = "kyty-graphics-settings-v1"
 GFX_DIR = os.path.join(CONFIG_DIR, "graphics")
 _TIERS = ("Low", "Medium", "High", "Ultra")
@@ -368,7 +376,7 @@ def _gfx_path(tid):
     """The settings file Kyty reads for the game (the one its env file names, else Kyty's default file) and whether
     the engine is on: off only when the env file sets KYTY_GRAPHICS_SETTINGS=0 or off (graphicsSettings.cpp)."""
     named = _keys_read(os.path.join(ENV_DIR, tid)).get("KYTY_GRAPHICS_SETTINGS", "")
-    default = os.path.join(GFX_DIR, tid + ".graphics.json")
+    default = os.path.join(GFX_DIR, _canon(tid) + ".graphics.json")  # (Kyty's file: graphicsSettings.cpp kTitleId)
     if named.strip().lower() in ("0", "off"):
         return default, False
     return (named or default), True
@@ -1993,7 +2001,7 @@ def _flags(tid):
                      "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK),
                      "hlx_skip_retry": _wrapper_has(HLX_SKIP_RETRY_MARK),
                      "oom_adj": _wrapper_has(OOM_ADJ_WRAPPER_MARK),
-                     "pad_glyphs": tid in PAD_GLYPHS_TITLES and _binary_has(_emulator(), PAD_GLYPHS_MARK),
+                     "pad_glyphs": _canon(tid) in PAD_GLYPHS_TITLES and _binary_has(_emulator(), PAD_GLYPHS_MARK),
                      "native_pssr": _binary_has(_emulator(), NATIVE_PSSR_MARK),
                      "pssr_base": _binary_has(_emulator(), PSSR_BASE_MARK),
                      "trinity": _wrapper_has(TRINITY_WRAPPER_MARK),
@@ -2061,13 +2069,14 @@ def _render_resolution(tid, version, defaults, menu, env):
     default's preset for Ghost of Yotei (its "upscale_preset")."""
     tdenv = defaults.get("env") if isinstance(defaults.get("env"), dict) else {}
     live = str(env.get("KYTY_LIVE_RENDER_SCALE", tdenv.get("KYTY_LIVE_RENDER_SCALE", "")))
-    backend = ("live" if (tid, version) == (GFX_TITLE, GFX_VERSION) and live.startswith("menu")
-               else "table" if (tid, version) == RENDER_RES_TABLE
-               else "step" if (tid, version) == RENDER_RES_STEP and str(env.get("KYTY_RENDER_STEP_TABLE", "")) != "0"
-               else "mode" if (tid, version) in RENDER_RES_MODE and str(env.get("KYTY_RENDER_MODE_TABLE", "")) != "0"
-               else "bounds" if (tid, version) == RENDER_RES_BOUNDS and str(env.get("KYTY_RENDER_DRS_BOUNDS", "")) != "0"
-               else "tier" if (tid, version) == RENDER_RES_TIER and str(env.get("KYTY_RENDER_FIXED_TIER", "")) != "0" else "")
-    own_h, max_scale = RENDER_RES_MODE.get((tid, version), (0, 0))
+    key = (_canon(tid), version)  # (a region's copy: the title's rows, G17)
+    backend = ("live" if key == (GFX_TITLE, GFX_VERSION) and live.startswith("menu")
+               else "table" if key == RENDER_RES_TABLE
+               else "step" if key == RENDER_RES_STEP and str(env.get("KYTY_RENDER_STEP_TABLE", "")) != "0"
+               else "mode" if key in RENDER_RES_MODE and str(env.get("KYTY_RENDER_MODE_TABLE", "")) != "0"
+               else "bounds" if key == RENDER_RES_BOUNDS and str(env.get("KYTY_RENDER_DRS_BOUNDS", "")) != "0"
+               else "tier" if key == RENDER_RES_TIER and str(env.get("KYTY_RENDER_FIXED_TIER", "")) != "0" else "")
+    own_h, max_scale = RENDER_RES_MODE.get(key, (0, 0))
     value = menu.get("KYTY_RENDER_RESOLUTION", "")
     p38500 = backend == "live"
     # The preset this start runs with, as the run script exports it (gaps.md G14): the env file's or menu file's line, else
@@ -2099,6 +2108,7 @@ def _render_resolution(tid, version, defaults, menu, env):
         "rr_ps5": 1440 if p38500 else own_h if backend == "mode" else 1296 if backend == "bounds" else 1368 if backend == "tier" else 0,
         "rr_drs": backend in ("table", "step", "bounds"),
         "rr_default": preset,
+        "title_key": _canon(tid),  # the ID the title's rows are keyed by (G17)
     }
 
 
@@ -2149,7 +2159,7 @@ def _launch_settings(tid, version):
         "postfx_env": {k: v for k, v in env.items() if k.startswith("KYTY_POSTFX_")},
         "postfx_lut": os.path.isfile(os.path.join(LUT_DIR, tid + ".cube")),
         # PPSA38500 graphics settings: offered for that title with a Kyty that has the engine.
-        "graphics_supported": tid == GFX_TITLE and _binary_has(_emulator(), GFX_SCHEMA.encode()),
+        "graphics_supported": _canon(tid) == GFX_TITLE and _binary_has(_emulator(), GFX_SCHEMA.encode()),
         # Native ray tracing: the wrapper passes --native-rt when the title-defaults say "nativeRt": "1"
         # and KYTY_NATIVE_RT is not 0. The switch is offered for those games only.
         "rt_available": str(defaults.get("nativeRt", "0")) == "1",
@@ -3360,7 +3370,7 @@ class Plugin:
     async def get_graphics(self, title_id):
         """PPSA38500 graphics settings: the catalogue, whether the engine is on (not turned off in the env file) and
         the file it reads, that file's values, and the last run's status (<file>.status.json) when there is one."""
-        if title_id != GFX_TITLE:
+        if _canon(title_id) != GFX_TITLE:
             return None
         def work():
             path, on = _gfx_path(title_id)
@@ -3379,7 +3389,7 @@ class Plugin:
         """One value in the game's graphics settings file (None: the game's own); key None: every value goes
         (Reset). Every other key of the file stays. Only while the engine is on for the game and no game runs (the
         game's Home menu rewrites the file)."""
-        if title_id != GFX_TITLE or (key is not None and key not in GFX_BY_ID):
+        if _canon(title_id) != GFX_TITLE or (key is not None and key not in GFX_BY_ID):
             return {"ok": False, "log": "not a graphics setting"}
         if key is not None and value is not None and not _gfx_value_ok(GFX_BY_ID[key], value):
             return {"ok": False, "log": "not a value for that setting"}

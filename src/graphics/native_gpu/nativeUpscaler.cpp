@@ -1,4 +1,5 @@
 #include "graphics/native_gpu/nativeUpscaler.h"
+#include "graphics/native_gpu/imageOptionsCatalog.h"
 #include "graphics/presentation/postFx.h" // (the Sharpening row in both branches)
 
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
@@ -4622,7 +4623,8 @@ bool GtaTemporalWanted() {
 	if (!env) return false;
 	static const bool title = [] {
 		std::string id, version;
-		return Loader::SystemContentParamSfoGetString("TITLE_ID", &id) && id == "PPSA38500" &&
+		return Loader::SystemContentParamSfoGetString("TITLE_ID", &id) && // (its other regions' IDs too: G17)
+		       std::strcmp(ImagePipeline::Catalog::CanonicalTitle(id.c_str()), "PPSA38500") == 0 &&
 		       Loader::SystemContentParamSfoGetString("APP_VER", &version) && version == "01.002.001";
 	}();
 	return title && Prof().taa_composite_table && Prof().taa_hash == 0xbe611ec637b50b49ull && !PssrSession();
@@ -6551,7 +6553,8 @@ bool PssrTitle() {
 	static const bool matches = [] {
 		std::string id, version;
 		return Prof().taa_composite_table && Prof().taa_hash == 0xbe611ec637b50b49ull &&
-		       Loader::SystemContentParamSfoGetString("TITLE_ID", &id) && id == "PPSA38500" &&
+		       Loader::SystemContentParamSfoGetString("TITLE_ID", &id) && // (its other regions' IDs too: G17)
+		       std::strcmp(ImagePipeline::Catalog::CanonicalTitle(id.c_str()), "PPSA38500") == 0 &&
 		       Loader::SystemContentParamSfoGetString("APP_VER", &version) && version == "01.002.001";
 	}();
 	return matches;
