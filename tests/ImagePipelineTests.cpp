@@ -879,6 +879,24 @@ void MakoStatusLines() {
 	CHECK(MM::kBytes == 74224 + 914 + 1918);
 }
 
+// G66: which fallbacks get the dialog, and the value their row is set back to.
+void FallbackRevert() {
+	const auto fb = [](const char* row, const char* running) { return Fallback {row, "asked", running, "why", "kyty"}; };
+	CHECK(!FallbackLasting(fb("framegen", "paused")) && FallbackLasting(fb("framegen", "Off")) && FallbackLasting(fb("upscaler", "Game's own")));
+	CHECK(FallbackRow("upscaler") == RowKey::Upscaler && FallbackRow("framegen_cadence") == RowKey::FrameGen && FallbackRow("hdr") == RowKey::Count &&
+	      FallbackRow("present_mode") == RowKey::Count && FallbackRow("hlx_backend") == RowKey::HlxBackend);
+	using V = std::pair<bool, std::string>;
+	CHECK(FallbackRunningValue(fb("source", "Standard")) == V(true, "standard"));
+	CHECK(FallbackRunningValue(fb("output", "4K (PS5)")) == V(true, ""));
+	CHECK(FallbackRunningValue(fb("hlx_backend", "D3D12")) == V(true, "d3d12"));
+	CHECK(FallbackRunningValue(fb("framegen", "Off")) == V(true, "off"));
+	CHECK(FallbackRunningValue(fb("framegen_cadence", "FSR 3.1.4 FG (dynamic)")) == V(true, "fsr3_dynamic"));
+	CHECK(FallbackRunningValue(fb("render", "the game's own size")) == V(true, "game"));
+	CHECK(FallbackRunningValue(fb("render", "720p (the ultra_performance preset)")) == V(true, "fixed:720"));
+	CHECK(!FallbackRunningValue(fb("render", "Quality")).first && !FallbackRunningValue(fb("render", "the upscaler's preset size")).first);
+	CHECK(!FallbackRunningValue(fb("upscaler", "Game's own")).first && !FallbackRunningValue(fb("hdr", "SDR")).first);
+}
+
 int main() {
 	CatalogMatchesJson();
 	DynamicFgBlock();
@@ -902,6 +920,7 @@ int main() {
 	PlanValuesBlock();
 	EnvSetBlock();
 	MakoStatusLines();
+	FallbackRevert();
 	StartOutputBlock();
 	DisplayHdrBlock();
 	SharpenTargetBlock();

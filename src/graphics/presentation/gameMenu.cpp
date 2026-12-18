@@ -68,7 +68,8 @@ enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, Picture, Controller
                             Trophies,                  // menu V2: the Trophies page (V2TrophyRows)
                             PadPick,                   // menu V2: the button picker of a mapping row (V2PickRows)
                             DeckyAsk,                  // menu V2: install / restore the Decky plugin, now or after the game
-                            MakoAsk };                 // menu V2: MAKO FG's model: its licence, then the download (V2MakoAsk)
+                            MakoAsk,                   // menu V2: MAKO FG's model: its licence, then the download (V2MakoAsk)
+                            FallbackAsk };             // menu V2: a lasting fallback, set back to what runs (FallbackNoticeTick)
 
 enum MainItem : int {
 	ItemResume,
@@ -2342,6 +2343,14 @@ MenuState V2MainState(V2Main which) {
 // show, when each change takes effect and which options are greyed with what reason come from ImagePipeline::Resolve;
 // labels and descriptions from the catalog (beta/image-options.json). Staged rows (Apply), next-start rows (↻) and the
 // keep / revert prompt as before.
+// The lasting-fallback dialog's fallback and text (FallbackNoticeTick, gaps.md G66), and where OK goes. Window thread.
+struct FallbackShown {
+	IP::Fallback             f;
+	std::vector<std::string> lines;
+};
+FallbackShown g_fb_shown;
+MenuState     g_fb_back;
+
 // MAKO FG's model: its licence dialog (Cross: accept and download, Circle: cancel). Nothing is downloaded before that.
 void V2MakoAsk() {
 	MenuState s;
@@ -3300,6 +3309,22 @@ V2Page V2Build(const MenuState& state) {
 			};
 			break;
 		}
+		case Page::FallbackAsk: {
+			const IP::Fallback& f = g_fb_shown.f;
+			const IP::RowKey    k = IP::FallbackRow(f.row);
+			p.title = "Not running as chosen";
+			p.header.push_back((k == IP::RowKey::Count ? f.row : std::string(IP::RowLabel(k))) + ": you chose " + f.asked + ".");
+			p.header.push_back("Running " + f.running + (f.why.empty() ? std::string(".") : ": " + f.why + "."));
+			for (const auto& l: g_fb_shown.lines) p.header.push_back(l);
+			p.prompts   = {{V2Icon::Cross, "OK"}};
+			p.on_accept = [] {
+				if (SDL_GetTicksNS() - g_confirm_since < kConfirmGuardNs) {
+					return; // (a press meant for the game)
+				}
+				SetState(g_fb_back);
+			};
+			break;
+		}
 		case Page::AskRestart: {
 			const int n = NextStartChanges();
 			p.title     = "Restart now to apply?";
@@ -3388,6 +3413,7 @@ void V2Back(const MenuState& state) {
 		case Page::PadPick: SetState({Page::PadMapping, state.ret, state.pad, state.all_games, state.tab}); break;
 		case Page::DeckyAsk: SetState(V2SettingsState(static_cast<int>(V2Tab::System))); break;
 		case Page::MakoAsk: SetState(V2SettingsState(static_cast<int>(V2Tab::Graphics))); break;
+		case Page::FallbackAsk: SetState(g_fb_back); break;
 		case Page::ConfirmExit: SetState(V2MainState(V2Main::Exit)); break;
 		case Page::ConfirmRestart: SetState(V2MainState(V2Main::Restart)); break;
 		case Page::ConfirmKeep: KeepResolve(false); break;
@@ -4362,15 +4388,106 @@ std::string PlanPath(const std::string& id) {
 	}
 	return id.empty() ? "" : dir + "/KytyPS5-Native/plan/" + id + ".json";
 }
-// A fallback Kyty reported (G47): one notice per new report, and the plan file is written again.
+// A lasting fallback (gaps.md G66): its row set back to what runs, so the menu and the next start show what runs.
+// Not a row the env file sets (it wins at every start: left as it is, the dialog says so).
+std::vector<std::string> FallbackSetBack(const IP::Fallback& f) {
+	using namespace NativeUpscaler;
+	const IP::RowKey k     = IP::FallbackRow(f.row);
+	const std::string name = k == IP::RowKey::Count ? std::string() : IP::RowLabel(k);
+	std::vector<std::string> out;
+	if (k == IP::RowKey::Count) return out;
+	if ((IP::EnvSetRows(std::getenv("KYTY_ENV_FILE_KEYS")) & (1u << static_cast<unsigned>(k))) != 0) {
+		out.push_back(name + " is set by the env file: not changed here.");
+		return out;
+	}
+	bool done = false;
+	if (k == IP::RowKey::Upscaler) {
+		for (int i = 0; i < static_cast<int>(UpscalerKind::Count); i++) {
+			const auto u = static_cast<UpscalerKind>(i);
+			if (f.running != UpscalerName(u)) continue;
+			Settings s = CurrentSettings();
+			if (s.upscaler != u) {
+				s.upscaler = u;
+				ApplySettings(s);
+			}
+			{
+				std::scoped_lock lock(g_stage_mutex);
+				g_staged.up = false;
+			}
+			g_user_set.fetch_or(kUserUpscaler);
+			done = true;
+		}
+	} else if (const auto v = IP::FallbackRunningValue(f); v.first) {
+		NextStartChoice(); // (loaded before a change)
+		if (k == IP::RowKey::FrameGen) {
+			const FrameGenMode m = v.second == "off" ? FrameGenMode::Off : FrameGenMode::Fsr3Dynamic;
+			SetFrameGen(m);
+			{
+				std::scoped_lock lock(g_next_mutex);
+				g_next.framegen.clear();
+			}
+			std::scoped_lock lock(g_stage_mutex);
+			g_staged.fg = false;
+			g_user_set.fetch_or(kUserFrameGen);
+		} else {
+			std::scoped_lock lock(g_next_mutex);
+			if (k == IP::RowKey::Source) g_next.source = v.second;
+			if (k == IP::RowKey::Output) g_next.output = v.second;
+			if (k == IP::RowKey::HlxBackend) g_next.hlx_backend = v.second;
+			if (k == IP::RowKey::Render) g_next.render = v.second;
+		}
+		done = true;
+	}
+	if (done) {
+		SaveMenuChoice();
+		out.push_back(name + " is now set to " + f.running + ".");
+		std::fprintf(stderr, "game menu: fallback %s: row set back to what runs (%s)\n", f.row.c_str(), f.running.c_str());
+	} else {
+		out.push_back(name + " is left as chosen: what runs is not one of its options.");
+	}
+	g_revision.fetch_add(1, std::memory_order_acq_rel);
+	return out;
+}
+
+// Fallbacks (G47): the plan file is written again on each report. A lasting one (IP::FallbackLasting) that is still
+// there 2 s later opens a dialog with OK once per run, over the game or the menu page (not over another dialog), and
+// its row is set back to what runs (G66). A pause that ends by itself gets neither: the status line says it.
 void FallbackNoticeTick() {
 	static unsigned seen = 0;
-	const unsigned  rev  = IP::FallbackRevision();
-	if (rev == seen) return;
-	seen = rev;
-	g_plan_dirty.store(true);
-	const auto fb = IP::Fallbacks();
-	if (!fb.empty()) NotifySystemMessage("Not running as chosen", IP::FallbackText(fb.back()));
+	if (const unsigned rev = IP::FallbackRevision(); rev != seen) {
+		seen = rev;
+		g_plan_dirty.store(true);
+	}
+	if (!MenuV2()) return;
+	static const std::vector<IP::Fallback> start_fb = IP::ParseFallbacks(std::getenv("KYTY_FALLBACKS"));
+	static std::vector<std::string>        told;     // (bounded: 64)
+	static std::vector<std::pair<std::string, uint64_t>> waiting; // key, first seen
+	const uint64_t now = SDL_GetTicksNS();
+	const auto     all = IP::MergeFallbacks(start_fb, IP::Fallbacks());
+	std::vector<std::pair<std::string, uint64_t>> still;
+	const IP::Fallback* ready = nullptr;
+	for (const auto& f: all) {
+		if (!IP::FallbackLasting(f)) continue;
+		const std::string key = f.row + "|" + f.asked + "|" + f.running;
+		if (std::find(told.begin(), told.end(), key) != told.end()) continue;
+		auto it = std::find_if(waiting.begin(), waiting.end(), [&](const auto& w) { return w.first == key; });
+		const uint64_t since = it != waiting.end() ? it->second : now;
+		still.emplace_back(key, since);
+		if (ready == nullptr && now - since >= 2000000000ull) ready = &f;
+	}
+	waiting = std::move(still);
+	if (ready == nullptr) return;
+	const MenuState st = GetState();
+	if (st.page != Page::Closed && st.page != Page::Main && st.page != Page::Settings) return; // (after the other dialog)
+	const std::string key = ready->row + "|" + ready->asked + "|" + ready->running;
+	if (told.size() >= 64) told.erase(told.begin());
+	told.push_back(key);
+	g_fb_shown.f     = *ready;
+	g_fb_shown.lines = FallbackSetBack(*ready);
+	g_fb_back        = st;
+	g_confirm_since  = SDL_GetTicksNS();
+	std::fprintf(stderr, "game menu: fallback dialog: %s: %s\n", ready->row.c_str(), IP::FallbackText(*ready).c_str());
+	SetState({Page::FallbackAsk});
 }
 void PlanFileTick() {
 	using Clock = std::chrono::steady_clock;
