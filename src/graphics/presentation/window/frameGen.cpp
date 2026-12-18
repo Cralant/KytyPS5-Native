@@ -137,6 +137,10 @@ bool Dynamic() {
 	return NativeUpscaler::FrameGen() == NativeUpscaler::FrameGenMode::Fsr3Dynamic;
 }
 
+bool Mako() {
+	return NativeUpscaler::FrameGen() == NativeUpscaler::FrameGenMode::Mako;
+}
+
 bool Active() {
 	static std::chrono::steady_clock::time_point checked {};
 	if (!Enabled()) {

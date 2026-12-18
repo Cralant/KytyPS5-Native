@@ -5,6 +5,7 @@ import asyncio
 import base64
 import collections
 import glob
+import hashlib
 import http.client
 import json
 import os
@@ -63,6 +64,10 @@ STREAM_GUARDS_MARK = b"KYTY_NATIVE_GPU_STREAM_GUARDS"
 ZAR_DONTNEED_MARK = b"KYTY_ZAR_DONTNEED"
 # A kyty_emulator with GTA VI's TAA-route inputs (KYTY_GTA_TEMPORAL) names the switch.
 GTA_TEMPORAL_MARK = b"KYTY_GTA_TEMPORAL"
+# A kyty_emulator that handles PSSR packets on the native GPU path (KYTY_NATIVE_PSSR) names the switch.
+NATIVE_PSSR_MARK = b"KYTY_NATIVE_PSSR"
+# A kyty_emulator with the base-console PSSR path (KYTY_PSSR_BASE, loader/pssrUnlock.h) names the switch.
+PSSR_BASE_MARK = b"KYTY_PSSR_BASE"
 # The Render resolution rows (Game / Scale / Fixed), here and in the Home menu: KYTY_RENDER_RESOLUTION in the menu file,
 # "game", "scale:<percent>" or "fixed:<height>"; no line: the title default. A kyty_emulator that reads it logs the first
 # bytes; a wrapper that passes it on from the menu file names the second among the menu file's keys. Backends: PPSA38500
@@ -118,6 +123,8 @@ PRESENT_DIRECT_DETILE_MARK = b"presenter: KYTY_PRESENT_DIRECT_DETILE: "
 VRR_ANCHOR_MARK = b"counted from their due time (KYTY_VRR_ANCHOR="
 PRESENT_TILED_IMPORT_MARK = b"presenter: KYTY_PRESENT_TILED_IMPORT: "
 PRESENT_IMPORT_GTT_MARK = b"presenter: KYTY_PRESENT_IMPORT_GTT=1: "
+# KYTY_FRAMEGEN=mako (makoFrameGen.cpp): MAKO FG by Eugenio Segala in its own program; its rows need that Kyty.
+MAKO_FG_MARK = b"[MAKO FG] context "
 # The DCC import row needs a Kyty whose carve waits for a driver that offers the modifier (8123a3af8): older
 # builds carve the DCC buffers on any driver.
 PRESENT_DCC_IMPORT_MARK = b"the presenter's driver does not offer the DCC import modifier"
@@ -237,14 +244,16 @@ def _pad_maps(path, tid):
         elif tid and key.startswith(tid + ".map.") and value:
             game[key[len(tid) + 5:]] = value
     return every, game
-# Kyty's switches, and the one switch of the launch wrapper the flag manager offers: KYTYPS5_OOM_ADJ (kytyps5-run.sh
-# oom_adj, the OOM killer's oom_score_adj for Kyty; the wrapper's other KYTYPS5_ names stay with the env file).
-FLAG_NAME = re.compile(r"KYTY_[A-Z0-9_]{1,64}|KYTYPS5_OOM_ADJ")
+# Kyty's switches, and the two switches of the launch wrapper the flag manager offers: KYTYPS5_OOM_ADJ (kytyps5-run.sh
+# oom_adj, the OOM killer's oom_score_adj for Kyty) and KYTYPS5_TRINITY (PS5 Pro mode, --trinity; per game only); the
+# wrapper's other KYTYPS5_ names stay with the env file.
+FLAG_NAME = re.compile(r"KYTY_[A-Z0-9_]{1,64}|KYTYPS5_OOM_ADJ|KYTYPS5_TRINITY")
 OOM_ADJ_WRAPPER_MARK = "oom_adj() {"
+TRINITY_WRAPPER_MARK = "KYTYPS5_TRINITY"
 FLAG_VALUE = re.compile(r"[A-Za-z0-9_.,:/+-]{1,128}")
 # Names the wrapper sets itself and does not take from env-default.
 FLAG_WRAPPER_OWN = {"KYTY_UPSCALER", "KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT", "KYTY_UPSCALER_PROFILE", "KYTY_FRAMEGEN",
-                    "KYTY_FLIP_RATE", "KYTY_NATIVE_RT", "KYTY_MENU_SETTINGS", "KYTY_RENDER_PRESET_PATCH"}
+                    "KYTY_FLIP_RATE", "KYTY_NATIVE_RT", "KYTY_MENU_SETTINGS", "KYTY_RENDER_PRESET_PATCH", "KYTYPS5_TRINITY"}
 AUDIO_DIR = os.path.join(CONFIG_DIR, "audio")
 # The in-game menu's choices, ~/.config/KytyPS5-Native/menu/<title id>: KYTY_UPSCALER, KYTY_FRAMEGEN and
 # KYTY_FLIP_RATE lines Kyty writes when they are switched on its Upscaling page; the launch wrapper reads
@@ -557,6 +566,93 @@ def _get(url, path=None):
         with open(path, "wb") as f:
             shutil.copyfileobj(r, f)
     return None
+
+
+# MAKO FG's model (MAKO FG by Eugenio Segala, CC BY-NC 4.0): neither this plugin nor Kyty ships it. It is downloaded
+# only when the user asks on the Setup tab and accepts its licence, from the author's Hugging Face repository at a fixed
+# commit, and each file must match its size and SHA-256 before it is put in place. Kyty's own MAKO FG runtime
+# (KYTY_MAKO_FG_RUNTIME=kyty) reads it from MAKO_DIR when KYTY_MAKO_FG_PACKAGE is not set. Only the two files that
+# runtime reads, and the licence.
+MAKO_REPO = "https://huggingface.co/eugeniosegala/MAKO-FG"
+MAKO_COMMIT = "5756c98390729436fd9a0b2fbb0930b9f1accdeb"
+MAKO_VERSION = "V1.33"
+MAKO_LICENSE_URL = "https://creativecommons.org/licenses/by-nc/4.0/"
+MAKO_FILES = {  # repository path: (file name, size, SHA-256)
+    "model/transport.spv": ("transport.spv", 74224, "e3538ff85fec5c4d2adb45964419e7960cb90456b2315fff26456d0506c94f9c"),
+    "model/weights.bin": ("weights.bin", 914, "0169b959f5d09789fb920bd5c0fbade8df560afdf1f9b580d01770bdb0b4f85f"),
+    "LICENSE": ("LICENSE", 1918, "0040257d9a708834f6337b77b0fc11b0c1141af43321cb341760bd781e76db3c"),
+}
+
+
+def _mako_dir():
+    return os.path.join(SHARE, "mako-fg", "model")
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 16), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def _mako_model():
+    """The downloaded model: installed (the folder is there), ok (every file matches its hash)."""
+    d = _mako_dir()
+    files = [os.path.join(d, n) for n, _, _ in MAKO_FILES.values()]
+    installed = os.path.isdir(d)
+    ok = installed
+    for p, (_, size, sha) in zip(files, MAKO_FILES.values()):
+        try:
+            ok = ok and os.path.getsize(p) == size and _sha256(p) == sha
+        except OSError:
+            ok = False
+    return {"installed": installed, "ok": ok, "version": MAKO_VERSION, "path": d, "source": MAKO_REPO,
+            "commit": MAKO_COMMIT, "license_url": MAKO_LICENSE_URL,
+            "size": sum(size for _, size, _ in MAKO_FILES.values())}
+
+
+def _mako_install(get=None):
+    """Downloads MAKO_FILES into a new folder, checks each, then swaps it in for the old one (kept until then)."""
+    get = get or _get
+    d = _mako_dir()
+    _mkdir_user(os.path.dirname(d))
+    new, old = d + ".new", d + ".old"
+    shutil.rmtree(new, ignore_errors=True)
+    shutil.rmtree(old, ignore_errors=True)
+    os.makedirs(new)
+    try:
+        for src, (name, size, sha) in MAKO_FILES.items():
+            path = os.path.join(new, name)
+            get(f"{MAKO_REPO}/resolve/{MAKO_COMMIT}/{src}", path)
+            got = os.path.getsize(path)
+            if got != size or _sha256(path) != sha:
+                raise ValueError(f"{name} is not the expected file ({got} bytes): nothing changed")
+        with open(os.path.join(new, "SOURCE.txt"), "w") as f:
+            f.write(f"MAKO FG {MAKO_VERSION} by Eugenio Segala, CC BY-NC 4.0 ({MAKO_LICENSE_URL}, see LICENSE).\n"
+                    f"Downloaded from {MAKO_REPO} at commit {MAKO_COMMIT} on "
+                    f"{time.strftime('%Y-%m-%d %H:%M:%S %z')}, after the licence was accepted in the KytyPS5-Native "
+                    f"Decky plugin. Not part of KytyPS5-Native; read by its MAKO FG runtime.\n")
+        uid, gid = _ids()
+        for p in [new] + [os.path.join(new, n) for n in os.listdir(new)]:
+            os.lchown(p, uid, gid)
+        if os.path.lexists(d):
+            os.rename(d, old)
+        os.rename(new, d)
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
+        shutil.rmtree(old, ignore_errors=True)
+    return _mako_model()
+
+
+def _mako_remove():
+    d = _mako_dir()
+    shutil.rmtree(d, ignore_errors=True)
+    try:
+        os.rmdir(os.path.dirname(d))
+    except OSError:
+        pass
+    return _mako_model()
 
 
 def _read(path):
@@ -1807,7 +1903,9 @@ def _flags(tid):
         # KYTY_LIVE_RENDER_SCALE=menu (runtimeLinker.cpp), KYTY_AMM_WINMAP (gemBacking.h),
         # KYTY_STATUS_SHM (performanceOverlay.cpp), KYTY_UPSCALER_FIT (nativeUpscaler.cpp), KYTY_DMEM_WINMAP and
         # KYTY_DMEM_WINMAP_RANGES (memoryAddressSpace.inc); KYTY_HLX_SKIP_GUARD (kytyps5-run.sh hlx_skip_guard),
-        # KYTY_HLX_SKIP_RETRY (hlx_skip_retry); KYTYPS5_OOM_ADJ (kytyps5-run.sh oom_adj); KYTY_PAD_GLYPHS (padGlyphs.h,
+        # KYTY_HLX_SKIP_RETRY (hlx_skip_retry); KYTYPS5_OOM_ADJ (kytyps5-run.sh oom_adj); KYTY_NATIVE_PSSR (nativeUpscaler.cpp),
+        # KYTY_PSSR_BASE (loader/pssrUnlockInstall.h), KYTYPS5_TRINITY (kytyps5-run.sh);
+        # KYTY_MAKO_FG_MODE and KYTY_MAKO_FG_FLOW (makoFrameGen.cpp); KYTY_PAD_GLYPHS (padGlyphs.h,
         # per game: only a title with a recipe, so never on the page for every game).
         "supports": {"hlx_vulkan": _binary_has(HLX_HELPER, HLX_VULKAN_MARK),
                      "live_render_scale": _binary_has(_emulator(), LIVE_SCALE_MARK),
@@ -1832,7 +1930,11 @@ def _flags(tid):
                      "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK),
                      "hlx_skip_retry": _wrapper_has(HLX_SKIP_RETRY_MARK),
                      "oom_adj": _wrapper_has(OOM_ADJ_WRAPPER_MARK),
-                     "pad_glyphs": tid in PAD_GLYPHS_TITLES and _binary_has(_emulator(), PAD_GLYPHS_MARK)},
+                     "pad_glyphs": tid in PAD_GLYPHS_TITLES and _binary_has(_emulator(), PAD_GLYPHS_MARK),
+                     "native_pssr": _binary_has(_emulator(), NATIVE_PSSR_MARK),
+                     "pssr_base": _binary_has(_emulator(), PSSR_BASE_MARK),
+                     "trinity": _wrapper_has(TRINITY_WRAPPER_MARK),
+                     "mako_fg": _binary_has(_emulator(), MAKO_FG_MARK)},
         # HLX FSR 4's skip list (the Upscaler tab's row while there is one).
         "hlx_skip": _hlx_skip(),
     }
@@ -2775,6 +2877,24 @@ class Plugin:
             decky.logger.exception("install")
             return {"ok": False, "log": str(e)}
 
+    async def mako_model_status(self):
+        """MAKO FG's downloaded model (see MAKO_FILES)."""
+        return await asyncio.to_thread(_mako_model)
+
+    async def install_mako_model(self):
+        """Downloads MAKO FG's model. The Setup tab calls it only after the user accepted the licence."""
+        try:
+            m = await asyncio.to_thread(_mako_install)
+        except Exception as e:
+            decky.logger.exception("mako model")
+            return {"ok": False, "log": str(e)}
+        decky.logger.info("MAKO FG model %s from %s at %s (licence accepted by the user)", MAKO_VERSION, MAKO_REPO, MAKO_COMMIT)
+        return {"ok": m["ok"], "log": "" if m["ok"] else "the files do not match after the download"}
+
+    async def remove_mako_model(self):
+        m = await asyncio.to_thread(_mako_remove)
+        return {"ok": not m["installed"], "log": "" if not m["installed"] else "could not remove " + m["path"]}
+
     async def rollback_kyty(self):
         """Back to the Kyty the last install replaced; the one installed now becomes the previous."""
         if _game_running():
@@ -3497,7 +3617,8 @@ class Plugin:
 
     async def set_flag(self, title_id, name, value):
         """Sets a Kyty switch (value None: no line for it) in the game's env file, or with no title id in
-        env-default. Only KYTY_ names (and KYTYPS5_OOM_ADJ) and plain values; env-default refuses the names the wrapper decides."""
+        env-default. Only KYTY_ names (and KYTYPS5_OOM_ADJ, KYTYPS5_TRINITY) and plain values; env-default refuses the names
+        the wrapper decides."""
         if not isinstance(name, str) or not FLAG_NAME.fullmatch(name) or \
                 (value is not None and (not isinstance(value, str) or not FLAG_VALUE.fullmatch(value))):
             return {"ok": False, "log": "not a Kyty switch and value"}

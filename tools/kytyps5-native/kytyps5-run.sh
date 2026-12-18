@@ -837,7 +837,7 @@ if isinstance(defaults, dict):
 # comment). Below everything else: the game's env file, the in-game menu and the title's defaults win over it. The names
 # this script decides itself (upscaler, frame generation, flip rate, ray tracing, profiles) are not taken from it.
 OWN = {'KYTY_UPSCALER', 'KYTY_UPSCALE_PRESET', 'KYTY_UPSCALE_OUTPUT', 'KYTY_UPSCALER_PROFILE', 'KYTY_FRAMEGEN', 'KYTY_FLIP_RATE',
-       'KYTY_NATIVE_RT', 'KYTY_MENU_SETTINGS', 'KYTY_RENDER_PRESET_PATCH', 'KYTY_RENDER_RESOLUTION'}
+       'KYTY_NATIVE_RT', 'KYTY_MENU_SETTINGS', 'KYTY_RENDER_PRESET_PATCH', 'KYTY_RENDER_RESOLUTION', 'KYTYPS5_TRINITY'}
 try:
     with open(os.path.join(config, 'env-default'), encoding='utf-8', errors='replace') as f:
         for line in f.read(1 << 20).splitlines():
@@ -1127,6 +1127,13 @@ oom_adj() {
 	# The mouse cursor hides after 2 s without mouse activity and a mouse brings it back; the controller's touch pad
 	# moves no cursor, since kyty-lodhw holds it while the game runs. KYTYPS5_HIDE_CURSOR=0 (the env file) keeps it shown.
 	[ "$LAUNCHER" = 1 ] || [ "${KYTYPS5_HIDE_CURSOR:-1}" = 0 ] || EXTRA_ARGS+=(--hide-cursor)
+	# KYTYPS5_TRINITY=1 (the game's env file; env-default does not set it): PS5 Pro mode (--trinity) for a title whose
+	# param.sfo allows it (Kyty logs "title Trinity support=yes/no"). Pro mode costs memory and GPU time (Kyty adds 1216 MiB
+	# to the title's memory); its PSSR passes are written on the native GPU path only with KYTY_NATIVE_PSSR. Unset: off.
+	if [ "${KYTYPS5_TRINITY:-0}" = 1 ]; then
+		EXTRA_ARGS+=(--trinity)
+		echo "PS5 Pro mode requested (KYTYPS5_TRINITY=1)"
+	fi
 	if [ "${KYTYPS5_LOG:-1}" = 0 ]; then
 		EXTRA_ARGS+=(--printf-direction Silent)
 		export KYTY_GEM_LOCK_STATS=${KYTY_GEM_LOCK_STATS:-0} KYTY_NATIVE_GPU_VA_JOURNAL=${KYTY_NATIVE_GPU_VA_JOURNAL:-0}
