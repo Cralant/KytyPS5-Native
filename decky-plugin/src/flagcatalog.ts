@@ -446,6 +446,15 @@ export const FLAG_TABS: FlagTab[] = [
         ],
       },
       {
+        title: "Frame generation: FSR 3",
+        flags: [
+          {
+            ...f("KYTY_FRAMEGEN_FLOW_DIRECT", "Optical flow without its copy", "Off", "FSR 3 frame generation (fixed 2x): optical flow reads the frame itself at its own half size instead of a half-size copy made every frame, one copy and its memory (8 MiB at 4K) less. The same picture by design (the same filter, without the copy's rounding). From David's fork. Off: the copy, as before. Not with the dynamic cadence"),
+            needs: "fg_flow_direct",
+          },
+        ],
+      },
+      {
         // KYTY_FRAMEGEN=mako with KYTY_MAKO_FG_HOST=<mako-fg-host> in the env file turns it on (MAKO FG's own terms:
         // binary-only, non-commercial; the setting names "MAKO FG").
         title: "Frame generation: MAKO FG",
