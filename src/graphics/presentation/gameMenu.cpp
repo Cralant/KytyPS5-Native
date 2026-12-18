@@ -23,6 +23,7 @@
 #include "graphics/presentation/postFx.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/makoFrameGen.h"
+#include "graphics/presentation/window/makoRuntime.h"
 #include "common/emulatorConfig.h"
 #include "libs/controller.h"
 #include "libs/padProfiles.h"
@@ -827,6 +828,7 @@ V2Image V2ImageNow() {
 	c.hudless             = FgHasHudless();
 	c.mako_package        = MakoPackage();
 	c.mako_at_start       = MakoFrameGen::Selected();
+	c.mako_live           = MakoFrameGen::LocalSelected() && c.profile; // (SetFrameGen's rule: G67)
 #ifdef KYTY_MAKO_DYNAMIC
 	c.mako_dynamic        = true; // (this build runs MAKO FG at the dynamic cadence: nativeUpscaler.h)
 #endif
