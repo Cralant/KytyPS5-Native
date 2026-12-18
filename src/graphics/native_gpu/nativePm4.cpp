@@ -8882,6 +8882,10 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				}
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				if (upscaler_hit && NativeUpscaler::TaaBoundaryBeforeDispatch()) emit_upscaler_boundary(upscaler);
+				if (!m_compute_ring && !cond.active && !upscaler_hit) {
+					NativeUpscaler::PssrObserveDispatch((static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u),
+					                                    static_cast<uint64_t>(reg(sh, 0x242u)) | (static_cast<uint64_t>(reg(sh, 0x243u) & 0xffffu) << 32u));
+				}
 #endif
 				if (m_compute_ring) {
 					body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
