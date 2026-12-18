@@ -108,6 +108,13 @@ export function ImagePipelineSection(props: {
         ) : (
           <Field label={reasonText("start_once")} description="Every row is shown until then." focusable />
         )}
+        {/* What ran in place of what was asked at the game's last start (G47: never a silent fallback) */}
+        {(plan?.fallbacks || []).map((f, i) => (
+          <Field key={`fb${i}`} label="Not running as chosen" description={f.text} focusable />
+        ))}
+        {plan && info.stale ? (
+          <Field label="Changed since the game last ran" description="The status and greyed options above are from that start; the next start checks the new choices." focusable />
+        ) : null}
         {shown("render") ? props.renderRows : null}
         {rows("graphics")}
         {shown("framegen") ? (
