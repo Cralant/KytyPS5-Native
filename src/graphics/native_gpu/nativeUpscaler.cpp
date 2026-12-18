@@ -7444,8 +7444,11 @@ uint32_t FgDepthFlags() {
 	return 1u; // Yotei's FSR3 context flags 0x49: inverted, finite (YOTEI_FSR3_HOST_INTERFACE_FINDINGS.md)
 }
 void SetFrameGen(FrameGenMode m) {
-	// MAKO FG (chosen at start) needs no profile: Off and Mako only. FSR 3 needs the title's profile.
-	if (Libs::Graphics::MakoFrameGen::Selected() ? m != FrameGenMode::Off && !IsMako(m) : !TitleSupported()) return;
+	// FSR 3 needs the title's profile. MAKO FG: chosen at start (its own program then has its device semaphore; no
+	// profile needed), or Kyty's MAKO runtime with the title's profile, which reads its depth and motion (gaps.md G67:
+	// FSR 3 <-> MAKO during play; the presenter frees one before it builds the other).
+	namespace MF = Libs::Graphics::MakoFrameGen;
+	if (m != FrameGenMode::Off && (IsMako(m) ? !(MF::Selected() || (MF::LocalSelected() && TitleSupported())) : !TitleSupported())) return;
 	if (!(Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3)) ImagePipeline::ClearFallback("framegen_cadence"); // (runs as asked)
 	if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) {
 		m = FrameGenMode::Fsr3Dynamic;

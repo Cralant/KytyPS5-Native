@@ -281,12 +281,20 @@ void GtaBlock() {
 	CHECK(Ok(p, RowKey::FrameGen, "fsr3"));
 	CHECK(Why(p, RowKey::FrameGen, "mako") == "missing:mako_package");
 	CHECK(ReasonText("missing:mako_package") == "Needs MAKO FG's model: the MAKO FG model row gets it (in-game Graphics tab, or the Decky plugin's Setup tab)");
-	// MAKO FG chosen at start: it switches live; FSR 3 then from the next start.
+	// G67: FSR 3 always switches during play; MAKO FG when chosen at start or with Kyty's MAKO runtime and a profile,
+	// else from the next start (its own program needs a device semaphore asked for at start).
 	TitleCaps cs     = c;
-	cs.mako_at_start = true;
 	cs.mako_package  = true;
 	p                = R(cs, s);
-	CHECK(O(p, RowKey::FrameGen, "mako").when == When::Apply && O(p, RowKey::FrameGen, "fsr3").when == When::NextStart);
+	CHECK(O(p, RowKey::FrameGen, "mako").when == When::NextStart && O(p, RowKey::FrameGen, "fsr3").when == When::Apply);
+	cs.mako_live = true;
+	p            = R(cs, s);
+	CHECK(O(p, RowKey::FrameGen, "mako").when == When::Apply && O(p, RowKey::FrameGen, "fsr3").when == When::Apply &&
+	      O(p, RowKey::FrameGen, "fsr3_dynamic").when == When::Apply);
+	cs.mako_live     = false;
+	cs.mako_at_start = true;
+	p                = R(cs, s);
+	CHECK(O(p, RowKey::FrameGen, "mako").when == When::Apply && O(p, RowKey::FrameGen, "fsr3").when == When::Apply);
 	// A row the env file sets is greyed with that reason.
 	s.env_set = 1u << static_cast<unsigned>(RowKey::Upscaler);
 	p         = R(c, s);
