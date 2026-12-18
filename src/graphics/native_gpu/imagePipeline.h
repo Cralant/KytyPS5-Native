@@ -67,6 +67,7 @@ struct TitleCaps {
 	std::vector<int> outputs_kyty;                // output heights a Kyty upscaler takes here (1800, 1440)
 	std::vector<int> outputs_game;                // output heights checked with the game's own upscaler (1080)
 	bool             pssr_path       = false;     // the executable has a PSSR path Kyty opens (loader/pssrUnlock.h)
+	bool             pssr_live       = false;     // and the live render scale runs on it (KYTY_PSSR_LIVE=1, LiveRenderScale::Pssr)
 	bool             fg_guides       = false;     // the profile gives depth and motion (FSR 3 frame generation, MAKO FG in Kyty)
 	bool             hudless         = false;     // the profile gives a HUD-less frame (MAKO FG's HUD mask)
 	bool             mako_package    = false;     // the MAKO FG program or model package is on this PC
