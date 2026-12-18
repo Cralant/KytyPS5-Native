@@ -172,7 +172,7 @@ inline constexpr Text kReasons[] = {
     {"hdr_only", "HDR only"},
     {"sdr_only", "SDR only"},
     {"untested", "Not checked on this game yet"},
-    {"missing:mako_package", "Needs the MAKO FG package"},
+    {"missing:mako_package", "Needs MAKO FG's model: the MAKO FG model row gets it (in-game Graphics tab, or the Decky plugin's Setup tab)"},
     {"missing:mako_dynamic", "Not in this Kyty build"},
     {"missing:hlx_full", "Not in this HelixSR release"},
     {"missing:hlx_helper", "The HLX helper is not on this PC"},

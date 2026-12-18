@@ -6,6 +6,7 @@
 #include "graphics/native_gpu/imagePipeline.h"
 #include "loader/pssrUnlock.h"
 #include "loader/renderResolution.h"
+#include "graphics/presentation/makoModel.h"
 
 #include <nlohmann/json.hpp>
 
@@ -279,7 +280,7 @@ void GtaBlock() {
 	// FSR 3 needs no package; MAKO FG without the package is greyed with its own reason.
 	CHECK(Ok(p, RowKey::FrameGen, "fsr3"));
 	CHECK(Why(p, RowKey::FrameGen, "mako") == "missing:mako_package");
-	CHECK(ReasonText("missing:mako_package") == "Needs the MAKO FG package");
+	CHECK(ReasonText("missing:mako_package") == "Needs MAKO FG's model: the MAKO FG model row gets it (in-game Graphics tab, or the Decky plugin's Setup tab)");
 	// MAKO FG chosen at start: it switches live; FSR 3 then from the next start.
 	TitleCaps cs     = c;
 	cs.mako_at_start = true;
@@ -860,6 +861,24 @@ void UntestedBlock() {
 	CHECK(O(p, RowKey::Upscaler, "hlx_fsr4").note.empty());
 }
 
+// The Graphics tab's MAKO FG model row reads kytyps5_mako.py's status file (graphics/presentation/makoModel.h).
+void MakoStatusLines() {
+	namespace MM = Libs::Graphics::MakoModel;
+	MM::Status s = MM::ParseLine("running 37000 77056 transport.spv");
+	CHECK(s.job == MM::Job::Running && s.done == 37000 && s.total == 77056 && s.file == "transport.spv");
+	CHECK(MM::Fraction(s) > 0.48f && MM::Fraction(s) < 0.49f);
+	s = MM::ParseLine("running 0 77056 -");
+	CHECK(s.job == MM::Job::Running && MM::Fraction(s) == 0.0f && s.file == "-");
+	s = MM::ParseLine("running 9 3 x"); // (more done than in all: no bar)
+	CHECK(s.job == MM::Job::Running && s.total == 0 && MM::Fraction(s) == 0.0f);
+	s = MM::ParseLine("ok MAKO FG V1.33 model downloaded");
+	CHECK(s.job == MM::Job::Done && s.text == "MAKO FG V1.33 model downloaded");
+	s = MM::ParseLine("error cancelled: nothing changed");
+	CHECK(s.job == MM::Job::Failed && s.text == "cancelled: nothing changed");
+	CHECK(MM::ParseLine("").job == MM::Job::None && MM::ParseLine("what 1 2").job == MM::Job::None);
+	CHECK(MM::kBytes == 74224 + 914 + 1918);
+}
+
 int main() {
 	CatalogMatchesJson();
 	DynamicFgBlock();
@@ -882,6 +901,7 @@ int main() {
 	ProModeBlock();
 	PlanValuesBlock();
 	EnvSetBlock();
+	MakoStatusLines();
 	StartOutputBlock();
 	DisplayHdrBlock();
 	SharpenTargetBlock();

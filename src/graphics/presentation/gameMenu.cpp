@@ -7,6 +7,7 @@
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/deckyBundle.h"
+#include "graphics/presentation/makoModel.h"
 #include "graphics/presentation/exitVideo.h"
 #include "loader/gamePatch.h"
 #include "loader/graphicsSettings.h"
@@ -66,7 +67,8 @@ enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, Picture, Controller
                             AskRestart,              // menu V2: "Restart now to apply?" (V2AskRestart)
                             Trophies,                  // menu V2: the Trophies page (V2TrophyRows)
                             PadPick,                   // menu V2: the button picker of a mapping row (V2PickRows)
-                            DeckyAsk };                // menu V2: install / restore the Decky plugin, now or after the game
+                            DeckyAsk,                  // menu V2: install / restore the Decky plugin, now or after the game
+                            MakoAsk };                 // menu V2: MAKO FG's model: its licence, then the download (V2MakoAsk)
 
 enum MainItem : int {
 	ItemResume,
@@ -757,24 +759,17 @@ NativeUpscaler::FrameGenMode ModeOf(IP::FrameGen f) {
 #endif
 	return f == IP::FrameGen::Off ? FrameGenMode::Off : f == IP::FrameGen::Mako ? FrameGenMode::Mako : f == IP::FrameGen::Fsr3Dynamic ? FrameGenMode::Fsr3Dynamic : FrameGenMode::Fsr3;
 }
-// MAKO FG's files on this PC: a package or program named, or the model the Decky plugin downloads (makoRuntime.cpp).
+// MAKO FG's files on this PC: a package or program named, or the model the Decky plugin or the Graphics tab's MAKO FG
+// model row downloads (makoRuntime.cpp). The model is checked again after a download (MakoModel::Installed).
 bool MakoPackage() {
-	static const bool there = [] {
+	static const bool named = [] {
 		const auto set = [](const char* n) {
 			const char* v = std::getenv(n);
 			return v != nullptr && v[0] != '\0';
 		};
-		if (set("KYTY_MAKO_FG_PACKAGE") || set("KYTY_MAKO_FG_HOST")) return true;
-		std::string dir;
-		if (const char* x = std::getenv("XDG_DATA_HOME"); x != nullptr && x[0] == '/') {
-			dir = std::string(x) + "/KytyPS5-Native/mako-fg/model";
-		} else if (const char* h = std::getenv("HOME"); h != nullptr && h[0] == '/') {
-			dir = std::string(h) + "/.local/share/KytyPS5-Native/mako-fg/model";
-		}
-		std::error_code ec;
-		return !dir.empty() && std::filesystem::exists(dir + "/weights.bin", ec);
+		return set("KYTY_MAKO_FG_PACKAGE") || set("KYTY_MAKO_FG_HOST");
 	}();
-	return there;
+	return named || MakoModel::Installed();
 }
 std::vector<int> EnvHeights(const char* name) {
 	std::vector<int> out;
@@ -2347,6 +2342,48 @@ MenuState V2MainState(V2Main which) {
 // show, when each change takes effect and which options are greyed with what reason come from ImagePipeline::Resolve;
 // labels and descriptions from the catalog (beta/image-options.json). Staged rows (Apply), next-start rows (↻) and the
 // keep / revert prompt as before.
+// MAKO FG's model: its licence dialog (Cross: accept and download, Circle: cancel). Nothing is downloaded before that.
+void V2MakoAsk() {
+	MenuState s;
+	s.page          = Page::MakoAsk;
+	s.tab           = static_cast<int>(V2Tab::Graphics);
+	g_confirm_since = SDL_GetTicksNS();
+	SetState(s);
+}
+
+// The Graphics tab's MAKO FG model row, under Frame generation, while MAKO FG is greyed for want of its model (gaps.md
+// G63) or the download runs: "Get…" opens the licence dialog; then the download's progress bar, Cross cancels it. A
+// failure is an amber line; a download finished in this session a status line.
+void V2MakoModelRow(V2Page& p, const std::function<void(V2Row)>& push) {
+	namespace MM = MakoModel;
+	if (!MM::Available()) return;
+	const MM::Status s       = MM::Get();
+	const bool       running = s.job == MM::Job::Running;
+	if (!running && MakoPackage()) {
+		if (s.job == MM::Job::Done && s.here) p.status.push_back("MAKO FG model, " + s.time + ": " + s.text + ". MAKO FG can be selected.");
+		return;
+	}
+	const std::string who = std::string("MAKO FG ") + MM::kVersion + " by Eugenio Segala";
+	V2Row             r;
+	r.label = "MAKO FG model";
+	if (running) {
+		const float f = MM::Fraction(s);
+		r.value       = "Downloading " + std::to_string(static_cast<int>(f * 100.0f)) + " %";
+		r.detail      = s.file.empty() || s.file == "-" ? std::string("connecting") : s.file;
+		r.bar         = f;
+		r.desc        = who + ", from " + MM::kSource + ". Cross: cancel (nothing changes).";
+		r.activate    = [] { MakoModel::Cancel(); };
+	} else {
+		r.value    = "Get\xe2\x80\xa6";
+		r.desc     = "MAKO frame generation needs its model: " + who + " (CC BY-NC 4.0, " + std::to_string(MM::kBytes / 1024) +
+		          " KB). Not part of KytyPS5-Native: downloaded only if you accept its licence.";
+		r.activate = [] { V2MakoAsk(); };
+	}
+	push(std::move(r));
+	if (s.job == MM::Job::Failed) p.warn.push_back("MAKO FG model, " + s.time + ": " + s.text);
+	if (s.job == MM::Job::Stopped) p.warn.emplace_back("The MAKO FG model download stopped before it finished (~/.local/share/KytyPS5-Native/mako-model.log).");
+}
+
 void V2GraphicsRows(V2Page& p, const MenuState& /*state*/) {
 	using namespace NativeUpscaler;
 	using IP::RowKey;
@@ -2527,6 +2564,7 @@ void V2GraphicsRows(V2Page& p, const MenuState& /*state*/) {
 			         " applies. " + r.desc;
 		}
 		push(std::move(r));
+		V2MakoModelRow(p, push);
 	}
 
 	// -- Display --
@@ -3241,6 +3279,27 @@ V2Page V2Build(const MenuState& state) {
 			}
 			break;
 		}
+		case Page::MakoAsk: {
+			namespace MM      = MakoModel;
+			std::string dir   = MM::Dir();
+			const char* home  = std::getenv("HOME");
+			if (home != nullptr && home[0] == '/' && dir.rfind(home, 0) == 0) dir = "~" + dir.substr(std::strlen(home));
+			p.title = "Download MAKO FG's model?";
+			p.header.push_back(std::string("MAKO FG ") + MM::kVersion + " by Eugenio Segala: the two model files Kyty's MAKO frame generation reads, and their licence (" +
+			                   std::to_string(MM::kBytes / 1024) + " KB).");
+			p.header.push_back(std::string("From ") + MM::kSource + " at a fixed commit; each file is checked (SHA-256) before it is used.");
+			p.header.emplace_back("Not part of KytyPS5-Native. Licence: Creative Commons Attribution-NonCommercial 4.0 (creativecommons.org/licenses/by-nc/4.0): non-commercial use only, with credit to the author.");
+			p.header.push_back("Saved in " + dir + ". The Decky plugin's Setup tab can remove it.");
+			p.prompts   = {{V2Icon::Cross, "Accept and download"}, {V2Icon::Circle, "Cancel"}};
+			p.on_accept = [] {
+				if (SDL_GetTicksNS() - g_confirm_since < kConfirmGuardNs) {
+					return; // (the press that opened it, repeated)
+				}
+				MakoModel::Start();
+				SetState(V2SettingsState(static_cast<int>(V2Tab::Graphics)));
+			};
+			break;
+		}
 		case Page::AskRestart: {
 			const int n = NextStartChanges();
 			p.title     = "Restart now to apply?";
@@ -3328,6 +3387,7 @@ void V2Back(const MenuState& state) {
 		}
 		case Page::PadPick: SetState({Page::PadMapping, state.ret, state.pad, state.all_games, state.tab}); break;
 		case Page::DeckyAsk: SetState(V2SettingsState(static_cast<int>(V2Tab::System))); break;
+		case Page::MakoAsk: SetState(V2SettingsState(static_cast<int>(V2Tab::Graphics))); break;
 		case Page::ConfirmExit: SetState(V2MainState(V2Main::Exit)); break;
 		case Page::ConfirmRestart: SetState(V2MainState(V2Main::Restart)); break;
 		case Page::ConfirmKeep: KeepResolve(false); break;
@@ -4416,7 +4476,8 @@ int TakeGameMenuPadSync() noexcept {
 
 uint64_t GameMenuRevision() noexcept {
 	return g_revision.load(std::memory_order_acquire) + Libs::Controller::PadRouterRevision() +
-	       Profiles::Revision() + Loader::GraphicsSettings::Revision() + DeckyBundle::Revision();
+	       Profiles::Revision() + Loader::GraphicsSettings::Revision() + DeckyBundle::Revision() +
+	       MakoModel::Revision();
 }
 
 void DrawGameMenu(vk::Extent2D extent) {

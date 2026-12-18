@@ -513,7 +513,7 @@
     },
     {
       "code": "missing:mako_package",
-      "text": "Needs the MAKO FG package"
+      "text": "Needs MAKO FG's model: the MAKO FG model row gets it (in-game Graphics tab, or the Decky plugin's Setup tab)"
     },
     {
       "code": "missing:mako_dynamic",
