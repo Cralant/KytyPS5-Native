@@ -19,6 +19,10 @@
 #include <cstdint>
 #include <memory>
 
+namespace NativeUpscaler {
+struct FgFrame;
+} // namespace NativeUpscaler
+
 namespace Libs::Graphics {
 class CommandScheduler;
 struct SubmitInfo;
@@ -35,6 +39,8 @@ namespace Libs::Graphics::MakoFrameGen {
 // KYTY_MAKO_FG_PACE: 0 off, 1 half an interval after the generated frame is done, 2 (default) the midpoint between
 // it and the next generated frame's predicted time.
 [[nodiscard]] int PaceMode();
+// KYTY_FRAMEGEN=mako_dynamic (read once; implies Selected()): MAKO FG at the dynamic cadence (gaps.md G52).
+[[nodiscard]] bool DynamicSelected();
 
 struct FrameRef {
 	vk::ImageView view   = nullptr;
@@ -78,6 +84,16 @@ public:
 	void RecordOutput(vk::CommandBuffer command, const FrameRef& output, SubmitInfo* submit);
 	// The presenter tick of a submission that used the shared images (they are freed only after it).
 	void Submitted(uint64_t tick);
+
+	// Dynamic cadence (KYTY_FRAMEGEN=mako_dynamic, Kyty's runtime only: CanDynamic), driven by the presenter's
+	// DynamicTick in place of steps 1-3: guides are taken when a real frame is queued (TakeGuides, held until its pair
+	// is formed; FgRelease drops them), each real frame goes in once, in order (RecordInputDynamic consumes `guides`,
+	// null: none), Schedule says whether the pair can be interpolated, and any number of frames at times t in (0, 1)
+	// may follow (RecordOutputAt, in the same or later command buffers) until the next input.
+	[[nodiscard]] bool CanDynamic() const;
+	[[nodiscard]] bool TakeGuides(NativeUpscaler::FgFrame* out, uint64_t boundary);
+	[[nodiscard]] bool RecordInputDynamic(vk::CommandBuffer command, const FrameRef& real, const NativeUpscaler::FgFrame* guides);
+	void               RecordOutputAt(vk::CommandBuffer command, const FrameRef& output, float t);
 
 private:
 	struct Impl;

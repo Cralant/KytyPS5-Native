@@ -134,11 +134,12 @@ bool Enabled() {
 }
 
 bool Dynamic() {
-	return NativeUpscaler::FrameGen() == NativeUpscaler::FrameGenMode::Fsr3Dynamic;
+	const auto m = NativeUpscaler::FrameGen();
+	return m == NativeUpscaler::FrameGenMode::Fsr3Dynamic || m == NativeUpscaler::FrameGenMode::MakoDynamic;
 }
 
 bool Mako() {
-	return NativeUpscaler::FrameGen() == NativeUpscaler::FrameGenMode::Mako;
+	return NativeUpscaler::IsMako(NativeUpscaler::FrameGen());
 }
 
 bool Active() {

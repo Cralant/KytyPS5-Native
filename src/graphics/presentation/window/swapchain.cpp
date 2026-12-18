@@ -2836,7 +2836,7 @@ void Presenter::Impl::FlushDynamic() {
 	}
 	Frame* newest = fg_reals.back().frame;
 	for (auto& r: fg_reals) {
-		if (r.guides_ok && fg != nullptr) fg->DropGuides(r.guides);
+		if (r.guides_ok) NativeUpscaler::FgRelease(r.guides.set); // (FSR 3's DropGuides, or MAKO FG's)
 	}
 	std::vector<Frame*> queued;
 	for (auto& r: fg_reals) queued.push_back(r.frame);
@@ -2857,6 +2857,7 @@ bool Presenter::Impl::EnqueueDynamic(Frame& real) {
 		if (fg_was_dynamic) {
 			FlushDynamic();
 			fg.reset(); // the 2x mode or none: its own generator, fresh
+			if (mako != nullptr) mako->Reset(); // (MAKO FG's 2x: a new history)
 			fg_was_dynamic = false;
 		}
 		return false;
@@ -2864,17 +2865,32 @@ bool Presenter::Impl::EnqueueDynamic(Frame& real) {
 	if (real.blank || !(real.image.usage & vk::ImageUsageFlagBits::eSampled)) {
 		return false;
 	}
+	// KYTY_FRAMEGEN=mako_dynamic: MAKO FG generates (Kyty's runtime, at the phase's time t; gaps.md G52), else FSR 3.
+	const bool mk = FrameGen::Mako();
 	if (!fg_was_dynamic) {
 		fg.reset();
+		if (mako != nullptr) mako->Reset();
 		fg_was_dynamic = true;
 	}
-	if (fg == nullptr) {
-		fg = std::make_unique<FrameGen::Generator>(window.graphic_ctx);
+	if (mk) {
+		fg.reset();
+		if (mako == nullptr) {
+			mako = std::make_unique<MakoFrameGen::Generator>(window.graphic_ctx, present_scheduler);
+			if (!mako->CanDynamic()) {
+				std::fprintf(stderr, "[MAKO FG] the dynamic cadence (KYTY_FRAMEGEN=mako_dynamic) needs Kyty's runtime "
+				                     "(KYTY_MAKO_FG_RUNTIME=kyty): MAKO FG's program generates nothing at it\n");
+			}
+		}
+	} else {
+		mako.reset();
+		if (fg == nullptr) {
+			fg = std::make_unique<FrameGen::Generator>(window.graphic_ctx);
+		}
 	}
 	FgReal r {&real, fg_tick + 1, false, {}};
 	g_dyn.arrived++;
 	g_dyn.untagged += real.fg_boundary == 0 ? 1 : 0;
-	r.guides_ok = fg->TakeGuides(&r.guides, real.fg_boundary);
+	r.guides_ok = mk ? !mako->Failed() && mako->TakeGuides(&r.guides, real.fg_boundary) : fg->TakeGuides(&r.guides, real.fg_boundary);
 	if (!fg_reals.empty()) {
 		fg_gaps.push_back(std::max<uint64_t>(1, r.tick - fg_reals.back().tick));
 		while (fg_gaps.size() > 8) fg_gaps.pop_front();
@@ -2883,7 +2899,7 @@ bool Presenter::Impl::EnqueueDynamic(Frame& real) {
 	while (fg_reals.size() > 4) { // (a stall: the oldest can no longer be shown)
 		FgReal old = fg_reals.front();
 		fg_reals.pop_front();
-		if (old.guides_ok) fg->DropGuides(old.guides);
+		if (old.guides_ok) NativeUpscaler::FgRelease(old.guides.set);
 		Unref(old.frame);
 	}
 	return true;
@@ -2896,6 +2912,7 @@ bool Presenter::Impl::DynamicTick() {
 	if (fg_reals.empty()) {
 		return false;
 	}
+	const bool mk = FrameGen::Mako(); // (KYTY_FRAMEGEN=mako_dynamic: EnqueueDynamic made `mako`, not `fg`)
 	if (fg != nullptr) {
 		fg->Retire([&](uint64_t tick) { return present_scheduler.IsFree(tick); });
 	}
@@ -2912,7 +2929,7 @@ bool Presenter::Impl::DynamicTick() {
 		FgReal old = fg_reals.front();
 		fg_reals.pop_front();
 		a--;
-		if (old.guides_ok && fg != nullptr) fg->DropGuides(old.guides);
+		if (old.guides_ok) NativeUpscaler::FgRelease(old.guides.set);
 		if (old.frame == fg_pair_a || old.frame == fg_pair_b) {
 			// still the generator's pair: keep nothing (a later pair starts over if it does not follow)
 		}
@@ -2921,7 +2938,7 @@ bool Presenter::Impl::DynamicTick() {
 	FgReal&        A       = fg_reals[0];
 	FgReal*        B       = fg_reals.size() >= 2 ? &fg_reals[1] : nullptr;
 	CommandBuffer* command = nullptr;
-	const bool     usable  = fg != nullptr && FrameGen::Active() && B != nullptr && A.frame->image.extent == B->frame->image.extent &&
+	const bool     usable  = (mk ? mako != nullptr && !mako->Failed() && mako->CanDynamic() : fg != nullptr) && FrameGen::Active() && B != nullptr && A.frame->image.extent == B->frame->image.extent &&
 	                    A.frame->image.format == B->frame->image.format && A.frame->source_flags == B->frame->source_flags;
 	const vk::Extent2D extent = B != nullptr ? vk::Extent2D {B->frame->image.extent.width, B->frame->image.extent.height} : vk::Extent2D {};
 	FrameGen::Target   bt {}, at {};
@@ -2933,7 +2950,36 @@ bool Presenter::Impl::DynamicTick() {
 	// and FSR's history need each frame (a pair of back-to-back frames, which needs no generated frame, included).
 	bool ready = B != nullptr && fg_pair_a == A.frame && fg_pair_b == B->frame;
 	if (usable && !ready && !B->guides_ok) g_dyn.no_guides++;
-	if (usable && !ready && B->guides_ok) {
+	if (usable && !ready && B->guides_ok && mk) {
+		// MAKO FG: each real frame into its history once, in order (A first when the pair does not follow the last one).
+		command            = &present_scheduler.BeginCommand();
+		const bool follows = fg_pair_b == A.frame;
+		bool       in      = true;
+		if (!follows) {
+			mako->Reset();
+			EnsureView(*A.frame);
+			A.frame->Transit(command->Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+			in = mako->RecordInputDynamic(command->Handle(),
+			                              {A.frame->view, extent, A.frame->IsHdr(), A.frame->IsLinear(), A.frame->image.format, A.frame->fg_boundary},
+			                              nullptr);
+		}
+		EnsureView(*B->frame);
+		B->frame->Transit(command->Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+		if (in) {
+			in = mako->RecordInputDynamic(command->Handle(),
+			                              {B->frame->view, extent, B->frame->IsHdr(), B->frame->IsLinear(), B->frame->image.format, B->frame->fg_boundary},
+			                              &B->guides); // (consumes the guides)
+		} else {
+			NativeUpscaler::FgRelease(B->guides.set);
+		}
+		ready = in && mako->Schedule();
+		g_dyn.advances++;
+		g_dyn.resets += follows ? 0 : 1;
+		g_dyn.advance_failed += ready ? 0 : 1;
+		B->guides_ok = false;
+		fg_pair_a    = ready ? A.frame : nullptr;
+		fg_pair_b    = ready ? B->frame : nullptr;
+	} else if (usable && !ready && B->guides_ok) {
 		command            = &present_scheduler.BeginCommand();
 		const bool follows = fg_pair_b == A.frame;
 		B->frame->Transit(command->Handle(), vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
@@ -2966,16 +3012,30 @@ bool Presenter::Impl::DynamicTick() {
 		generated->blank        = false;
 		generated->fg_boundary  = 0;
 		generated->Configure(window.graphic_ctx, extent, B->frame->image.format);
-		B->frame->Transit(command->Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 		generated->Transit(command->Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
-		const FrameGen::Target ot {generated->image.image, generated->image.format, extent, generated->image.usage};
-		shown = (generated->image.usage & vk::ImageUsageFlagBits::eStorage) && fg->Generate(command->Handle(), bt, ot, phase);
-		dumping = shown && fg->DumpRecord(command->Handle(), bt, ot);
+		if (mk) { // (MAKO FG reads its own history copies of A and B; its dumps are its own: KYTY_MAKO_FG_DUMP)
+			EnsureView(*generated);
+			shown = static_cast<bool>(generated->image.usage & vk::ImageUsageFlagBits::eStorage);
+			if (shown) {
+				mako->RecordOutputAt(command->Handle(),
+				                     {generated->view, extent, B->frame->IsHdr(), B->frame->IsLinear(), generated->image.format, 0, generated->image.image},
+				                     phase);
+			}
+		} else {
+			B->frame->Transit(command->Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+			const FrameGen::Target ot {generated->image.image, generated->image.format, extent, generated->image.usage};
+			shown   = (generated->image.usage & vk::ImageUsageFlagBits::eStorage) && fg->Generate(command->Handle(), bt, ot, phase);
+			dumping = shown && fg->DumpRecord(command->Handle(), bt, ot);
+		}
 		generated->image.state = {vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eMemoryWrite, vk::ImageLayout::eGeneral};
 	}
 	if (command != nullptr) {
 		const uint64_t tick = present_scheduler.Submit();
-		fg->Submitted(tick);
+		if (mk) {
+			mako->Submitted(tick);
+		} else {
+			fg->Submitted(tick);
+		}
 		if (dumping) { present_scheduler.Wait(tick); fg->DumpWrite(); }
 		A.frame->present_tick = std::max(A.frame->present_tick, tick); // read by this submission
 		B->frame->present_tick = std::max(B->frame->present_tick, tick);

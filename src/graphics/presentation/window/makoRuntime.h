@@ -34,5 +34,9 @@ void                   LocalReset(Local& l);
 [[nodiscard]] bool     LocalSchedule(Local& l);
 void                   LocalRecordOutput(Local& l, vk::CommandBuffer command, const FrameRef& output, SubmitInfo* submit);
 void                   LocalSubmitted(Local& l, uint64_t tick);
+// The dynamic cadence (makoFrameGen.h Generator::TakeGuides, RecordInputDynamic, RecordOutputAt).
+[[nodiscard]] bool     LocalTakeGuides(Local& l, NativeUpscaler::FgFrame* out, uint64_t boundary);
+[[nodiscard]] bool     LocalRecordInputDynamic(Local& l, vk::CommandBuffer command, const FrameRef& real, const NativeUpscaler::FgFrame* guides);
+void                   LocalRecordOutputAt(Local& l, vk::CommandBuffer command, const FrameRef& output, float t);
 
 } // namespace Libs::Graphics::MakoFrameGen
