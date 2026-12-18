@@ -398,6 +398,9 @@ void Gt7AndPlainBlock() {
 	CHECK(Shown(p, RowKey::Sharpen) && Shown(p, RowKey::FpsCap));
 	s.fps_cap = 1;
 	CHECK(StatusLine(p, Plain(), s, DisplayState {}).find("cap: Every 2nd refresh") != std::string::npos);
+	// The menu passes the title's vblank rate (G22): every 2nd refresh at 60 Hz is 30, in a 120 Hz mode 60.
+	CHECK(StatusLine(p, Plain(), s, DisplayState {false, 60}).find("cap 30") != std::string::npos);
+	CHECK(StatusLine(p, Plain(), s, DisplayState {false, 120}).find("cap 60") != std::string::npos);
 	s.fps_cap = -1;
 	CHECK(StatusLine(p, Plain(), s, DisplayState {false, 60}) ==
 	      "Renders the game's size \xe2\x86\x92 the game's upscaler \xe2\x86\x92 2160p \xc2\xb7 FG off \xc2\xb7 cap: game");

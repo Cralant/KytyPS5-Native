@@ -828,6 +828,7 @@ V2Image V2ImageNow() {
 	c.ps5_h               = v.ps5_h;
 	c.output_h            = v.output_h > 0 ? v.output_h : 2160;
 	im.disp.hdr           = PresentationHdr(); // (the presenter's swapchain: HDR10 or SDR; G38)
+	im.disp.refresh_hz    = static_cast<int>(VideoOut::VideoOutVblankHz()); // (the title's vblank rate: "cap 30"; G22)
 	auto& n               = im.now;
 	n.render              = RrShownChoice(v).c;
 	n.render_h            = v.backend != RrBackend::None ? RrHeight(v, n.render) : 0;
