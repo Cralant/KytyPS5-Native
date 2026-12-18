@@ -10,6 +10,8 @@
 // generated frame at time t: (F0x, F0y, F1x, F1y) into frame A (earlier) and frame B (later), written twice (planes
 // 0..3 and 4..7; with an all-zero mask the compositor reads 4..7). For a point that sits at q in B and moved there from
 // q + m in A: at time t it is at q + (1 - t) m, so F0 = t m and F1 = -(1 - t) m, with m read at the generated pixel.
+// With the HUD mask (zero_static = 1), planes 0..3 hold zero motion instead: the compositor reads them where the mask
+// says a static overlay is, so the HUD stays in place while the scene under it moves.
 //
 // Rebuild the header: glslangValidator -V --target-env vulkan1.2 --vn kMakoFlowSpv -o makoFlow.spv.h makoFlow.comp
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -30,6 +32,7 @@ layout(push_constant) uniform Pc {
 	vec2  mv_scale;
 	float t;
 	uint  inverted;     // 1: larger depth is nearer
+	uint  zero_static;  // 1: planes 0..3 zero (the HUD's set)
 } pc;
 
 float Depth(ivec2 p) {
@@ -66,9 +69,10 @@ void main() {
 	const uint cstep = uint(pc.size.x) * uint(pc.size.y);
 	const uint i     = uint(p.y) * uint(pc.size.x) + uint(p.x);
 	for (uint s = 0u; s < 2u; s++) {
-		f[(s * 4u + 0u) * cstep + i] = f0.x;
-		f[(s * 4u + 1u) * cstep + i] = f0.y;
-		f[(s * 4u + 2u) * cstep + i] = f1.x;
-		f[(s * 4u + 3u) * cstep + i] = f1.y;
+		const float k = s == 0u && pc.zero_static != 0u ? 0.0 : 1.0;
+		f[(s * 4u + 0u) * cstep + i] = k * f0.x;
+		f[(s * 4u + 1u) * cstep + i] = k * f0.y;
+		f[(s * 4u + 2u) * cstep + i] = k * f1.x;
+		f[(s * 4u + 3u) * cstep + i] = k * f1.y;
 	}
 }
