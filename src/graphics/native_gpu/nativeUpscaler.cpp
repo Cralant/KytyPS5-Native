@@ -6860,14 +6860,20 @@ struct PssrState {
 	uint64_t            projection_matched = 0, projection_missed = 0;
 };
 PssrState g_pssr;
-// KYTY_PSSR_FG_LIVE_FOV=1 (default off): FSR 3 FG on the PSSR route takes its vertical FOV from the scene's live
-// projection instead of the profile's placeholder (GTA VI has none: 1.0 rad), when that projection matches the packet
-// (PssrBridge::MatchProjection: depth_range = its near/far, the packet's jitter = its offsets). After David's
-// 1c53e545a / 8b5f492d9 (ObservePssrPass). Read once.
+// KYTY_PSSR_FG_LIVE_FOV (on by default since 2026-12-18; unset, empty or 1: on; any other value, 0 included: off, and
+// the log says so once): FSR 3 FG on the PSSR route takes its vertical FOV from the scene's live projection instead of
+// the profile's placeholder (GTA VI has none: 1.0 rad), when that projection matches the packet
+// (PssrBridge::MatchProjection: depth_range = its near/far, the packet's jitter = its offsets); a frame without a match
+// keeps the placeholder. After David's 1c53e545a / 8b5f492d9 (ObservePssrPass). Read once.
 bool PssrLiveFovWanted() {
 	static const bool v = [] {
 		const char* e = std::getenv("KYTY_PSSR_FG_LIVE_FOV");
-		return e != nullptr && std::strcmp(e, "1") == 0;
+		const bool on = e == nullptr || *e == '\0' || std::strcmp(e, "1") == 0;
+		if (!on) {
+			LogJson("{\"event\":\"pssr_live_fov\",\"on\":0,\"why\":\"KYTY_PSSR_FG_LIVE_FOV set: off, FSR 3.1.4 FG takes the "
+			        "profile's field of view\"}");
+		}
+		return on;
 	}();
 	const int m = g_framegen.load(std::memory_order_relaxed);
 	return v && (m == static_cast<int>(FrameGenMode::Fsr3) || m == static_cast<int>(FrameGenMode::Fsr3Dynamic)) && PssrSession();

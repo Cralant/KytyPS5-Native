@@ -71,6 +71,7 @@ NATIVE_PSSR_MARK = b"KYTY_NATIVE_PSSR"
 PSSR_BASE_MARK = b"KYTY_PSSR_BASE"
 PSSR_LIVE_MARK = b"live render scale: KYTY_PSSR_LIVE=%s: off"  # builds where the switch is on by default (2026-12-18)
 PSSR_BASE_FREE_MARK = b"KYTY_PSSR_BASE_FREE=%s: off"  # builds where the switch is on by default (2026-12-18)
+PSSR_LIVE_FOV_MARK = b"KYTY_PSSR_FG_LIVE_FOV set: off"  # builds where the switch is on by default (2026-12-18)
 # A kyty_emulator with the PSSR route's checkerboard shadow edge repair (KYTY_PSSR_CB_SIL, pssr_pack.s) names the switch.
 PSSR_CB_SIL_MARK = b"KYTY_PSSR_CB_SIL"
 # A kyty_emulator with the PSSR route's reversible tonemap bridge for HLX DLSS (KYTY_PSSR_TONEMAP_BRIDGE) names the switch.
@@ -314,6 +315,7 @@ FLAG_TITLES = {
     "pssr_base": (GFX_TITLE,),  # KYTY_PSSR_BASE (loader/pssrUnlock.h)
     "pssr_hlx": (GFX_TITLE,),  # KYTY_NATIVE_PSSR=hlx-hdr: titles with a PSSR recipe
     "pssr_live": (GFX_TITLE,),  # KYTY_PSSR_LIVE: acts only with KYTY_PSSR_BASE
+    "pssr_live_fov": (GFX_TITLE,),  # KYTY_PSSR_FG_LIVE_FOV: acts only with KYTY_PSSR_BASE
     "pssr_base_free": (GFX_TITLE,),  # KYTY_PSSR_BASE_FREE: acts only with KYTY_PSSR_BASE
     "pssr_cb_sil": (GFX_TITLE,),  # KYTY_PSSR_CB_SIL: its PSSR route (pssr_pack.s)
     "pssr_tonemap_bridge": (GFX_TITLE,),  # KYTY_PSSR_TONEMAP_BRIDGE: its PSSR route
@@ -2075,6 +2077,7 @@ def _flags(tid):
                      "pssr_base": _binary_has(_emulator(), PSSR_BASE_MARK),
                      "pssr_live": _binary_has(_emulator(), PSSR_LIVE_MARK),
                      "pssr_base_free": _binary_has(_emulator(), PSSR_BASE_FREE_MARK),
+                     "pssr_live_fov": _binary_has(_emulator(), PSSR_LIVE_FOV_MARK),
                      "pssr_cb_sil": _binary_has(_emulator(), PSSR_CB_SIL_MARK),
                      "pssr_tonemap_bridge": _binary_has(_emulator(), PSSR_TONEMAP_BRIDGE_MARK),
                      "trinity": _wrapper_has(TRINITY_WRAPPER_MARK),

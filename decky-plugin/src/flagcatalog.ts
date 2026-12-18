@@ -437,11 +437,10 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "pssr_base",
           },
           {
-            ...f("KYTY_PSSR_FG_LIVE_FOV", "PSSR route: FSR 3.1.4 FG camera from the game", "Off", "Experimental, with the PSSR inputs row and FSR 3.1.4 frame generation: FSR 3.1.4 takes the vertical field of view from the game's own projection of each frame (when it matches the PSSR inputs) instead of a fixed placeholder. Near and far planes come from the PSSR inputs either way. From David's fork", [
-              ["1", "On"],
+            ...f("KYTY_PSSR_FG_LIVE_FOV", "PSSR route: FSR 3.1.4 FG camera from the game", "On", "On by default since 2026-12-18, acts only with the PSSR inputs row and FSR 3.1.4 frame generation: FSR 3.1.4 takes the vertical field of view from the game's own projection of each frame (when it matches the PSSR inputs) instead of a fixed placeholder. Near and far planes come from the PSSR inputs either way. Off: the fixed placeholder. From David's fork", [
               ["0", "Off"],
             ]),
-            needs: "pssr_base",
+            needs: "pssr_live_fov",
           },
           {
             ...f("KYTY_PSSR_LIVE", "PSSR: live render size", "On", "On by default since 2026-12-18, acts only with \"PSSR inputs without Pro mode\" (version 01.002.001): the Render resolution rows change the render size while the game runs (720p to 1440p), through the same reset the game uses without PSSR; the upscaler restarts for the new size (a few seconds of a plain upscale). Off: the render size is set at start", [
