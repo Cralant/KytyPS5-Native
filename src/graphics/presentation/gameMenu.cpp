@@ -1126,8 +1126,8 @@ void SaveMenuChoiceNow() {
 			had_upscaler = had_upscaler || key == "KYTY_UPSCALER";
 			had_framegen = had_framegen || key == "KYTY_FRAMEGEN";
 			if (key == "KYTY_UPSCALE_PRESET" || key == "KYTY_UPSCALE_OUTPUT" || key == "KYTY_HLX_BACKEND" || key == "KYTY_RENDER_RESOLUTION") continue;
-			if (supported && (key == "KYTY_UPSCALER" || key == "KYTY_FRAMEGEN" || key == "KYTY_FLIP_RATE" ||
-			                  key == "KYTY_UPSCALER_SHARPNESS" || key == "KYTY_HLX_DESPECKLE")) continue;
+			if (supported && (key == "KYTY_UPSCALER" || key == "KYTY_FRAMEGEN" || key == "KYTY_FLIP_RATE" || key == "KYTY_HLX_DESPECKLE")) continue;
+			if (key == "KYTY_SHARPEN" || key == "KYTY_UPSCALER_SHARPNESS") continue; // (the Sharpening row's line, below)
 			if (key.rfind("KYTY_POSTFX_", 0) == 0 && key != "KYTY_POSTFX_LUT") continue; // (PostFx::SaveLines writes them)
 			// (the former "Audio reflections" row's lines: AudioPropagation is always on now)
 			if (key == "KYTY_AUDIO_PROPAGATION" || key == "KYTY_AUDIO_PROPAGATION_GAIN") continue;
@@ -1147,13 +1147,6 @@ void SaveMenuChoiceNow() {
 			}
 			if (!MenuV2() || had_framegen || (user & kUserFrameGen) != 0) {
 				std::fprintf(f, "KYTY_FRAMEGEN=%s\n", fgs);
-			}
-			if (const auto s = CurrentSettings(); s.sharpness >= 0) { // (FSR 3.1 (Kyty)'s RCAS sharpness; without the line: what the game passes)
-				if (s.sharpness == 0) {
-					std::fprintf(f, "KYTY_UPSCALER_SHARPNESS=off\n");
-				} else {
-					std::fprintf(f, "KYTY_UPSCALER_SHARPNESS=%d.%d\n", s.sharpness / 10, s.sharpness % 10);
-				}
 			}
 			if (const int d = NativeUpscaler::Despeckle(); d != 1) { // (the composite route's clean-up; without the line: 1)
 				std::fprintf(f, "KYTY_HLX_DESPECKLE=%d\n", d);
@@ -1179,6 +1172,8 @@ void SaveMenuChoiceNow() {
 		if (!next.render.empty()) {
 			std::fprintf(f, "KYTY_RENDER_RESOLUTION=%s\n", next.render.c_str());
 		}
+		// The Sharpening row (every title; ImagePipeline: the upscaler's own or CAS). Without the line: Game.
+		if (const int sh = NativeUpscaler::Sharpen(); sh >= 0) std::fprintf(f, "KYTY_SHARPEN=%s\n", ImagePipeline::SharpenValue(sh).c_str());
 		std::fputs(PostFx::SaveLines().c_str(), f);
 		if (g_pad_prompts_set.load()) {
 			std::fprintf(f, "KYTY_PAD_GLYPHS=%s\n", Loader::PadGlyphs::ChoiceValue(Loader::PadGlyphs::CurrentChoice()));
@@ -1270,6 +1265,12 @@ void StepUpscaling(UpscalingItem item, int step) {
 	}
 	if (item == UpItemDespeckle) { // the composite route's scene clean-up, live: off -> specks -> specks and glints
 		NativeUpscaler::SetDespeckle((NativeUpscaler::Despeckle() + (step < 0 ? 2 : 1)) % 3);
+		SaveMenuChoice();
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+		return;
+	}
+	if (item == UpItemSharpness && MenuV2()) { // the Sharpening row, live: Game -> Off -> 1 .. 10 (the upscaler's own or CAS)
+		NativeUpscaler::SetSharpen(std::clamp(NativeUpscaler::Sharpen() + (step < 0 ? -1 : 1), -1, 10));
 		SaveMenuChoice();
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
 		return;
@@ -1975,9 +1976,6 @@ void V2GraphicsRows(V2Page& p, const MenuState& state) {
 	const bool   restart_row = RestartExitCode() != 0;
 	for (const UpscalingItem item: items) {
 		if (item == UpItemBack) continue;
-		if (item == UpItemSharpness && (st.up ? st.upscaler : CurrentSettings().upscaler) != UpscalerKind::Fsr3) {
-			continue; // (RCAS sharpness is FSR 3.1 (Kyty)'s only: shown while it is in use or staged)
-		}
 		if (item == UpItemDespeckle && !DespeckleApplies(st.up ? st.upscaler : CurrentSettings().upscaler)) {
 			continue; // (the composite route's clean-up: shown while an upscaler other than the game's is in use or staged)
 		}
@@ -1998,23 +1996,14 @@ void V2GraphicsRows(V2Page& p, const MenuState& state) {
 			V2Sides(r, it != avail.end() ? static_cast<int>(it - avail.begin()) : -1, static_cast<int>(avail.size()));
 			if (st.up) r.desc = std::string("Now: ") + UpscalerName(CurrentSettings().upscaler) + ". " + kIconSquare + " applies. " + r.desc;
 		} else if (item == UpItemSharpness) {
-			const auto s = CurrentSettings();
-			char       v[32];
-			if (s.sharpness < 0) {
-				std::snprintf(v, sizeof(v), "The game's");
-			} else if (s.sharpness == 0) {
-				std::snprintf(v, sizeof(v), "Off");
-			} else {
-				std::snprintf(v, sizeof(v), "%d.%d", s.sharpness / 10, s.sharpness % 10);
-			}
-			r.label     = "FSR 3.1 sharpening";
-			r.value     = v;
-			r.can_left  = s.sharpness > -1;
-			r.can_right = s.sharpness < 10;
-			r.reset     = [] {
-                auto s      = CurrentSettings();
-                s.sharpness = -1;
-                ApplySettings(s);
+			const int sh = Sharpen();
+			r.label      = ImagePipeline::RowLabel(ImagePipeline::RowKey::Sharpen);
+			r.value      = ImagePipeline::OptionLabel(ImagePipeline::RowKey::Sharpen, sh < 0 ? 0 : 1 + sh);
+			r.desc       = ImagePipeline::RowDescription(ImagePipeline::RowKey::Sharpen);
+			r.can_left   = sh > -1;
+			r.can_right  = sh < 10;
+			r.reset      = [] {
+                SetSharpen(-1);
                 SaveMenuChoice();
 			};
 		} else if (item == UpItemDespeckle) {
@@ -2145,7 +2134,7 @@ void V2GraphicsRows(V2Page& p, const MenuState& state) {
 void V2PictureRows(V2Page& p) {
 	using PostFx::Value;
 	static constexpr const char* kLabels[] = {"Sharpening (CAS)", "Debanding", "Saturation", "Vibrance", "Contrast", "Gamma", "Brightness", "Colour LUT"};
-	for (int i = PicSharpen; i <= PicLut; i++) {
+	for (int i = PicDeband; i <= PicLut; i++) { // (CAS: the Graphics tab's one Sharpening row)
 		const auto v = static_cast<Value>(i);
 		const auto g = PostFx::RangeOf(v);
 		const int  x = PostFx::Get(v);

@@ -411,6 +411,9 @@ void ValuesAndEngineBlock() {
 	CHECK(SharpenValue(-1) == "game" && SharpenValue(0) == "off" && SharpenValue(10) == "10");
 	CHECK(SharpenFromUpscalerSharpness("0.3") == 3 && SharpenFromUpscalerSharpness("off") == 0 && SharpenFromUpscalerSharpness("game") == -1);
 	CHECK(SharpenFromPostFx(50) == 5 && SharpenFromPostFx(0) == -1 && SharpenFromPostFx(100) == 10);
+	CHECK(StartSharpen("4", "fsr3", "0.9", "90") == 4 && StartSharpen(nullptr, nullptr, nullptr, nullptr) == -1);
+	CHECK(StartSharpen("", "game", "0.3", "80") == 8 && StartSharpen(nullptr, "hlx_fsr4", "0.3", "80") == 3);
+	CHECK(StartSharpen(nullptr, "game", "0.3", nullptr) == 3 && StartSharpen(nullptr, nullptr, nullptr, "50") == 5);
 	CHECK(PostFxSharpen(5) == 50 && PostFxSharpen(-1) == 0 && PostFxSharpen(0) == 0);
 	CHECK(UpscalerOf("hlx_fsr4_full") == Upscaler::Fsr4Full && UpscalerOf("nonsense") == Upscaler::Game);
 	CHECK(FrameGenOf("mako") == FrameGen::Mako && FrameGenOf("auto") == FrameGen::Fsr3 && FrameGenOf("off") == FrameGen::Off);
