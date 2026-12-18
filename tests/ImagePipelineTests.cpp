@@ -217,10 +217,11 @@ void GtaBlock() {
 	CHECK(Ok(p, RowKey::Output, "1800") && Ok(p, RowKey::Output, "1440"));
 	CHECK(Why(p, RowKey::Output, "1080") == "needs:upscaler=game");
 	CHECK(ReasonText(Why(p, RowKey::Output, "1080")) == "Needs Upscaler Game's own");
-	// PSSR chosen: FSR 3 FG and the output sizes greyed naming the source row; the game's upscaler too; render next start.
+	// PSSR chosen: the output sizes greyed naming the source row; the game's upscaler too; render next start. FSR 3 FG
+	// (fixed 2x) goes with it since 574b4c013 (pssr-fsr3fg).
 	s.source = Source::Pssr;
 	p        = R(c, s);
-	CHECK(Why(p, RowKey::FrameGen, "fsr3") == "not_with:source=pssr");
+	CHECK(Ok(p, RowKey::FrameGen, "fsr3"));
 	CHECK(ReasonText("not_with:source=pssr") == "Not with Image source PSSR (as on PS5 Pro)");
 	CHECK(Why(p, RowKey::Output, "1440") == "not_with:source=pssr");
 	CHECK(Why(p, RowKey::Upscaler, "game") == "not_with:source=pssr");
@@ -241,12 +242,24 @@ void GtaBlock() {
 	p           = R(cm, s);
 	CHECK(Why(p, RowKey::Source, "pssr") == "needs:framegen=off");
 	CHECK(Why(p, RowKey::MakoHudMask, "1") == "needs:mako_runtime=kyty");
-	// FSR 3 FG blocks PSSR; an output size does too.
+	// FSR 3 FG fixed 2x goes with PSSR (HLX FSR 4 and FSR 3.1); its dynamic or automatic cadence does not (G32); an
+	// output size blocks PSSR.
 	s           = ImageSettings {};
 	s.upscaler  = Upscaler::Fsr31;
 	s.framegen  = FrameGen::Fsr3;
 	p           = R(c, s);
-	CHECK(Why(p, RowKey::Source, "pssr") == "needs:framegen=off");
+	CHECK(Ok(p, RowKey::Source, "pssr"));
+	s.upscaler = Upscaler::Fsr4Lite;
+	CHECK(Ok(R(c, s), RowKey::Source, "pssr"));
+	s.fg_not_fixed = true;
+	p              = R(c, s);
+	CHECK(Why(p, RowKey::Source, "pssr") == "fg_not_fixed");
+	CHECK(ReasonText("fg_not_fixed").find("fixed 2x only") != std::string::npos);
+	s.source = Source::Pssr;
+	CHECK(Ok(R(c, s), RowKey::FrameGen, "fsr3")); // (choosing FSR 3 (2x) writes fsr3: fixed)
+	s.source       = Source::Standard;
+	s.fg_not_fixed = false;
+	s.upscaler     = Upscaler::Fsr31;
 	s.framegen = FrameGen::Off;
 	s.output   = 1440;
 	p          = R(c, s);

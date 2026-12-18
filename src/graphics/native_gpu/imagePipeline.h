@@ -90,6 +90,7 @@ struct ImageSettings {
 	int                      fps_cap   = -1;  // -1 the game's, 0 every refresh, 1 every 2nd, 2 every 3rd
 	bool                     hlx_vulkan = false;
 	bool                     fit        = false; // KYTY_UPSCALER_FIT
+	bool                     fg_not_fixed    = false; // FSR 3 FG at KYTY_FRAMEGEN=fsr3_dynamic or auto (not fixed 2x)
 	bool                     mako_kyty       = true; // KYTY_MAKO_FG_RUNTIME (kyty by default; host with KYTY_MAKO_FG_HOST)
 	bool                     mako_draw_ahead = true; // KYTY_MAKO_FG_DRAW_AHEAD, _HUD_MASK, _PACE_LEAD (on by default)
 	bool                     mako_hud_mask   = true;
