@@ -13,6 +13,7 @@
 // rule). If the program ends or stops answering, the timeline is signalled from here so no presenter submission
 // waits for it, and frame generation stays off.
 #include "graphics/presentation/window/makoFrameGen.h"
+#include "graphics/presentation/window/makoRuntime.h"
 
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -874,37 +875,49 @@ struct Generator::Impl {
 	}
 };
 
-Generator::Generator(GraphicContext& graphics, CommandScheduler& scheduler)
-    : m_impl(std::make_unique<Impl>(graphics, scheduler)) {}
+Generator::Generator(GraphicContext& graphics, CommandScheduler& scheduler) {
+	if (LocalSelected()) {
+		m_local = MakeLocal(graphics, scheduler); // no program is started
+	} else {
+		m_impl = std::make_unique<Impl>(graphics, scheduler);
+	}
+}
 Generator::~Generator() = default;
 
 bool Generator::Failed() const {
+	if (m_local) return LocalFailed(*m_local);
 	return m_impl->Broken();
 }
 
 void Generator::Reset() {
+	if (m_local) return LocalReset(*m_local);
 	m_impl->prime = true;
 }
 
 bool Generator::RecordInput(vk::CommandBuffer command, const FrameRef& real, SubmitInfo* submit) {
+	if (m_local) return LocalRecordInput(*m_local, command, real, submit);
 	return m_impl->RecordInput(static_cast<VkCommandBuffer>(command), real, submit);
 }
 
 bool Generator::Schedule() {
+	if (m_local) return LocalSchedule(*m_local);
 	return m_impl->Schedule();
 }
 
 void Generator::RecordOutput(vk::CommandBuffer command, const FrameRef& output, SubmitInfo* submit) {
+	if (m_local) return LocalRecordOutput(*m_local, command, output, submit);
 	m_impl->RecordOutput(static_cast<VkCommandBuffer>(command), output, submit);
 }
 
 void Generator::Submitted(uint64_t tick) {
+	if (m_local) return LocalSubmitted(*m_local, tick);
 	m_impl->last_tick = std::max(m_impl->last_tick, tick);
 }
 
 #else // not Linux: MAKO FG's program is Linux-only
 
 struct Generator::Impl {};
+void LocalDeleter::operator()(Local* /*p*/) const {}
 Generator::Generator(GraphicContext& /*graphics*/, CommandScheduler& /*scheduler*/): m_impl(std::make_unique<Impl>()) {}
 Generator::~Generator() = default;
 bool Generator::Failed() const {

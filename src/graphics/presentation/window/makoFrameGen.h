@@ -41,7 +41,17 @@ struct FrameRef {
 	vk::Extent2D  extent {};
 	bool          hdr    = false; // BT.2100 PQ in A2B10G10R10
 	bool          linear = false; // linear SDR values
+	vk::Format    format = vk::Format::eUndefined;
+	uint64_t      guides = 0; // the frame's guide boundary (Frame::fg_boundary), for KYTY_MAKO_FG_RUNTIME=kyty
+	vk::Image     image  = nullptr; // the view's image (KYTY_MAKO_FG_DUMP copies the output from it)
 };
+
+// Kyty's own runtime (makoRuntime.h), used by a Generator in place of the program under KYTY_MAKO_FG_RUNTIME=kyty.
+class Local;
+struct LocalDeleter {
+	void operator()(Local* p) const;
+};
+using LocalPtr = std::unique_ptr<Local, LocalDeleter>;
 
 class Generator final {
 public:
@@ -72,6 +82,7 @@ public:
 private:
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;
+	LocalPtr              m_local;
 };
 
 } // namespace Libs::Graphics::MakoFrameGen

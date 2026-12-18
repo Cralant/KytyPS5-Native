@@ -14,6 +14,7 @@
 #include "graphics/native_gpu/upscaler/upscalerShaders.h"
 #include "graphics/shader/shaderBindings.h"
 #include "graphics/presentation/window/makoFrameGen.h"
+#include "graphics/presentation/window/makoRuntime.h"
 #include "kernel/memory.h"
 #include "loader/renderModeTable.h"
 #include "loader/renderResolution.h"
@@ -1606,9 +1607,12 @@ bool FgWanted() {
 	return m != static_cast<int>(FrameGenMode::Off) && !g_fg_paused.load(std::memory_order_relaxed) &&
 	       (m == static_cast<int>(FrameGenMode::Mako) || !Calibrating());
 }
-// The guide planes: for frame generation, or for the calibration (which reads them itself). MAKO FG reads none.
+// The guide planes: for frame generation, or for the calibration (which reads them itself). MAKO FG's program reads
+// none; Kyty's MAKO FG runtime (KYTY_MAKO_FG_RUNTIME=kyty) reads the depth and motion vectors.
 bool FgGuidesWanted() {
-	return (FgWanted() && g_framegen.load(std::memory_order_relaxed) != static_cast<int>(FrameGenMode::Mako)) || Calibrating();
+	return (FgWanted() && (g_framegen.load(std::memory_order_relaxed) != static_cast<int>(FrameGenMode::Mako) ||
+	                       Libs::Graphics::MakoFrameGen::LocalSelected())) ||
+	       Calibrating();
 }
 // KYTY_FRAMEGEN_TRIM_CAL_PLANES=1 (dmorazasanchez, 4ef35f53): the calibration's two luminance planes per guide set only
 // when the guide buffer is made while the calibration still collects (Calibrating()), not for every profile with a

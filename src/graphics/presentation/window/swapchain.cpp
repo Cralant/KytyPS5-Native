@@ -3178,7 +3178,7 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 	}
 	EnsureView(real);
 	EnsureView(*generated);
-	const MakoFrameGen::FrameRef source {real.view, extent, real.IsHdr(), real.IsLinear()};
+	const MakoFrameGen::FrameRef source {real.view, extent, real.IsHdr(), real.IsLinear(), real.image.format, real.fg_boundary};
 	auto&                        input = present_scheduler.BeginCommand();
 	real.Transit(input.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 	SubmitInfo     in_submit;
@@ -3194,7 +3194,7 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 	auto& output = present_scheduler.BeginCommand();
 	generated->Transit(output.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
 	SubmitInfo out_submit;
-	mako->RecordOutput(output.Handle(), {generated->view, extent, real.IsHdr(), real.IsLinear()}, &out_submit);
+	mako->RecordOutput(output.Handle(), {generated->view, extent, real.IsHdr(), real.IsLinear(), generated->image.format, 0, generated->image.image}, &out_submit);
 	generated->image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral};
 	const uint64_t tick    = present_scheduler.Submit(out_submit);
 	mako->Submitted(tick);
