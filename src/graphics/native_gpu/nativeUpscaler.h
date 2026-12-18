@@ -274,6 +274,9 @@ bool FgHudlessDisplayCopy(const HudlessDisplay::DisplayTarget& target, std::vect
 //   whose T# of that target reads the snapshot. The translator draws the composite once with it, copies the display
 //   as the HUD-less frame (FgHudlessDisplayCopy), restores user data 0-1, and the title's own draw then covers the
 //   display again. The T# is learned at a composite and used from the next frame on.
+// Both run when FgHdrReplayWanted: frame generation's HUD-less frame wanted, the profile lists the UI blend and the HDR
+// composite, the HDR pass in use; on the title's own path and on HLX's composite route alike.
+bool FgHdrReplayWanted();
 bool FgHdrUiSnapshot(uint64_t ps, uint64_t target, uint32_t w, uint32_t h, uint32_t format, bool dcc, std::vector<uint32_t>& ib);
 bool FgHdrReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib);
 // Right after FgHdrUiSnapshot emitted this frame's copy: user data 0-1 pointed at a copy of the UI blend's descriptor
