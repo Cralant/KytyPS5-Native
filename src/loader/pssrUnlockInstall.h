@@ -97,8 +97,11 @@ inline bool Install(Program* p) {
 		return refuse("the upscaler is not one the native boundary serves: ", up != nullptr ? up : "(unset)");
 	}
 	if (eq("KYTY_NATIVE_GPU", "0") || std::getenv("KYTY_NATIVE_GPU_NULL") != nullptr) return refuse("the native GPU path is off");
-	if (const char* fg = std::getenv("KYTY_FRAMEGEN"); fg != nullptr && *fg != '\0' && std::strcmp(fg, "off") != 0) {
-		return refuse("frame generation is on (not ported to this route): ", fg);
+	// Frame generation: off, or MAKO FG with Kyty's runtime (KYTY_MAKO_FG_RUNTIME=kyty), whose guides and HUD-less frame
+	// this route provides (nativeUpscaler.cpp PssrMakoFg). FSR 3 and MAKO's own program are not ported to it.
+	if (const char* fg = std::getenv("KYTY_FRAMEGEN"); fg != nullptr && *fg != '\0' && std::strcmp(fg, "off") != 0 &&
+	                                                   !(std::strcmp(fg, "mako") == 0 && eq("KYTY_MAKO_FG_RUNTIME", "kyty"))) {
+		return refuse("frame generation is on and not MAKO FG with KYTY_MAKO_FG_RUNTIME=kyty (the only one ported to this route): ", fg);
 	}
 	if (const char* o = std::getenv("KYTY_UPSCALE_OUTPUT"); o != nullptr && *o != '\0') return refuse("an output size is set: ", o);
 	if (const char* m = std::getenv("KYTY_NATIVE_PSSR"); m != nullptr && *m != '\0' && std::strcmp(m, "hlx-hdr") != 0 &&
