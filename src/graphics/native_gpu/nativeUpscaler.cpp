@@ -64,6 +64,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <spawn.h>
 #include <nlohmann/json.hpp>
 
@@ -146,6 +147,7 @@ struct Snapshot {
 	bool                       early_guides = false, live_camera = false;
 	Temporal::CameraPlanes     camera {};
 	float                      pssr_range[2] {}; // (stage kPssrStage) the packet's depth_range, for FSR 3 FG's camera planes
+	float                      pssr_fov = 0;     // (stage kPssrStage, KYTY_PSSR_FG_LIVE_FOV) the matched projection's vertical FOV
 	uint32_t                   pssr_flags = 0; // (KYTY_NATIVE_PSSR=hlx-hdr, stage kPssrStage) the helper's creation flags
 	std::array<Resource, kResCount> res {};
 	std::array<std::array<uint32_t, 2>, kResCount> dims {}; // this frame's packed extent per resource
@@ -2001,6 +2003,7 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 		f.near_plane = s.pssr_range[0];
 		f.far_plane  = s.pssr_range[1];
 	}
+	if (s.stage == kPssrStage && s.pssr_fov > 0.0f) f.fov_y = s.pssr_fov; // (KYTY_PSSR_FG_LIVE_FOV: the scene's projection)
 	{
 		std::lock_guard lock(g_fg.mutex);
 		g_fg.frame[k]      = f;
@@ -6608,8 +6611,26 @@ struct PssrState {
 	Temporal::History   history;       // the last packet handed to the helper
 	uint32_t            context_generation = 0;
 	uint64_t            seen = 0, linear = 0, refused = 0, hlx = 0, table = 0;
+	float               projection[16] {}; // (KYTY_PSSR_FG_LIVE_FOV) the scene pass's projection, until the next packet
+	bool                projection_valid = false;
+	uint64_t            projection_matched = 0, projection_missed = 0;
 };
 PssrState g_pssr;
+// KYTY_PSSR_FG_LIVE_FOV=1 (default off): FSR 3 FG on the PSSR route takes its vertical FOV from the scene's live
+// projection instead of the profile's placeholder (GTA VI has none: 1.0 rad), when that projection matches the packet
+// (PssrBridge::MatchProjection: depth_range = its near/far, the packet's jitter = its offsets). After David's
+// 1c53e545a / 8b5f492d9 (ObservePssrPass). Read once.
+bool PssrLiveFovWanted() {
+	static const bool v = [] {
+		const char* e = std::getenv("KYTY_PSSR_FG_LIVE_FOV");
+		return e != nullptr && std::strcmp(e, "1") == 0;
+	}();
+	const int m = g_framegen.load(std::memory_order_relaxed);
+	return v && (m == static_cast<int>(FrameGenMode::Fsr3) || m == static_cast<int>(FrameGenMode::Fsr3Dynamic)) && PssrSession();
+}
+// GTA VI 01.002.001, PSSR route: the scene compute pass whose descriptor table (user data 2-3) holds at +0xd0 a pointer
+// to a constant block with this frame's projection at dwords 16..31 (David's capture, 1c53e545a).
+constexpr uint64_t kPssrSceneCsHash = 0x9de67a7435960e6aull;
 // A descriptor's shape for the log: no address (only whether it is present), nothing read from guest memory.
 std::string PssrDescribe(const uint32_t (&words)[8]) {
 	const auto t = PssrBridge::Tex(words);
@@ -6670,6 +6691,18 @@ const char* QueuePssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs:
 		s->pssr_range[0] = e.depth_range[0]; // (frame generation only; the upscaler keeps the profile's planes)
 		s->pssr_range[1] = e.depth_range[1];
 	}
+	if (g_pssr.projection_valid && PssrLiveFovWanted()) {
+		Temporal::CameraPlanes camera;
+		const bool matched = PssrBridge::MatchProjection(r, e, g_pssr.projection, &camera);
+		if (matched) s->pssr_fov = camera.fov_y;
+		const uint64_t n = matched ? ++g_pssr.projection_matched : ++g_pssr.projection_missed;
+		if (n <= 2 || (g_pssr.projection_matched + g_pssr.projection_missed) % 1800 == 0) {
+			LogJson("{\"event\":\"pssr_live_fov\",\"matched\":%d,\"fov\":%.6g,\"near\":%.6g,\"far\":%.6g,\"matches\":%llu,\"misses\":%llu}",
+			        matched ? 1 : 0, camera.fov_y, camera.near_plane, camera.far_plane,
+			        static_cast<unsigned long long>(g_pssr.projection_matched), static_cast<unsigned long long>(g_pssr.projection_missed));
+		}
+	}
+	g_pssr.projection_valid = false; // (one packet per scene pass)
 	SetField<float>(*s, 0x724, Prof().taa_fov);
 	SetField<float>(*s, 0x728, 1.0f);
 	SetField<float>(*s, 0x72c, 1.0f);
@@ -6687,6 +6720,29 @@ const char* QueuePssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs:
 	return nullptr;
 }
 } // namespace
+
+// (KYTY_PSSR_FG_LIVE_FOV) A compute dispatch on the gfx ring: the scene pass's projection, kept for the next packet.
+// Shader hashes are cached per thread (bounded: cleared past 4096 addresses).
+void PssrObserveDispatch(uint64_t shader, uint64_t table) {
+	if (shader == 0 || table < 0x10000 || !PssrLiveFovWanted()) return;
+	thread_local std::unordered_map<uint64_t, bool> scene;
+	auto it = scene.find(shader);
+	if (it == scene.end()) {
+		const uint64_t hash = CodeHash64(shader);
+		if (hash == 0) return;
+		if (scene.size() >= 4096) scene.clear();
+		it = scene.emplace(shader, hash == kPssrSceneCsHash).first;
+	}
+	if (!it->second) return;
+	uint64_t base = 0;
+	float    projection[16] {};
+	if (TryRead(table + 0xd0, &base, 8) != 8 || base < 0x10000 || base > 0x7fffffffff80ull ||
+	    TryRead(base + 64, projection, sizeof(projection)) != sizeof(projection))
+		return;
+	std::lock_guard lock(g_pssr.m);
+	std::memcpy(g_pssr.projection, projection, sizeof(projection));
+	g_pssr.projection_valid = true;
+}
 
 void PreparePssr() {
 	// The control buffer, here and not on the translation thread (a KFD allocation there can wait behind its own GPU work).
@@ -7627,6 +7683,7 @@ bool FgHudlessWanted() {
 }
 bool FgHudlessShaderMatch(uint64_t) { return false; }
 void FgPssrDisplayDraw(uint64_t, uint64_t, uint32_t) {}
+void PssrObserveDispatch(uint64_t, uint64_t) {}
 void NoteKeepTaaShader(uint64_t, bool) {}
 bool FgHudlessReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHudlessReplayCopy(uint64_t, uint32_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }

@@ -231,6 +231,8 @@ bool FgHudlessWanted();
 bool FgHudlessShaderMatch(uint64_t shader);
 // (diagnostic, MAKO FG on GTA VI's PSSR route) logs the first full-screen draws into a video-out buffer: shader hash and CB format.
 void FgPssrDisplayDraw(uint64_t shader, uint64_t target, uint32_t format);
+// (KYTY_PSSR_FG_LIVE_FOV, PSSR route) A gfx-ring compute dispatch: its shader and descriptor table (user data 2-3).
+void PssrObserveDispatch(uint64_t shader, uint64_t table);
 // keep_taa_shader_hashes: the translator notes a full-screen draw's pixel shader or a dispatch's compute shader (TAA
 // titles only); a listed one keeps the title's TAA running for a short hold (CompositeKeepsTaa). `dispatch`: the shader
 // is a compute dispatch's, else a draw's (KYTY_UPSCALER_KEEP_TAA_LOG=1 names it).
