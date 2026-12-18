@@ -1096,6 +1096,18 @@ class FlagTextTest(unittest.TestCase):
             for value, text, _ in opts:
                 self.assertNotIn("default)", text, name)
 
+    def test_image_catalog_texts(self):
+        """The image pipeline's rows (bundled imageOptions.json; the Home menu's Graphics tab and the game page show them
+        on every game) name no title in their labels, descriptions and reasons."""
+        with open(os.path.join(self.src, "imageOptions.json"), encoding="utf-8") as fh:
+            cat = json.load(fh)
+        bad = self.others("PPSA00001")
+        texts = [r.get(k) or "" for r in cat["rows"] for k in ("label", "description")]
+        texts += [o.get(k) or "" for r in cat["rows"] for o in r["options"] for k in ("label", "description")]
+        texts += [r.get("text") or "" for r in cat["reasons"]] + [w.get("text") or "" for w in cat["when"]]
+        for text in texts:
+            self.assertIsNone(bad.search(text), text)
+
     def test_flags_page_texts(self):
         """The flag page's own texts (flags.tsx, comments left out) name no title."""
         import re

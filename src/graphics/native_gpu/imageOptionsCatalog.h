@@ -124,7 +124,7 @@ inline constexpr Option kOptions_fit[] = {
     {"on", "1", "On", "Sized to the job (FSR 3.1 706 -> 334 MiB, HLX FSR 4 677 -> 477 MiB at 1440p)."},
 };
 inline constexpr Option kOptions_mako_runtime[] = {
-    {"kyty", "kyty", "Kyty (default)", "No extra program; GTA VI: 46.70 against 46.53 fps with the program, its 327-356 MB not needed (n=3+3)."},
+    {"kyty", "kyty", "Kyty (default)", "No extra program; 46.70 against 46.53 fps with the program, its 327-356 MB not needed (n=3+3, one title)."},
     {"host", "host", "MAKO FG's program", "mako-fg-host from MAKO FG's release (KYTY_MAKO_FG_HOST)."},
 };
 inline constexpr Option kOptions_mako_draw_ahead[] = {
@@ -150,12 +150,12 @@ inline constexpr Row kRows[] = {
     {"framegen", "Frame generation", nullptr, "graphics", "KYTY_FRAMEGEN", "One generated frame between two real ones: the screen shows twice the game's frame rate.", kOptions_framegen, 3},
     {"output", "Output", nullptr, "display", "KYTY_UPSCALE_OUTPUT", "How big the upscaled image is before Kyty shows it; the screen shows it scaled.", kOptions_output, 4},
     {"fps_cap", "Frame rate cap", nullptr, "display", "KYTY_FLIP_RATE", "How often the game may show a new frame. A game whose timing follows its frames can run too fast without its own cap.", kOptions_fps_cap, 4},
-    {"hlx_backend", "HLX DLSS backend", nullptr, "advanced", "KYTY_HLX_BACKEND", "The graphics API the HLX helper runs DLSS on. D3D12 measured faster (4.4 against 5.4 ms, GTA VI at 4K).", kOptions_hlx_backend, 2},
+    {"hlx_backend", "HLX DLSS backend", nullptr, "advanced", "KYTY_HLX_BACKEND", "The graphics API the HLX helper runs DLSS on. D3D12 measured faster (4.4 against 5.4 ms at 4K, one title).", kOptions_hlx_backend, 2},
     {"fit", "Upscaler memory fit", nullptr, "advanced", "KYTY_UPSCALER_FIT", "Sizes the upscaler's shared textures and context to the render and output sizes instead of 4K.", kOptions_fit, 2},
     {"mako_runtime", "MAKO FG runtime", nullptr, "advanced", "KYTY_MAKO_FG_RUNTIME", "Who runs MAKO FG's frame blend. Kyty (default): Kyty itself, from MAKO FG's model files, with the game's own motion vectors. MAKO FG's program: the mako-fg-host program (the default only when KYTY_MAKO_FG_HOST is set).", kOptions_mako_runtime, 2},
-    {"mako_draw_ahead", "MAKO FG real frame drawn ahead", nullptr, "advanced", "KYTY_MAKO_FG_DRAW_AHEAD", "The real frame's screen image is drawn right after the generated frame, so at its time it only has to be handed over. GTA VI: refreshes at the shortest 8.33 ms 36.9 -> 28.4 %, fps 47.39 against 47.62 (n=3+3).", kOptions_mako_draw_ahead, 2},
-    {"mako_hud_mask", "MAKO FG HUD mask", nullptr, "advanced", "KYTY_MAKO_FG_HUD_MASK", "With Kyty's runtime: keeps the HUD in place in generated frames, found by comparing each frame with the game's HUD-less frame (fixed HUD text no longer looks doubled). Needs a profile with a HUD-less frame (GTA VI). No measurable fps cost, +0.4 ms to ready (n=3).", kOptions_mako_hud_mask, 2},
-    {"mako_pace_lead", "MAKO FG pacing lead", nullptr, "advanced", "KYTY_MAKO_FG_PACE_LEAD", "The real frame is handed over early by how late it has been so far (up to 2 ms), so it reaches the screen at its time. GTA VI with draw-ahead: even 9-12.5 ms refreshes 57.3 -> 61.7 % (n=1).", kOptions_mako_pace_lead, 2},
+    {"mako_draw_ahead", "MAKO FG real frame drawn ahead", nullptr, "advanced", "KYTY_MAKO_FG_DRAW_AHEAD", "The real frame's screen image is drawn right after the generated frame, so at its time it only has to be handed over. Refreshes at the shortest 8.33 ms 36.9 -> 28.4 %, fps 47.39 against 47.62 (n=3+3, one title).", kOptions_mako_draw_ahead, 2},
+    {"mako_hud_mask", "MAKO FG HUD mask", nullptr, "advanced", "KYTY_MAKO_FG_HUD_MASK", "With Kyty's runtime: keeps the HUD in place in generated frames, found by comparing each frame with the game's HUD-less frame (fixed HUD text no longer looks doubled). Needs a profile with a HUD-less frame. No measurable fps cost, +0.4 ms to ready (n=3, one title).", kOptions_mako_hud_mask, 2},
+    {"mako_pace_lead", "MAKO FG pacing lead", nullptr, "advanced", "KYTY_MAKO_FG_PACE_LEAD", "The real frame is handed over early by how late it has been so far (up to 2 ms), so it reaches the screen at its time. With draw-ahead: even 9-12.5 ms refreshes 57.3 -> 61.7 % (n=1, one title).", kOptions_mako_pace_lead, 2},
 };
 inline constexpr Text kReasons[] = {
     {"no_hook", "Not available for this game"},
