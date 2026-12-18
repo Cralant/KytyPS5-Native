@@ -2802,6 +2802,11 @@ bool Presenter::FrameGenTick() {
 	return m_impl->DynamicTick();
 }
 
+bool Presenter::FrameGenDynamic() {
+	Common::LockGuard lock(m_impl->present_mutex);
+	return m_impl->fg_was_dynamic;
+}
+
 static void CountFgPresent(bool generated);
 // Dynamic mode diagnostics, printed with the cadence line: ticks, ticks between two real frames (interpolation
 // wanted), and why none was made (no guides for the pair, Advance failed, a priming generation).
