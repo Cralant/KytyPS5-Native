@@ -747,11 +747,11 @@ bool FgNotFixed(const char* v) {
 }
 IP::FrameGen IpFrameGen(NativeUpscaler::FrameGenMode m) {
 	using NativeUpscaler::FrameGenMode;
-	return m == FrameGenMode::Off ? IP::FrameGen::Off : m == FrameGenMode::Mako ? IP::FrameGen::Mako : IP::FrameGen::Fsr3;
+	return m == FrameGenMode::Off ? IP::FrameGen::Off : m == FrameGenMode::Mako ? IP::FrameGen::Mako : m == FrameGenMode::Fsr3Dynamic ? IP::FrameGen::Fsr3Dynamic : IP::FrameGen::Fsr3;
 }
 NativeUpscaler::FrameGenMode ModeOf(IP::FrameGen f) {
 	using NativeUpscaler::FrameGenMode;
-	return f == IP::FrameGen::Off ? FrameGenMode::Off : f == IP::FrameGen::Mako ? FrameGenMode::Mako : FrameGenMode::Fsr3;
+	return f == IP::FrameGen::Off ? FrameGenMode::Off : f == IP::FrameGen::Mako ? FrameGenMode::Mako : f == IP::FrameGen::Fsr3Dynamic ? FrameGenMode::Fsr3Dynamic : FrameGenMode::Fsr3;
 }
 // MAKO FG's files on this PC: a package or program named, or the model the Decky plugin downloads (makoRuntime.cpp).
 bool MakoPackage() {
@@ -824,6 +824,7 @@ V2Image V2ImageNow() {
 	c.hudless             = FgHasHudless();
 	c.mako_package        = MakoPackage();
 	c.mako_at_start       = MakoFrameGen::Selected();
+	c.fg_dynamic_only     = FgDynamicOnly();
 	c.hlx_full            = UpscalerAvailable(UpscalerKind::HlxFull);
 	if (const char* m = std::getenv("KYTY_HLX_MISSING")) c.hlx_missing = m; // (run script: HLX not set up; G47)
 	c.sdr_composite_only  = CompositeSdrOnly();
@@ -1559,11 +1560,11 @@ void StepUpscaling(UpscalingItem item, int step) {
 		return;
 	}
 	if (item == UpItemFrameGen) { // Off <-> FSR 3.1.4 FG (2x), live: the next flip
-		// (Dynamic uses the same memory as 2x and is not offered: development only, KYTY_FRAMEGEN=fsr3_dynamic.)
+		// Off -> 2x -> dynamic 60 -> Off (dynamic: offered since the user's decision of 2026-12-18, gaps.md G37)
 		const Staged       st   = StagedNow();
 		const FrameGenMode from = MenuV2() && st.fg ? st.framegen : FrameGen();
 		// (KYTY_FRAMEGEN=mako at start: Off <-> MAKO FG instead.)
-		const int n = from == FrameGenMode::Fsr3Dynamic ? static_cast<int>(FrameGenMode::Fsr3Dynamic) + 1 : static_cast<int>(FrameGenMode::Fsr3Dynamic);
+		const int n = static_cast<int>(FrameGenMode::Fsr3Dynamic) + 1;
 		const auto to = MakoFrameGen::Selected() ? (from == FrameGenMode::Off ? FrameGenMode::Mako : FrameGenMode::Off)
 		                                         : static_cast<FrameGenMode>((static_cast<int>(from) + (step < 0 ? n - 1 : 1)) % n);
 		if (MenuV2()) { // staged until Apply

@@ -190,9 +190,11 @@ void CatalogMatchesJson() {
 	      Eq(OptionLabel(RowKey::Upscaler, 2), "HLX FSR 4.1.2 Lite") && Eq(OptionLabel(RowKey::Upscaler, 3), "HLX FSR 4.1.2 Full") &&
 	      Eq(OptionLabel(RowKey::Upscaler, 4), "HLX DLSS (Model E)"));
 	CHECK(Eq(OptionLabel(RowKey::Source, 1), "PSSR (as on PS5 Pro)"));
-	CHECK(Eq(OptionLabel(RowKey::FrameGen, 1), "FSR 3.1.4 FG (2x)") && Eq(OptionLabel(RowKey::FrameGen, 2), "MAKO FG (2x)"));
-	CHECK(std::strstr(OptionDescription(RowKey::FrameGen, 2), "MAKO FG by Eugenio Segala") != nullptr);
-	CHECK(std::strstr(OptionDescription(RowKey::FrameGen, 2), "https://creativecommons.org/licenses/by-nc/4.0/") != nullptr);
+	CHECK(Eq(OptionLabel(RowKey::FrameGen, 1), "FSR 3.1.4 FG (2x)") && Eq(OptionLabel(RowKey::FrameGen, 2), "FSR 3.1.4 FG (dynamic 60)") &&
+	      Eq(OptionLabel(RowKey::FrameGen, 3), "MAKO FG (2x)"));
+	CHECK(std::strstr(OptionDescription(RowKey::FrameGen, 2), "steady 60") != nullptr);
+	CHECK(std::strstr(OptionDescription(RowKey::FrameGen, 3), "MAKO FG by Eugenio Segala") != nullptr);
+	CHECK(std::strstr(OptionDescription(RowKey::FrameGen, 3), "https://creativecommons.org/licenses/by-nc/4.0/") != nullptr);
 	CHECK(OptionCount(RowKey::Sharpen) == 12 && Eq(OptionLabel(RowKey::Sharpen, 0), "Game") && Eq(OptionLabel(RowKey::Sharpen, 1), "Off"));
 	CHECK(Eq(OptionLabel(RowKey::Despeckle, 2), "Specks and glints"));
 }
@@ -448,6 +450,7 @@ void ValuesAndEngineBlock() {
 	CHECK(PostFxSharpen(5) == 50 && PostFxSharpen(-1) == 0 && PostFxSharpen(0) == 0);
 	CHECK(UpscalerOf("hlx_fsr4_full") == Upscaler::Fsr4Full && UpscalerOf("nonsense") == Upscaler::Game);
 	CHECK(FrameGenOf("mako") == FrameGen::Mako && FrameGenOf("auto") == FrameGen::Fsr3 && FrameGenOf("off") == FrameGen::Off);
+	CHECK(FrameGenOf("fsr3_dynamic") == FrameGen::Fsr3Dynamic && FrameGenOf("fsr3") == FrameGen::Fsr3);
 	// A former render preset maps to a Scale step of the PS5's 1440p on PPSA38500; its height on the PSSR route
 	// (pssrUnlock.h RenderHeight, the engine's reading of the preset) stays within 3 % of the migrated choice's.
 	const auto* t = Loader::PssrUnlock::Find("PPSA38500", "01.002.001");
@@ -758,8 +761,43 @@ void GreyBeforehandBlock() {
 	CHECK(p.Row(RowKey::Render).options[1].ok && p.Row(RowKey::Render).options[2].ok);
 }
 
+// G37: dynamic 60 is its own option; a dynamic-only profile greys 2x; the PSSR route takes fixed 2x only (until G32).
+void DynamicFgBlock() {
+	using namespace ImagePipeline;
+	TitleCaps c;
+	c.title_id  = "TEST00001";
+	c.profile   = true;
+	c.fg_guides = true;
+	ImageSettings s;
+	Plan p = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::FrameGen).options[2].ok && p.Row(RowKey::FrameGen).options[1].ok);
+	CHECK(p.Row(RowKey::FrameGen).options[2].when == When::Apply);
+	c.fg_dynamic_only = true;
+	s.framegen        = FrameGen::Fsr3Dynamic;
+	p                 = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(!p.Row(RowKey::FrameGen).options[1].ok && p.Row(RowKey::FrameGen).options[1].reason == "dynamic_only");
+	CHECK(p.Row(RowKey::FrameGen).selected == 2 && p.Row(RowKey::FrameGen).options[2].ok);
+	CHECK(ReasonText("dynamic_only") == "This game's profile takes the dynamic mode only");
+	CHECK(StatusLine(p, c, s, DisplayState {}).find("FG FSR 3.1.4 FG (dynamic 60)") != std::string::npos);
+	TitleCaps g;
+	g.title_id  = "PPSA38500";
+	g.profile   = true;
+	g.fg_guides = true;
+	g.pssr_path = true;
+	ImageSettings ps;
+	ps.upscaler = Upscaler::Fsr4Lite;
+	ps.source   = Source::Pssr;
+	p           = Resolve(g, ps, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::FrameGen).options[1].ok && p.Row(RowKey::FrameGen).options[2].reason == "fg_not_fixed");
+	ps.source   = Source::Standard;
+	ps.framegen = FrameGen::Fsr3Dynamic;
+	p           = Resolve(g, ps, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::Source).options[1].reason == "fg_not_fixed");
+}
+
 int main() {
 	CatalogMatchesJson();
+	DynamicFgBlock();
 	GreyBeforehandBlock();
 	GtaBlock();
 	DesBlock();

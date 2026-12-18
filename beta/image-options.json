@@ -249,6 +249,12 @@
           "description": "AMD FSR 3.1.4 frame generation (FidelityFX SDK 1.1.4) run by Kyty, with Kyty's fixes, from the game's depth and motion."
         },
         {
+          "key": "fsr3_dynamic",
+          "value": "fsr3_dynamic",
+          "label": "FSR 3.1.4 FG (dynamic 60)",
+          "description": "Generates only the frames the game misses for a steady 60: none at 60 fps, 15 a second at 45, one per real frame at 30, two at 20. Less generated picture near 60 than 2x, but less even pacing. AMD FSR 3.1.4 frame generation (FidelityFX SDK 1.1.4) run by Kyty, with Kyty's fixes."
+        },
+        {
           "key": "mako",
           "value": "mako",
           "label": "MAKO FG (2x)",
@@ -530,6 +536,10 @@
     {
       "code": "fg_not_fixed",
       "text": "Not with FSR 3.1.4 FG's dynamic or automatic cadence: the PSSR route takes fixed 2x only"
+    },
+    {
+      "code": "dynamic_only",
+      "text": "This game's profile takes the dynamic mode only"
     },
     {
       "code": "start_once",

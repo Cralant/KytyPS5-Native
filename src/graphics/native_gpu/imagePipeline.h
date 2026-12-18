@@ -55,7 +55,7 @@ enum class Backend : uint8_t { None, Live, Table, Step, Mode, Bounds, Tier };
 // The Upscaler row's options in catalog order (menu-file values game, fsr3, hlx_fsr4, hlx_fsr4_full, hlx_dlss_e).
 enum class Upscaler : uint8_t { Game, Fsr31, Fsr4Lite, Fsr4Full, Dlss, Count };
 enum class Source : uint8_t { Standard, Pssr };
-enum class FrameGen : uint8_t { Off, Fsr3, Mako };
+enum class FrameGen : uint8_t { Off, Fsr3, Fsr3Dynamic, Mako }; // (catalog order: off, fsr3, fsr3_dynamic, mako)
 enum class When : uint8_t { Live, Apply, NextStart };
 
 struct TitleCaps {
@@ -72,6 +72,7 @@ struct TitleCaps {
 	bool             hudless         = false;     // the profile gives a HUD-less frame (MAKO FG's HUD mask)
 	bool             mako_package    = false;     // the MAKO FG program or model package is on this PC
 	bool             mako_at_start   = false;     // KYTY_FRAMEGEN=mako at start: MAKO switches live, FSR 3 from the next start
+	bool             fg_dynamic_only = false;     // the profile sets framegen_cadence: dynamic_only (none today; G37)
 	bool             hlx_full        = true;      // HLX FSR 4.1.2 Full's DLL is in the HelixSR release
 	std::string      hlx_missing;                 // the run script could not set HLX up: its reason code (KYTY_HLX_MISSING)
 	bool             sdr_composite_only = false;  // the profile's composite route has no HDR pass (upscale_composite.hdr)
