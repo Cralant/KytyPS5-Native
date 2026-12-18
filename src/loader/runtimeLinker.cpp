@@ -278,14 +278,16 @@ void LiveRenderScaleSetup(const Program* program) {
 	if (v == nullptr || *v == '\0' || std::strcmp(v, "0") == 0 || program == nullptr) return;
 #if defined(__linux__) && defined(__x86_64__)
 	// The base-console PSSR path has its own render-scale load (pssrUnlock.h ScaleLoad, read by the PSSR object's render
-	// method at each reset); the TAA scaler's setter is not used there. KYTY_PSSR_LIVE=1 (experimental, off by default):
-	// the requests change that load's scale and ask for the same reset.
+	// method at each reset); the TAA scaler's setter is not used there. KYTY_PSSR_LIVE (on by default since 2026-12-18;
+	// unset, empty or 1: on; any other value, 0 included: off): the requests change that load's scale and ask for the
+	// same reset.
 	const bool pssr = PssrUnlock::Enabled();
 	if (pssr) {
 		const char* pl = std::getenv("KYTY_PSSR_LIVE");
-		if (pl == nullptr || std::strcmp(pl, "1") != 0) {
-			::printf("live render scale: off, the base-console PSSR path (KYTY_PSSR_BASE) sets the render size at start "
-			         "(KYTY_PSSR_LIVE=1: live on that path)\n");
+		if (pl != nullptr && *pl != '\0' && std::strcmp(pl, "1") != 0) {
+			::printf("live render scale: KYTY_PSSR_LIVE=%s: off, the base-console PSSR path (KYTY_PSSR_BASE) sets the "
+			         "render size at start\n",
+			         pl);
 			return;
 		}
 	}

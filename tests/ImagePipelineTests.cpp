@@ -227,7 +227,7 @@ void GtaBlock() {
 	CHECK(Why(p, RowKey::Upscaler, "game") == "not_with:source=pssr");
 	CHECK(Ok(p, RowKey::FrameGen, "off"));
 	CHECK(p.Row(RowKey::Render).when == When::NextStart); // pssrUnlockInstall.h: the scale is written before guest entry
-	{ // KYTY_PSSR_LIVE=1: the live render scale runs on the PSSR path, so the row applies during play
+	{ // KYTY_PSSR_LIVE (on by default): the live render scale runs on the PSSR path, so the row applies during play
 		TitleCaps live = c;
 		live.pssr_live = true;
 		CHECK(R(live, s).Row(RowKey::Render).when == When::Apply);

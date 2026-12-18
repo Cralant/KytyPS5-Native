@@ -163,7 +163,7 @@ inline std::atomic<const Session*> g_active {};
 // The scale the replaced load reads (data, never code).
 alignas(4) inline float g_scale = 0.5f;
 
-// KYTY_PSSR_LIVE=1: the render height asked for during play (0: the one at start, Session::render_h). Written by the
+// KYTY_PSSR_LIVE (on by default): the render height asked for during play (0: the one at start, Session::render_h). Written by the
 // live render scale's thread before it asks the title for its reset, read by the stage checks.
 inline std::atomic<uint32_t> g_live_h {0};
 
