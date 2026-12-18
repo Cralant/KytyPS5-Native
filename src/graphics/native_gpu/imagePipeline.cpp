@@ -154,16 +154,14 @@ std::string CostText(RowKey k, const char* value, const std::string& title_id) {
 			what = b;
 		}
 		if (c.mib >= 0) what += (what.empty() ? "+" : ", +") + std::to_string(c.mib) + " MiB";
-		std::string name = c.title;
-		for (const auto& t: C::kTitles) {
-			if (std::strcmp(t.title, c.title) == 0) name = t.name;
-		}
-		std::snprintf(line, sizeof(line), "%s (%s, %s, n=%d)", what.c_str(), name.c_str(), c.what, c.n);
-		std::string& to = C::CanonicalTitle(title_id.c_str()) == std::string(c.title) ? here : other; // (a region's copy too)
+		// Another title's cost names no title: the menu is the running game's (gaps.md G43; the catalog's "source" says which).
+		const bool   mine = C::CanonicalTitle(title_id.c_str()) == std::string(c.title); // (a region's copy too)
+		std::snprintf(line, sizeof(line), "%s (%s, n=%d)", what.c_str(), c.what, c.n);
+		std::string& to   = mine ? here : other;
 		if (to.empty()) to = line; // the first entry per title (bounded text)
 	}
 	if (!here.empty()) return "Measured here: " + here + ".";
-	if (!other.empty()) return "Not measured on this game; " + other + ".";
+	if (!other.empty()) return "Not measured on this game; on another: " + other + ".";
 	return "";
 }
 

@@ -674,6 +674,34 @@ class Launch(unittest.TestCase):
         self.assertFalse(main._flags("PPSA00001")["supports"]["pad_glyphs"])  # another game
         self.assertFalse(main._flags("")["supports"]["pad_glyphs"])  # the page for every game
 
+    def test_title_gates(self):
+        """A title-gated row or value (FLAG_TITLES) is offered on its titles' pages, their other regions' IDs included,
+        on no other game's page, and on the page for every game with its titles named (gaps.md G43)."""
+        emu = os.path.join(self.root, "kyty", "kyty_emulator")
+        saved, main._emulator = main._emulator, (lambda: emu)
+        self.addCleanup(setattr, main, "_emulator", saved)
+        with open(emu, "wb") as f:  # a Kyty with every switch the page asks about
+            f.write(b"\0".join(v for k, v in vars(main).items() if k.endswith("_MARK") and isinstance(v, bytes)))
+        regions = lambda t: [t] + [r for r, c in main.TITLE_REGION_OF.items() if c == t]
+        everyone = main._flags("")
+        for key, titles in main.FLAG_TITLES.items():
+            for t in titles:
+                for tid in regions(t):
+                    self.assertTrue(main._flags(tid)["supports"][key], (key, tid))
+            for tid in FlagTextTest.TITLES:
+                if main._canon(tid) not in titles:
+                    self.assertFalse(main._flags(tid)["supports"][key], (key, tid))
+            self.assertFalse(main._flags("PPSA00001")["supports"][key], key)
+            game_only = key in main.FLAG_TITLES_GAME_ONLY
+            self.assertEqual(everyone["supports"][key], not game_only, key)
+            self.assertEqual(everyone["flag_titles"].get(key), None if game_only else list(titles), key)
+        self.assertNotIn("flag_titles", main._flags("PPSA38500"))
+        # Without the switch in the Kyty in use the row stays hidden on its own title too.
+        with open(emu, "wb") as f:
+            f.write(b"\0older kyty\0")
+        self.assertFalse(main._flags("PPSA38500")["supports"]["gta_temporal"])
+        self.assertTrue(main._flags("PPSA07631")["supports"]["rr_bounds"])  # (a pure title gate)
+
     def test_flags(self):
         saved = main.ENV_DEFAULT, main._ids
         main.ENV_DEFAULT = os.path.join(self.root, "env-default")
@@ -686,13 +714,13 @@ class Launch(unittest.TestCase):
             self.assertFalse(f["global_supported"])  # no wrapper script in the test's Kyty folder
             self.assertEqual(f["game"], {"KYTY_SYNC_FASTPATH": "1"})
             self.assertEqual(f["title_defaults"], {"KYTY_AMM_APR_ORDER": "0"})
-            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "gta_temporal": False, "fg_flow_direct": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_defer_free": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False, "native_pssr": False, "pssr_base": False, "trinity": False, "mako_fg": False, "pad_glyphs": False, "pssr_live": False, "pssr_base_free": False, "pssr_cb_sil": False, "pssr_tonemap_bridge": False})  # no helper or Kyty in the test's folder
+            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "gta_temporal": False, "fg_flow_direct": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_defer_free": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False, "native_pssr": False, "pssr_base": False, "trinity": False, "mako_fg": False, "pad_glyphs": False, "pssr_live": False, "pssr_base_free": False, "pssr_cb_sil": False, "pssr_tonemap_bridge": False, "pssr_hlx": False, "rr_mode": False, "rr_step": False, "rr_bounds": False, "rr_tier": False, "dmem_range_1000000000": False, "dmem_range_8000000000": False})  # no helper or Kyty in the test's folder
             helper = os.path.join(self.root, "hlx-helper.so")
             with open(helper, "wb") as fh:
                 fh.write(b"\0" * 100 + main.HLX_VULKAN_MARK + b" (HelixSR)\0")
             saved_helper, main.HLX_HELPER = main.HLX_HELPER, helper
             try:
-                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "gta_temporal": False, "fg_flow_direct": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_defer_free": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False, "native_pssr": False, "pssr_base": False, "trinity": False, "mako_fg": False, "pad_glyphs": False, "pssr_live": False, "pssr_base_free": False, "pssr_cb_sil": False, "pssr_tonemap_bridge": False})
+                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "gta_temporal": False, "fg_flow_direct": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_defer_free": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False, "native_pssr": False, "pssr_base": False, "trinity": False, "mako_fg": False, "pad_glyphs": False, "pssr_live": False, "pssr_base_free": False, "pssr_cb_sil": False, "pssr_tonemap_bridge": False, "pssr_hlx": True, "rr_mode": True, "rr_step": True, "rr_bounds": True, "rr_tier": True, "dmem_range_1000000000": True, "dmem_range_8000000000": True})
             finally:
                 main.HLX_HELPER = saved_helper
             emu = os.path.join(self.root, "kyty_emulator")
@@ -935,6 +963,176 @@ class YoteiDefaultTest(unittest.TestCase):
     def test_players_line(self):
         self.assertEqual(self.rr({"KYTY_UPSCALE_PRESET": "balanced"}), "balanced")
         self.assertEqual(self.rr({"KYTY_UPSCALER": "fsr3"}, {"KYTY_UPSCALE_PRESET": "performance"}), "performance")
+
+
+def _ts_flags(path):
+    """The flags of src/flagcatalog.ts as the page gets them: (name, label, def, desc, opts [(value, label, needs)],
+    needs). A reader for the catalog's own few forms: f(...) calls, {...f(...), needs: "x"}, value lists, nums(...),
+    ONOFF."""
+    import re
+    with open(path, encoding="utf-8") as fh:
+        src = fh.read()
+    toks = [t for t in re.findall(r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*.*?\*/|\.\.\.|[A-Za-z_]\w*|\S', src, re.S)
+            if not t.startswith(("//", "/*"))]
+    pos = 0
+
+    def value():
+        nonlocal pos
+        t = toks[pos]
+        pos += 1
+        if t.startswith('"'):
+            return json.loads(t)
+        if t == "[":
+            out = []
+            while toks[pos] != "]":
+                out.append(value())
+                if toks[pos] == ",":
+                    pos += 1
+            pos += 1
+            return out
+        if t == "nums" and toks[pos] == "(":
+            pos += 1
+            out = []
+            while toks[pos] != ")":
+                v = value()
+                out.append([v, v])
+                if toks[pos] == ",":
+                    pos += 1
+            pos += 1
+            return out
+        if t == "ONOFF":
+            return [["1", "On"], ["0", "Off"]]
+        raise ValueError("flagcatalog.ts: cannot read %r near token %d" % (t, pos))
+
+    flags = []
+    i = 0
+    while i < len(toks) - 1:
+        if toks[i] == "f" and toks[i + 1] == "(" and toks[i - 1] != "=":
+            pos = i + 2
+            args = []
+            while toks[pos] != ")":
+                args.append(value())
+                if toks[pos] == ",":
+                    pos += 1
+            needs = None
+            if toks[i - 1] == "...":  # {...f(...), needs: "key"}
+                j = pos
+                while toks[j] != "}":
+                    if toks[j] == "needs" and toks[j + 1] == ":":
+                        needs = json.loads(toks[j + 2])
+                    j += 1
+            opts = args[4] if len(args) > 4 else [["1", "On"], ["0", "Off"]]
+            flags.append((args[0], args[1], args[2], args[3], [tuple(o) + (None,) * (3 - len(o)) for o in opts], needs))
+            i = pos
+        i += 1
+    return flags
+
+
+class FlagTextTest(unittest.TestCase):
+    """A game's flag page names no other game (gaps.md G43): rows and values that act on some titles only are offered
+    on those titles' pages (FLAG_TITLES), and no label, value or description shown on a page names another title."""
+
+    # Every title the plugin knows (title defaults, the image catalog, the profiles) with the names its texts could use.
+    # IDs with the same names are one game (regions).
+    TITLES = {
+        "PPSA38500": ("GTA", "Grand Theft"), "PPSA01547": ("GTA", "Grand Theft"), "PPSA29660": ("GTA", "Grand Theft"),
+        "PPSA01341": ("Demon",), "PPSA01342": ("Demon",),
+        "PPSA26344": ("Yotei", "Yōtei", "Ghost of"),
+        "PPSA03671": ("Wolverine",),
+        "PPSA21564": ("Astro", "ASTRO"), "PPSA21567": ("Astro", "ASTRO"),
+        "PPSA07631": ("Saros", "SAROS"),
+        "PPSA01317": ("GT7", "Gran Turismo"),
+        "PPSA02712": ("Destruction AllStars",),
+        "PPSA04264": (), "PPSA05684": (),
+        "PPSA12544": ("Silksong",),
+        "PPSA10112": ("Silent Hill", "Short Message"),
+    }
+
+    def setUp(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.src = os.path.join(here, "..", "src")
+        self.flags = _ts_flags(os.path.join(self.src, "flagcatalog.ts"))
+
+    def others(self, tid):
+        """What may not show on `tid`'s page: other titles' names and IDs."""
+        import re
+        own = [tid] + [t for t, n in self.TITLES.items() if t != tid and n and n == self.TITLES.get(tid)]
+        names = {n for t, ns in self.TITLES.items() if t not in own for n in ns}
+        return re.compile("|".join([re.escape(n) for n in sorted(names)] + [r"PPSA(?!%s)\d{5}" % "|".join(x[4:] for x in own)]))
+
+    def page(self, tid):
+        """The texts of the rows and values `tid`'s page offers (every switch Kyty has, as on an up-to-date Kyty)."""
+        on = lambda needs: needs not in main.FLAG_TITLES or main._canon(tid) in main.FLAG_TITLES[needs]
+        out = []
+        for name, label, default, desc, opts, needs in self.flags:
+            offered = [o for o in opts if on(o[2])]
+            if on(needs) and (offered or not opts):
+                out.append((name, " | ".join([name, label, default, desc] + [o[1] for o in offered])))
+        return out
+
+    def test_catalog_read(self):
+        names = [x[0] for x in self.flags]
+        self.assertGreater(len(names), 150)
+        self.assertEqual(len(names), len(set(names)))
+        used = {x[5] for x in self.flags} | {o[2] for x in self.flags for o in x[4]}
+        for key in main.FLAG_TITLES:  # every gate is used by a row or a value (no typo)
+            self.assertIn(key, used, key)
+
+    def test_no_other_title_on_a_game_page(self):
+        for tid in list(self.TITLES) + ["PPSA00001"]:
+            bad = self.others(tid)
+            for name, text in self.page(tid):
+                self.assertIsNone(bad.search(text), "%s's page, %s: %s" % (tid, name, text))
+
+    def test_title_rows_on_their_titles(self):
+        rows = lambda tid: {n for n, _ in self.page(tid)}
+        for name in ("KYTY_GTA_TEMPORAL", "KYTY_LIVE_RENDER_SCALE", "KYTY_PSSR_BASE", "KYTY_PAD_GLYPHS"):
+            for tid in ("PPSA38500", "PPSA01547", "PPSA29660"):
+                self.assertIn(name, rows(tid))
+            self.assertNotIn(name, rows("PPSA07631"))
+        self.assertIn("KYTY_RENDER_DRS_BOUNDS", rows("PPSA07631"))
+        self.assertNotIn("KYTY_RENDER_DRS_BOUNDS", rows("PPSA38500"))
+        self.assertIn("KYTY_RENDER_MODE_TABLE", rows("PPSA01342"))
+        self.assertIn("KYTY_RENDER_MODE_TABLE", rows("PPSA01317"))
+        self.assertIn("KYTY_RENDER_SCALE_CINEMATIC", rows("PPSA01341"))
+        self.assertNotIn("KYTY_RENDER_SCALE_CINEMATIC", rows("PPSA01317"))
+        self.assertIn("KYTY_RENDER_STEP_TABLE", rows("PPSA03671"))
+        self.assertIn("KYTY_RENDER_FIXED_TIER", rows("PPSA21564"))
+        self.assertNotIn("KYTY_RENDER_FIXED_TIER", rows("PPSA21567"))  # (01.018: no backend)
+        # Window ranges: each title its own; a game with none has no row.
+        ranges = lambda tid: [t for n, t in self.page(tid) if n == "KYTY_DMEM_WINMAP_RANGES"]
+        self.assertIn("0x1000000000 +192 GiB", ranges("PPSA07631")[0])
+        self.assertNotIn("0x8000000000", ranges("PPSA07631")[0])
+        self.assertIn("0x8000000000 +256 GiB", ranges("PPSA26344")[0])
+        self.assertEqual(ranges("PPSA38500"), [])
+        # Generic rows stay on every page.
+        for tid in self.TITLES:
+            self.assertIn("KYTY_DIRECT_MEMORY_SHRINK_MB", rows(tid))
+
+    def test_values_plain(self):
+        """Value labels are values, not a game's default: the page marks the title default itself."""
+        for name, label, default, desc, opts, needs in self.flags:
+            for value, text, _ in opts:
+                self.assertNotIn("default)", text, name)
+
+    def test_image_catalog_texts(self):
+        """The image pipeline's rows (bundled imageOptions.json; the Home menu's Graphics tab and the game page show them
+        on every game) name no title in their labels, descriptions and reasons."""
+        with open(os.path.join(self.src, "imageOptions.json"), encoding="utf-8") as fh:
+            cat = json.load(fh)
+        bad = self.others("PPSA00001")
+        texts = [r.get(k) or "" for r in cat["rows"] for k in ("label", "description")]
+        texts += [o.get(k) or "" for r in cat["rows"] for o in r["options"] for k in ("label", "description")]
+        texts += [r.get("text") or "" for r in cat["reasons"]] + [w.get("text") or "" for w in cat["when"]]
+        for text in texts:
+            self.assertIsNone(bad.search(text), text)
+
+    def test_flags_page_texts(self):
+        """The flag page's own texts (flags.tsx, comments left out) name no title."""
+        import re
+        with open(os.path.join(self.src, "flags.tsx"), encoding="utf-8") as fh:
+            code = re.sub(r"//[^\n]*", "", fh.read())
+        self.assertIsNone(self.others("PPSA00001").search(code))
 
 
 class RegionTest(unittest.TestCase):

@@ -330,6 +330,8 @@ export interface Flags {
   game?: Record<string, string>;
   title_defaults?: Record<string, string>;
   supports?: Record<string, boolean>;
+  // The page for every game: the title IDs each title gate of "supports" acts on (main.py FLAG_TITLES), for "Applies to".
+  flag_titles?: Record<string, string[]>;
   // HLX FSR 4's skip list (HelixSR's HLX_FSR_skip.txt): the shader sets ("tiers") it leaves out, those written for
   // another d3d12core.dll than the HLX prefix's ("stale"), and whether the wrapper in use knows the list.
   hlx_skip?: { supported: boolean; exists: boolean; tiers: number[]; stale: number[]; d3d12core: number };

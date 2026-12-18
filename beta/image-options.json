@@ -339,7 +339,7 @@
       "label": "HLX DLSS backend",
       "group": "advanced",
       "menu_key": "KYTY_HLX_BACKEND",
-      "description": "The graphics API the HLX helper runs DLSS on. D3D12 measured faster (4.4 against 5.4 ms, GTA VI at 4K).",
+      "description": "The graphics API the HLX helper runs DLSS on. D3D12 measured faster (4.4 against 5.4 ms at 4K, one title).",
       "options": [
         {
           "key": "d3d12",
@@ -387,7 +387,7 @@
           "key": "kyty",
           "value": "kyty",
           "label": "Kyty (default)",
-          "description": "No extra program; GTA VI: 46.70 against 46.53 fps with the program, its 327-356 MB not needed (n=3+3)."
+          "description": "No extra program; 46.70 against 46.53 fps with the program, its 327-356 MB not needed (n=3+3, one title)."
         },
         {
           "key": "host",
@@ -402,7 +402,7 @@
       "label": "MAKO FG real frame drawn ahead",
       "group": "advanced",
       "menu_key": "KYTY_MAKO_FG_DRAW_AHEAD",
-      "description": "The real frame's screen image is drawn right after the generated frame, so at its time it only has to be handed over. GTA VI: refreshes at the shortest 8.33 ms 36.9 -> 28.4 %, fps 47.39 against 47.62 (n=3+3).",
+      "description": "The real frame's screen image is drawn right after the generated frame, so at its time it only has to be handed over. Refreshes at the shortest 8.33 ms 36.9 -> 28.4 %, fps 47.39 against 47.62 (n=3+3, one title).",
       "options": [
         {
           "key": "on",
@@ -423,7 +423,7 @@
       "label": "MAKO FG HUD mask",
       "group": "advanced",
       "menu_key": "KYTY_MAKO_FG_HUD_MASK",
-      "description": "With Kyty's runtime: keeps the HUD in place in generated frames, found by comparing each frame with the game's HUD-less frame (fixed HUD text no longer looks doubled). Needs a profile with a HUD-less frame (GTA VI). No measurable fps cost, +0.4 ms to ready (n=3).",
+      "description": "With Kyty's runtime: keeps the HUD in place in generated frames, found by comparing each frame with the game's HUD-less frame (fixed HUD text no longer looks doubled). Needs a profile with a HUD-less frame. No measurable fps cost, +0.4 ms to ready (n=3, one title).",
       "options": [
         {
           "key": "on",
@@ -444,7 +444,7 @@
       "label": "MAKO FG pacing lead",
       "group": "advanced",
       "menu_key": "KYTY_MAKO_FG_PACE_LEAD",
-      "description": "The real frame is handed over early by how late it has been so far (up to 2 ms), so it reaches the screen at its time. GTA VI with draw-ahead: even 9-12.5 ms refreshes 57.3 -> 61.7 % (n=1).",
+      "description": "The real frame is handed over early by how late it has been so far (up to 2 ms), so it reaches the screen at its time. With draw-ahead: even 9-12.5 ms refreshes 57.3 -> 61.7 % (n=1, one title).",
       "options": [
         {
           "key": "on",
