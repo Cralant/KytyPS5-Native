@@ -112,6 +112,19 @@ if(BUILD_TESTING)
 	add_dependencies(kyty_tests native_gpu_safe_forms_tests)
 endif()
 
+# KYTY_NATIVE_GPU_SAFEFORMS_AUDIT (nativeSafeFormsAudit.h): the scan's per-buffer verdicts and summary. CPU only.
+add_executable(native_gpu_safe_forms_audit_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NativeGpuSafeFormsAuditTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeSafeFormsAudit.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeSafeForms.cpp"
+)
+target_include_directories(native_gpu_safe_forms_audit_tests PRIVATE ${inc_headers})
+
+if(BUILD_TESTING)
+	add_test(NAME native_gpu_safe_forms_audit COMMAND $<TARGET_FILE:native_gpu_safe_forms_audit_tests>)
+	add_dependencies(kyty_tests native_gpu_safe_forms_audit_tests)
+endif()
+
 # The translator's cost on a synthetic flip (tests/NativeGpuPm4TranslateBench.cpp): a benchmark, built on request only.
 # --compare checks KYTY_NATIVE_GPU_TRANSLATE_FAST against the switched-off translator on the same buffers.
 add_executable(native_gpu_pm4_translate_bench EXCLUDE_FROM_ALL
