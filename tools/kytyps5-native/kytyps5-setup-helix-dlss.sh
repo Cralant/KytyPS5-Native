@@ -36,13 +36,15 @@ fail() {
 	status failed -1 "Could not set up HLX DLSS: $1" "The game starts now with FSR. The next start tries again."
 	exit 1
 }
-cleanup() { [ -n "$shim" ] && rm -rf -- "$shim"; return 0; }
+cleanup() { [ -n "$shim" ] && rm -rf -- "$shim"; [ -n "$STATUS" ] && rm -f -- "$STATUS.pid"; return 0; }
 trap cleanup EXIT
 
 if [ "${1:-}" = --auto ]; then
 	AUTO=1
 	shift
 	if [ "${1:-}" = --status ]; then STATUS=$2; shift 2; fi
+	# (who runs: Kyty's menu and the Decky plugin show and stop a set-up either of them started)
+	[ -n "$STATUS" ] && echo $$ > "$STATUS.pid"
 	mkdir -p "$SHARE/hlx/logs"
 	LOGF=$SHARE/hlx/logs/helix-dlss-setup.log
 	touch "$LOGF"
