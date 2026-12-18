@@ -178,7 +178,8 @@ const char* UpscalerValue(Upscaler u) {
 	return u < Upscaler::Count ? kUpscalerValues[static_cast<int>(u)] : "game";
 }
 FrameGen FrameGenOf(const std::string& value) {
-	if (value == "fsr3" || value == "auto" || value == "fsr3_dynamic") return FrameGen::Fsr3;
+	if (value == "fsr3_dynamic") return FrameGen::Fsr3Dynamic;
+	if (value == "fsr3" || value == "auto") return FrameGen::Fsr3;
 	if (value == "mako") return FrameGen::Mako;
 	return FrameGen::Off;
 }
@@ -306,7 +307,7 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 			a.upscaler  = std::max(m, 0);
 			a.partial   = a.partial || m < 0;
 		}
-		a.framegen = fg == FrameGen::Fsr3 ? C::kFrameGenFsr3MiB : fg == FrameGen::Mako ? C::kFrameGenMakoMiB : 0;
+		a.framegen = fg == FrameGen::Fsr3 || fg == FrameGen::Fsr3Dynamic ? C::kFrameGenFsr3MiB : fg == FrameGen::Mako ? C::kFrameGenMakoMiB : 0;
 		a.source   = src == Source::Pssr && caps.pssr_path && u != Upscaler::Game ? C::kPssrMiB : 0;
 		return a;
 	};
@@ -384,7 +385,7 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		// pssrUnlockInstall.h: frame generation off, FSR 3 fixed 2x, or MAKO FG with Kyty's runtime; no output size.
 		// FSR 3's dynamic cadence and its automatic start are not ported to the route (gaps.md G32).
 		if (s.framegen == FrameGen::Mako && !s.mako_kyty) Off(o, Code("needs", RowKey::FrameGen, "off"));
-		if (s.framegen == FrameGen::Fsr3 && s.fg_not_fixed) Off(o, "fg_not_fixed");
+		if ((s.framegen == FrameGen::Fsr3 && s.fg_not_fixed) || s.framegen == FrameGen::Fsr3Dynamic) Off(o, "fg_not_fixed");
 		if (s.output != 0) Off(o, Code("needs", RowKey::Output, "game"));
 		if (!caps.pssr_path) Off(o, "no_hook");
 		memory(o, adds(s.upscaler, s.output, s.framegen, Source::Pssr));
@@ -415,15 +416,23 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		r.selected      = static_cast<int>(s.framegen);
 		auto& off       = Opt(r, RowKey::FrameGen, "off");
 		auto& f3        = Opt(r, RowKey::FrameGen, "fsr3");
+		auto& dyn       = Opt(r, RowKey::FrameGen, "fsr3_dynamic");
 		auto& mk        = Opt(r, RowKey::FrameGen, "mako");
 		off.when        = When::Apply;
 		// MAKO FG starts only when chosen at start (KYTY_FRAMEGEN=mako); the menu then switches it and Off only.
-		f3.when = caps.mako_at_start ? When::NextStart : When::Apply;
-		mk.when = caps.mako_at_start ? When::Apply : When::NextStart;
+		f3.when  = caps.mako_at_start ? When::NextStart : When::Apply;
+		dyn.when = f3.when;
+		mk.when  = caps.mako_at_start ? When::Apply : When::NextStart;
 		if (!fsr3) Off(f3, "no_hook");
+		if (!fsr3) Off(dyn, "no_hook");
+		// A profile that takes the dynamic mode only runs 2x as dynamic (nativeUpscaler.cpp SetFrameGen; G37, G47 C9)
+		if (caps.fg_dynamic_only) Off(f3, "dynamic_only");
+		// The PSSR route takes fixed 2x only, until gaps.md G32 ports the dynamic cadence to it
+		if (pssr && caps.pssr_path && kyty) Off(dyn, "fg_not_fixed");
 		if (!caps.mako_package) Off(mk, "missing:mako_package");
 		if (pssr && caps.pssr_path && kyty && !s.mako_kyty) Off(mk, Code("not_with", RowKey::Source, "pssr"));
 		memory(f3, adds(s.upscaler, s.output, FrameGen::Fsr3, s.source));
+		memory(dyn, adds(s.upscaler, s.output, FrameGen::Fsr3Dynamic, s.source));
 		memory(mk, adds(s.upscaler, s.output, FrameGen::Mako, s.source));
 	}
 

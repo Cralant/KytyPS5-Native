@@ -3724,6 +3724,9 @@ bool CompositeSdrOnly() {
 bool FullAskedMissing() {
 	return g_full_missing.load();
 }
+bool FgDynamicOnly() {
+	return Prof().taa_dynamic_framegen_only;
+}
 bool DespeckleApplies(UpscalerKind u) {
 	return u != UpscalerKind::Game && Prof().taa_composite_table; // (every upscaler but the title's own, on the composite route)
 }
@@ -7209,6 +7212,7 @@ uint32_t FgDepthFlags() {
 void SetFrameGen(FrameGenMode m) {
 	// MAKO FG (chosen at start) needs no profile: Off and Mako only. FSR 3 needs the title's profile.
 	if (Libs::Graphics::MakoFrameGen::Selected() ? m != FrameGenMode::Off && m != FrameGenMode::Mako : !TitleSupported()) return;
+	if (!(Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3)) ImagePipeline::ClearFallback("framegen_cadence"); // (runs as asked)
 	if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) {
 		m = FrameGenMode::Fsr3Dynamic;
 		ImagePipeline::ReportFallback("framegen_cadence", FrameGenName(FrameGenMode::Fsr3), FrameGenName(FrameGenMode::Fsr3Dynamic),
@@ -7666,6 +7670,9 @@ bool CompositeSdrOnly() {
 	return false;
 }
 bool FullAskedMissing() {
+	return false;
+}
+bool FgDynamicOnly() {
 	return false;
 }
 const char* PresetName(Preset) {
