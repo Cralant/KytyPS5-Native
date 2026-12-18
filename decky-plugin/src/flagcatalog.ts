@@ -414,6 +414,12 @@ export const FLAG_TABS: FlagTab[] = [
             ...f("KYTY_MAKO_FG_FLOW", "MAKO FG motion resolution (%)", "80, less above 1440 lines", "MAKO FG: the resolution its motion search runs at, as a share of the frame. Lower costs less GPU time and misses small motion. Not measured in Kyty", nums("50", "60", "70", "80", "100")),
             needs: "mako_fg",
           },
+          {
+            ...f("KYTY_MAKO_FG_RUNTIME", "MAKO FG runtime", "MAKO FG's program", "Kyty: Kyty runs MAKO FG's frame blend itself, from the model files in KYTY_MAKO_FG_PACKAGE, with the title's own motion vectors in place of MAKO's motion search. Only for titles with a frame generation profile (GTA VI). No HUD handling: fixed HUD text can look doubled. Measured on GTA VI only (n=1)", [
+              ["kyty", "Kyty"],
+            ]),
+            needs: "mako_fg",
+          },
         ],
       },
       {
