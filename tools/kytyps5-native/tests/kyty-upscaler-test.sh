@@ -134,5 +134,23 @@ run
 check "another ID untested: not marked" '[ -z "$(envv KYTY_MENU_PROFILE_UNTESTED)" ]'
 rm -rf "$T"
 
+echo "== Demon's Souls EU (PPSA01342) with the shipped files: the PPSA01341 profile, marked, the route's hang fixes"
+REPO=$(cd "$(dirname "$SRC")/../.." && pwd)
+if [ -f "$REPO/beta/title-defaults/PPSA01342.json" ]; then
+	ID=PPSA01342
+	setup game 0
+	rm -f "$T/bin/title-profiles/"*.json
+	cp "$REPO/beta/title-profiles/PPSA01341-01.007.000-"*.json "$T/bin/title-profiles/"
+	cp "$REPO/beta/title-defaults/PPSA01342.json" "$T/bin/title-defaults/"
+	printf '{"titleId": "%s", "contentVersion": "01.007.000"}\n' "$ID" > "$T/game/sce_sys/param.json"
+	run
+	check "profile picked" 'basename "$(envv KYTY_UPSCALER_PROFILE)" | grep -q "^PPSA01341-01.007.000-"'
+	check "marked untested" '[ "$(envv KYTY_MENU_PROFILE_UNTESTED)" = 1 ]'
+	check "deferred free on" '[ "$(envv KYTY_HLX_DEFER_FREE)" = 1 ]'
+	check "composite route on" '[ "$(envv KYTY_UPSCALER_RR_COMPOSITE)" = 1 ]'
+	rm -rf "$T"
+	ID=TEST00001
+fi
+
 echo "fails: $FAILS"
 [ "$FAILS" = 0 ]
