@@ -340,7 +340,18 @@ void YoteiBlock() {
 	CHECK(!Shown(p, RowKey::Output));
 	s.render_h = 1440;
 	CHECK(StatusLine(p, c, s, DisplayState {false, 60}).rfind("Renders up to 1440p (67 %)", 0) == 0);
+	// Scale 90 % (G42): before the mode's best size is known, the line names the waiting choice; then its height
+	TitleCaps u = c;
+	u.ps5_h     = 0;
+	s.render    = {RR::Kind::Scale, 90};
+	s.render_h  = 0;
+	p           = R(u, s);
+	CHECK(StatusLine(p, u, s, DisplayState {}).rfind("Renders the game's size (Scale 90 % once the mode's best size is known)", 0) == 0);
+	u.ps5_h    = 2016;
+	s.render_h = 1800;
+	CHECK(StatusLine(R(u, s), u, s, DisplayState {}).rfind("Renders up to 1800p (89 %)", 0) == 0);
 	s.render = {};
+	s.render_h = 0;
 	p        = R(c, s);
 	CHECK(!Shown(p, RowKey::RenderValue)); // Game: no value row
 	CHECK(p.Row(RowKey::Render).selected == 0);
