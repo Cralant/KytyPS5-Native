@@ -721,13 +721,19 @@ private:
 	}
 
 	void Init() {
-		// The package: KYTY_MAKO_FG_PACKAGE, else the model directory beside mako-fg-host.
+		// The package: KYTY_MAKO_FG_PACKAGE, else the model directory beside mako-fg-host, else the folder the Decky
+		// plugin downloads MAKO FG's model into when the user accepts its licence
+		// ($XDG_DATA_HOME or ~/.local/share, then KytyPS5-Native/mako-fg/model). Kyty never downloads it itself.
 		std::string dir;
 		if (const char* p = EnvL("KYTY_MAKO_FG_PACKAGE")) {
 			dir = p;
 		} else if (const char* h = EnvL("KYTY_MAKO_FG_HOST")) {
 			dir = h;
 			dir = dir.substr(0, dir.find_last_of('/') + 1) + "model";
+		} else if (const char* x = EnvL("XDG_DATA_HOME"); x != nullptr && x[0] == '/') {
+			dir = std::string(x) + "/KytyPS5-Native/mako-fg/model";
+		} else if (const char* home = EnvL("HOME"); home != nullptr && home[0] == '/') {
+			dir = std::string(home) + "/.local/share/KytyPS5-Native/mako-fg/model";
 		} else {
 			Fail("KYTY_MAKO_FG_PACKAGE is not set (the directory with MAKO FG's transport.spv and weights.bin)");
 			return;
@@ -735,7 +741,7 @@ private:
 		std::vector<uint8_t> spv, wb;
 		std::string          why;
 		if (!ReadFile(dir + "/transport.spv", &spv) || spv.size() % 4 != 0 || !ReadFile(dir + "/weights.bin", &wb)) {
-			Fail(("cannot read transport.spv and weights.bin in " + dir).c_str());
+			Fail(("cannot read transport.spv and weights.bin in " + dir + " (set KYTY_MAKO_FG_PACKAGE, or download MAKO FG's model on the Decky plugin's Setup tab)").c_str());
 			return;
 		}
 		std::vector<float> weights;
