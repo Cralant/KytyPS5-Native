@@ -122,5 +122,17 @@ check "menu default balanced" '[ "$(envv KYTY_MENU_RENDER_DEFAULT)" = balanced ]
 rm -rf "$T"
 ID=TEST00001
 
+echo "== a profile not checked on this title ID (game.untested_title_ids): the menu marks it; others unmarked"
+setup fsr3 0
+run
+check "checked profile: no mark" '[ -z "$(envv KYTY_MENU_PROFILE_UNTESTED)" ]'
+sed -i 's/"version": "01.000.000"}/"version": "01.000.000", "title_ids": ["TEST00009", "'"$ID"'"], "untested_title_ids": ["'"$ID"'"]}/' "$T/bin/title-profiles/$ID-01.000.000.json"
+run
+check "untested ID: marked" '[ "$(envv KYTY_MENU_PROFILE_UNTESTED)" = 1 ]'
+sed -i 's/"untested_title_ids": \["'"$ID"'"\]/"untested_title_ids": ["TEST00009"]/' "$T/bin/title-profiles/$ID-01.000.000.json"
+run
+check "another ID untested: not marked" '[ -z "$(envv KYTY_MENU_PROFILE_UNTESTED)" ]'
+rm -rf "$T"
+
 echo "fails: $FAILS"
 [ "$FAILS" = 0 ]

@@ -796,6 +796,8 @@ V2Image V2ImageNow() {
 	c.backend_unavailable = v.unavailable;
 	c.backend_live        = v.live;
 	c.profile             = TitleSupported();
+	c.profile_untested    = c.profile && std::getenv("KYTY_MENU_PROFILE_UNTESTED") != nullptr &&
+	                        std::string(std::getenv("KYTY_MENU_PROFILE_UNTESTED")) == "1"; // (run script: game.untested_title_ids)
 	c.despeckle_route     = DespeckleApplies(UpscalerKind::Hlx);
 	c.outputs_kyty        = EnvHeights("KYTY_MENU_OUTPUT_HLX");
 	c.outputs_game        = EnvHeights("KYTY_MENU_OUTPUT_GAME");
@@ -2287,6 +2289,8 @@ void V2GraphicsRows(V2Page& p, const MenuState& /*state*/) {
 		if (!o.ok) {
 			r.greyed = true;
 			r.desc   = IP::ReasonText(o.reason) + ". ";
+		} else if (!o.note.empty()) {
+			r.desc = IP::ReasonText(o.note) + ". "; // (usable, marked: untested)
 		}
 		r.desc += IP::OptionDescription(k, sel);
 		if (const std::string cost = IP::CostText(k, IP::OptionValue(k, sel), im.caps.title_id); !cost.empty()) r.desc += " " + cost;
