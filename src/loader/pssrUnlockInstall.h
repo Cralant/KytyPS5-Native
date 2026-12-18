@@ -64,7 +64,7 @@ inline bool CheckStage(Stage stage, uint64_t addr, uint64_t bytes) {
 		     block.type == 11;
 	}
 	if (stage == Stage::Shared || stage == Stage::Context || stage == Stage::Dispatch) {
-		ok = ok && Ready(*s->title, state, s->render_h);
+		ok = ok && Ready(*s->title, state, WantedRenderHeight());
 	}
 	// KYTY_PSSR_BASE_FREE=1: the library's blocks are the title's direct memory, resident from their allocation, and
 	// Kyty's PSSR library never reads or writes them (the packets go to the native upscaler): their host pages go back.

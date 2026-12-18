@@ -422,11 +422,18 @@ export const FLAG_TABS: FlagTab[] = [
         title: "PSSR (the PS5 Pro upscaler)",
         flags: [
           {
-            ...f("KYTY_PSSR_BASE", "PSSR inputs without Pro mode", "Off", "Experimental, GTA VI 01.002.001 only: the game takes its PS5 Pro PSSR path while keeping its PS5 graphics settings, and its own PSSR inputs (colour, depth, motion vectors, jitter) go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1 (Kyty)). No Pro mode and no extra memory. The render size comes from the preset (Performance 1080p, Quality 1440p, ...) or the Render resolution row, 720p to 1440p. Needs that upscaler at start, frame generation off, FSR 3 (fixed, not dynamic) or MAKO FG with its Kyty runtime and no output size; otherwise the game runs as without this row (the log says why). Live Render resolution changes are off with it. From David's fork", [
+            ...f("KYTY_PSSR_BASE", "PSSR inputs without Pro mode", "Off", "Experimental, GTA VI 01.002.001 only: the game takes its PS5 Pro PSSR path while keeping its PS5 graphics settings, and its own PSSR inputs (colour, depth, motion vectors, jitter) go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1 (Kyty)). No Pro mode and no extra memory. The render size comes from the preset (Performance 1080p, Quality 1440p, ...) or the Render resolution row, 720p to 1440p. Needs that upscaler at start, frame generation off, FSR 3 (fixed, not dynamic) or MAKO FG with its Kyty runtime and no output size; otherwise the game runs as without this row (the log says why). Live Render resolution changes are off with it unless \"PSSR: live render size\" is on. From David's fork", [
               ["1", "On"],
               ["0", "Off"],
             ]),
             needs: "pssr_base",
+          },
+          {
+            ...f("KYTY_PSSR_LIVE", "PSSR: live render size", "Off", "Experimental, with \"PSSR inputs without Pro mode\": the Render resolution rows change the render size while the game runs (720p to 1440p), through the same reset the game uses without PSSR; the upscaler restarts for the new size (a few seconds of a plain upscale). Off: the render size is set at start", [
+              ["1", "On"],
+              ["0", "Off"],
+            ]),
+            needs: "pssr_live",
           },
           {
             ...f("KYTY_PSSR_BASE_FREE", "PSSR: give back its unused memory", "Off", "Experimental, with \"PSSR inputs without Pro mode\": the game reserves about 310 MiB for the PS5 Pro's PSSR library; Kyty's PSSR does not use it, so this row gives that memory back to the system (the log's [pssr-base] lines say how much)", [

@@ -68,6 +68,7 @@ GTA_TEMPORAL_MARK = b"KYTY_GTA_TEMPORAL"
 NATIVE_PSSR_MARK = b"KYTY_NATIVE_PSSR"
 # A kyty_emulator with the base-console PSSR path (KYTY_PSSR_BASE, loader/pssrUnlock.h) names the switch.
 PSSR_BASE_MARK = b"KYTY_PSSR_BASE"
+PSSR_LIVE_MARK = b"KYTY_PSSR_LIVE"
 PSSR_BASE_FREE_MARK = b"KYTY_PSSR_BASE_FREE"
 # The Render resolution rows (Game / Scale / Fixed), here and in the Home menu: KYTY_RENDER_RESOLUTION in the menu file,
 # "game", "scale:<percent>" or "fixed:<height>"; no line: the title default. A kyty_emulator that reads it logs the first
@@ -2005,6 +2006,7 @@ def _flags(tid):
                      "pad_glyphs": _canon(tid) in PAD_GLYPHS_TITLES and _binary_has(_emulator(), PAD_GLYPHS_MARK),
                      "native_pssr": _binary_has(_emulator(), NATIVE_PSSR_MARK),
                      "pssr_base": _binary_has(_emulator(), PSSR_BASE_MARK),
+                     "pssr_live": _binary_has(_emulator(), PSSR_LIVE_MARK),
                      "pssr_base_free": _binary_has(_emulator(), PSSR_BASE_FREE_MARK),
                      "trinity": _wrapper_has(TRINITY_WRAPPER_MARK),
                      "mako_fg": _binary_has(_emulator(), MAKO_FG_MARK)},
