@@ -535,11 +535,12 @@ class Launch(unittest.TestCase):
         self.assertEqual(main._launch_settings("PPSA38500", "01.002.001")["rr_backend"], "")
         os.remove(os.path.join(self.root, "env/PPSA38500"))
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["rr_backend"], "")
-        # Ghost of Yotei 02.002.000: the "table" backend, every height, an upper limit, its title-default preset.
+        # Ghost of Yotei 02.002.000: the "table" backend, every height, an upper limit; with the game's own upscaler its
+        # title-default preset does not run, so none is shown (gaps.md G14; YoteiDefaultTest).
         self.put("kyty/title-defaults/PPSA26344.json", {"upscale_preset": "quality"})
         s = main._launch_settings("PPSA26344", "02.002.000")
         self.assertEqual((s["rr_backend"], s["rr_supported"], s["rr_heights"][0], s["rr_ps5"], s["rr_drs"], s["rr_default"]),
-                         ("table", True, 2160, 0, True, "quality"))
+                         ("table", True, 2160, 0, True, ""))
         self.assertEqual(main._launch_settings("PPSA26344", "02.001.000")["rr_backend"], "")
         # Written to the menu file in the Home menu's key, other lines kept; refused while a game runs.
         self.put("menu/PPSA26344", "KYTY_UPSCALER=hlx_fsr4\n")
@@ -896,6 +897,25 @@ class WrapperOwnTest(unittest.TestCase):
             m = re.search(r"^OWN = (\{[^}]*\})", f.read(), re.M)
         self.assertIsNotNone(m)
         self.assertEqual(main.FLAG_WRAPPER_OWN, ast.literal_eval(m.group(1)))
+
+
+class YoteiDefaultTest(unittest.TestCase):
+    """Ghost of Yotei's Render resolution default is the preset the start runs with (gaps.md G14)."""
+
+    def rr(self, menu, env=None):
+        tid, ver = main.RENDER_RES_TABLE
+        return main._render_resolution(tid, ver, {"upscale_preset": "quality"}, menu, env or {})["rr_default"]
+
+    def test_game_upscaler_no_line(self):
+        self.assertEqual(self.rr({}), "")
+
+    def test_kyty_upscaler(self):
+        self.assertEqual(self.rr({"KYTY_UPSCALER": "fsr3"}), "quality")
+        self.assertEqual(self.rr({"KYTY_UPSCALER": "hlx_fsr4"}), "quality")
+
+    def test_players_line(self):
+        self.assertEqual(self.rr({"KYTY_UPSCALE_PRESET": "balanced"}), "balanced")
+        self.assertEqual(self.rr({"KYTY_UPSCALER": "fsr3"}, {"KYTY_UPSCALE_PRESET": "performance"}), "performance")
 
 
 class ImagePipelineTest(unittest.TestCase):
