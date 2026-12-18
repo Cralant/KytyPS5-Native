@@ -13,6 +13,7 @@
 // rule). If the program ends or stops answering, the timeline is signalled from here so no presenter submission
 // waits for it, and frame generation stays off.
 #include "graphics/presentation/window/makoFrameGen.h"
+#include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/window/makoRuntime.h"
 
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -52,9 +53,17 @@ namespace Libs::Graphics::MakoFrameGen {
 bool Selected() {
 	static const bool selected = [] {
 		const char* v = std::getenv("KYTY_FRAMEGEN");
-		return v != nullptr && std::strcmp(v, "mako") == 0;
+		return v != nullptr && (std::strcmp(v, "mako") == 0 || std::strcmp(v, "mako_dynamic") == 0);
 	}();
 	return selected;
+}
+
+bool DynamicSelected() {
+	static const bool dynamic = [] {
+		const char* v = std::getenv("KYTY_FRAMEGEN");
+		return v != nullptr && std::strcmp(v, "mako_dynamic") == 0;
+	}();
+	return dynamic;
 }
 
 int PaceMode() {
@@ -912,6 +921,26 @@ void Generator::RecordOutput(vk::CommandBuffer command, const FrameRef& output, 
 void Generator::Submitted(uint64_t tick) {
 	if (m_local) return LocalSubmitted(*m_local, tick);
 	m_impl->last_tick = std::max(m_impl->last_tick, tick);
+}
+
+bool Generator::CanDynamic() const {
+	return m_local != nullptr;
+}
+
+bool Generator::TakeGuides(NativeUpscaler::FgFrame* out, uint64_t boundary) {
+	return m_local && LocalTakeGuides(*m_local, out, boundary);
+}
+
+bool Generator::RecordInputDynamic(vk::CommandBuffer command, const FrameRef& real, const NativeUpscaler::FgFrame* guides) {
+	if (!m_local) {
+		if (guides != nullptr) NativeUpscaler::FgRelease(guides->set);
+		return false;
+	}
+	return LocalRecordInputDynamic(*m_local, command, real, guides);
+}
+
+void Generator::RecordOutputAt(vk::CommandBuffer command, const FrameRef& output, float t) {
+	if (m_local) LocalRecordOutputAt(*m_local, command, output, t);
 }
 
 #else // not Linux: MAKO FG's program is Linux-only

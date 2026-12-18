@@ -107,7 +107,7 @@ inline bool Install(Program* p) {
 	                                                                : std::strcmp(mako_rt, "kyty") == 0;
 	if (const char* fg = std::getenv("KYTY_FRAMEGEN"); fg != nullptr && *fg != '\0' && std::strcmp(fg, "off") != 0 &&
 	                                                   std::strcmp(fg, "fsr3") != 0 && std::strcmp(fg, "fsr3_dynamic") != 0 &&
-	                                                   std::strcmp(fg, "auto") != 0 && !(std::strcmp(fg, "mako") == 0 && mako_kyty)) {
+	                                                   std::strcmp(fg, "auto") != 0 && !((std::strcmp(fg, "mako") == 0 || std::strcmp(fg, "mako_dynamic") == 0) && mako_kyty)) {
 		return refuse("frame generation is on and neither FSR 3 nor MAKO FG in Kyty's runtime (the ones ported to this route): ", fg);
 	}
 	if (const char* o = std::getenv("KYTY_UPSCALE_OUTPUT"); o != nullptr && *o != '\0') return refuse("an output size is set: ", o);

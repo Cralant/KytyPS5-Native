@@ -1543,7 +1543,9 @@ void PoolPromoteAsync() {
 
 // ---- Frame generation guides --------------------------------------------------------------------------
 // (KYTY_FRAMEGEN=mako is set here: it needs no title profile, so LoadSettings may never run.)
-std::atomic<int> g_framegen {Libs::Graphics::MakoFrameGen::Selected() ? static_cast<int>(FrameGenMode::Mako) : 0}; // FrameGenMode
+std::atomic<int> g_framegen {Libs::Graphics::MakoFrameGen::Selected()
+                                 ? static_cast<int>(Libs::Graphics::MakoFrameGen::DynamicSelected() ? FrameGenMode::MakoDynamic : FrameGenMode::Mako)
+                                 : 0}; // FrameGenMode
 // Memory guard. On the BC-250 the GPU's memory is the system's: Yotei holds ~12.7 GB of 15.2. Running out
 // makes the kernel evict GPU buffers under the native rings (GPU page fault, reset) and kill processes.
 // Frame generation needs about 260 MB (FidelityFX 145, guides 50, images 30, one more 4K frame 33).
@@ -1708,7 +1710,7 @@ uint32_t MakoGuideLinesEnv() {
 }
 inline uint32_t GuideLines() {
 	if (Calibrating()) return Prof().taa_guide_lines;
-	if (const uint32_t m = MakoGuideLinesEnv(); m != 0 && g_framegen.load(std::memory_order_relaxed) == static_cast<int>(FrameGenMode::Mako)) {
+	if (const uint32_t m = MakoGuideLinesEnv(); m != 0 && IsMako(static_cast<FrameGenMode>(g_framegen.load(std::memory_order_relaxed)))) {
 		return m;
 	}
 	return std::min<uint32_t>(720u, Prof().taa_guide_lines);
@@ -1725,12 +1727,12 @@ uint32_t GuideFactor(uint32_t w, uint32_t h) {
 bool FgWanted() {
 	const int m = g_framegen.load(std::memory_order_relaxed);
 	return m != static_cast<int>(FrameGenMode::Off) && !g_fg_paused.load(std::memory_order_relaxed) &&
-	       (m == static_cast<int>(FrameGenMode::Mako) || !Calibrating());
+	       (IsMako(static_cast<FrameGenMode>(m)) || !Calibrating());
 }
 // The guide planes: for frame generation, or for the calibration (which reads them itself). MAKO FG's program reads
 // none; Kyty's MAKO FG runtime (KYTY_MAKO_FG_RUNTIME=kyty) reads the depth and motion vectors.
 bool FgGuidesWanted() {
-	return (FgWanted() && (g_framegen.load(std::memory_order_relaxed) != static_cast<int>(FrameGenMode::Mako) ||
+	return (FgWanted() && (!IsMako(static_cast<FrameGenMode>(g_framegen.load(std::memory_order_relaxed))) ||
 	                       Libs::Graphics::MakoFrameGen::LocalSelected())) ||
 	       Calibrating();
 }
@@ -3267,10 +3269,11 @@ void LoadSettings() {
 			             c.kind == RR::Kind::Scale ? " (the game's own until the mode's best level is found)" : "");
 		}
 	}
-	if (const char* f = std::getenv("KYTY_FRAMEGEN")) { // per-game profile: off | fsr3 | auto | fsr3_dynamic | mako
+	if (const char* f = std::getenv("KYTY_FRAMEGEN")) { // per-game profile: off | fsr3 | auto | fsr3_dynamic | mako | mako_dynamic
 		g_framegen = std::strcmp(f, "fsr3") == 0 || std::strcmp(f, "auto") == 0 ? static_cast<int>(FrameGenMode::Fsr3)
 		             : std::strcmp(f, "fsr3_dynamic") == 0                      ? static_cast<int>(FrameGenMode::Fsr3Dynamic)
 		             : std::strcmp(f, "mako") == 0                              ? static_cast<int>(FrameGenMode::Mako)
+		             : std::strcmp(f, "mako_dynamic") == 0                      ? static_cast<int>(FrameGenMode::MakoDynamic)
 		                                                                        : 0;
 		g_fg_when_slow = std::strcmp(f, "auto") == 0;
 	}
@@ -3301,7 +3304,7 @@ void LoadSettings() {
 		g_output_h = 0;
 	}
 	if (g_auto.load()) g_upscaler = static_cast<int>(UpscalerKind::Game); // the game's upscaler until the self-check passes
-	if ((g_auto.load() || g_fg_when_slow.load()) && g_framegen.load() != static_cast<int>(FrameGenMode::Mako)) { // frame generation starts from OnVerified
+	if ((g_auto.load() || g_fg_when_slow.load()) && !IsMako(static_cast<FrameGenMode>(g_framegen.load()))) { // frame generation starts from OnVerified
 		g_auto_framegen = g_framegen.load();
 		g_framegen      = static_cast<int>(FrameGenMode::Off);
 	}
@@ -6590,7 +6593,7 @@ bool PssrSession() {
 // profile's composite hashes, FgHudlessShaderMatch, as on the TAA route). After David's 8b5f492d9, which does this for FSR 3 2x; MAKO needs no camera (makoFlow.comp
 // uses depth only to order surfaces), so the projection match his guides wait for is not needed here.
 bool PssrMakoFg() {
-	return g_framegen.load(std::memory_order_relaxed) == static_cast<int>(FrameGenMode::Mako) &&
+	return IsMako(static_cast<FrameGenMode>(g_framegen.load(std::memory_order_relaxed))) &&
 	       Libs::Graphics::MakoFrameGen::LocalSelected() && PssrSession();
 }
 // FSR 3 FG on the PSSR route (KYTY_FRAMEGEN=fsr3, fsr3_dynamic, or auto once it starts): the same guides and
@@ -7157,7 +7160,7 @@ uint32_t FgDepthFlags() {
 }
 void SetFrameGen(FrameGenMode m) {
 	// MAKO FG (chosen at start) needs no profile: Off and Mako only. FSR 3 needs the title's profile.
-	if (Libs::Graphics::MakoFrameGen::Selected() ? m != FrameGenMode::Off && m != FrameGenMode::Mako : !TitleSupported()) return;
+	if (Libs::Graphics::MakoFrameGen::Selected() ? m != FrameGenMode::Off && !IsMako(m) : !TitleSupported()) return;
 	if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) m = FrameGenMode::Fsr3Dynamic;
 	g_auto_framegen.store(0); // (the menu's choice replaces a pending automatic start)
 	g_fg_changes.fetch_add(1);
@@ -7257,7 +7260,7 @@ bool FgMemoryTick() {
 	return FgWanted();
 }
 bool FrameGenActive() {
-	return (TitleSupported() || FrameGen() == FrameGenMode::Mako) && FgWanted();
+	return (TitleSupported() || IsMako(FrameGen())) && FgWanted();
 }
 std::string FrameGenStatus() {
 	std::lock_guard lock(g_fg_status_mutex);
@@ -7269,6 +7272,7 @@ const char* FrameGenName(FrameGenMode m) {
 		case FrameGenMode::Fsr3: return "FSR 3 (2x)";
 		case FrameGenMode::Fsr3Dynamic: return "FSR 3 (dynamic 60)";
 		case FrameGenMode::Mako: return "MAKO FG (2x)"; // (MAKO FG's terms: the setting names it)
+		case FrameGenMode::MakoDynamic: return "MAKO FG (dynamic 60)";
 		default: return "?";
 	}
 }
