@@ -1,6 +1,7 @@
 #include "graphics/presentation/gameMenu.h"
 
 #include "graphics/native_gpu/nativeShadow.h"
+#include "graphics/native_gpu/imagePipeline.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/deckyBundle.h"
 #include "graphics/presentation/exitVideo.h"
@@ -3791,6 +3792,55 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 		}
 	}
 	return false;
+}
+
+// The menu file's move to the image pipeline's keys (ImagePipeline::MigrateMenu): once, at the first overlay frame,
+// before the menu reads the file. The file as it was is kept once as <file>.bak-imagepipeline. The run script read the
+// old lines for this start: the engine reads them the same way (PostFx: ImagePipeline::StartSharpen).
+void MigrateMenuFile() {
+	const char* path = std::getenv("KYTY_MENU_SETTINGS");
+	if (path == nullptr || path[0] == '\0') return;
+	ImagePipeline::MenuLines lines;
+	std::string              raw;
+	FILE*                    f = std::fopen(path, "r");
+	if (f == nullptr) return;
+	char line[512];
+	while (std::fgets(line, sizeof(line), f) != nullptr && lines.size() < 256) {
+		raw += line;
+		std::string l(line);
+		while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+		if (l.empty()) continue;
+		const auto eq = l.find('=');
+		if (eq == std::string::npos) continue; // (not a KEY=value line: dropped, as SaveMenuChoiceNow does)
+		lines.emplace_back(l.substr(0, eq), l.substr(eq + 1));
+	}
+	std::fclose(f);
+	// A former render preset becomes a Scale step only where Kyty knows the PS5 render height: PPSA38500's 1440p at its
+	// 4K output (liveRenderScale.h Ps5Scale). Elsewhere it stays.
+	const int ps5_h = RunningTitle().id == "PPSA38500" ? 1440 : 0;
+	if (!ImagePipeline::MigrateMenu(&lines, ps5_h)) return;
+	const std::string bak = std::string(path) + ".bak-imagepipeline";
+	std::error_code   ec;
+	if (!std::filesystem::exists(bak, ec)) {
+		if (FILE* b = std::fopen(bak.c_str(), "w")) {
+			std::fputs(raw.c_str(), b);
+			std::fclose(b);
+		}
+	}
+	const std::string tmp = std::string(path) + ".new";
+	if (FILE* o = std::fopen(tmp.c_str(), "w")) {
+		for (const auto& [k, v]: lines) std::fprintf(o, "%s=%s\n", k.c_str(), v.c_str());
+		if (std::fclose(o) == 0 && std::rename(tmp.c_str(), path) == 0) {
+			std::scoped_lock lock(g_next_mutex);
+			g_next.loaded = false; // (read again)
+			std::fprintf(stderr, "game menu: menu file moved to the image pipeline's keys (old file: %s)\n", bak.c_str());
+		}
+	}
+}
+
+void GameMenuTick() noexcept {
+	static std::once_flag migrated;
+	std::call_once(migrated, [] { MigrateMenuFile(); });
 }
 
 bool GameMenuWantsFrame() noexcept {
