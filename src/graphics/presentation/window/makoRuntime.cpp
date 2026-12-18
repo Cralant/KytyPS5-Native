@@ -18,6 +18,14 @@
 // the next KYTY_MAKO_FG_DUMP_FRAMES (default 3, at most 12) generations are written as raw files: frame A, frame B and
 // the generated frame (4 bytes a pixel, the frame's format), the flow tensor (8 planes of fp32) and the mask, with a .txt of
 // sizes and format. One host-visible buffer while a dump is due (3 frames + 1 tensor), freed after the last.
+// KYTY_MAKO_FG_DUMP_TRIGGER=<file> (with KYTY_MAKO_FG_DUMP): a dump is due when that file exists (it is deleted), in
+// place of the seconds of KYTY_MAKO_FG_DUMP_AT; looked for once a real frame. For lining dumps up with scripted input.
+// KYTY_MAKO_FG_HOLDOUT=1 (with KYTY_MAKO_FG_DUMP; diagnostic, off by default): each dump is a held-out frame, to
+// measure the generated frame against a real one. Of three real frames N, N+1, N+2, N+1 is copied to the dump and
+// kept out of the history; MAKO FG then generates the frame between N and N+2 at t = 0.5 with the flow from N+2's
+// guides at twice their motion scale (the motion over N..N+2 taken as twice N+1..N+2's: constant motion assumed).
+// Written: a (N), b (N+2), gen (the estimate of N+1) and ref (the real N+1); no flow or mask. N+1 gets no generated
+// frame and the estimate is shown in its place: a visible step per sample, for measuring only.
 #include "graphics/presentation/window/makoRuntime.h"
 
 #include "graphics/host_gpu/graphicContext.h"
@@ -227,6 +235,14 @@ public:
 		}
 		const uint32_t b    = m_cur ^ 1u; // this frame goes to the other image; m_cur keeps the previous (A)
 		auto&          slot = Slot();
+		// Held-out frame (KYTY_MAKO_FG_HOLDOUT): 1 = this frame is N+1 (to the dump, not into the history), 2 = N+2.
+		DumpInit();
+		int ho = 0;
+		if (m_dump.holdout && m_dump.on && !m_dump.pending) {
+			if (m_dump.ho_stage == 1) ho = 2;
+			else if (m_prev_valid && DumpDue()) ho = 1;
+		}
+		m_dump.ho_stage = ho;
 		// The real frame into history image b.
 		{
 			vk::DescriptorImageInfo src {m_sampler, real.view, vk::ImageLayout::eShaderReadOnlyOptimal};
@@ -248,6 +264,18 @@ public:
 			const std::array<int32_t, 3> pc {static_cast<int32_t>(m_extent.width), static_cast<int32_t>(m_extent.height), 0};
 			cmd.pushConstants(m_copy_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), pc.data());
 			cmd.dispatch((m_extent.width + 7) / 8, (m_extent.height + 7) / 8, 1);
+		}
+		if (ho == 1) {
+			if (DumpAlloc()) {
+				Barrier(cmd);
+				vk::BufferImageCopy c {};
+				c.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+				c.imageExtent      = vk::Extent3D {m_dump.w, m_dump.h, 1};
+				c.bufferOffset     = m_dump.off[5];
+				cmd.copyImageToBuffer(m_hist[b].image.image, vk::ImageLayout::eGeneral, m_dump.buf.buffer, c);
+			} else {
+				ho = m_dump.ho_stage = 0;
+			}
 		}
 		// This frame's guides into the flow tensor.
 		NativeUpscaler::FgFrame f {};
@@ -288,7 +316,8 @@ public:
 					uint32_t inverted;
 					uint32_t zero_static;
 				} pc {static_cast<uint32_t>(f.motion.offset / 4), f.motion.pitch, static_cast<uint32_t>(f.depth.offset / 4), f.depth.pitch,
-				      {static_cast<int32_t>(f.motion.width), static_cast<int32_t>(f.motion.height)}, {f.mv_scale[0], f.mv_scale[1]}, 0.5f,
+				      {static_cast<int32_t>(f.motion.width), static_cast<int32_t>(f.motion.height)},
+				      {f.mv_scale[0] * (ho == 2 ? 2.0f : 1.0f), f.mv_scale[1] * (ho == 2 ? 2.0f : 1.0f)}, 0.5f,
 				      (NativeUpscaler::FgDepthFlags() & 1u) != 0 ? 1u : 0u, hud_now ? 1u : 0u};
 				cmd.bindPipeline(vk::PipelineBindPoint::eCompute, m_flow_pipeline);
 				cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, m_flow_layout, 0, 1, &slot.flow, 0, nullptr);
@@ -303,9 +332,10 @@ public:
 		} else {
 			m_missed++;
 		}
-		m_schedule = m_prev_valid && m_flow_ok;
+		if (ho == 2 && !m_flow_ok) m_dump.ho_stage = 0; // no guides for N+2: this sample is dropped (the buffer is reused)
+		m_schedule   = m_prev_valid && m_flow_ok && ho != 1;
 		m_prev_valid = true;
-		m_cur        = b;
+		if (ho != 1) m_cur = b; // (N+1 stays out of the history: N+2 goes into its image next)
 		return true;
 	}
 
@@ -394,12 +424,15 @@ private:
 		uint64_t            tick = 0;
 		uint32_t            w = 0, h = 0, fw = 0, fh = 0;
 		vk::Format          format = vk::Format::eUndefined;
-		vk::DeviceSize      off[5] {};
+		vk::DeviceSize      off[6] {};
 		vk::DeviceSize      mask_bytes = 0;
+		std::string         trigger;          // KYTY_MAKO_FG_DUMP_TRIGGER
+		bool                holdout  = false; // KYTY_MAKO_FG_HOLDOUT
+		int                 ho_stage = 0;     // the held-out step of the last real frame (see RecordInput)
 	} m_dump;
 	std::chrono::steady_clock::time_point m_start = std::chrono::steady_clock::now();
 
-	void DumpRecord(vk::CommandBuffer cmd, const FrameRef& output) {
+	void DumpInit() {
 		auto& d = m_dump;
 		if (!d.init) {
 			d.init = true;
@@ -407,6 +440,8 @@ private:
 				d.dir = v;
 				d.on  = true;
 			}
+			if (const char* v = EnvL("KYTY_MAKO_FG_DUMP_TRIGGER")) d.trigger = v;
+			if (const char* v = EnvL("KYTY_MAKO_FG_HOLDOUT")) d.holdout = v[0] == '1';
 			if (const char* v = EnvL("KYTY_MAKO_FG_DUMP_AT")) {
 				for (const char* p = v; *p != '\0';) {
 					char*        end = nullptr;
@@ -420,35 +455,66 @@ private:
 			if (d.at.empty()) d.at.push_back(90.0);
 			std::sort(d.at.begin(), d.at.end());
 		}
-		if (!d.on || d.pending || output.view == nullptr) return;
-		const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_start).count();
-		if (d.left == 0) {
-			while (d.next < d.at.size() && now > d.at[d.next] + 30.0) d.next++;
-			if (d.next >= d.at.size() || now < d.at[d.next]) return;
-			d.next++;
+	}
+
+	// Whether a dump is due now (starts a run of d.frames): the trigger file, else the next of the seconds.
+	bool DumpDue() {
+		auto& d = m_dump;
+		if (d.left > 0) return true;
+		if (!d.trigger.empty()) {
+			if (std::remove(d.trigger.c_str()) != 0) return false;
 			d.left = d.frames;
+			std::fprintf(stderr, "[MAKO FG] dump: triggered (%d %s)\n", d.frames, d.holdout ? "held-out frames" : "frames");
+			return true;
 		}
-		d.w = m_extent.width;
-		d.h = m_extent.height;
-		d.fw = m_flow_w;
-		d.fh = m_flow_h;
+		const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_start).count();
+		while (d.next < d.at.size() && now > d.at[d.next] + 30.0) d.next++;
+		if (d.next >= d.at.size() || now < d.at[d.next]) return false;
+		d.next++;
+		d.left = d.frames;
+		return true;
+	}
+
+	// The dump's layout at the current sizes and its host-visible buffer. Held out: ref (N+1) first, then a, b, gen;
+	// no flow or mask.
+	bool DumpAlloc() {
+		auto& d  = m_dump;
+		d.w      = m_extent.width;
+		d.h      = m_extent.height;
+		d.fw     = m_flow_w;
+		d.fh     = m_flow_h;
 		d.format = m_format;
-		const vk::DeviceSize img = vk::DeviceSize(d.w) * d.h * 4, flow = vk::DeviceSize(d.fw) * d.fh * 32;
-		d.off[0] = 0;
-		d.off[1] = img;
-		d.off[2] = 2 * img;
-		d.off[3] = 3 * img;
-		const vk::DeviceSize maskb = m_mask.size;
-		d.off[4]                   = 3 * img + flow;
+		const vk::DeviceSize img = vk::DeviceSize(d.w) * d.h * 4, flow = d.holdout ? 0 : vk::DeviceSize(d.fw) * d.fh * 32;
+		const vk::DeviceSize maskb = d.holdout ? 0 : m_mask.size;
+		const vk::DeviceSize first = d.holdout ? img : 0;
+		d.off[5]                   = 0;
+		d.off[0]                   = first;
+		d.off[1]                   = first + img;
+		d.off[2]                   = first + 2 * img;
+		d.off[3]                   = first + 3 * img;
+		d.off[4]                   = first + 3 * img + flow;
 		d.mask_bytes               = maskb;
-		const vk::DeviceSize total = 3 * img + flow + maskb;
+		const vk::DeviceSize total = first + 3 * img + flow + maskb;
 		if (d.buf.buffer && d.buf.size < total) FreeBuffer(d.buf);
 		if (!d.buf.buffer && (!MakeBuffer(d.buf, total, vk::BufferUsageFlagBits::eTransferDst, true) || d.buf.mapped == nullptr)) {
 			std::fprintf(stderr, "[MAKO FG] dump: no host-visible buffer of %llu MiB; dump off\n", static_cast<unsigned long long>(total >> 20u));
 			FreeBuffer(d.buf);
 			d.on = false;
+			return false;
+		}
+		return true;
+	}
+
+	void DumpRecord(vk::CommandBuffer cmd, const FrameRef& output) {
+		auto& d = m_dump;
+		DumpInit();
+		if (!d.on || d.pending || output.view == nullptr) return;
+		if (d.holdout) {
+			if (d.ho_stage != 2 || d.buf.buffer == nullptr) return; // (the buffer holds N+1 since the last real frame)
+		} else if (!DumpDue() || !DumpAlloc()) {
 			return;
 		}
+		const vk::DeviceSize flow = d.holdout ? 0 : vk::DeviceSize(d.fw) * d.fh * 32;
 		Barrier(cmd);
 		vk::BufferImageCopy c {};
 		c.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
@@ -459,10 +525,12 @@ private:
 		cmd.copyImageToBuffer(m_hist[m_cur].image.image, vk::ImageLayout::eGeneral, d.buf.buffer, c);
 		c.bufferOffset = d.off[2];
 		cmd.copyImageToBuffer(output.image, vk::ImageLayout::eGeneral, d.buf.buffer, c);
-		vk::BufferCopy bc {0, d.off[3], flow};
-		cmd.copyBuffer(m_flow.buffer, d.buf.buffer, bc);
-		vk::BufferCopy mc {0, d.off[4], d.mask_bytes};
-		cmd.copyBuffer(m_mask.buffer, d.buf.buffer, mc);
+		if (!d.holdout) {
+			vk::BufferCopy bc {0, d.off[3], flow};
+			cmd.copyBuffer(m_flow.buffer, d.buf.buffer, bc);
+			vk::BufferCopy mc {0, d.off[4], d.mask_bytes};
+			cmd.copyBuffer(m_mask.buffer, d.buf.buffer, mc);
+		}
 		vk::MemoryBarrier mb {};
 		mb.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 		mb.dstAccessMask = vk::AccessFlagBits::eHostRead;
@@ -482,11 +550,12 @@ private:
 		d.pending = false;
 		(void)vmaInvalidateAllocation(m_g.allocator, d.buf.allocation, 0, VK_WHOLE_SIZE);
 		const auto*      base = static_cast<const uint8_t*>(d.buf.mapped);
-		const char*      name[5] {"a", "b", "gen", "flow", "mask"};
+		const char*      name[6] {"a", "b", "gen", "flow", "mask", "ref"};
 		const vk::DeviceSize img = vk::DeviceSize(d.w) * d.h * 4;
-		const vk::DeviceSize len[5] {img, img, img, vk::DeviceSize(d.fw) * d.fh * 32, d.mask_bytes};
+		const vk::DeviceSize len[6] {img, img, img, vk::DeviceSize(d.fw) * d.fh * 32, d.mask_bytes, img};
 		char             path[512];
-		for (int i = 0; i < 5; i++) {
+		for (int i = 0; i < 6; i++) {
+			if (d.holdout ? (i == 3 || i == 4) : i == 5) continue;
 			std::snprintf(path, sizeof(path), "%s/mako-%03d-%s.raw", d.dir.c_str(), d.n, name[i]);
 			if (FILE* f = std::fopen(path, "wb")) {
 				std::fwrite(base + d.off[i], 1, len[i], f);
@@ -495,8 +564,8 @@ private:
 		}
 		std::snprintf(path, sizeof(path), "%s/mako-%03d.txt", d.dir.c_str(), d.n);
 		if (FILE* f = std::fopen(path, "w")) {
-			std::fprintf(f, "frame %u %u format %d flow %u %u t 0.5 hud %d\n", d.w, d.h, static_cast<int>(d.format), d.fw, d.fh,
-			             Hud().on ? 1 : 0);
+			std::fprintf(f, "frame %u %u format %d flow %u %u t 0.5 hud %d holdout %d\n", d.w, d.h, static_cast<int>(d.format), d.fw,
+			             d.fh, Hud().on ? 1 : 0, d.holdout ? 1 : 0);
 			std::fclose(f);
 		}
 		std::fprintf(stderr, "[MAKO FG] dump %d written to %s\n", d.n, d.dir.c_str());
