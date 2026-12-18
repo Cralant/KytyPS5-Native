@@ -552,6 +552,13 @@ void RegionBlock() {
 	CHECK(std::string(Catalog::CanonicalTitle("")) == "");
 	CHECK(CostText(RowKey::Upscaler, "hlx_fsr4", "PPSA29660").rfind("Measured here:", 0) == 0);
 	CHECK(CostText(RowKey::Upscaler, "fsr3", "PPSA01342").rfind("Measured here:", 0) == 0);
+	// Another title's cost names no title (gaps.md G43).
+	const std::string other = CostText(RowKey::Upscaler, "hlx_dlss_e", "PPSA07631");
+	CHECK(other.rfind("Not measured on this game; on another: 4.4 ms (", 0) == 0);
+	for (const auto& t: Catalog::kTitles) {
+		CHECK(other.find(t.name) == std::string::npos);
+		CHECK(other.find(t.title) == std::string::npos);
+	}
 }
 
 // The Sharpening step's target, as the log names it (G40), and the plan's HDR flag (G38: the menu fills it).

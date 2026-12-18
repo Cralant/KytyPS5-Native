@@ -937,7 +937,7 @@ std::string UpscalingNote(UpscalingItem item) {
 	if (item == UpItemHlxBackend) {
 		const char* v = std::getenv("KYTY_MENU_HLX_VULKAN");
 		return std::string("For HLX DLSS, from the next start (the game's env file wins over this row). D3D12 is the default and the "
-		                   "faster one (HLX DLSS 4.4 ms a frame against 5.4 ms on Vulkan, PPSA38500 at 4K). ") +
+		                   "faster one (HLX DLSS 4.4 ms a frame against 5.4 ms on Vulkan, measured at 4K). ") +
 		       (v != nullptr && std::string(v) == "built" ? "HelixSR's Vulkan kernels are built already."
 		                                                  : "The first start with Vulkan builds HelixSR's Vulkan kernels before the game "
 		                                                    "starts: about 23 minutes, once.");
