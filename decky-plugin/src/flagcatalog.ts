@@ -411,6 +411,12 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "mako_fg",
           },
           {
+            ...f("KYTY_MAKO_FG_DRAW_AHEAD", "MAKO FG real frame drawn ahead", "Off", "MAKO FG pacing: the real frame's screen image is drawn right after the generated frame, so at its time it only has to be handed over. Without it the real frame can reach the screen late and get the shortest refresh. GTA VI: refreshes at the shortest 8.33 ms 36.9 -> 28.4 %, fps not lower (n=3)", [
+              ["1", "On"],
+            ]),
+            needs: "mako_fg",
+          },
+          {
             ...f("KYTY_MAKO_FG_FLOW", "MAKO FG motion resolution (%)", "80, less above 1440 lines", "MAKO FG: the resolution its motion search runs at, as a share of the frame. Lower costs less GPU time and misses small motion. Not measured in Kyty", nums("50", "60", "70", "80", "100")),
             needs: "mako_fg",
           },

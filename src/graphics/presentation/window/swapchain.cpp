@@ -641,6 +641,9 @@ struct Presenter::Impl {
 		return a.main == nullptr || !a.main->busy || a.main->serial != a.main_serial;
 	}
 	void RenderAhead(Frame& frame);
+	// MAKO FG's paced 2x with KYTY_MAKO_FG_DRAW_AHEAD=1: the real frame's swapchain image, drawn right after the
+	// generated frame was presented (see TryMakoFrameGen).
+	void DrawRealAhead(Frame& real);
 	// A frame whose swapchain image is still to be drawn ahead.
 	struct Wanted {
 		Frame*   frame  = nullptr;
@@ -3014,6 +3017,59 @@ static void CountFgPresent(bool generated) {
 
 static double SteadySec();
 
+// KYTY_MAKO_FG_DRAW_AHEAD=1 (read once, off by default; MAKO FG's paced 2x only): the real frame's presenter pass
+// (its swapchain image: the frame, the overlay layer, the system overlay) is drawn and submitted right after the
+// generated frame is presented, queued behind the generated frame's own work, and at its time Present() only hands
+// the image over (Shows). Without it the pass is submitted at that time and runs behind whatever the title queued
+// since: in GTA VI the real frame reached the display 4.3 ms after Kyty presented it, against 2.4 ms from done for
+// the generated frame (p50, n=1), and was then held the 8.33 ms minimum in 69 % of intervals. Skipped (the pass is
+// drawn at its time as before) when no image can be had without waiting, for an animating system overlay, a direct
+// flip, an HDR or size change. Uses the images drawn ahead outside frame generation (at most kAheadImages).
+static bool MakoDrawAhead() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MAKO_FG_DRAW_AHEAD");
+		const bool  b = v != nullptr && v[0] == '1';
+		if (b && MakoFrameGen::Selected()) {
+			std::fprintf(stderr, "[MAKO FG] pacing: real frame's swapchain image drawn ahead (KYTY_MAKO_FG_DRAW_AHEAD=1)\n");
+		}
+		return b;
+	}();
+	return on;
+}
+
+void Presenter::Impl::DrawRealAhead(Frame& real) {
+	static uint64_t drawn = 0, skipped = 0;
+	const auto      visual = GetSystemOverlayVisualState();
+	bool            ok     = direct == nullptr && !visual.active && !real.blank && swapchain.Exists() && swapchain.ImageCount() != 0 &&
+	                         !swapchain.HdrChanges(real.IsHdr()) && !swapchain.NeedsResize();
+	if (ok) {
+		const auto stale = std::find_if(ahead.begin(), ahead.end(), Stale);
+		const bool again = stale != ahead.end();
+		if (again) {
+			swapchain.Select(stale->slot);
+			ahead.erase(stale);
+		} else if (ahead.size() >= kAheadImages ||
+		           swapchain.AcquireNextImage(present_scheduler, false) != Swapchain::Status::Success) {
+			ok = false; // (a failed acquire is handled by the Present at the frame's time)
+		}
+		if (ok) {
+			const bool overlay_wanted = PerformanceOverlayEnabled();
+			const auto tick           = Draw(&real, overlay_wanted, again);
+			real.present_tick         = tick;
+			if (layers[1].frame != nullptr) {
+				layers[1].frame->present_tick = tick;
+			}
+			ahead.push_back({swapchain.Current(), &real, real.serial, layers[1],
+			                 layers[1].frame != nullptr ? layers[1].frame->serial : 0, overlay_wanted, visual.revision});
+		}
+	}
+	(ok ? drawn : skipped)++;
+	if ((drawn + skipped) % 3600 == 0) {
+		std::fprintf(stderr, "[MAKO FG] pacing: real frame's image drawn ahead %llu times, at its time %llu times\n",
+		             static_cast<unsigned long long>(drawn), static_cast<unsigned long long>(skipped));
+	}
+}
+
 // KYTY_MAKO_FG_PACE_LOG=<file> (diagnostic, read once, off by default): one line per MAKO FG pacing event, "<kind>
 // <value>", times in CLOCK_MONOTONIC seconds (steady_clock), to line up with the kernel's vblank time stamps:
 //  F <t>   a real frame taken for generation (TryMakoFrameGen)
@@ -3251,6 +3307,9 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 	fg_real_wait = MakoFrameGen::Paced() && mako_interval > 0 ? std::clamp(mako_interval * 0.5, 0.0084, 0.05) : 0;
 	fg_gen_tick  = tick;
 	fg_gen_ready = 0;
+	if (fg_real_wait != 0 && MakoDrawAhead()) {
+		DrawRealAhead(real);
+	}
 	return true;
 }
 
