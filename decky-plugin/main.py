@@ -452,7 +452,7 @@ IMAGE_KEYS = {
     "KYTY_IMAGE_SOURCE": ("standard", "pssr"),
     "KYTY_SHARPEN": ("game", "off") + tuple(str(i) for i in range(1, 11)),
     "KYTY_HLX_DESPECKLE": ("0", "1", "2"),
-    "KYTY_FRAMEGEN": ("off", "fsr3", "fsr3_dynamic", "mako"),
+    "KYTY_FRAMEGEN": ("off", "fsr3", "fsr3_dynamic", "mako", "mako_dynamic"),
     "KYTY_UPSCALE_OUTPUT": ("", "1800", "1440", "1080"),
     "KYTY_FLIP_RATE": ("title", "0", "1", "2"),
     "KYTY_HLX_BACKEND": ("d3d12", "vulkan"),

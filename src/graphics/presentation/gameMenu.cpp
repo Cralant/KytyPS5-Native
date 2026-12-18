@@ -747,10 +747,18 @@ bool FgNotFixed(const char* v) {
 }
 IP::FrameGen IpFrameGen(NativeUpscaler::FrameGenMode m) {
 	using NativeUpscaler::FrameGenMode;
+#ifdef KYTY_MAKO_DYNAMIC
+	if (m == FrameGenMode::MakoDynamic) return IP::FrameGen::MakoDynamic;
+#endif
 	return m == FrameGenMode::Off ? IP::FrameGen::Off : m == FrameGenMode::Mako ? IP::FrameGen::Mako : m == FrameGenMode::Fsr3Dynamic ? IP::FrameGen::Fsr3Dynamic : IP::FrameGen::Fsr3;
 }
 NativeUpscaler::FrameGenMode ModeOf(IP::FrameGen f) {
 	using NativeUpscaler::FrameGenMode;
+#ifdef KYTY_MAKO_DYNAMIC
+	if (f == IP::FrameGen::MakoDynamic) return FrameGenMode::MakoDynamic;
+#else
+	if (f == IP::FrameGen::MakoDynamic) return FrameGenMode::Mako; // (not reached: greyed, missing:mako_dynamic)
+#endif
 	return f == IP::FrameGen::Off ? FrameGenMode::Off : f == IP::FrameGen::Mako ? FrameGenMode::Mako : f == IP::FrameGen::Fsr3Dynamic ? FrameGenMode::Fsr3Dynamic : FrameGenMode::Fsr3;
 }
 // MAKO FG's files on this PC: a package or program named, or the model the Decky plugin downloads (makoRuntime.cpp).
@@ -824,6 +832,9 @@ V2Image V2ImageNow() {
 	c.hudless             = FgHasHudless();
 	c.mako_package        = MakoPackage();
 	c.mako_at_start       = MakoFrameGen::Selected();
+#ifdef KYTY_MAKO_DYNAMIC
+	c.mako_dynamic        = true; // (this build runs MAKO FG at the dynamic cadence: nativeUpscaler.h)
+#endif
 	c.fg_dynamic_only     = FgDynamicOnly();
 	c.hlx_full            = UpscalerAvailable(UpscalerKind::HlxFull);
 	if (const char* m = std::getenv("KYTY_HLX_MISSING")) c.hlx_missing = m; // (run script: HLX not set up; G47)
@@ -1332,6 +1343,9 @@ void SaveMenuChoiceNow() {
 	const char* fgs = fg == FrameGenMode::Off           ? "off"
 	                  : fg == FrameGenMode::Fsr3Dynamic ? "fsr3_dynamic"
 	                  : fg == FrameGenMode::Mako        ? "mako"
+#ifdef KYTY_MAKO_DYNAMIC
+	                  : fg == FrameGenMode::MakoDynamic ? "mako_dynamic"
+#endif
 	                                                    : "fsr3";
 	// The render (KYTY_UPSCALE_PRESET, KYTY_RENDER_RESOLUTION) and output (KYTY_UPSCALE_OUTPUT) lines come from the
 	// rows' choice. Other
