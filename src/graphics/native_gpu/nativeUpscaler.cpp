@@ -3709,6 +3709,9 @@ void SetDespeckle(int mode) {
 bool CompositeSdrOnly() {
 	return Prof().taa_composite_hash != 0 && Prof().taa_composite_hash_hdr == 0;
 }
+bool FullAskedMissing() {
+	return g_full_missing.load();
+}
 bool DespeckleApplies(UpscalerKind u) {
 	return u != UpscalerKind::Game && Prof().taa_composite_table; // (every upscaler but the title's own, on the composite route)
 }
@@ -3790,6 +3793,7 @@ void ApplySettings(const Settings& in) {
 		std::lock_guard lock(g_up_note_mutex);
 		g_up_note.clear();
 	}
+	if (static_cast<int>(in.upscaler) != g_upscaler.load()) g_full_missing = false; // (another choice: Full is no longer the one asked)
 	const int output_h = in.output_h == 1800 || in.output_h == 1440 ? in.output_h : 0;
 	int       level    = in.preset == Preset::Custom ? in.level : PresetLevelFor(in.preset, TargetHeight(in.upscaler, output_h));
 	if (const int l = RrCompositeLevel(); l > 0) level = l; // (the render mode table's size holds until the next start)
@@ -7630,6 +7634,9 @@ bool DespeckleApplies(UpscalerKind) {
 	return false;
 }
 bool CompositeSdrOnly() {
+	return false;
+}
+bool FullAskedMissing() {
 	return false;
 }
 const char* PresetName(Preset) {
