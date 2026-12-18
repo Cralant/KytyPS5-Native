@@ -491,10 +491,6 @@
       "text": "Set by the env file"
     },
     {
-      "code": "fg_not_fixed",
-      "text": "Not with FSR 3 frame generation's dynamic or automatic cadence: the PSSR route takes fixed 2x only"
-    },
-    {
       "code": "start_once",
       "text": "Start the game once to check what this game supports"
     }
