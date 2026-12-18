@@ -945,10 +945,12 @@ if not presets and shipped and (taa.get('startup_render_presets') or {}).get('pa
     presets = [p for p in fixed if os.path.isfile(os.path.join(os.path.dirname(shipped), tpl.replace('<preset>', p)))]
 out_game = [str(h) for h in res.get('output_game', []) if str(h) in ('2160', '1080')]
 export('KYTY_MENU_RENDER_PRESETS', ','.join(presets), force=True)
-# The preset that applies without a player's line, for the menu's label: title-defaults' for Ghost of Yotei (its mapped
-# table takes it with either upscaler) and for HLX with render patches (quality when title-defaults name none).
-td_preset = defaults.get('upscale_preset', '') if isinstance(defaults, dict) and (E.get('KYTY_UPSCALER_PROFILE') or title == 'PPSA26344') else ''
-render_default = td_preset if title == 'PPSA26344' else (td_preset if td_preset in fixed else 'quality') if hlx_run and presets else ''
+# The preset that applies without a player's line, for the menu's label: what this start runs with. Ghost of Yotei: the
+# preset exported above (its mapped table takes it with either upscaler; title-defaults' only with Kyty's upscalers, so
+# with the game's own and no line it is the game's own dynamic resolution, shown as such: gaps.md G14); HLX / FSR 3.1
+# with render patches: title-defaults' (quality when they name none).
+td_preset = defaults.get('upscale_preset', '') if isinstance(defaults, dict) and E.get('KYTY_UPSCALER_PROFILE') else ''
+render_default = E.get('KYTY_UPSCALE_PRESET', '') if title == 'PPSA26344' else (td_preset if td_preset in fixed else 'quality') if hlx_run and presets else ''
 export('KYTY_MENU_RENDER_DEFAULT', render_default, force=True)
 export('KYTY_MENU_OUTPUT_GAME', ','.join(h for h in out_game if h != '2160'), force=True)
 # HLX output below 4K is offered where the render size comes from a mapped table (Ghost of Yotei), or from startup

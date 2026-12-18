@@ -6,35 +6,37 @@
 # patch and a composite. Checks for fsr3 and hlx_fsr4 from title-defaults (no HLX helper here, so hlx_fsr4 falls back to
 # the game's own, as before), the game's own, fsr3 from the menu file, and fsr3 in HDR from title-defaults and from the
 # env file (the player's choice, kept).
+# Ghost of Yotei (PPSA26344, built-in profile): the menu's default preset is the one this start runs with (gaps.md G14).
 # Usage: bash tools/kytyps5-native/tests/kyty-upscaler-test.sh [kytyps5-run.sh]   (default: the one beside tests/)
 # Needs bash, python3, flock. Works in a temp dir; systemctl, systemd-run and xprop are stubs. Exit status 0 when every
 # check passed.
 set -u
 SRC=${1:-$(cd "$(dirname "$0")/.." && pwd)/kytyps5-run.sh}
 FAILS=0
+ID=TEST00001
 check() { # <name> <shell condition>
 	if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; FAILS=$((FAILS + 1)); echo "     env:"; grep -E "KYTY_(UPSCAL|RENDER_PRESET|MENU_OUTPUT)" "$T/emu-env" 2> /dev/null | sed 's/^/     /'; fi
 }
 envv() { sed -n "s/^$1=//p" "$T/emu-env" 2> /dev/null; } # <name>: its value at the emulator's start ("" when unset)
 
-# setup <title-defaults upscaler> <hdr 0|1> [env lines...]
+# setup <title-defaults upscaler> <hdr 0|1> [env lines...]   (ID: the test title, TEST00001 unless set)
 setup() {
 	T=$(mktemp -d /tmp/kyty-upscaler-test.XXXXXX)
 	C=$T/config/KytyPS5-Native
 	mkdir -p "$T/bin/title-defaults" "$T/bin/title-profiles" "$T/stub" "$T/home" "$T/game/sce_sys" "$C/env" "$C/menu"
 	cp -p "$SRC" "$T/bin/kytyps5-run.sh"
-	printf '{"titleId": "TEST00001", "contentVersion": "01.000.000"}\n' > "$T/game/sce_sys/param.json"
+	printf '{"titleId": "%s", "contentVersion": "01.000.000"}\n' "$ID" > "$T/game/sce_sys/param.json"
 	printf 'EBOOT' > "$T/game/eboot.bin"
-	printf '{"upscaler": "%s", "upscale_preset": "performance", "upscale_output": "2560x1440"}\n' "$1" > "$T/bin/title-defaults/TEST00001.json"
-	cat > "$T/bin/title-profiles/TEST00001-01.000.000.json" << 'EOF'
-{"schema": "kyty-upscaler-profile", "game": {"title_id": "TEST00001", "version": "01.000.000"},
- "runtime": {"taa": {"startup_render_presets": {"patch": "TEST00001-render-<preset>.json"},
+	printf '{"upscaler": "%s", "upscale_preset": "performance", "upscale_output": "2560x1440"}\n' "$1" > "$T/bin/title-defaults/$ID.json"
+	cat > "$T/bin/title-profiles/$ID-01.000.000.json" << EOF
+{"schema": "kyty-upscaler-profile", "game": {"title_id": "$ID", "version": "01.000.000"},
+ "runtime": {"taa": {"startup_render_presets": {"patch": "$ID-render-<preset>.json"},
                      "upscale_composite": {"shader_hash": "0123456789abcdef"}}}}
 EOF
 	for p in dlaa ultra_quality quality balanced performance ultra_performance; do
-		printf '{"mods": []}\n' > "$T/bin/title-profiles/TEST00001-render-$p.json"
+		printf '{"mods": []}\n' > "$T/bin/title-profiles/$ID-render-$p.json"
 	done
-	if [ $# -gt 2 ]; then printf '%s\n' "${@:3}" > "$C/env/TEST00001"; fi
+	if [ $# -gt 2 ]; then printf '%s\n' "${@:3}" > "$C/env/$ID"; fi
 	printf '#!/bin/bash\n[ "${1:-}" = --zar-cat ] && exit 1\nfor a; do [ "$a" = --game ] && env > %q; done\nexit 0\n' "$T/emu-env" > "$T/bin/kyty_emulator"
 	printf '#!/bin/sh\ncase "$*" in *show*) echo 0 ;; esac\nexit 0\n' > "$T/stub/systemctl"
 	printf '#!/bin/sh\nexit 0\n' > "$T/stub/systemd-run"
@@ -47,7 +49,7 @@ run() {
 		XDG_RUNTIME_DIR="$T" GAMESCOPE_WAYLAND_DISPLAY=gamescope-test KYTYPS5_SCREEN=1920x1080 \
 		./kytyps5-run.sh "$T/game" --keep-steam < /dev/null > "$T/out" 2>&1 )
 }
-patch_is() { [ "$(basename "$(envv KYTY_RENDER_PRESET_PATCH)")" = "TEST00001-render-$1.json" ]; }
+patch_is() { [ "$(basename "$(envv KYTY_RENDER_PRESET_PATCH)")" = "$ID-render-$1.json" ]; }
 
 echo "== title-defaults fsr3"
 setup fsr3 0
@@ -77,7 +79,7 @@ rm -rf "$T"
 
 echo "== menu file fsr3 over title-defaults game, with a preset of the player's"
 setup game 0
-printf 'KYTY_UPSCALER=fsr3\nKYTY_UPSCALE_PRESET=balanced\n' > "$C/menu/TEST00001"
+printf 'KYTY_UPSCALER=fsr3\nKYTY_UPSCALE_PRESET=balanced\n' > "$C/menu/$ID"
 run
 check "upscaler fsr3" '[ "$(envv KYTY_UPSCALER)" = fsr3 ]'
 check "player's preset patch" 'patch_is balanced'
@@ -87,7 +89,7 @@ rm -rf "$T"
 echo "== HDR, profile without an HDR composite: title-defaults fsr3 keeps the game's own TAA"
 setup fsr3 1
 run
-check "HDR run" 'grep -q -- "--hdr" "$T/emu-env" 2> /dev/null || grep -q "no HDR composite" "$T/share/KytyPS5-Native/logs/TEST00001.log" 2> /dev/null'
+check "HDR run" 'grep -q -- "--hdr" "$T/emu-env" 2> /dev/null || grep -q "no HDR composite" "$T/share/KytyPS5-Native/logs/$ID.log" 2> /dev/null'
 check "upscaler game" '[ "$(envv KYTY_UPSCALER)" = game ]'
 rm -rf "$T"
 
@@ -96,6 +98,29 @@ setup game 1 KYTY_UPSCALER=fsr3
 run
 check "upscaler fsr3" '[ "$(envv KYTY_UPSCALER)" = fsr3 ]'
 rm -rf "$T"
+
+echo "== Ghost of Yotei, the game's own upscaler: no preset runs, none shown"
+ID=PPSA26344
+setup game 0
+run
+check "no preset" '[ -z "$(envv KYTY_UPSCALE_PRESET)" ]'
+check "menu default: the game's own" '[ -z "$(envv KYTY_MENU_RENDER_DEFAULT)" ]'
+rm -rf "$T"
+
+echo "== Ghost of Yotei, FSR 3.1 from the menu file: title-defaults' preset runs and is shown"
+setup game 0
+printf 'KYTY_UPSCALER=fsr3\n' > "$C/menu/$ID"
+run
+check "preset performance" '[ "$(envv KYTY_UPSCALE_PRESET)" = performance ]'
+check "menu default performance" '[ "$(envv KYTY_MENU_RENDER_DEFAULT)" = performance ]'
+rm -rf "$T"
+
+echo "== Ghost of Yotei, the game's own with the player's preset: shown"
+setup game 0 KYTY_UPSCALE_PRESET=balanced
+run
+check "menu default balanced" '[ "$(envv KYTY_MENU_RENDER_DEFAULT)" = balanced ]'
+rm -rf "$T"
+ID=TEST00001
 
 echo "fails: $FAILS"
 [ "$FAILS" = 0 ]

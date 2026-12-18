@@ -2070,7 +2070,13 @@ def _render_resolution(tid, version, defaults, menu, env):
     own_h, max_scale = RENDER_RES_MODE.get((tid, version), (0, 0))
     value = menu.get("KYTY_RENDER_RESOLUTION", "")
     p38500 = backend == "live"
-    preset = defaults.get("upscale_preset") if backend == "table" and defaults.get("upscale_preset") in RENDER_PRESETS else ""
+    # The preset this start runs with, as the run script exports it (gaps.md G14): the env file's or menu file's line, else
+    # title-defaults' only with Kyty's upscalers (HLX, FSR 3.1); with the game's own and no line, none (the game's own
+    # dynamic resolution, shown as the game's).
+    up = env.get("KYTY_UPSCALER") or menu.get("KYTY_UPSCALER") or defaults.get("upscaler") or "game"
+    preset = env.get("KYTY_UPSCALE_PRESET") or menu.get("KYTY_UPSCALE_PRESET") or (
+        defaults.get("upscale_preset") if up.startswith("hlx_") or up == "fsr3" else "")
+    preset = preset if backend == "table" and preset in RENDER_PRESETS else ""
     return {
         "rr_backend": backend,
         "rr_supported": bool(backend) and _binary_has(_emulator(), RENDER_RES_MARK) and _wrapper_has(RENDER_RES_WRAPPER_MARK)
