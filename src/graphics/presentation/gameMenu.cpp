@@ -4,6 +4,7 @@
 #include "graphics/native_gpu/imageOptionsCatalog.h"
 #include "graphics/native_gpu/imagePipeline.h"
 #include "graphics/presentation/presenter.h"
+#include "graphics/presentation/systemOverlay.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/deckyBundle.h"
 #include "graphics/presentation/exitVideo.h"
@@ -878,6 +879,9 @@ V2Image V2ImageNow() {
 	                       (next.framegen.empty() ? im.now.fg_not_fixed : FgNotFixed(next.framegen.c_str()));
 	im.plan_now = IP::Resolve(c, n, im.disp, IP::MemBudget {});
 	im.plan     = IP::Resolve(c, im.want, im.disp, IP::MemBudget {});
+	// What runs other than asked (G47): the run script's (KYTY_FALLBACKS, read once) and Kyty's own since
+	static const std::vector<IP::Fallback> start_fb = IP::ParseFallbacks(std::getenv("KYTY_FALLBACKS"));
+	im.plan_now.fallbacks = im.plan.fallbacks = IP::MergeFallbacks(start_fb, IP::Fallbacks());
 	// The render rows' steps as this backend offers them now, for the plan file: Decky's rows use them instead of its own
 	// lists (gaps.md G27). Value row: "scale:<N>" then "fixed:<H>", with the menu's text; Lowest: the floor heights.
 	if (v.backend != RrBackend::None && !v.unavailable) {
@@ -4253,6 +4257,16 @@ std::string PlanPath(const std::string& id) {
 	}
 	return id.empty() ? "" : dir + "/KytyPS5-Native/plan/" + id + ".json";
 }
+// A fallback Kyty reported (G47): one notice per new report, and the plan file is written again.
+void FallbackNoticeTick() {
+	static unsigned seen = 0;
+	const unsigned  rev  = IP::FallbackRevision();
+	if (rev == seen) return;
+	seen = rev;
+	g_plan_dirty.store(true);
+	const auto fb = IP::Fallbacks();
+	if (!fb.empty()) NotifySystemMessage("Not running as chosen", IP::FallbackText(fb.back()));
+}
 void PlanFileTick() {
 	using Clock = std::chrono::steady_clock;
 	static Clock::time_point first {}, last {};
@@ -4280,6 +4294,7 @@ void PlanFileTick() {
 void GameMenuTick() noexcept {
 	static std::once_flag migrated;
 	std::call_once(migrated, [] { MigrateMenuFile(); });
+	FallbackNoticeTick();
 	PlanFileTick();
 }
 
