@@ -411,6 +411,12 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "mako_fg",
           },
           {
+            ...f("KYTY_MAKO_FG_PACE_LEAD", "MAKO FG pacing lead", "Off", "MAKO FG pacing: the real frame is handed over early by how late it has been so far (up to 2 ms), so it reaches the screen at its time. GTA VI with draw-ahead: even 9-12.5 ms refreshes 57.3 -> 61.7 %, total at 8.33 ms unchanged (n=3)", [
+              ["1", "On"],
+            ]),
+            needs: "mako_fg",
+          },
+          {
             ...f("KYTY_MAKO_FG_DRAW_AHEAD", "MAKO FG real frame drawn ahead", "Off", "MAKO FG pacing: the real frame's screen image is drawn right after the generated frame, so at its time it only has to be handed over. Without it the real frame can reach the screen late and get the shortest refresh. GTA VI: refreshes at the shortest 8.33 ms 36.9 -> 28.4 %, fps not lower (n=3)", [
               ["1", "On"],
             ]),
