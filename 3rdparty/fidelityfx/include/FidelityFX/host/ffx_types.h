@@ -388,6 +388,7 @@ typedef enum FfxResourceFlags {
     FFX_RESOURCE_FLAGS_NONE             = 0,            ///< No flags.
     FFX_RESOURCE_FLAGS_ALIASABLE        = (1 << 0),     ///< A bit indicating a resource does not need to persist across frames.
     FFX_RESOURCE_FLAGS_UNDEFINED        = (1 << 1),     ///< Special case flag used internally when importing resources that require additional setup
+    KYTY_FFX_RESOURCE_FLAG_STATIC_VIEW  = (1 << 28),    ///< Kyty: caller-owned VkImage persists for the effect context lifetime; cache its VkImageView.
 } FfxResourceFlags;
 
 /// An enumeration of all resource view types.
