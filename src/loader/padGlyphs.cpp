@@ -122,8 +122,22 @@ const Recipe& GtaVi01002001() {
 	    0x37a7eb2,
 	    0x9c5220f,
 	    0x3488be5,
+	    // Settings picture: ETPF header (8 KiB, two texture descriptors: 64x64 and 1024x512 BC7), then the 1024x512
+	    // picture in 64 KiB tiles; the rest of the file stays the game's (as in Cralant's Steam Controller file).
+	    {"/app0/data/ttdb/ui/platform.ttpf", 790528, 8192, 524288,
+	     {0x45, 0x54, 0x50, 0x46, 0x70, 0x02, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00,
+	      0x3f, 0xc0, 0x0f, 0x10, 0x10, 0x03, 0x20, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	      0xff, 0xc3, 0x7f, 0x00, 0x11, 0x03, 0x20, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
 	};
 	return r;
+}
+
+bool CheckPicture(const Recipe& r, const uint8_t* head, size_t head_size, uint64_t file_size, std::string* why) {
+	const auto& p = r.picture;
+	if (file_size != p.file_size) return Fail(why, "picture file size differs");
+	if (head_size < p.head.size() || std::memcmp(head, p.head.data(), p.head.size()) != 0) return Fail(why, "picture file header differs");
+	if (p.offset < p.head.size() || p.offset + p.size > p.file_size) return Fail(why, "picture range outside the file");
+	return true;
 }
 
 bool CheckExecutable(const Recipe& r, const Reader& read, std::string* why) {

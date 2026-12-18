@@ -3,6 +3,8 @@
 #include "loader/padGlyphs.h"
 #include "loader/renderGuestMemory.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -40,6 +42,15 @@ Info              g_info;
 std::atomic<int>  g_active {static_cast<int>(Pad::Ps)}; // player 1's pad kind, also before Setup
 int               g_logged = 0;
 bool              g_written = false; // a tag was written this run
+
+// Settings picture: one per set (PlayStation empty: the game's own bytes), read from the assets at Setup, then fixed;
+// 512 KiB each. g_picture_id is set (release) only after they are, by the APR resolve of the picture's file.
+std::array<std::vector<uint8_t>, 4> g_pictures;
+std::string                         g_picture_host;
+std::atomic<bool>                   g_pictures_ready {false};
+std::atomic<uint32_t>               g_picture_id {0};
+std::atomic<int>                    g_shown {static_cast<int>(Pad::Ps)};
+std::atomic<int>                    g_picture_logged {-1};
 
 void Say(const std::string& line) {
 	::printf("pad glyphs: %s\n", line.c_str());
@@ -111,7 +122,41 @@ void Show(Pad pad, const char* why) {
 	}
 	g_info.shown = pad;
 	g_written    = true;
+	g_shown.store(static_cast<int>(pad), std::memory_order_relaxed);
 	if (g_logged++ < kLogMax) Say(std::string(Name(pad)) + " glyphs (" + Tag(pad) + ", " + why + ")");
+}
+
+std::string HostKey(const std::filesystem::path& p) {
+	return p.lexically_normal().string();
+}
+
+// The three pictures from <kyty>/assets/pad-glyphs/<title>/settings-<tag>.bc7; "" when ready, else why not.
+std::string LoadPictures(const Recipe& r) {
+	const auto&     p    = r.picture;
+	const auto      host = Libs::LibKernel::FileSystem::GetRealFilename(p.path);
+	std::error_code ec;
+	const auto      size = std::filesystem::file_size(host, ec);
+	std::vector<uint8_t> head(p.head.size());
+	{
+		std::ifstream f(host, std::ios::binary);
+		if (ec || !f || !f.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size())))
+			return std::string("cannot read ") + p.path;
+	}
+	std::string why;
+	if (!CheckPicture(r, head.data(), head.size(), ec ? 0 : size, &why)) return why;
+	const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+	if (ec) return "cannot find Kyty's folder";
+	const auto dir = exe.parent_path() / "assets" / "pad-glyphs" / r.title;
+	for (Pad pad: {Pad::Xbox, Pad::Steam, Pad::Switch}) {
+		std::string tag = Tag(pad);
+		tag[0]          = static_cast<char>(tag[0] | 0x20);
+		std::string data;
+		const auto  file = dir / ("settings-" + tag + ".bc7");
+		if (!ReadFile(file, &data, p.size) || data.size() != p.size) return "picture " + file.string() + " missing or not " + std::to_string(p.size) + " bytes";
+		g_pictures[static_cast<size_t>(pad)].assign(data.begin(), data.end());
+	}
+	g_picture_host = HostKey(host);
+	return "";
 }
 
 void Unavailable(const std::string& why) {
@@ -208,6 +253,9 @@ void Setup(uint64_t base, uint64_t size) {
 		std::ofstream(kfile, std::ios::trunc) << key_text;
 	}
 
+	// Settings picture (optional: the prompts work without it)
+	const std::string pictures = LoadPictures(r);
+
 	// signature skip, then the tags
 	const auto& s = r.signature_skip;
 	if (std::memcmp(reinterpret_cast<const void*>(base + s.at), s.on.data(), s.on.size()) != 0) {
@@ -226,8 +274,10 @@ void Setup(uint64_t base, uint64_t size) {
 		g_info.follow  = c.follow;
 		g_info.message = std::string(reuse ? "cached " : "built ") + file.string();
 		g_ready.store(true, std::memory_order_release);
+		g_pictures_ready.store(pictures.empty(), std::memory_order_release);
 		Say(std::string("GTA VI ") + r.version + ": " + g_info.message + " (" + std::to_string(ms) + " ms, glyphs " + dir.string() +
-		    "), signature check skipped, " + (c.follow ? "following player 1's pad" : std::string("fixed ") + Name(c.pad)));
+		    "), signature check skipped, " + (c.follow ? "following player 1's pad" : std::string("fixed ") + Name(c.pad)) +
+		    (pictures.empty() ? ", Settings pictures ready" : ", no Settings pictures (" + pictures + ")"));
 		Show(c.follow ? static_cast<Pad>(g_active.load()) : c.pad, "start");
 	}
 }
@@ -246,6 +296,29 @@ void ActivePad(Pad pad) {
 Info State() {
 	std::scoped_lock lock(g_mutex);
 	return g_info;
+}
+
+void NoteAprFile(uint32_t id, const std::string& host) {
+	if (!g_pictures_ready.load(std::memory_order_acquire) || HostKey(host) != g_picture_host) return;
+	g_picture_id.store(id, std::memory_order_release);
+	Say("Settings picture file: APR id " + std::to_string(id));
+}
+
+void PatchAprRead(uint32_t id, uint64_t file_offset, uint64_t destination, uint64_t size) {
+	if (id == 0 || id != g_picture_id.load(std::memory_order_acquire)) return;
+	const auto&    p     = g_recipe->picture;
+	const int      shown = g_shown.load(std::memory_order_relaxed);
+	const uint64_t lo    = std::max(file_offset, p.offset);
+	const uint64_t hi    = std::min(file_offset + size, p.offset + p.size);
+	if (lo >= hi) return;
+	const auto& picture = g_pictures[static_cast<size_t>(shown)];
+	if (!picture.empty()) {
+		std::memcpy(reinterpret_cast<void*>(destination + (lo - file_offset)), picture.data() + (lo - p.offset), hi - lo);
+	}
+	if (g_picture_logged.exchange(shown) != shown) {
+		std::scoped_lock lock(g_mutex);
+		if (g_logged++ < kLogMax) Say(std::string("Settings picture: ") + Name(static_cast<Pad>(shown)));
+	}
 }
 
 bool TitleSupported() {

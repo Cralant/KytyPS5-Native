@@ -31,6 +31,18 @@ void Check(bool value, const char* message) {
 	}
 }
 
+void TestPicture() {
+	const auto& r = PadGlyphs::GtaVi01002001();
+	auto        head = r.picture.head;
+	std::string why;
+	Check(PadGlyphs::CheckPicture(r, head.data(), head.size(), r.picture.file_size, &why), "picture: the analysed file");
+	Check(!PadGlyphs::CheckPicture(r, head.data(), head.size(), r.picture.file_size + 1, &why), "picture: size differs");
+	Check(!PadGlyphs::CheckPicture(r, head.data(), head.size() - 1, r.picture.file_size, &why), "picture: short header");
+	head[0x20] ^= 1;
+	Check(!PadGlyphs::CheckPicture(r, head.data(), head.size(), r.picture.file_size, &why), "picture: descriptor differs");
+	Check(r.picture.offset + r.picture.size <= r.picture.file_size && r.picture.size == 1024 * 512, "picture: range (1024x512 BC7)");
+}
+
 void TestChoice() {
 	using PadGlyphs::Pad;
 	auto c = PadGlyphs::ParseChoice(nullptr);
@@ -280,6 +292,7 @@ int RealCheck(char** argv, int argc) {
 int main(int argc, char** argv) {
 	if (argc >= 5) return RealCheck(argv, argc);
 	TestChoice();
+	TestPicture();
 	TestCheck();
 	if (g_failed == 0) std::printf("PadGlyphsTests: all passed\n");
 	return g_failed == 0 ? 0 : 1;
