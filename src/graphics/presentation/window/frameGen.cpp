@@ -1,6 +1,7 @@
 #include "graphics/presentation/window/frameGen.h"
 
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/native_gpu/imagePipeline.h"
 
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 #include "graphics/native_gpu/nativeUpscaler.h"
@@ -60,11 +61,20 @@ namespace Libs::Graphics::FrameGen {
 namespace {
 
 void Report(const char* format, ...) {
+	char         line[512];
 	std::va_list args;
 	va_start(args, format);
-	std::fputs("[frame generation] ", stderr);
-	std::vfprintf(stderr, format, args);
+	std::vsnprintf(line, sizeof(line), format, args);
 	va_end(args);
+	std::fprintf(stderr, "[frame generation] %s", line);
+	// A failure that turns FSR 3 frame generation off ("...; off"): the image pipeline's fallback (gaps.md G47: status
+	// line, notice, plan file), not a log line only.
+	std::string why(line);
+	while (!why.empty() && why.back() == '\n') why.pop_back();
+	if (why.size() > 5 && why.compare(why.size() - 5, 5, "; off") == 0) {
+		ImagePipeline::ReportFallback("framegen", NativeUpscaler::FrameGenName(NativeUpscaler::FrameGen()), "Off",
+		                              "FSR 3.1.4 FG: " + why.substr(0, why.size() - 5));
+	}
 }
 
 bool Supported(vk::Format f) {
@@ -170,6 +180,8 @@ struct Generator::Impl {
 	uint32_t                                 shared = 0;
 	FfxResourceInternal                      flow_vectors {}, scene_change {}, dilated_depth {}, dilated_motion {}, previous_depth {};
 	bool                                     created = false, failed = false;
+	int                                      told_format = -1; // (C4: the format and size last reported)
+	uint32_t                                 told_w = 0, told_h = 0;
 	vk::Extent2D                             display {}, max_render {};
 	vk::Format                               format = vk::Format::eUndefined;
 	bool                                     linear_source = false;
@@ -748,7 +760,15 @@ struct Generator::Impl {
 	}
 
 	bool Begin(vk::CommandBuffer command, const Target& real) {
-		if (failed || !Supported(real.format) || real.extent.width < 64 || real.extent.height < 64) {
+		if (failed) return false;
+		if (!Supported(real.format) || real.extent.width < 64 || real.extent.height < 64) {
+			// (inventory C4: every frame, silently) once per format and size; the frames show without generated ones
+			if (static_cast<int>(real.format) != told_format || real.extent.width != told_w || real.extent.height != told_h) {
+				told_format = static_cast<int>(real.format), told_w = real.extent.width, told_h = real.extent.height;
+				ImagePipeline::ReportFallback("framegen", NativeUpscaler::FrameGenName(NativeUpscaler::FrameGen()), "Off",
+				                              !Supported(real.format) ? "the swapchain format " + vk::to_string(real.format) + " is not one FSR 3.1.4 FG takes"
+				                                                      : "the frame is below 64 px");
+			}
 			return false;
 		}
 

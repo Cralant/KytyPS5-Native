@@ -45,6 +45,7 @@ enum class RowKey : uint8_t {
 	MakoDrawAhead,
 	MakoHudMask,
 	MakoPaceLead,
+	ProMode,
 	Count
 };
 constexpr int kRowCount = static_cast<int>(RowKey::Count);
@@ -54,7 +55,7 @@ enum class Backend : uint8_t { None, Live, Table, Step, Mode, Bounds, Tier };
 // The Upscaler row's options in catalog order (menu-file values game, fsr3, hlx_fsr4, hlx_fsr4_full, hlx_dlss_e).
 enum class Upscaler : uint8_t { Game, Fsr31, Fsr4Lite, Fsr4Full, Dlss, Count };
 enum class Source : uint8_t { Standard, Pssr };
-enum class FrameGen : uint8_t { Off, Fsr3, Mako };
+enum class FrameGen : uint8_t { Off, Fsr3, Fsr3Dynamic, Mako }; // (catalog order: off, fsr3, fsr3_dynamic, mako)
 enum class When : uint8_t { Live, Apply, NextStart };
 
 struct TitleCaps {
@@ -71,11 +72,15 @@ struct TitleCaps {
 	bool             hudless         = false;     // the profile gives a HUD-less frame (MAKO FG's HUD mask)
 	bool             mako_package    = false;     // the MAKO FG program or model package is on this PC
 	bool             mako_at_start   = false;     // KYTY_FRAMEGEN=mako at start: MAKO switches live, FSR 3 from the next start
+	bool             fg_dynamic_only = false;     // the profile sets framegen_cadence: dynamic_only (none today; G37)
 	bool             hlx_full        = true;      // HLX FSR 4.1.2 Full's DLL is in the HelixSR release
+	std::string      hlx_missing;                 // the run script could not set HLX up: its reason code (KYTY_HLX_MISSING)
+	bool             sdr_composite_only = false;  // the profile's composite route has no HDR pass (upscale_composite.hdr)
 	bool             hlx_backend_row = false;     // the HLX helper has its Vulkan route (the HLX DLSS backend row)
 	bool             preset_rows     = false;     // no backend, but render preset patches for the next start (gaps.md G15)
 	int              ps5_h           = 0;         // the game's own render height now (0 unknown)
 	int              output_h        = 2160;      // the title's output height
+	bool             pro_mode_ok     = false;     // PS5 Pro mode (--trinity) started a game on the native path: none yet (G28)
 };
 
 struct ImageSettings {
@@ -95,6 +100,7 @@ struct ImageSettings {
 	bool                     mako_draw_ahead = true; // KYTY_MAKO_FG_DRAW_AHEAD, _HUD_MASK, _PACE_LEAD (on by default)
 	bool                     mako_hud_mask   = true;
 	bool                     mako_pace_lead  = true;
+	bool                     pro_mode        = false; // KYTYPS5_TRINITY=1 (the env file; Pro console mode row)
 	unsigned                 env_set    = 0;  // bit (1 << RowKey): the env file sets that row (greyed, it wins)
 };
 
@@ -124,8 +130,18 @@ struct RowPlan {
 	std::vector<OptionState> options;       // one per catalog option
 	std::vector<Value>       values;        // render_value, lowest
 };
+// A choice that does not run as asked (gaps.md G47; design decision 9, no silent fallbacks): the status line says
+// "asked X, running Y: why", the plan file lists it for Decky, and the menu shows a notice when Kyty reports one.
+struct Fallback {
+	std::string row;            // the catalog row key ("upscaler", "render", ...), or "hdr", "present_mode"
+	std::string asked, running; // as the player reads them ("HLX FSR 4.1.2 Full", "Game's own")
+	std::string why;            // the reason, as text
+	std::string source;         // "start" (the run script's KYTY_FALLBACKS) or "kyty" (reported at run time)
+};
+constexpr size_t kMaxFallbacks = 16;
 struct Plan {
 	std::array<RowPlan, kRowCount> rows {};
+	std::vector<Fallback>          fallbacks; // what runs other than asked (the caller fills it: KYTY_FALLBACKS, Fallbacks())
 	int  upscaler_mib = 0, framegen_mib = 0, source_mib = 0; // Kyty's additions for the settings (known parts)
 	int  kyty_mib     = 0;
 	bool mib_partial  = false; // a part is not measured
@@ -137,8 +153,27 @@ struct Plan {
 
 Plan Resolve(const TitleCaps& caps, const ImageSettings& want, const DisplayState& disp, const MemBudget& mem);
 
+// ---- fallbacks ----
+// The run script's KYTY_FALLBACKS: entries "row|asked|running|why" separated by ';' (the run script keeps '|' and ';'
+// out of the fields). Malformed entries are skipped; at most kMaxFallbacks; source "start".
+std::vector<Fallback> ParseFallbacks(const char* v);
+// Kyty's own at run time (any thread): one per row (a newer report replaces it), at most kMaxFallbacks (the oldest
+// goes), source "kyty"; each report or clear bumps FallbackRevision and writes one stderr line. ClearFallback: the row
+// runs as asked again.
+void                  ReportFallback(const std::string& row, const std::string& asked, const std::string& running, const std::string& why);
+void                  ClearFallback(const std::string& row);
+std::vector<Fallback> Fallbacks();
+unsigned              FallbackRevision();
+// The start's and Kyty's, Kyty's winning for a row both name; bounded.
+std::vector<Fallback> MergeFallbacks(const std::vector<Fallback>& start, const std::vector<Fallback>& kyty);
+// One fallback as the status line and the notice say it: "asked X, running Y: why".
+std::string FallbackText(const Fallback& f);
+
 // ---- catalog helpers ----
 const char* RowName(RowKey k);         // the catalog key ("render", ...)
+// The rows whose menu key is in `keys` (comma-separated names, the run script's KYTY_ENV_FILE_KEYS): ImageSettings::env_set
+// bits (gaps.md G21). nullptr or "": none.
+unsigned EnvSetRows(const char* keys);
 const char* RowLabel(RowKey k);        // "Render resolution", ...
 const char* RowGroup(RowKey k);        // "graphics", "display", "advanced"
 const char* RowDescription(RowKey k);
@@ -165,6 +200,9 @@ int         SharpenFromUpscalerSharpness(const std::string& value);
 // The Sharpening row's value at start: KYTY_SHARPEN when set, else the former keys as MigrateMenu moves them
 // (KYTY_UPSCALER_SHARPNESS with a Kyty upscaler or alone, else KYTY_POSTFX_SHARPEN); -1 (Game) without any. nullptr: unset.
 int         StartSharpen(const char* sharpen, const char* upscaler, const char* up_sharpness, const char* postfx);
+// Where a Sharpening step goes (the log's "to", gaps.md G40): "game" (-1: none of Kyty's), "off" (0), "upscaler" (1-10
+// with a Kyty upscaler: its own), "cas" (1-10 with the game's own: PostFX CAS at step * 10).
+const char* SharpenTarget(int step, bool kyty_upscaler);
 // KYTY_POSTFX_SHARPEN (0..100, steps of 10) as a sharpen step: 0 is Game (no CAS), else round(v / 10).
 int         SharpenFromPostFx(int v);
 int         PostFxSharpen(int sharpen); // the CAS strength (0..100) a sharpen step gives without a Kyty upscaler

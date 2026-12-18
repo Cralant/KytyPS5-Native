@@ -56,7 +56,7 @@ struct Settings {
 	Preset       preset   = Preset::Dynamic;
 	int          level    = -1; // -1: the title's own dynamic resolution
 	int          output_h = 0;  // HLX's output resolution: 1800 (3200x1800) or 1440 (2560x1440); 0 the title's (4K)
-	// FSR 3.1 (Kyty)'s RCAS sharpening in tenths: 0 off, 1..10 = 0.1..1.0; -1 what the title passes its own upscaler (a
+	// FSR 3.1.4 (Kyty)'s RCAS sharpening in tenths: 0 off, 1..10 = 0.1..1.0; -1 what the title passes its own upscaler (a
 	// TAA title: none). Per game (the menu file), live.
 	int          sharpness = -1;
 };
@@ -85,7 +85,7 @@ void                          ApplySettings(const Settings& s);
 // The composite route's clean-up of the title's scene before the upscaler (the menu's Despeckle row, live; the menu file's
 // KYTY_HLX_DESPECKLE at start): 0 off (the raw scene), 1 the 8-neighbour clamp (default), 2 also bright pairs (glints).
 // The Sharpening row (live; PostFx::SharpenStep holds it): -1 Game, 0 Off, 1..10. A Kyty upscaler in use sharpens
-// with its own (FSR 3.1 (Kyty)'s RCAS, the HLX helper's FSR 4 / DLSS sharpening) and CAS is off; else CAS. Never both.
+// with its own (FSR 3.1.4 (Kyty)'s RCAS, the HLX helper's FSR 4 / DLSS sharpening) and CAS is off; else CAS. Never both.
 int                           Sharpen();
 void                          SetSharpen(int step);
 int                           Despeckle();
@@ -93,6 +93,9 @@ void                          SetDespeckle(int mode);
 // Whether Despeckle does anything with upscaler `u`: an upscaler other than the title's own, on a title whose profile
 // names its final composite (PPSA38500).
 bool                          DespeckleApplies(UpscalerKind u);
+bool                          CompositeSdrOnly(); // the profile's composite route has no HDR pass (Kyty's upscalers: SDR only)
+bool                          FullAskedMissing(); // HLX FSR 4.1.2 Full asked at start, its DLL missing: Lite runs (G47 A3)
+bool                          FgDynamicOnly();    // the profile takes FSR 3.1.4 FG in the dynamic mode only (G37)
 const char*                   PresetName(Preset p);
 const char*                   UpscalerName(UpscalerKind u);
 // Whether the upscaler's files are on this PC: false for HlxFull without dlls/hlx-full (a HelixSR release without it),
@@ -105,6 +108,7 @@ std::pair<uint32_t, uint32_t> OutputSize();           // the title's output (its
 // the title's output), else OutputSize().
 std::pair<uint32_t, uint32_t> TargetSize();
 std::string                   Status(); // one line for the menu
+void                          FallbackTick(); // the upscaler row's fallback into ImagePipeline's store (window thread)
 
 bool Enabled();
 // From AgcCbDispatch: `pc` its return address, `frame` its frame address, `packet` the guest command

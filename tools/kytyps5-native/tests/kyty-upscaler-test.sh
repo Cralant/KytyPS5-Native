@@ -1,5 +1,5 @@
 #!/bin/bash
-# kytyps5-run.sh: FSR 3.1 (Kyty) gets what HLX gets at the profile's composite (kyty_upscaler: HLX or fsr3): title-defaults'
+# kytyps5-run.sh: FSR 3.1.4 (Kyty) gets what HLX gets at the profile's composite (kyty_upscaler: HLX or fsr3): title-defaults'
 # render preset and output, the shipped render preset patch, the HLX output sizes for the menu, and the HDR check (a
 # profile without an HDR composite keeps the game's own TAA). Runs the real script with a fake kyty_emulator that keeps
 # the environment it was started with, a test title (TEST00001), its title-defaults and a profile with a render preset
@@ -7,6 +7,7 @@
 # the game's own, as before), the game's own, fsr3 from the menu file, and fsr3 in HDR from title-defaults and from the
 # env file (the player's choice, kept).
 # Ghost of Yotei (PPSA26344, built-in profile): the menu's default preset is the one this start runs with (gaps.md G14).
+# GTA VI (PPSA38500's test copy) with FSR 3.1: the Render resolution line picks the startup preset (gaps.md G39).
 # Usage: bash tools/kytyps5-native/tests/kyty-upscaler-test.sh [kytyps5-run.sh]   (default: the one beside tests/)
 # Needs bash, python3, flock. Works in a temp dir; systemctl, systemd-run and xprop are stubs. Exit status 0 when every
 # check passed.
@@ -68,6 +69,30 @@ setup hlx_fsr4 0
 run
 check "upscaler game" '[ "$(envv KYTY_UPSCALER)" = game ]'
 check "no preset, no output, no patch" '[ -z "$(envv KYTY_UPSCALE_PRESET)$(envv KYTY_UPSCALE_OUTPUT)$(envv KYTY_RENDER_PRESET_PATCH)" ]'
+check "fallback reported (G47)" '[ "$(envv KYTY_FALLBACKS)" = "upscaler|HLX FSR 4.1.2 Lite|Game'"'"'s own|no HLX helper (hlx/hlx_server.exe.so)" ]'
+check "fallback notice" 'grep -q "^KYTY_NOTICE_TEXT=.*asked HLX FSR 4.1.2 Lite, running Game.s own: no HLX helper" "$T/emu-env"'
+check "fallback logged" 'grep -rq "upscaler: asked HLX FSR 4.1.2 Lite, running Game.s own" "$T/out" "$T/share" 2> /dev/null'
+check "the menu greys HLX: KYTY_HLX_MISSING" '[ "$(envv KYTY_HLX_MISSING)" = missing:hlx_helper ]'
+rm -rf "$T"
+
+echo "== no fallback: empty list (G47)"
+setup fsr3 0
+run
+check "KYTY_FALLBACKS empty" '[ -z "$(envv KYTY_FALLBACKS)" ] && grep -q "^KYTY_FALLBACKS=$" "$T/emu-env"'
+rm -rf "$T"
+
+echo "== PSSR source on a game without a PSSR route, and output 1080 with FSR 3.1 (G47)"
+setup fsr3 0 KYTY_IMAGE_SOURCE=pssr KYTY_UPSCALE_OUTPUT=1080
+run
+check "two fallbacks" '[ "$(envv KYTY_FALLBACKS | tr ";" "\n" | cut -d"|" -f1 | tr "\n" " ")" = "source output " ]'
+check "PSSR to Standard" 'envv KYTY_FALLBACKS | grep -q "source|PSSR (as on PS5 Pro)|Standard|Kyty has no PSSR route"'
+rm -rf "$T"
+
+echo "== Dynamic preset with FSR 3.1 runs Quality, said (G47)"
+setup fsr3 0 KYTY_UPSCALE_PRESET=dynamic
+run
+check "quality patch" 'patch_is quality'
+check "said" 'envv KYTY_FALLBACKS | grep -q "^render|Dynamic (the game.s own)|Quality|FSR 3.1.4 (Kyty) needs a fixed render size"'
 rm -rf "$T"
 
 echo "== title-defaults game (unchanged)"
@@ -119,6 +144,37 @@ echo "== Ghost of Yotei, the game's own with the player's preset: shown"
 setup game 0 KYTY_UPSCALE_PRESET=balanced
 run
 check "menu default balanced" '[ "$(envv KYTY_MENU_RENDER_DEFAULT)" = balanced ]'
+rm -rf "$T"
+ID=TEST00001
+
+echo "== GTA VI test copy, FSR 3.1: the Render resolution line picks the preset (G39)"
+ID=PPSA38500
+rr_case() { # <name> <expected preset> <env lines...>: title-defaults fsr3 (preset performance)
+	local name=$1 want=$2
+	shift 2
+	setup fsr3 0 "$@"
+	[ -n "${MENU:-}" ] && printf '%b' "$MENU" > "$C/menu/$ID"
+	run
+	check "$name: preset $want" '[ "$(envv KYTY_UPSCALE_PRESET)" = '"$want"' ] && patch_is '"$want"
+	rm -rf "$T"
+}
+rr_case "game (env)" quality KYTY_RENDER_RESOLUTION=game
+MENU='KYTY_RENDER_RESOLUTION=fixed:1300\n' rr_case "fixed:1300 (menu)" balanced
+MENU='KYTY_RENDER_RESOLUTION=scale:75\n' rr_case "scale:75" performance
+MENU='KYTY_RENDER_RESOLUTION=scale:50\n' rr_case "scale:50" ultra_performance
+MENU='KYTY_RENDER_RESOLUTION=fixed:600\n' rr_case "fixed:600 (none below: the smallest)" ultra_performance
+MENU='KYTY_RENDER_RESOLUTION=fixed:2160\nKYTY_UPSCALE_PRESET=performance\n' rr_case "menu preset gives way" dlaa
+MENU='KYTY_RENDER_RESOLUTION=game,min:720\n' rr_case "game with a floor" quality
+rr_case "env preset wins" balanced KYTY_RENDER_RESOLUTION=game KYTY_UPSCALE_PRESET=balanced
+rr_case "no line: title-defaults" performance
+setup game 0 KYTY_RENDER_RESOLUTION=game
+run
+check "game's own upscaler: no preset patch" '[ -z "$(envv KYTY_RENDER_PRESET_PATCH)" ]'
+rm -rf "$T"
+setup fsr3 0 KYTY_RENDER_RESOLUTION=game
+run
+check "player's preset flag" '[ "$(envv KYTY_RENDER_PRESET_PLAYER)" = 1 ]'
+check "logged" 'grep -q "render preset quality from the Render resolution choice game" "$T/out" "$T/share/KytyPS5-Native/logs/$ID.log" 2> /dev/null'
 rm -rf "$T"
 ID=TEST00001
 

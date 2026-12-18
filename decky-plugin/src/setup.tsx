@@ -1,10 +1,11 @@
 // KytyPS5-Native itself: where it comes from, its version, the release channel, install, updates,
 // the previous version and the kernel config. Shown on the plugin page's Setup tab; the side panel
 // only shows what needs doing (setupNeeds) and links here. Releases are looked for only when asked.
-import { ConfirmModal, DialogButton, DropdownItem, Field, showModal } from "@decky/ui";
+import { ConfirmModal, DialogButton, DropdownItem, Field, Navigation, showModal } from "@decky/ui";
 import { useEffect, useState } from "react";
 import {
   Channel,
+  MAKO_LICENSE_URL,
   MakoModel,
   PluginView,
   Release,
@@ -248,6 +249,7 @@ function MakoModelRow({ view }: { view: PluginView }) {
       }),
     );
   return (
+    <>
     <Action
       label="MAKO FG model"
       description={
@@ -261,5 +263,8 @@ function MakoModelRow({ view }: { view: PluginView }) {
       disabled={!!busy}
       onClick={m.installed && m.ok ? remove : download}
     />
+    <Action label="MAKO FG licence" description="CC BY-NC 4.0: non-commercial use, with credit to the author" button="Open licence"
+      onClick={() => Navigation.NavigateToExternalWeb(m.license_url || MAKO_LICENSE_URL)} />
+    </>
   );
 }

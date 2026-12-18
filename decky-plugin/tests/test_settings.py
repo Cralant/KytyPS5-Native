@@ -272,13 +272,13 @@ class Launch(unittest.TestCase):
         ids, main._ids = main._ids, lambda: (os.getuid(), os.getgid())
         self.addCleanup(setattr, main, "_ids", ids)
         p = main.Plugin()
-        self.assertTrue(asyncio.run(p.set_upscale_output("PPSA00001", "1440"))["ok"])
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALE_OUTPUT", "1440"))["ok"])
         self.assertTrue(asyncio.run(p.set_upscale_preset("PPSA26344", "dynamic"))["ok"])
-        self.assertFalse(asyncio.run(p.set_upscale_output("PPSA00001", "2160"))["ok"])
-        self.assertFalse(asyncio.run(p.set_upscale_output("PPSA00001", "720"))["ok"])
+        self.assertFalse(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALE_OUTPUT", "2160"))["ok"])
+        self.assertFalse(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALE_OUTPUT", "720"))["ok"])
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["output"], "1440")
         self.assertEqual(main._launch_settings("PPSA26344", "01.000.000")["preset"], "dynamic")
-        self.assertTrue(asyncio.run(p.set_upscale_output("PPSA00001", "default"))["ok"])
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALE_OUTPUT", "default"))["ok"])
         self.assertFalse(os.path.exists(os.path.join(main.MENU_DIR, "PPSA00001")))
 
     def test_fsr3(self):
@@ -294,15 +294,13 @@ class Launch(unittest.TestCase):
         s = main._launch_settings("PPSA00001", "")
         self.assertEqual((s["fsr3_supported"], s["sharpness_supported"], s["sharpness"]), (False, False, "default"))
         p = main.Plugin()
-        self.assertFalse(asyncio.run(p.set_upscaler("PPSA00001", "fsr3"))["ok"])  # older Kyty
+        self.assertFalse(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALER", "fsr3"))["ok"])  # older Kyty
         with open(emu, "ab") as f:
             f.write(b"fsr3_context\0")
         os.utime(emu, ns=(1, 2))
         self.put("kyty/kytyps5-run.sh", "if k in ('KYTY_UPSCALER', 'KYTY_FRAMEGEN', 'KYTY_FLIP_RATE', 'KYTY_UPSCALE_PRESET', 'KYTY_UPSCALER_SHARPNESS')")
-        self.assertTrue(asyncio.run(p.set_upscaler("PPSA00001", "fsr3"))["ok"])
-        self.assertTrue(asyncio.run(p.set_upscaler_sharpness("PPSA00001", "0.3"))["ok"])
-        for bad in ("1.5", "0.35", "on"):
-            self.assertFalse(asyncio.run(p.set_upscaler_sharpness("PPSA00001", bad))["ok"], bad)
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALER", "fsr3"))["ok"])
+        main._keys_write(os.path.join(main.MENU_DIR, "PPSA00001"), "KYTY_UPSCALER_SHARPNESS", "0.3")  # (a former line)
         s = main._launch_settings("PPSA00001", "")
         self.assertEqual((s["fsr3_supported"], s["sharpness_supported"], s["upscaler"], s["sharpness"]), (True, True, "fsr3", "0.3"))
         self.put("menu/PPSA00001", "KYTY_UPSCALER_SHARPNESS=1.5\n")
@@ -327,17 +325,15 @@ class Launch(unittest.TestCase):
         ids, main._ids = main._ids, lambda: (os.getuid(), os.getgid())
         self.addCleanup(setattr, main, "_ids", ids)
         p = main.Plugin()
-        self.assertTrue(asyncio.run(p.set_despeckle("PPSA00001", "0"))["ok"])
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_HLX_DESPECKLE", "0"))["ok"])
         self.assertEqual(main._keys_read(os.path.join(self.root, "menu/PPSA00001")).get("KYTY_HLX_DESPECKLE"), "0")
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["despeckle"], "0")
-        self.assertTrue(asyncio.run(p.set_despeckle("PPSA00001", "2"))["ok"])
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_HLX_DESPECKLE", "2"))["ok"])
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["despeckle"], "2")
-        for gone in ("1", "default"):
-            self.assertTrue(asyncio.run(p.set_despeckle("PPSA00001", "2"))["ok"])
-            self.assertTrue(asyncio.run(p.set_despeckle("PPSA00001", gone))["ok"])
-            self.assertNotIn("KYTY_HLX_DESPECKLE", main._keys_read(os.path.join(self.root, "menu/PPSA00001")))
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_HLX_DESPECKLE", "default"))["ok"])
+        self.assertNotIn("KYTY_HLX_DESPECKLE", main._keys_read(os.path.join(self.root, "menu/PPSA00001")))
         for bad in ("3", "on", ""):
-            self.assertFalse(asyncio.run(p.set_despeckle("PPSA00001", bad))["ok"], bad)
+            self.assertFalse(asyncio.run(p.set_image_option("PPSA00001", "KYTY_HLX_DESPECKLE", bad))["ok"], bad)
         self.put("menu/PPSA00001", "KYTY_HLX_DESPECKLE=7\n")
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["despeckle"], "default")
         self.put("env/PPSA00001", "KYTY_HLX_DESPECKLE=0\n")
@@ -356,7 +352,7 @@ class Launch(unittest.TestCase):
         self.addCleanup(setattr, main, "HLX_FULL_DLL", dll)
         p = main.Plugin()
         self.assertFalse(main._launch_settings("PPSA00001", "")["hlx_full_supported"])
-        self.assertFalse(asyncio.run(p.set_upscaler("PPSA00001", "hlx_fsr4_full"))["ok"])  # older Kyty and wrapper
+        self.assertFalse(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALER", "hlx_fsr4_full"))["ok"])  # older Kyty and wrapper
         with open(emu, "ab") as f:
             f.write(b"hlx_fsr4_full\0")
         os.utime(emu, ns=(1, 2))
@@ -369,7 +365,7 @@ class Launch(unittest.TestCase):
         with zipfile.ZipFile(os.path.join(self.root, "kyty", "helixsr", "HelixSR-3.4.1.zip"), "w") as z:
             z.writestr("HelixSR-3.4.1/" + main.HLX_FULL_MEMBER, b"x")
         self.assertTrue(main._hlx_full_supported())  # the newest release has it
-        self.assertTrue(asyncio.run(p.set_upscaler("PPSA00001", "hlx_fsr4_full"))["ok"])
+        self.assertTrue(asyncio.run(p.set_image_option("PPSA00001", "KYTY_UPSCALER", "hlx_fsr4_full"))["ok"])
         self.assertEqual(main._keys_read(os.path.join(main.MENU_DIR, "PPSA00001")), {"KYTY_UPSCALER": "hlx_fsr4_full"})
         s = main._launch_settings("PPSA00001", "")
         self.assertEqual((s["hlx_full_supported"], s["upscaler"]), (True, "hlx_fsr4_full"))
@@ -933,6 +929,114 @@ class RegionTest(unittest.TestCase):
         self.assertEqual(main.TITLE_REGION_OF, cat)
         self.assertEqual(ast.literal_eval(m.group(1)), cat)
 
+    def test_plan_steps(self):
+        """The render rows' steps come from Kyty's plan file when it lists them for this backend (G27)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = tmp.name
+        saved, main.PLAN_DIR = main.PLAN_DIR, d
+        self.addCleanup(setattr, main, "PLAN_DIR", saved)
+        self.assertIsNone(main._plan_steps("PPSA07631", "bounds"))  # no plan file
+        rows = [{"key": "render_value", "values": [{"value": "scale:100", "label": "x"}, {"value": "scale:75", "label": "x"},
+                                                   {"value": "fixed:1440", "label": "x"}, {"value": "fixed:oops", "label": "x"}]},
+                {"key": "lowest", "values": [{"value": "1080", "label": "1080p"}, {"value": "720", "label": "720p"}]}]
+        with open(os.path.join(d, "PPSA07631.json"), "w", encoding="utf-8") as f:
+            json.dump({"schema": "kyty-image-plan", "title": "PPSA07631", "backend": "bounds", "rows": rows}, f)
+        self.assertEqual(main._plan_steps("PPSA07631", "bounds"), {"scales": [100, 75], "heights": [1440], "floors": [1080, 720]})
+        self.assertIsNone(main._plan_steps("PPSA07631", "table"))  # another backend: Decky's own lists
+        self.assertIsNone(main._plan_steps("PPSA00001", "bounds"))  # another title
+
+    def test_plan_stale_and_fallbacks(self):
+        """The game page marks a plan older than the menu file as stale and shows its fallbacks (G47)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name in ("PLAN_DIR", "MENU_DIR", "ENV_DIR"):
+            d = os.path.join(tmp.name, name)
+            os.makedirs(d)
+            saved = getattr(main, name)
+            setattr(main, name, d)
+            self.addCleanup(setattr, main, name, saved)
+        tid = "PPSA38500"
+        plan = os.path.join(main.PLAN_DIR, tid + ".json")
+        with open(plan, "w", encoding="utf-8") as f:
+            json.dump({"schema": "kyty-image-plan", "title": tid, "rows": [], "fallbacks": [{"row": "upscaler", "text": "asked a, running b: c"}]}, f)
+        self.assertFalse(main._image_plan(tid)["stale"])
+        menu = os.path.join(main.MENU_DIR, tid)
+        with open(menu, "w", encoding="utf-8") as f:
+            f.write("KYTY_UPSCALER=fsr3\n")
+        os.utime(plan, (1000, 1000))
+        info = main._image_plan(tid)
+        self.assertTrue(info["stale"])
+        self.assertEqual(info["plan"]["fallbacks"][0]["text"], "asked a, running b: c")
+        here = os.path.dirname(os.path.abspath(__file__))
+        page = open(os.path.join(here, "..", "src", "imagepipeline.tsx"), encoding="utf-8").read()
+        self.assertIn("plan?.fallbacks", page)
+        self.assertIn("info.stale", page)
+
+    def test_upscaler_default_without_helper(self):
+        """An HLX title default that Kyty's last start could not set up starts with the game's own (G47 G7)."""
+        plan = lambda reason: {"rows": [{"key": "upscaler", "options": [{"value": "hlx_fsr4", "ok": not reason, "reason": reason}]}]}
+        self.assertEqual(main._upscaler_default({"upscaler": "hlx_fsr4"}, plan("missing:proton")), "game")
+        self.assertEqual(main._upscaler_default({"upscaler": "hlx_fsr4"}, plan("")), "hlx_fsr4")
+        self.assertEqual(main._upscaler_default({"upscaler": "hlx_fsr4"}, plan("memory:+300")), "hlx_fsr4")
+        self.assertEqual(main._upscaler_default({"upscaler": "hlx_fsr4"}), "hlx_fsr4")  # (no plan yet)
+        self.assertEqual(main._upscaler_default({"upscaler": "fsr3"}, plan("missing:proton")), "fsr3")
+        self.assertEqual(main._upscaler_default({}), "game")
+
+    def test_old_setters_gone(self):
+        """The image rows' former setters are gone (G26): set_image_option writes every row."""
+        for n in ("set_upscaler", "set_upscale_output", "set_upscaler_sharpness", "set_despeckle", "set_flip_rate"):
+            self.assertFalse(hasattr(main.Plugin, n), n)
+        here = os.path.dirname(os.path.abspath(__file__))
+        api = open(os.path.join(here, "..", "src", "api.ts"), encoding="utf-8").read()
+        for n in ("set_upscaler", "set_upscale_output", "set_upscaler_sharpness", "set_despeckle", "set_flip_rate"):
+            self.assertNotIn('("%s")' % n, api, n)
+
+    def test_mako_licence_link(self):
+        """The MAKO FG licence opens from a button (G25): api.ts's URL is main.py's, both pages use it."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        src = lambda n: open(os.path.join(here, "..", "src", n), encoding="utf-8").read()
+        self.assertIn('export const MAKO_LICENSE_URL = "%s";' % main.MAKO_LICENSE_URL, src("api.ts"))
+        for page in ("imagepipeline.tsx", "setup.tsx"):
+            self.assertIn("Navigation.NavigateToExternalWeb(", src(page), page)
+            self.assertIn("MAKO_LICENSE_URL", src(page), page)
+
+    def test_fallback_labels(self):
+        """The run script's UPSCALER_LABEL (KYTY_FALLBACKS, G47) is the catalog's upscaler labels."""
+        import ast
+        import re
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "beta", "image-options.json"), encoding="utf-8") as f:
+            row = [r for r in json.load(f)["rows"] if r["key"] == "upscaler"][0]
+        with open(os.path.join(here, "..", "..", "tools", "kytyps5-native", "kytyps5-run.sh"), encoding="utf-8") as f:
+            m = re.search(r"^UPSCALER_LABEL = (\{[^}]*\})", f.read(), re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(ast.literal_eval(m.group(1)), {o["value"]: o["label"] for o in row["options"]})
+
+    def test_env_file_row_keys(self):
+        """The run script's IMAGE_ROW_KEYS (KYTY_ENV_FILE_KEYS, G21) are the catalog's menu keys."""
+        import ast
+        import re
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "beta", "image-options.json"), encoding="utf-8") as f:
+            cat = {r["menu_key"] for r in json.load(f)["rows"] if r.get("menu_key")}
+        with open(os.path.join(here, "..", "..", "tools", "kytyps5-native", "kytyps5-run.sh"), encoding="utf-8") as f:
+            m = re.search(r"^IMAGE_ROW_KEYS = (\([^)]*\))", f.read(), re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(set(ast.literal_eval(m.group(1))), cat)
+
+    def test_preset_heights(self):
+        """The run script's render preset heights (G39) are the catalog's."""
+        import ast
+        import re
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "beta", "image-options.json"), encoding="utf-8") as f:
+            cat = {p["preset"]: p["height"] for p in json.load(f)["preset_heights"]}
+        with open(os.path.join(here, "..", "..", "tools", "kytyps5-native", "kytyps5-run.sh"), encoding="utf-8") as f:
+            m = re.search(r"^PRESET_HEIGHTS = (\{[^}]*\})", f.read(), re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(ast.literal_eval(m.group(1)), cat)
+
     def test_profiles_list_the_regions(self):
         """A profile shipped for a title lists its regions' IDs (GTA VI): those are in the table."""
         here = os.path.dirname(os.path.abspath(__file__))
@@ -972,7 +1076,7 @@ class ImagePipelineTest(unittest.TestCase):
         """Every catalog row with options writes a key the backend takes, with exactly the catalog's values."""
         for row in self.catalog()["rows"]:
             self.assertIn(row["menu_key"], main.IMAGE_KEYS, row["key"])
-            if row["options"] and row["menu_key"] != "KYTY_RENDER_RESOLUTION":  # (its own setter)
+            if row["options"] and main.IMAGE_KEYS[row["menu_key"]] is not None:  # (None: its own setter)
                 self.assertEqual(tuple(o["value"] for o in row["options"]), main.IMAGE_KEYS[row["menu_key"]], row["key"])
 
     def test_sharpen_start(self):
@@ -1016,6 +1120,11 @@ class ImagePipelineTest(unittest.TestCase):
             self.assertFalse(run(p.set_image_option(tid, "KYTY_NATIVE_RT", "0"))["ok"])
             self.assertTrue(run(p.set_image_option(tid, "KYTY_SHARPEN", "default"))["ok"])
             self.assertIsNone(main._keys_read(os.path.join(main.MENU_DIR, tid)).get("KYTY_SHARPEN"))
+            # Output 4K is a 2160 line (over a title default's output, G41); "default" removes the line
+            self.assertTrue(run(p.set_image_option(tid, "KYTY_UPSCALE_OUTPUT", ""))["ok"])
+            self.assertEqual(main._keys_read(os.path.join(main.MENU_DIR, tid)).get("KYTY_UPSCALE_OUTPUT"), "2160")
+            self.assertTrue(run(p.set_image_option(tid, "KYTY_UPSCALE_OUTPUT", "default"))["ok"])
+            self.assertIsNone(main._keys_read(os.path.join(main.MENU_DIR, tid)).get("KYTY_UPSCALE_OUTPUT"))
         finally:
             main._title_ok = ok
             main._ids = ids
