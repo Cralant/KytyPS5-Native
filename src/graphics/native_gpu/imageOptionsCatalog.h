@@ -168,6 +168,7 @@ inline constexpr Text kReasons[] = {
     {"missing:mako_package", "Needs the MAKO FG package"},
     {"missing:hlx_full", "Not in this HelixSR release"},
     {"set_by_env", "Set by the env file"},
+    {"fg_not_fixed", "Not with FSR 3 frame generation's dynamic or automatic cadence: the PSSR route takes fixed 2x only"},
     {"start_once", "Start the game once to check what this game supports"},
 };
 inline constexpr Text kWhen[] = {
