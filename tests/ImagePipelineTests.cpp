@@ -790,9 +790,43 @@ void DynamicFgBlock() {
 	CHECK(p.Row(RowKey::Source).options[1].ok); // (PSSR source with dynamic 60, G32)
 }
 
+// MAKO FG at the dynamic cadence (gaps.md G52): greyed until the build has it, then needs the package, the profile's
+// guides and Kyty's runtime; 2x's pacing rows are not shown with it.
+void MakoDynamicBlock() {
+	using namespace ImagePipeline;
+	CHECK(FrameGenOf("mako_dynamic") == FrameGen::MakoDynamic);
+	TitleCaps c;
+	c.title_id     = "TEST00001";
+	c.profile      = true;
+	c.fg_guides    = true;
+	c.mako_package = true;
+	ImageSettings s;
+	Plan p = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(!p.Row(RowKey::FrameGen).options[4].ok && p.Row(RowKey::FrameGen).options[4].reason == "missing:mako_dynamic");
+	CHECK(ReasonText("missing:mako_dynamic") == "Not in this Kyty build");
+	c.mako_dynamic = true;
+	p              = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::FrameGen).options[4].ok && p.Row(RowKey::FrameGen).options[4].when == When::NextStart);
+	c.mako_at_start = true;
+	s.framegen      = FrameGen::MakoDynamic;
+	p               = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::FrameGen).selected == 4 && p.Row(RowKey::FrameGen).options[4].when == When::Apply);
+	CHECK(p.Row(RowKey::MakoRuntime).visible && p.Row(RowKey::MakoHudMask).visible);
+	CHECK(!p.Row(RowKey::MakoDrawAhead).visible && !p.Row(RowKey::MakoPaceLead).visible);
+	CHECK(!p.Row(RowKey::MakoRuntime).options[1].ok);
+	s.mako_kyty = false;
+	p           = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(!p.Row(RowKey::FrameGen).options[4].ok && p.Row(RowKey::FrameGen).options[4].reason.rfind("needs:", 0) == 0);
+	c.fg_guides = false;
+	s.mako_kyty = true;
+	p           = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(!p.Row(RowKey::FrameGen).options[4].ok);
+}
+
 int main() {
 	CatalogMatchesJson();
 	DynamicFgBlock();
+	MakoDynamicBlock();
 	GreyBeforehandBlock();
 	GtaBlock();
 	DesBlock();

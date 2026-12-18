@@ -181,6 +181,7 @@ FrameGen FrameGenOf(const std::string& value) {
 	if (value == "fsr3_dynamic") return FrameGen::Fsr3Dynamic;
 	if (value == "fsr3" || value == "auto") return FrameGen::Fsr3;
 	if (value == "mako") return FrameGen::Mako;
+	if (value == "mako_dynamic") return FrameGen::MakoDynamic;
 	return FrameGen::Off;
 }
 int SharpenOf(const std::string& value) {
@@ -307,7 +308,9 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 			a.upscaler  = std::max(m, 0);
 			a.partial   = a.partial || m < 0;
 		}
-		a.framegen = fg == FrameGen::Fsr3 || fg == FrameGen::Fsr3Dynamic ? C::kFrameGenFsr3MiB : fg == FrameGen::Mako ? C::kFrameGenMakoMiB : 0;
+		a.framegen = fg == FrameGen::Fsr3 || fg == FrameGen::Fsr3Dynamic                                 ? C::kFrameGenFsr3MiB
+		             : fg == FrameGen::Mako || fg == FrameGen::MakoDynamic ? C::kFrameGenMakoMiB // (dynamic: the same history and guides)
+		                                                                   : 0;
 		a.source   = src == Source::Pssr && caps.pssr_path && u != Upscaler::Game ? C::kPssrMiB : 0;
 		return a;
 	};
@@ -384,7 +387,7 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		auto& o = Opt(r, RowKey::Source, "pssr");
 		// pssrUnlockInstall.h: frame generation off, FSR 3 (fixed, dynamic or automatic), or MAKO FG with Kyty's
 		// runtime; no output size.
-		if (s.framegen == FrameGen::Mako && !s.mako_kyty) Off(o, Code("needs", RowKey::FrameGen, "off"));
+		if ((s.framegen == FrameGen::Mako || s.framegen == FrameGen::MakoDynamic) && !s.mako_kyty) Off(o, Code("needs", RowKey::FrameGen, "off"));
 		if (s.output != 0) Off(o, Code("needs", RowKey::Output, "game"));
 		if (!caps.pssr_path) Off(o, "no_hook");
 		memory(o, adds(s.upscaler, s.output, s.framegen, Source::Pssr));
@@ -417,20 +420,29 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		auto& f3        = Opt(r, RowKey::FrameGen, "fsr3");
 		auto& dyn       = Opt(r, RowKey::FrameGen, "fsr3_dynamic");
 		auto& mk        = Opt(r, RowKey::FrameGen, "mako");
+		auto& md        = Opt(r, RowKey::FrameGen, "mako_dynamic");
 		off.when        = When::Apply;
 		// MAKO FG starts only when chosen at start (KYTY_FRAMEGEN=mako); the menu then switches it and Off only.
 		f3.when  = caps.mako_at_start ? When::NextStart : When::Apply;
 		dyn.when = f3.when;
 		mk.when  = caps.mako_at_start ? When::Apply : When::NextStart;
+		md.when  = mk.when;
 		if (!fsr3) Off(f3, "no_hook");
 		if (!fsr3) Off(dyn, "no_hook");
 		// A profile that takes the dynamic mode only runs 2x as dynamic (nativeUpscaler.cpp SetFrameGen; G37, G47 C9)
 		if (caps.fg_dynamic_only) Off(f3, "dynamic_only");
 		if (!caps.mako_package) Off(mk, "missing:mako_package");
 		if (pssr && caps.pssr_path && kyty && !s.mako_kyty) Off(mk, Code("not_with", RowKey::Source, "pssr"));
+		// MAKO FG at the dynamic cadence (gaps.md G52): Kyty's runtime (which reads the profile's motion vectors), in a
+		// build that has it.
+		if (!caps.mako_dynamic) Off(md, "missing:mako_dynamic");
+		if (!caps.mako_package) Off(md, "missing:mako_package");
+		if (!fsr3) Off(md, "no_hook");
+		if (!s.mako_kyty) Off(md, Code("needs", RowKey::MakoRuntime, "kyty"));
 		memory(f3, adds(s.upscaler, s.output, FrameGen::Fsr3, s.source));
 		memory(dyn, adds(s.upscaler, s.output, FrameGen::Fsr3Dynamic, s.source));
 		memory(mk, adds(s.upscaler, s.output, FrameGen::Mako, s.source));
+		memory(md, adds(s.upscaler, s.output, FrameGen::MakoDynamic, s.source));
 	}
 
 	// -- Output: 1800 / 1440 with a Kyty upscaler where the title takes them; 1080 with the game's own where checked
@@ -483,7 +495,8 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 	//    lead; makoRuntime.cpp, swapchain.cpp). Kyty's runtime needs the profile's motion vectors; the HUD mask needs it
 	//    and a HUD-less frame. Next start (each is read once). --
 	{
-		const bool mako = s.framegen == FrameGen::Mako;
+		const bool mako = s.framegen == FrameGen::Mako || s.framegen == FrameGen::MakoDynamic;
+		const bool dyn  = s.framegen == FrameGen::MakoDynamic; // (draw-ahead and the pacing lead are 2x's pacing: not shown)
 		const auto row  = [&](RowKey k, bool on) -> RowPlan& {
             auto& r    = p.Row(k);
             r.visible  = mako;
@@ -495,11 +508,12 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		auto& rt = row(RowKey::MakoRuntime, s.mako_kyty);
 		if (!(caps.profile && caps.fg_guides)) Off(Opt(rt, RowKey::MakoRuntime, "kyty"), "no_hook");
 		if (pssr && caps.pssr_path && kyty) Off(Opt(rt, RowKey::MakoRuntime, "host"), Code("not_with", RowKey::Source, "pssr"));
-		row(RowKey::MakoDrawAhead, s.mako_draw_ahead);
+		if (dyn) Off(Opt(rt, RowKey::MakoRuntime, "host"), Code("not_with", RowKey::FrameGen, "mako_dynamic"));
+		row(RowKey::MakoDrawAhead, s.mako_draw_ahead).visible = mako && !dyn;
 		auto& hud = row(RowKey::MakoHudMask, s.mako_hud_mask);
 		if (!s.mako_kyty) Off(Opt(hud, RowKey::MakoHudMask, "1"), Code("needs", RowKey::MakoRuntime, "kyty"));
 		if (!caps.hudless) Off(Opt(hud, RowKey::MakoHudMask, "1"), "no_hook");
-		row(RowKey::MakoPaceLead, s.mako_pace_lead);
+		row(RowKey::MakoPaceLead, s.mako_pace_lead).visible = mako && !dyn;
 	}
 
 	// -- Advanced, Pro console mode (KYTYPS5_TRINITY, the run script's --trinity; next start): shown on every title, greyed
