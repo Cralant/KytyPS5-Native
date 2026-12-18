@@ -488,6 +488,28 @@ void MigrationBlock() {
 
 } // namespace
 
+// A title whose render size comes only from preset patches (its backend off): Game / Fixed, next start (gaps.md G15).
+void PresetRowsBlock() {
+	using namespace ImagePipeline;
+	TitleCaps c;
+	c.title_id    = "PPSA21564";
+	c.profile     = true;
+	c.preset_rows = true;
+	ImageSettings s;
+	Plan          p = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::Render).visible);
+	CHECK(p.Row(RowKey::Render).when == When::NextStart);
+	CHECK(!Ok(p, RowKey::Render, "scale")); // (not with presets)
+	CHECK(Ok(p, RowKey::Render, "fixed"));
+	CHECK(!p.Row(RowKey::RenderValue).visible);
+	s.render = {RenderResolution::Kind::Fixed, 1440};
+	p        = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::RenderValue).visible);
+	CHECK(!p.Row(RowKey::Lowest).visible);
+	c.preset_rows = false;
+	CHECK(!Resolve(c, s, DisplayState {}, MemBudget {}).Row(RowKey::Render).visible);
+}
+
 // Another region's ID gets the title's features and costs (gaps.md G17; catalog "region_of").
 void RegionBlock() {
 	using namespace ImagePipeline;
@@ -514,6 +536,7 @@ int main() {
 	ValuesAndEngineBlock();
 	MigrationBlock();
 	RegionBlock();
+	PresetRowsBlock();
 	if (g_failed != 0) {
 		std::fprintf(stderr, "ImagePipelineTests: %d failed\n", g_failed);
 		return 1;

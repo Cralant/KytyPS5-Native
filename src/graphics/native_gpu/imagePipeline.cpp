@@ -312,7 +312,10 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 	// -- Render resolution, its value, Lowest: a title with a render-size backend (gameMenu.cpp RrWhich) --
 	{
 		auto&      r     = p.Row(RowKey::Render);
-		const bool shown = caps.backend != Backend::None;
+		// A title whose render size comes only from its preset patches at start (no backend, e.g. one turned off in the
+		// env file): Game / Fixed at the presets' heights, from the next start, so no render-size choice is lost (G15).
+		const bool presets = caps.backend == Backend::None && caps.preset_rows;
+		const bool shown   = caps.backend != Backend::None || presets;
 		// Live where the backend changes the size during play (staged until Apply in the menu); the PSSR route takes
 		// its render size at start (pssrUnlockInstall.h: the scale is written before guest entry).
 		const When when = caps.backend_live && !(pssr && caps.pssr_path && kyty) ? When::Apply : When::NextStart;
@@ -322,7 +325,7 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		const RR::Kind kind = s.render.kind == RR::Kind::Default ? RR::Kind::Game : s.render.kind;
 		r.selected          = kind == RR::Kind::Scale ? 1 : kind == RR::Kind::Fixed ? 2 : 0;
 		for (auto& o: r.options) o.when = when;
-		if (caps.backend == Backend::Tier) Off(Opt(r, RowKey::Render, "scale"), "no_hook"); // (Astro Bot: Fixed only)
+		if (caps.backend == Backend::Tier || presets) Off(Opt(r, RowKey::Render, "scale"), "no_hook"); // (Fixed only)
 		auto& v   = p.Row(RowKey::RenderValue);
 		v.visible = shown && !caps.backend_unavailable && kind != RR::Kind::Game;
 		v.when    = when;
