@@ -415,8 +415,14 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "mako_fg",
           },
           {
-            ...f("KYTY_MAKO_FG_RUNTIME", "MAKO FG runtime", "MAKO FG's program", "Kyty: Kyty runs MAKO FG's frame blend itself, from the model files in KYTY_MAKO_FG_PACKAGE, with the title's own motion vectors in place of MAKO's motion search. Only for titles with a frame generation profile (GTA VI). No HUD handling: fixed HUD text can look doubled. Measured on GTA VI only (n=1)", [
+            ...f("KYTY_MAKO_FG_RUNTIME", "MAKO FG runtime", "MAKO FG's program", "Kyty: Kyty runs MAKO FG's frame blend itself, from the model files in KYTY_MAKO_FG_PACKAGE, with the title's own motion vectors in place of MAKO's motion search. Only for titles with a frame generation profile (GTA VI). Fixed HUD text can look doubled unless MAKO FG HUD mask is on. Measured on GTA VI only", [
               ["kyty", "Kyty"],
+            ]),
+            needs: "mako_fg",
+          },
+          {
+            ...f("KYTY_MAKO_FG_HUD_MASK", "MAKO FG HUD mask", "Off", "With MAKO FG runtime Kyty: finds the HUD by comparing each frame with the title's HUD-less frame, and keeps it in place in the generated frames instead of moving it with the scene (fixed HUD text no longer looks doubled). Needs a title profile with a HUD-less frame (GTA VI). GTA VI: no measurable fps cost, about 0.4 ms GPU per frame (n=3)", [
+              ["1", "On"],
             ]),
             needs: "mako_fg",
           },

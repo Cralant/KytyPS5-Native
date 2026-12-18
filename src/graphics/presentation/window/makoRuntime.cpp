@@ -8,9 +8,15 @@
 // output size (1.25 bytes a pixel), all replaced on a size or format change and freed with the generator; at most
 // kRing descriptor sets and three guide sets held.
 //
+// KYTY_MAKO_FG_HUD_MASK=1 (off by default; needs a title profile with a HUD-less frame, e.g. GTA VI): the mask is made
+// from the difference between the real frame and the title's HUD-less frame (makoHud.comp), and the flow's planes 0..3
+// hold zero motion, so the compositor keeps the HUD in place and does not drag it into the moving scene. Thresholds on
+// the per-channel difference (encoded values): KYTY_MAKO_FG_HUD_DIFF=<lo>,<hi>,<bit> (default 0.02,0.10,0.03). Two
+// state buffers at the frame size (1.1 bytes a pixel each), with the other targets.
+//
 // KYTY_MAKO_FG_DUMP=<dir> (diagnostic, off by default): at the seconds in KYTY_MAKO_FG_DUMP_AT (default 90; comma list)
 // the next KYTY_MAKO_FG_DUMP_FRAMES (default 3, at most 12) generations are written as raw files: frame A, frame B and
-// the generated frame (4 bytes a pixel, the frame's format) and the flow tensor (8 planes of fp32), with a .txt of
+// the generated frame (4 bytes a pixel, the frame's format), the flow tensor (8 planes of fp32) and the mask, with a .txt of
 // sizes and format. One host-visible buffer while a dump is due (3 frames + 1 tensor), freed after the last.
 #include "graphics/presentation/window/makoRuntime.h"
 
@@ -19,6 +25,7 @@
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/window/makoCopy.spv.h"
 #include "graphics/presentation/window/makoFlow.spv.h"
+#include "graphics/presentation/window/makoHud.spv.h"
 
 #include <algorithm>
 #include <array>
@@ -70,6 +77,28 @@ uint32_t Fnv(const std::vector<uint8_t>& b) {
 
 // weights.bin: "MFGTVQ", u16, u32 count, then per tensor: u32 name length, name, 4 u32 fields, f0*f1 weights, f1
 // biases. MAKO FG V1.33 has mixture.0 (22, 8) and mixture.2 (8, 3): 211 floats, which the shaders read in file order.
+struct HudCfg {
+	bool  on = false;
+	float lo = 0.02f, hi = 0.10f, bit = 0.03f;
+};
+const HudCfg& Hud() {
+	static const HudCfg c = [] {
+		HudCfg h;
+		const char* v = EnvL("KYTY_MAKO_FG_HUD_MASK");
+		h.on          = v != nullptr && v[0] == '1';
+		if (const char* d = EnvL("KYTY_MAKO_FG_HUD_DIFF")) {
+			float a = 0, b = 0, c2 = 0;
+			if (std::sscanf(d, "%f,%f,%f", &a, &b, &c2) == 3 && a >= 0 && b > a && c2 > 0) {
+				h.lo  = a;
+				h.hi  = b;
+				h.bit = c2;
+			}
+		}
+		return h;
+	}();
+	return c;
+}
+
 bool ParseWeights(const std::vector<uint8_t>& b, std::vector<float>* out, std::string* why) {
 	auto u32 = [&](size_t o) {
 		uint32_t v = 0;
@@ -163,7 +192,10 @@ public:
 
 	bool failed = false;
 
-	void Reset() { m_prev_valid = false; }
+	void Reset() {
+		m_prev_valid  = false;
+		m_state_valid = false;
+	}
 
 	bool RecordInput(vk::CommandBuffer cmd, const FrameRef& real, SubmitInfo* /*submit*/) {
 		m_flow_ok = false;
@@ -223,6 +255,9 @@ public:
 			m_last_seq = f.seq;
 			const bool usable = f.motion.width == f.depth.width && f.motion.height == f.depth.height && f.motion.width >= 8 &&
 			                    f.motion.height >= 8 && EnsureGuideBuffer() && EnsureFlow(f.motion.width, f.motion.height);
+			const bool hud_now = usable && Hud().on && m_state[0].buffer != nullptr && f.hudless_ok && f.hudless.width == m_extent.width &&
+			                     f.hudless.height == m_extent.height;
+			if (usable && Hud().on && !hud_now) m_hud_missed++;
 			if (usable) {
 				vk::BufferMemoryBarrier bb {};
 				bb.srcAccessMask       = vk::AccessFlagBits::eMemoryWrite;
@@ -251,9 +286,10 @@ public:
 					float    mv_scale[2];
 					float    t;
 					uint32_t inverted;
+					uint32_t zero_static;
 				} pc {static_cast<uint32_t>(f.motion.offset / 4), f.motion.pitch, static_cast<uint32_t>(f.depth.offset / 4), f.depth.pitch,
 				      {static_cast<int32_t>(f.motion.width), static_cast<int32_t>(f.motion.height)}, {f.mv_scale[0], f.mv_scale[1]}, 0.5f,
-				      (NativeUpscaler::FgDepthFlags() & 1u) != 0 ? 1u : 0u};
+				      (NativeUpscaler::FgDepthFlags() & 1u) != 0 ? 1u : 0u, hud_now ? 1u : 0u};
 				cmd.bindPipeline(vk::PipelineBindPoint::eCompute, m_flow_pipeline);
 				cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, m_flow_layout, 0, 1, &slot.flow, 0, nullptr);
 				cmd.pushConstants(m_flow_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
@@ -261,6 +297,7 @@ public:
 				m_flow_w  = f.motion.width;
 				m_flow_h  = f.motion.height;
 				m_flow_ok = true;
+				if (Hud().on) RecordHud(cmd, real, f, hud_now, slot);
 			}
 			m_pending_set = f.set; // released once this submission is done
 		} else {
@@ -278,8 +315,9 @@ public:
 		if (m_generated == 1 || m_generated % 3600 == 0) {
 			std::fprintf(stderr,
 			             "[MAKO FG] Kyty's runtime: %llu frames generated (flow %ux%u from the title's motion vectors; %llu real frames "
-			             "without guides)\n",
-			             static_cast<unsigned long long>(m_generated), m_flow_w, m_flow_h, static_cast<unsigned long long>(m_missed));
+			             "without guides; HUD mask on %llu frames, %llu without the HUD-less frame)\n",
+			             static_cast<unsigned long long>(m_generated), m_flow_w, m_flow_h, static_cast<unsigned long long>(m_missed),
+			             static_cast<unsigned long long>(m_hud_frames), static_cast<unsigned long long>(m_hud_missed));
 		}
 		return true;
 	}
@@ -342,7 +380,7 @@ public:
 
 private:
 	struct Slot_ {
-		vk::DescriptorSet copy = nullptr, flow = nullptr, transport = nullptr;
+		vk::DescriptorSet copy = nullptr, flow = nullptr, transport = nullptr, hud = nullptr;
 		uint64_t          tick = 0;
 	};
 
@@ -356,7 +394,8 @@ private:
 		uint64_t            tick = 0;
 		uint32_t            w = 0, h = 0, fw = 0, fh = 0;
 		vk::Format          format = vk::Format::eUndefined;
-		vk::DeviceSize      off[4] {};
+		vk::DeviceSize      off[5] {};
+		vk::DeviceSize      mask_bytes = 0;
 	} m_dump;
 	std::chrono::steady_clock::time_point m_start = std::chrono::steady_clock::now();
 
@@ -399,7 +438,10 @@ private:
 		d.off[1] = img;
 		d.off[2] = 2 * img;
 		d.off[3] = 3 * img;
-		const vk::DeviceSize total = 3 * img + flow;
+		const vk::DeviceSize maskb = m_mask.size;
+		d.off[4]                   = 3 * img + flow;
+		d.mask_bytes               = maskb;
+		const vk::DeviceSize total = 3 * img + flow + maskb;
 		if (d.buf.buffer && d.buf.size < total) FreeBuffer(d.buf);
 		if (!d.buf.buffer && (!MakeBuffer(d.buf, total, vk::BufferUsageFlagBits::eTransferDst, true) || d.buf.mapped == nullptr)) {
 			std::fprintf(stderr, "[MAKO FG] dump: no host-visible buffer of %llu MiB; dump off\n", static_cast<unsigned long long>(total >> 20u));
@@ -419,6 +461,8 @@ private:
 		cmd.copyImageToBuffer(output.image, vk::ImageLayout::eGeneral, d.buf.buffer, c);
 		vk::BufferCopy bc {0, d.off[3], flow};
 		cmd.copyBuffer(m_flow.buffer, d.buf.buffer, bc);
+		vk::BufferCopy mc {0, d.off[4], d.mask_bytes};
+		cmd.copyBuffer(m_mask.buffer, d.buf.buffer, mc);
 		vk::MemoryBarrier mb {};
 		mb.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 		mb.dstAccessMask = vk::AccessFlagBits::eHostRead;
@@ -438,11 +482,11 @@ private:
 		d.pending = false;
 		(void)vmaInvalidateAllocation(m_g.allocator, d.buf.allocation, 0, VK_WHOLE_SIZE);
 		const auto*      base = static_cast<const uint8_t*>(d.buf.mapped);
-		const char*      name[4] {"a", "b", "gen", "flow"};
+		const char*      name[5] {"a", "b", "gen", "flow", "mask"};
 		const vk::DeviceSize img = vk::DeviceSize(d.w) * d.h * 4;
-		const vk::DeviceSize len[4] {img, img, img, vk::DeviceSize(d.fw) * d.fh * 32};
+		const vk::DeviceSize len[5] {img, img, img, vk::DeviceSize(d.fw) * d.fh * 32, d.mask_bytes};
 		char             path[512];
-		for (int i = 0; i < 4; i++) {
+		for (int i = 0; i < 5; i++) {
 			std::snprintf(path, sizeof(path), "%s/mako-%03d-%s.raw", d.dir.c_str(), d.n, name[i]);
 			if (FILE* f = std::fopen(path, "wb")) {
 				std::fwrite(base + d.off[i], 1, len[i], f);
@@ -451,12 +495,72 @@ private:
 		}
 		std::snprintf(path, sizeof(path), "%s/mako-%03d.txt", d.dir.c_str(), d.n);
 		if (FILE* f = std::fopen(path, "w")) {
-			std::fprintf(f, "frame %u %u format %d flow %u %u t 0.5\n", d.w, d.h, static_cast<int>(d.format), d.fw, d.fh);
+			std::fprintf(f, "frame %u %u format %d flow %u %u t 0.5 hud %d\n", d.w, d.h, static_cast<int>(d.format), d.fw, d.fh,
+			             Hud().on ? 1 : 0);
 			std::fclose(f);
 		}
 		std::fprintf(stderr, "[MAKO FG] dump %d written to %s\n", d.n, d.dir.c_str());
 		d.n++;
 		if (--d.left == 0) FreeBuffer(d.buf);
+	}
+
+	// The HUD mask for this frame (hud_now) or, without this frame's HUD-less frame, an empty one (no HUD handling).
+	void RecordHud(vk::CommandBuffer cmd, const FrameRef& real, const NativeUpscaler::FgFrame& f, bool hud_now, Slot_& slot) {
+		const uint32_t cur = m_state_cur ^ 1u;
+		cmd.fillBuffer(m_mask.buffer, 0, VK_WHOLE_SIZE, 0);
+		if (hud_now) cmd.fillBuffer(m_state[cur].buffer, 0, VK_WHOLE_SIZE, 0);
+		Barrier(cmd);
+		if (!hud_now) {
+			m_state_valid = false;
+			return;
+		}
+		vk::DescriptorImageInfo  fi {m_sampler, real.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+		vk::DescriptorBufferInfo gi {m_guides, 0, VK_WHOLE_SIZE};
+		vk::DescriptorBufferInfo pi {m_state[m_state_cur].buffer, 0, VK_WHOLE_SIZE};
+		vk::DescriptorBufferInfo ci {m_state[cur].buffer, 0, VK_WHOLE_SIZE};
+		vk::DescriptorBufferInfo mi {m_mask.buffer, 0, VK_WHOLE_SIZE};
+		std::array<vk::WriteDescriptorSet, 5> w {};
+		for (uint32_t i = 0; i < 5; i++) {
+			w[i].dstSet          = slot.hud;
+			w[i].dstBinding      = i;
+			w[i].descriptorCount = 1;
+			w[i].descriptorType  = i == 0 ? vk::DescriptorType::eCombinedImageSampler : vk::DescriptorType::eStorageBuffer;
+		}
+		w[0].pImageInfo  = &fi;
+		w[1].pBufferInfo = &gi;
+		w[2].pBufferInfo = &pi;
+		w[3].pBufferInfo = &ci;
+		w[4].pBufferInfo = &mi;
+		m_g.device.updateDescriptorSets(w, {});
+		const uint32_t wq = (m_extent.width + 3) / 4, w32 = (m_extent.width + 31) / 32;
+		struct {
+			int32_t  size[2];
+			uint32_t hl_offset, hl_pitch, wq, w32, packed10, have_prev;
+			float    lo, hi, bit;
+			uint32_t pad;
+		} pc {{static_cast<int32_t>(m_extent.width), static_cast<int32_t>(m_extent.height)},
+		      static_cast<uint32_t>(f.hudless.offset / 4),
+		      f.hudless.pitch,
+		      wq,
+		      w32,
+		      m_format == vk::Format::eA2B10G10R10UnormPack32 ? 1u : 0u,
+		      m_state_valid ? 1u : 0u,
+		      Hud().lo,
+		      Hud().hi,
+		      Hud().bit,
+		      0u};
+		cmd.bindPipeline(vk::PipelineBindPoint::eCompute, m_hud_pipeline);
+		cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, m_hud_layout, 0, 1, &slot.hud, 0, nullptr);
+		cmd.pushConstants(m_hud_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+		cmd.dispatch((wq + 15) / 16, (m_extent.height + 3) / 4, 1);
+		m_state_cur   = cur;
+		m_state_valid = true;
+		if (m_hud_frames++ == 0) {
+			std::fprintf(stderr,
+			             "[MAKO FG] Kyty's runtime: HUD mask from the title's HUD-less frame (KYTY_MAKO_FG_HUD_MASK=1; difference "
+			             "%.3f..%.3f, HUD pixels above %.3f)\n",
+			             Hud().lo, Hud().hi, Hud().bit);
+		}
 	}
 
 	void Fail(const char* why) {
@@ -601,38 +705,42 @@ private:
 		m_sampler = smp.value;
 		using T   = vk::DescriptorType;
 		m_copy_layout      = MakeLayout({T::eCombinedImageSampler, T::eStorageImage}, 12, &m_copy_set_layout);
-		m_flow_layout      = MakeLayout({T::eStorageBuffer, T::eStorageBuffer}, 40, &m_flow_set_layout);
+		m_flow_layout      = MakeLayout({T::eStorageBuffer, T::eStorageBuffer}, 44, &m_flow_set_layout);
 		m_transport_layout = MakeLayout({T::eStorageImage, T::eStorageBuffer, T::eCombinedImageSampler, T::eCombinedImageSampler,
 		                                 T::eStorageBuffer, T::eStorageBuffer, T::eStorageBuffer},
 		                                36, &m_transport_set_layout);
-		if (!m_copy_layout || !m_flow_layout || !m_transport_layout) return Fail("pipeline layouts");
+		m_hud_layout = MakeLayout({T::eCombinedImageSampler, T::eStorageBuffer, T::eStorageBuffer, T::eStorageBuffer, T::eStorageBuffer}, 48,
+		                          &m_hud_set_layout);
+		if (!m_copy_layout || !m_flow_layout || !m_transport_layout || !m_hud_layout) return Fail("pipeline layouts");
 		m_copy_pipeline = MakePipeline(kMakoCopySpv, sizeof(kMakoCopySpv), m_copy_layout);
 		m_flow_pipeline = MakePipeline(kMakoFlowSpv, sizeof(kMakoFlowSpv), m_flow_layout);
+		m_hud_pipeline  = MakePipeline(kMakoHudSpv, sizeof(kMakoHudSpv), m_hud_layout);
 		m_transport_sdr = MakePipeline(sdr.data(), sdr.size() * 4, m_transport_layout);
 		m_transport_hdr = MakePipeline(hdr.data(), hdr.size() * 4, m_transport_layout);
-		if (!m_copy_pipeline || !m_flow_pipeline || !m_transport_sdr || !m_transport_hdr) return Fail("pipelines");
+		if (!m_copy_pipeline || !m_flow_pipeline || !m_transport_sdr || !m_transport_hdr || !m_hud_pipeline) return Fail("pipelines");
 
-		std::array<vk::DescriptorPoolSize, 3> sizes {{{T::eCombinedImageSampler, kRing * 3},
+		std::array<vk::DescriptorPoolSize, 3> sizes {{{T::eCombinedImageSampler, kRing * 4},
 		                                              {T::eStorageImage, kRing * 2},
-		                                              {T::eStorageBuffer, kRing * 6}}};
+		                                              {T::eStorageBuffer, kRing * 10}}};
 		vk::DescriptorPoolCreateInfo pi {};
-		pi.maxSets       = kRing * 3;
+		pi.maxSets       = kRing * 4;
 		pi.poolSizeCount = static_cast<uint32_t>(sizes.size());
 		pi.pPoolSizes    = sizes.data();
 		const auto pool  = m_g.device.createDescriptorPool(pi);
 		if (pool.result != vk::Result::eSuccess) return Fail("descriptor pool");
 		m_pool = pool.value;
 		for (auto& s: m_slots) {
-			std::array<vk::DescriptorSetLayout, 3> l {m_copy_set_layout, m_flow_set_layout, m_transport_set_layout};
+			std::array<vk::DescriptorSetLayout, 4> l {m_copy_set_layout, m_flow_set_layout, m_transport_set_layout, m_hud_set_layout};
 			vk::DescriptorSetAllocateInfo          ai {};
 			ai.descriptorPool     = m_pool;
-			ai.descriptorSetCount = 3;
+			ai.descriptorSetCount = 4;
 			ai.pSetLayouts        = l.data();
 			auto sets             = m_g.device.allocateDescriptorSets(ai);
 			if (sets.result != vk::Result::eSuccess) return Fail("descriptor sets");
 			s.copy      = sets.value[0];
 			s.flow      = sets.value[1];
 			s.transport = sets.value[2];
+			s.hud       = sets.value[3];
 		}
 		if (!MakeBuffer(m_weights, 212 * 4, vk::BufferUsageFlagBits::eStorageBuffer, true) || m_weights.mapped == nullptr) {
 			return Fail("weights buffer");
@@ -692,6 +800,16 @@ private:
 			Fail("mask buffer");
 			return false;
 		}
+		if (Hud().on) {
+			const vk::DeviceSize state_words = w4 * m_extent.height + m_extent.height * w32;
+			for (auto& b: m_state) {
+				if (!MakeBuffer(b, state_words * 4, vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst, false)) {
+					Fail("HUD mask state buffers");
+					return false;
+				}
+			}
+		}
+		m_state_valid = false;
 		m_need_clear = true;
 		m_prev_valid = false;
 		m_layout_set = false;
@@ -800,6 +918,7 @@ private:
 			if (h.image.image) m_g.DeleteImage(h.image);
 		}
 		FreeBuffer(m_mask);
+		for (auto& b: m_state) FreeBuffer(b);
 	}
 
 	void Destroy() {
@@ -813,13 +932,13 @@ private:
 		FreeBuffer(m_weights);
 		FreeBuffer(m_params);
 		FreeGuides();
-		for (auto p: {m_copy_pipeline, m_flow_pipeline, m_transport_sdr, m_transport_hdr}) {
+		for (auto p: {m_copy_pipeline, m_flow_pipeline, m_transport_sdr, m_transport_hdr, m_hud_pipeline}) {
 			if (p) m_g.device.destroyPipeline(p);
 		}
-		for (auto l: {m_copy_layout, m_flow_layout, m_transport_layout}) {
+		for (auto l: {m_copy_layout, m_flow_layout, m_transport_layout, m_hud_layout}) {
 			if (l) m_g.device.destroyPipelineLayout(l);
 		}
-		for (auto l: {m_copy_set_layout, m_flow_set_layout, m_transport_set_layout}) {
+		for (auto l: {m_copy_set_layout, m_flow_set_layout, m_transport_set_layout, m_hud_set_layout}) {
 			if (l) m_g.device.destroyDescriptorSetLayout(l);
 		}
 		if (m_pool) m_g.device.destroyDescriptorPool(m_pool);
@@ -833,6 +952,13 @@ private:
 	vk::DescriptorSetLayout m_copy_set_layout = nullptr, m_flow_set_layout = nullptr, m_transport_set_layout = nullptr;
 	vk::PipelineLayout      m_copy_layout = nullptr, m_flow_layout = nullptr, m_transport_layout = nullptr;
 	vk::Pipeline            m_copy_pipeline = nullptr, m_flow_pipeline = nullptr, m_transport_sdr = nullptr, m_transport_hdr = nullptr;
+	vk::DescriptorSetLayout m_hud_set_layout = nullptr;
+	vk::PipelineLayout      m_hud_layout     = nullptr;
+	vk::Pipeline            m_hud_pipeline   = nullptr;
+	std::array<Buffer, 2>   m_state {};
+	uint32_t                m_state_cur   = 0;
+	bool                    m_state_valid = false;
+	uint64_t                m_hud_frames = 0, m_hud_missed = 0;
 	vk::DescriptorPool      m_pool = nullptr;
 	std::array<Slot_, kRing> m_slots {};
 	uint32_t                m_next = 0;
