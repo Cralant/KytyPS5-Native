@@ -291,6 +291,32 @@ TITLE_REGION_OF = {"PPSA01547": "PPSA38500", "PPSA29660": "PPSA38500", "PPSA0134
 
 def _canon(tid):
     return TITLE_REGION_OF.get(tid, tid)
+
+
+# The flag manager's rows and values that act only on some titles (gaps.md G43): their "supports" key (`needs` of a row
+# or a value in src/flagcatalog.ts) and the title IDs they act on. A game's page offers them only for those titles (a
+# region's ID counts as its title); the page for every game offers them and names the titles once ("Applies to",
+# get_flags' "flag_titles"), except the keys in FLAG_TITLES_GAME_ONLY. A key Kyty itself must have (a log format in the
+# binary) stays false where it lacks it. Kyty checks the version itself. tests/test_settings.py FlagTextTest checks
+# that no other title's name shows on a game's page.
+FLAG_TITLES = {
+    "pad_glyphs": PAD_GLYPHS_TITLES,  # KYTY_PAD_GLYPHS: titles with a recipe
+    "live_render_scale": (GFX_TITLE,),  # KYTY_LIVE_RENDER_SCALE (loader/liveRenderScale.h)
+    "live_render_scale_sync": (GFX_TITLE,),
+    "gta_temporal": (GFX_TITLE,),  # KYTY_GTA_TEMPORAL
+    "pssr_base": (GFX_TITLE,),  # KYTY_PSSR_BASE (loader/pssrUnlock.h)
+    "pssr_hlx": (GFX_TITLE,),  # KYTY_NATIVE_PSSR=hlx-hdr: titles with a PSSR recipe
+    "rr_mode": tuple(t for t, _ in RENDER_RES_MODE),  # KYTY_RENDER_MODE_TABLE (loader/renderModeTable.cpp)
+    "rr_composite": tuple(t for t, _ in RENDER_RES_MODE),  # KYTY_UPSCALER_RR_COMPOSITE: needs the mode table's size
+    "cinematic_scale": ("PPSA01341",),  # KYTY_RENDER_SCALE_CINEMATIC: the mode table's Cinematic stubs
+    "rr_step": (RENDER_RES_STEP[0],),  # KYTY_RENDER_STEP_TABLE
+    "rr_bounds": (RENDER_RES_BOUNDS[0],),  # KYTY_RENDER_DRS_BOUNDS, KYTY_RENDER_DRS_LOCK
+    "rr_tier": (RENDER_RES_TIER[0],),  # KYTY_RENDER_FIXED_TIER
+    # KYTY_DMEM_WINMAP_RANGES: the range traced for each title (default-candidates.md, 2026-12-12)
+    "dmem_range_1000000000": (RENDER_RES_BOUNDS[0],),
+    "dmem_range_8000000000": (RENDER_RES_TABLE[0],),
+}
+FLAG_TITLES_GAME_ONLY = ("pad_glyphs",)  # per game only (applies at game start)
 GFX_SCHEMA = "kyty-graphics-settings-v1"
 GFX_DIR = os.path.join(CONFIG_DIR, "graphics")
 _TIERS = ("Low", "Medium", "High", "Ultra")
@@ -2001,7 +2027,7 @@ def _flags(tid):
                      "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK),
                      "hlx_skip_retry": _wrapper_has(HLX_SKIP_RETRY_MARK),
                      "oom_adj": _wrapper_has(OOM_ADJ_WRAPPER_MARK),
-                     "pad_glyphs": _canon(tid) in PAD_GLYPHS_TITLES and _binary_has(_emulator(), PAD_GLYPHS_MARK),
+                     "pad_glyphs": _binary_has(_emulator(), PAD_GLYPHS_MARK),
                      "native_pssr": _binary_has(_emulator(), NATIVE_PSSR_MARK),
                      "pssr_base": _binary_has(_emulator(), PSSR_BASE_MARK),
                      "trinity": _wrapper_has(TRINITY_WRAPPER_MARK),
@@ -2009,6 +2035,12 @@ def _flags(tid):
         # HLX FSR 4's skip list (the Upscaler tab's row while there is one).
         "hlx_skip": _hlx_skip(),
     }
+    # Title gates (FLAG_TITLES): on a game's page only for their titles; on the page for every game with their titles.
+    for key, titles in FLAG_TITLES.items():
+        here = _canon(tid) in titles if tid else key not in FLAG_TITLES_GAME_ONLY
+        out["supports"][key] = out["supports"].get(key, True) and here
+    if not tid:
+        out["flag_titles"] = {k: list(v) for k, v in FLAG_TITLES.items() if k not in FLAG_TITLES_GAME_ONLY}
     if tid:
         out["game"] = {k: v for k, v in _keys_read(os.path.join(ENV_DIR, tid)).items() if FLAG_NAME.fullmatch(k)}
         env = _title_defaults(tid).get("env")
