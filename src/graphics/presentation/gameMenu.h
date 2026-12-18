@@ -47,7 +47,7 @@ struct RunningTitleInfo {
 // are still to be released by the backend).
 [[nodiscard]] bool     GameMenuWantsFrame() noexcept;
 // Present thread, every overlay frame (also when nothing draws): the menu file's move to the image pipeline's keys
-// once at start (ImagePipeline::MigrateMenu).
+// once at start (ImagePipeline::MigrateMenu); the plan file for the Decky plugin (every 5 s when it changed).
 void                   GameMenuTick() noexcept;
 // Present thread, inside the ImGui frame: a PNG decoded and shrunk to px x px (area average), registered with ImGui
 // as a user texture; null when it cannot be decoded. Shared by the menu's trophy list and the trophy popup.
