@@ -173,6 +173,16 @@ unsigned              FallbackRevision();
 std::vector<Fallback> MergeFallbacks(const std::vector<Fallback>& start, const std::vector<Fallback>& kyty);
 // One fallback as the status line and the notice say it: "asked X, running Y: why".
 std::string FallbackText(const Fallback& f);
+// Whether a fallback lasts: the Home menu shows it in a dialog (OK) and sets its row back to what runs (gaps.md G66).
+// Not: a pause that ends by itself (frame generation waiting for memory or the upscaler's first frame: "paused").
+bool FallbackLasting(const Fallback& f);
+// The catalog row a fallback's row name sets back ("framegen_cadence": FrameGen); RowKey::Count when it has none
+// ("hdr", "present_mode": nothing in the menu chooses them).
+RowKey FallbackRow(const std::string& row);
+// The menu-file value of what runs, for the rows whose value follows from the fallback's text alone (Source, Output,
+// HLX backend, Render resolution, Frame generation Off / dynamic): {true, value}; Output's "" is the 4K the PS5
+// reports. {false, ""}: the caller decides (Upscaler, by its names) or it is not known.
+std::pair<bool, std::string> FallbackRunningValue(const Fallback& f);
 
 // ---- catalog helpers ----
 const char* RowName(RowKey k);         // the catalog key ("render", ...)

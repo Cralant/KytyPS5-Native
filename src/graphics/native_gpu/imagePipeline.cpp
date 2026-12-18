@@ -622,6 +622,38 @@ std::vector<Fallback> MergeFallbacks(const std::vector<Fallback>& start, const s
 std::string FallbackText(const Fallback& f) {
 	return "asked " + f.asked + ", running " + f.running + (f.why.empty() ? std::string() : ": " + f.why);
 }
+bool FallbackLasting(const Fallback& f) {
+	return f.running != "paused";
+}
+RowKey FallbackRow(const std::string& row) {
+	if (row == "upscaler") return RowKey::Upscaler;
+	if (row == "framegen" || row == "framegen_cadence") return RowKey::FrameGen;
+	if (row == "source") return RowKey::Source;
+	if (row == "render") return RowKey::Render;
+	if (row == "output") return RowKey::Output;
+	if (row == "hlx_backend") return RowKey::HlxBackend;
+	return RowKey::Count;
+}
+std::pair<bool, std::string> FallbackRunningValue(const Fallback& f) {
+	const auto starts = [&f](const char* p) { return f.running.rfind(p, 0) == 0; };
+	switch (FallbackRow(f.row)) {
+		case RowKey::Source: return starts("Standard") ? std::pair<bool, std::string> {true, "standard"} : std::pair<bool, std::string> {};
+		case RowKey::Output: return starts("4K") ? std::pair<bool, std::string> {true, ""} : std::pair<bool, std::string> {};
+		case RowKey::HlxBackend: return starts("D3D12") ? std::pair<bool, std::string> {true, "d3d12"} : std::pair<bool, std::string> {};
+		case RowKey::FrameGen:
+			if (f.running == "Off") return {true, "off"};
+			if (f.row == "framegen_cadence") return {true, "fsr3_dynamic"};
+			return {};
+		case RowKey::Render: {
+			if (starts("the game's own size")) return {true, "game"};
+			char*      end = nullptr;
+			const long h   = std::strtol(f.running.c_str(), &end, 10);
+			if (h >= 144 && h <= 4320 && end != nullptr && *end == 'p') return {true, "fixed:" + std::to_string(h)};
+			return {};
+		}
+		default: return {};
+	}
+}
 
 std::string StatusLine(const Plan& plan, const TitleCaps& caps, const ImageSettings& s, const DisplayState& disp) {
 	std::string line = "Renders ";
