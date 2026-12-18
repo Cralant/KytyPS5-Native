@@ -1,4 +1,5 @@
-// Kyty frame generation: Kyty's own MAKO FG runtime (KYTY_MAKO_FG_RUNTIME=kyty, read once, off by default), in place of
+// Kyty frame generation: Kyty's own MAKO FG runtime (KYTY_MAKO_FG_RUNTIME=kyty, read once; the default
+// since 2026-12-18 unless KYTY_MAKO_FG_HOST is set or KYTY_MAKO_FG_RUNTIME=host), in place of
 // the mako-fg-host program, behind the same Generator interface (makoFrameGen.h).
 //
 // MAKO FG (by Eugenio Segala, github.com/eugeniosegala/MAKO) blends three candidates per pixel with a small learned
@@ -22,7 +23,7 @@
 
 namespace Libs::Graphics::MakoFrameGen {
 
-// KYTY_MAKO_FG_RUNTIME=kyty (read once).
+// KYTY_MAKO_FG_RUNTIME=kyty, or unset without KYTY_MAKO_FG_HOST (read once).
 [[nodiscard]] bool LocalSelected();
 
 // (Local, LocalDeleter and LocalPtr are declared in makoFrameGen.h, which holds one per Generator.)
