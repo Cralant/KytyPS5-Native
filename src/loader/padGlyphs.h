@@ -61,6 +61,13 @@ struct Recipe {
 	Patch              signature_skip;
 	uint64_t           os_name, os_ref;   // "Ps5\0" and the lea that loads it (followed by mov edx,3)
 	uint64_t           icon_name, icon_ref; // "platform_ps5.input_icons.Main_Button_%d\0" and its lea
+	// The controller picture on the Settings page: one range of a file the game reads again on every visit (APR).
+	struct Picture {
+		const char*          path;          // guest path
+		uint64_t             file_size;     // the game's file
+		uint64_t             offset, size;  // the range replaced: the picture (BC7, 64 KiB tiles), from the assets
+		std::vector<uint8_t> head;          // the file's first bytes (header and texture descriptors) as analysed
+	} picture;
 };
 const Recipe& GtaVi01002001();
 
@@ -69,6 +76,8 @@ using Reader = std::function<bool(uint64_t rva, void* dst, size_t size)>;
 // The executable is the one analysed: the signature check is unpatched (or already skipped), both names and the code
 // that loads them are where the recipe says, and each name holds one of the four tags.
 bool CheckExecutable(const Recipe& r, const Reader& read, std::string* why);
+// The Settings picture's file is the one analysed: its size and its first bytes.
+bool CheckPicture(const Recipe& r, const uint8_t* head, size_t head_size, uint64_t file_size, std::string* why);
 
 // The served archive: the nested prompt archive made plain, its icon movie with the three sets, its UI movies with
 // the re-read call. `pads`: the sets' stock names (gfxMovie StockGlyphSet).
@@ -105,6 +114,12 @@ bool   TitleSupported();
 Choice CurrentChoice();
 void   SetChoice(const Choice& c);
 bool   NeedsRestart();
+
+// APR (libAmpr.cpp): a file id resolved to the host file `host`; the Settings picture's file is noted.
+void NoteAprFile(uint32_t id, const std::string& host);
+// After an APR read of `size` bytes at `file_offset` into guest memory at `destination`: in the Settings picture's
+// file, the picture's bytes come from the set shown (the game's own for PlayStation). One atomic compare otherwise.
+void PatchAprRead(uint32_t id, uint64_t file_offset, uint64_t destination, uint64_t size);
 
 } // namespace Loader::PadGlyphs
 
