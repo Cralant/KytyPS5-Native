@@ -1028,6 +1028,11 @@ class ImagePipelineTest(unittest.TestCase):
             self.assertFalse(run(p.set_image_option(tid, "KYTY_NATIVE_RT", "0"))["ok"])
             self.assertTrue(run(p.set_image_option(tid, "KYTY_SHARPEN", "default"))["ok"])
             self.assertIsNone(main._keys_read(os.path.join(main.MENU_DIR, tid)).get("KYTY_SHARPEN"))
+            # Output 4K is a 2160 line (over a title default's output, G41); "default" removes the line
+            self.assertTrue(run(p.set_image_option(tid, "KYTY_UPSCALE_OUTPUT", ""))["ok"])
+            self.assertEqual(main._keys_read(os.path.join(main.MENU_DIR, tid)).get("KYTY_UPSCALE_OUTPUT"), "2160")
+            self.assertTrue(run(p.set_image_option(tid, "KYTY_UPSCALE_OUTPUT", "default"))["ok"])
+            self.assertIsNone(main._keys_read(os.path.join(main.MENU_DIR, tid)).get("KYTY_UPSCALE_OUTPUT"))
         finally:
             main._title_ok = ok
             main._ids = ids

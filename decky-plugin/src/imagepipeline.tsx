@@ -62,12 +62,15 @@ export function ImagePipelineSection(props: {
   };
   const item = (row: CatRow) => {
     const pr = planRow(row.key);
-    const value = info.values[row.menu_key] ?? "default";
+    // Output's 4K is a 2160 line (the option value ""): over a title default's output it must be written (G41)
+    const isOut = row.menu_key === "KYTY_UPSCALE_OUTPUT";
+    const raw = info.values[row.menu_key];
+    const value = raw === undefined ? "default" : isOut && raw === "2160" ? "" : raw;
     const selected = row.options.find((o) => o.value === value);
-    // An option whose value is "" (Output's 4K) is the default (no line); else "Default" leaves the line out.
+    // An option whose value is "" is the default (no line), except Output's 4K; else "Default" leaves the line out.
     const mapped = row.options.map((o) => {
       const po = pr?.options.find((x) => x.value === o.value);
-      return { data: o.value === "" ? "default" : o.value, label: po && !po.ok ? `${o.label} (${po.hint || reasonText(po.reason)})` : o.label };
+      return { data: o.value === "" && !isOut ? "default" : o.value, label: po && !po.ok ? `${o.label} (${po.hint || reasonText(po.reason)})` : o.label };
     });
     const opts = mapped.some((o) => o.data === "default") ? mapped : [{ data: "default", label: "Default" }, ...mapped];
     const env = info.env_sets[row.menu_key];
@@ -84,7 +87,7 @@ export function ImagePipelineSection(props: {
         label={row.label}
         description={description}
         rgOptions={opts}
-        selectedOption={value === "" ? "default" : value}
+        selectedOption={value === "" && !isOut ? "default" : value}
         disabled={!!pr?.reason}
         onChange={(o) => change(row, o.data === "default" ? "default" : o.data)}
       />
