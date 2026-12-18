@@ -845,6 +845,8 @@ V2Image V2ImageNow() {
 		n.render_h  = h;
 	}
 	n.upscaler            = IpUpscaler(CurrentSettings().upscaler);
+	// The row shows what was asked (greyed with its reason); the status line says what runs (G47 G2)
+	if (n.upscaler == IP::Upscaler::Fsr4Lite && FullAskedMissing()) n.upscaler = IP::Upscaler::Fsr4Full;
 	n.source              = next.source == "pssr" ? IP::Source::Pssr : IP::Source::Standard;
 	n.sharpen             = Sharpen();
 	n.despeckle           = Despeckle();
@@ -1339,16 +1341,34 @@ void SaveMenuChoiceNow() {
 	// Menu V2: a next-start choice the image pipeline greys (another row blocks it, a missing package) is not written:
 	// the line keeps its default (ImagePipeline::Resolve, the rows' reasons).
 	if (MenuV2()) {
-		const V2Image im      = V2ImageNow();
-		const auto    blocked = [&im](IP::RowKey k, const std::string& value) {
+		const V2Image im = V2ImageNow();
+		std::string   said; // (G47 G4: a notice when what is left out changes, not a silent default next start)
+		const auto    blocked = [&im, &said](IP::RowKey k, const std::string& value) {
             const int i = IP::OptionIndex(k, value);
-            return i >= 0 && !V2Opt(im.plan, k, i).ok;
+            if (i < 0 || V2Opt(im.plan, k, i).ok) return false;
+            said += std::string(said.empty() ? "" : "\n") + IP::RowLabel(k) + " " + IP::OptionLabel(k, i) + ": " +
+                    IP::ReasonText(V2Opt(im.plan, k, i).reason);
+            return true;
 		};
 		if (blocked(IP::RowKey::Output, next.output)) next.output.clear();
 		if (blocked(IP::RowKey::Source, next.source)) next.source.clear();
 		if (blocked(IP::RowKey::FrameGen, next.framegen)) next.framegen.clear();
 		if (blocked(IP::RowKey::MakoRuntime, next.mako[0])) next.mako[0].clear();
 		if (blocked(IP::RowKey::MakoHudMask, next.mako[2])) next.mako[2].clear();
+		static std::mutex  said_mutex;
+		static std::string last_said;
+		bool               news = false;
+		{
+			std::scoped_lock lock(said_mutex);
+			news      = said != last_said;
+			last_said = said;
+		}
+		if (news) {
+			if (!said.empty()) {
+				std::fprintf(stderr, "game menu: not saved for the next start: %s\n", said.c_str());
+				NotifySystemMessage("Not saved for the next start", said);
+			}
+		}
 	}
 	std::vector<std::string> kept;
 	bool had_upscaler = false, had_framegen = false; // (menu V2: such a line is kept up to date, not dropped)
@@ -1960,14 +1980,17 @@ void ApplyStaged(MenuState after) {
 		const auto        im = V2ImageNow();
 		const IP::Upscaler u  = IpUpscaler(st.upscaler);
 		const IP::FrameGen f  = IpFrameGen(st.framegen);
+		// (said on screen, not only in the log: G47 G3)
+		const auto left_out = [](IP::RowKey k, int i, const std::string& reason) {
+			std::fprintf(stderr, "game menu: %s %s left out: %s\n", IP::RowName(k), IP::OptionValue(k, i), reason.c_str());
+			NotifySystemMessage("Not applied", std::string(IP::RowLabel(k)) + " " + IP::OptionLabel(k, i) + ": " + IP::ReasonText(reason));
+		};
 		if (st.up && !V2Opt(im.plan, IP::RowKey::Upscaler, static_cast<int>(u)).ok) {
-			std::fprintf(stderr, "game menu: upscaler %s left out: %s\n", IP::UpscalerValue(u),
-			             V2Opt(im.plan, IP::RowKey::Upscaler, static_cast<int>(u)).reason.c_str());
+			left_out(IP::RowKey::Upscaler, static_cast<int>(u), V2Opt(im.plan, IP::RowKey::Upscaler, static_cast<int>(u)).reason);
 			st.up = false;
 		}
 		if (st.fg && !V2Opt(im.plan, IP::RowKey::FrameGen, static_cast<int>(f)).ok) {
-			std::fprintf(stderr, "game menu: frame generation %s left out: %s\n", IP::OptionValue(IP::RowKey::FrameGen, static_cast<int>(f)),
-			             V2Opt(im.plan, IP::RowKey::FrameGen, static_cast<int>(f)).reason.c_str());
+			left_out(IP::RowKey::FrameGen, static_cast<int>(f), V2Opt(im.plan, IP::RowKey::FrameGen, static_cast<int>(f)).reason);
 			st.fg = false;
 		}
 	}
