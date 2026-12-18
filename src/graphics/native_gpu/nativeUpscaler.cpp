@@ -150,6 +150,8 @@ struct Snapshot {
 	float                      pssr_range[2] {}; // (stage kPssrStage) the packet's depth_range, for FSR 3 FG's camera planes
 	float                      pssr_fov = 0;     // (stage kPssrStage, KYTY_PSSR_FG_LIVE_FOV) the matched projection's vertical FOV
 	uint32_t                   pssr_flags = 0; // (KYTY_NATIVE_PSSR=hlx-hdr, stage kPssrStage) the helper's creation flags
+	uint32_t                   pssr_pack  = 0; // (stage kPssrStage) pssr_pack.s's mode bits for the colour copy (PssrBridge::PackMode); 0 copy4
+	ShaderTextureResource      pssr_exposure {}; // (KYTY_PSSR_TONEMAP_BRIDGE, mode bit kPackTonemap) the packet's 1x1 exposure image
 	std::array<Resource, kResCount> res {};
 	std::array<std::array<uint32_t, 2>, kResCount> dims {}; // this frame's packed extent per resource
 	std::array<uint8_t, 0x730> p {};
@@ -460,8 +462,21 @@ constexpr uint64_t kCompositeWideBytes  = 320;
 // translator runs at most a few frames ahead).
 constexpr uint64_t kPssrTables     = 0x20000;
 constexpr uint32_t kPssrTableCount = 32;
-constexpr uint64_t kControlSize  = 0x21000;
-static_assert(kPssrTables + kPssrTableCount * 128u <= kControlSize);
+// (KYTY_NATIVE_PSSR=hlx-hdr, KYTY_PSSR_CB_SIL) pssr_pack.s, the route's colour copy with its opt-in repairs, and its
+// tables: one 128-byte table per slot {colour T#, HLX colour T#, depth T#, exposure T#} (kept with the slot until its
+// retire point, as the slot's own tables).
+constexpr uint64_t kCodePssrPack   = 0x21000; // (up to 0x800 bytes)
+constexpr uint64_t kPssrPackTables = 0x21800;
+// (KYTY_PSSR_TONEMAP_BRIDGE) pssr_tm_unpack_a0.s, the inverse of pssr_pack.s's exposure compression into the title's
+// output; per slot the exposure the frame was compressed with (16 bytes, pack.s from the exposure image) and 192 bytes
+// of tables: the unpack's {HLX output T#, title output T#, exposure T#} at +0, that exposure copy's table at +128.
+constexpr uint64_t kCodePssrTmUnpackA0  = 0x23800; // (up to 0x200 bytes)
+constexpr uint64_t kPssrExposureSamples = 0x23A00;
+constexpr uint64_t kPssrTmTables        = 0x24000;
+constexpr uint64_t kPssrTmTableBytes    = 192;
+constexpr uint64_t kControlSize  = 0x27000;
+static_assert(kPssrTables + kPssrTableCount * 128u <= kCodePssrPack && kPssrPackTables + kSlots * 128u <= kCodePssrTmUnpackA0 &&
+              kPssrExposureSamples + kSlots * 16u <= kPssrTmTables && kPssrTmTables + kSlots * kPssrTmTableBytes <= kControlSize);
 // (KYTY_GTA_TEMPORAL) The early reactive-mask copy: one 64-byte table per slot, after the composite tables.
 constexpr uint64_t kEarlyMaskTables = 0x1F000;
 static_assert(kCompositeWideTables + kSlots * kCompositeWideBytes <= kEarlyMaskTables && kEarlyMaskTables + kSlots * 64u <= kControlSize);
@@ -494,6 +509,11 @@ std::map<uint64_t, std::shared_ptr<Snapshot>> g_inflight;
 // helper's imports stay until its retire point passes (OutputComplete). Per slot the id of the HLX boundary or of the
 // spatial write still reading. Under g_mutex.
 std::array<uint64_t, kSlots> g_pssr_readers {}, g_pssr_spatial {};
+// (KYTY_PSSR_TONEMAP_BRIDGE) Per slot whether its HLX boundary went through the bridge (its exposure is in
+// kPssrExposureSamples), and the exposure of the last bridged frame that retired. Under g_mutex.
+std::array<bool, kSlots> g_pssr_slot_tm {};
+float                    g_pssr_last_exposure = 0.0f;
+uint64_t                 g_pssr_exposure_resets = 0;
 uint64_t                              g_sequence = 0;
 
 uint32_t BytesPerElement(uint32_t format) {
@@ -1050,6 +1070,10 @@ bool EnsureControl() {
 	std::memcpy(control.cpu + kCodeFgHudless, k_upscaler_fg_hudless, sizeof(k_upscaler_fg_hudless));
 	static_assert(sizeof(k_upscaler_cal_luma) <= 0x200 && kCodeCalLuma + 0x200 <= kCalTables && kCalTables + 0x300 <= kControlSize);
 	std::memcpy(control.cpu + kCodeCalLuma, k_upscaler_cal_luma, sizeof(k_upscaler_cal_luma));
+	static_assert(sizeof(k_upscaler_pssr_pack) <= 0x800 && kCodePssrPack + 0x800 <= kPssrPackTables);
+	std::memcpy(control.cpu + kCodePssrPack, k_upscaler_pssr_pack, sizeof(k_upscaler_pssr_pack));
+	static_assert(sizeof(k_upscaler_pssr_tm_unpack_a0) <= 0x200 && kCodePssrTmUnpackA0 + 0x200 <= kPssrExposureSamples);
+	std::memcpy(control.cpu + kCodePssrTmUnpackA0, k_upscaler_pssr_tm_unpack_a0, sizeof(k_upscaler_pssr_tm_unpack_a0));
 	*reinterpret_cast<volatile uint32_t*>(control.cpu + kRefDone)      = 0;
 	*reinterpret_cast<volatile uint32_t*>(control.cpu + kRefDone + 4u) = 0;
 	__builtin_ia32_sfence();
@@ -1273,6 +1297,28 @@ void WriteCopyTable(uint64_t table_off, const ShaderTextureResource& src, const 
 	for (unsigned i = 0; i < 8; i++) {
 		p[i]     = src.fields[i];
 		p[8 + i] = dst.fields[i];
+	}
+}
+// Table for pssr_pack.s (128 bytes): source colour T# at +0, destination T# at +32, depth T# at +64 (read with mode
+// bit 0), exposure T# at +96 (read with mode bit 1). After David's c4afec49e (WritePssrPackTable).
+void WritePssrPackTable(uint64_t table_off, const ShaderTextureResource& src, const ShaderTextureResource& dst,
+                        const ShaderTextureResource& depth, const ShaderTextureResource& exposure) {
+	auto* p = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + table_off);
+	for (unsigned i = 0; i < 8; i++) {
+		p[i]      = src.fields[i];
+		p[8 + i]  = dst.fields[i];
+		p[16 + i] = depth.fields[i];
+		p[24 + i] = exposure.fields[i];
+	}
+}
+// Table for pssr_tm_unpack_a0.s (96 bytes): source T# (HLX's output) at +0, destination T# at +32, exposure T# at +64.
+void WritePssrTmUnpackTable(uint64_t table_off, const ShaderTextureResource& src, const ShaderTextureResource& dst,
+                            const ShaderTextureResource& exposure) {
+	auto* p = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + table_off);
+	for (unsigned i = 0; i < 8; i++) {
+		p[i]      = src.fields[i];
+		p[8 + i]  = dst.fields[i];
+		p[16 + i] = exposure.fields[i];
 	}
 }
 // Table for scale4_a0 (two 64-byte entries): source T#, destination T#, a bilinear clamp-to-edge S#, the scale.
@@ -6561,6 +6607,11 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		           : !fits(kOutput)) {
 			return guides_only();
 		}
+		// (KYTY_PSSR_TONEMAP_BRIDGE) Only the 1:1 unpack inverts the compression (QueuePssrHlx takes no output size).
+		const bool pssr_tm = pssr && (s->pssr_pack & PssrBridge::kPackTonemap) != 0;
+		if (pssr_tm && scaled) {
+			return guides_only();
+		}
 		g_last_render = (s->dims[kColor][0] << 16u) | (s->dims[kColor][1] & 0xffffu);
 		g_last_output = (s->dims[kOutput][0] << 16u) | (s->dims[kOutput][1] & 0xffffu);
 		for (unsigned i: {kColor, kDepth, kMotion, kReactive, kComposition}) {
@@ -6571,6 +6622,29 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 			if (synthetic_mask(i)) { // cleared at the colour's extent
 				WriteCopyTable(t, g_dev.hlx[i], g_dev.hlx[i]);
 				EmitDispatch(out->before, kCodeClear1, t, g_dev.region[i], s->dims[kColor][0], s->dims[kColor][1], compute_ring);
+				continue;
+			}
+			if (pssr && i == kColor && s->pssr_pack != 0 && CopyCode(g_dev.region[i].format) == kCodeCopy4) {
+				// (KYTY_PSSR_CB_SIL, KYTY_PSSR_TONEMAP_BRIDGE) pssr_pack.s instead of copy4: the same copy, its mode bits
+				// in s4 (the region's pitch, which copy4 does not read). Its own 128-byte table per slot; the slot's
+				// table above stays unused.
+				const uint64_t pt = kPssrPackTables + slot * 128u;
+				WritePssrPackTable(pt, s->res[kColor].t, g_dev.hlx[kColor], s->res[kDepth].t, s->pssr_exposure);
+				Region pr = g_dev.region[i];
+				pr.pitch  = s->pssr_pack;
+				EmitDispatch(out->before, kCodePssrPack, pt, pr, s->dims[i][0], s->dims[i][1], compute_ring, 28);
+				if ((s->pssr_pack & PssrBridge::kPackTonemap) != 0) {
+					// The exposure this frame is compressed with, for OutputComplete's history reset: pack.s copies the
+					// 1x1 image's four components into the slot's 16 bytes (RGBA32F; X is the exposure).
+					const uint64_t et = kPssrTmTables + slot * kPssrTmTableBytes + 128u, ev = kPssrExposureSamples + slot * 16u;
+					*reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + ev) = 0u; // (0 is no exposure: no reset)
+					Region er {};
+					er.w = er.h = er.pitch = 1;
+					er.bpp    = 16;
+					er.format = 77;
+					WriteTableAt(et, s->pssr_exposure, er, g_dev.control.va + ev);
+					EmitDispatch(out->before, kCodePack, et, er, 1, 1, compute_ring);
+				}
 				continue;
 			}
 			WriteCopyTable(t, s->res[i].t, g_dev.hlx[i]);
@@ -6611,6 +6685,10 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		} else if (scaled) {
 			WriteScaleTable(t, g_dev.hlx[kOutput], out_r.w, out_r.h, s->res[kOutput].t, s->dims[kOutput][0], s->dims[kOutput][1]);
 			EmitDispatch(d, kCodeScale4A0, t, out_r, s->dims[kOutput][0], s->dims[kOutput][1], compute_ring, 64);
+		} else if (pssr_tm) { // the inverse of pssr_pack.s's compression, alpha 0 as copy4_a0 (its own table per slot)
+			const uint64_t ut = kPssrTmTables + slot * kPssrTmTableBytes;
+			WritePssrTmUnpackTable(ut, g_dev.hlx[kOutput], s->res[kOutput].t, s->pssr_exposure);
+			EmitDispatch(d, kCodePssrTmUnpackA0, ut, out_r, s->dims[kOutput][0], s->dims[kOutput][1], compute_ring, 16);
 		} else {
 			WriteCopyTable(t, g_dev.hlx[kOutput], s->res[kOutput].t);
 			EmitDispatch(d, kCodeCopy4A0, t, out_r, s->dims[kOutput][0], s->dims[kOutput][1], compute_ring);
@@ -6647,6 +6725,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		out->skip_dispatch = !pssr && !Prof().taa_raster && SkipWanted();
 		if (pssr) { // (its tables and the helper's output stay until the unpack has run: OutputComplete)
 			g_pssr_readers[slot] = s->id;
+			g_pssr_slot_tm[slot] = pssr_tm;
 			out->retire_id       = s->id;
 		}
 		s->compute_ring   = compute_ring;
@@ -6747,6 +6826,27 @@ bool PssrFrameGen() {
 // (KYTY_FRAMEGEN=auto on the PSSR route) Packets handed to the upscaler: the real frames FgWhenSlow counts there (the
 // TAA self-check that starts it on the TAA route never runs on this route).
 std::atomic<int> g_pssr_frames {0};
+// KYTY_PSSR_CB_SIL=1 (default off; David's c4afec49e has it on for GTA VI): the route's colour copy repairs GTA VI's
+// 960x1080 checkerboard direct-sun shadows where a horizontal {2k, 2k+1} pair straddles a depth silhouette (pssr_pack.s
+// bit 0). Where the pair's partner lies on a much farther surface (reversed Z: under half the centre's depth), the
+// three same-surface neighbours (above, below, the other side) agree on depth within 5 % and the centre is more than
+// 30 % darker than each of them, the centre takes the mean of the pixels above and below. Every other pixel is copied
+// as copy4 does. Only on this route (PssrSession: Pro mode or KYTY_PSSR_BASE), whichever upscaler the settings choose.
+bool PssrCbSilWanted() {
+	static const bool on = PssrBridge::SwitchOn(std::getenv("KYTY_PSSR_CB_SIL"));
+	return on;
+}
+// KYTY_PSSR_TONEMAP_BRIDGE=1 (default off; David's c4afec49e has it on): with HLX DLSS (KYTY_UPSCALER=hlx_dlss_e) only,
+// the route's colour copy compresses the exposed linear HDR colour with y = sqrt(u / (1 + u)), u = colour x the
+// packet's 1x1 exposure image (pssr_pack.s bit 1), DLSS runs in SDR mode (PssrBridge::HlxFlags without kHdr), and the
+// unpack inverts it exactly (pssr_tm_unpack_a0.s). Against white speckles on thin bright edges (wires against the sky)
+// that DLSS leaves with unexposed linear HDR input. An exposure jump of more than 6x either way between two bridged
+// frames restarts the history (OutputComplete). With HLX FSR 4 or FSR 3.1 (Kyty), or a packet without a usable exposure
+// image (PssrBridge::BridgeExposure), nothing changes.
+bool PssrTonemapBridgeWanted() {
+	static const bool on = PssrBridge::SwitchOn(std::getenv("KYTY_PSSR_TONEMAP_BRIDGE"));
+	return on;
+}
 std::atomic<bool> g_pssr_reverse_depth {true}; // the last queued packet's kReverseDepth (FgDepthFlags)
 struct PssrState {
 	std::mutex          m;
@@ -6807,7 +6907,23 @@ const char* QueuePssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs:
 	s->packet     = packet;
 	s->shader     = kPssrShaderKey;
 	s->stage      = kPssrStage;
-	s->pssr_flags = PssrBridge::HlxFlags(r);
+	const bool dlss    = g_upscaler.load() == static_cast<int>(UpscalerKind::HlxDlss);
+	const bool tonemap = PssrTonemapBridgeWanted() && dlss && PssrBridge::BridgeExposure(r);
+	if (PssrTonemapBridgeWanted() && !tonemap) { // (asked for but not taken: once a run, with why)
+		static std::atomic<bool> told_off {false};
+		if (!told_off.exchange(true)) {
+			LogJson("{\"event\":\"pssr_tonemap_bridge\",\"active\":0,\"reason\":\"%s\",\"exposure\":%s}", dlss ? "exposure" : "upscaler",
+			        PssrDescribe(r.exposure).c_str());
+		}
+	}
+	s->pssr_flags = PssrBridge::HlxFlags(r, false, tonemap);
+	s->pssr_pack  = PssrBridge::PackMode(PssrCbSilWanted(), tonemap);
+	if (tonemap) s->pssr_exposure = PssrBridge::Tex(r.exposure);
+	static std::atomic<int> told_pack {-1}; // (the mode in the log: at the first packet and when it changes)
+	if (told_pack.exchange(static_cast<int>(s->pssr_pack)) != static_cast<int>(s->pssr_pack)) {
+		LogJson("{\"event\":\"pssr_pack\",\"cb_sil\":%d,\"tonemap_bridge\":%d,\"flags\":%u}", (s->pssr_pack & PssrBridge::kPackCbSil) ? 1 : 0,
+		        (s->pssr_pack & PssrBridge::kPackTonemap) ? 1 : 0, s->pssr_flags);
+	}
 	s->res[kColor]  = {0, PssrBridge::Tex(r.input), true};
 	s->res[kDepth]  = {0, PssrBridge::Tex(r.depth), true};
 	s->res[kMotion] = {0, PssrBridge::Tex(r.motion), true};
@@ -7005,6 +7121,24 @@ void OutputComplete(uint64_t id, bool reached) {
 	std::lock_guard lock(g_mutex);
 	auto&           reader  = g_pssr_readers[id % kSlots];
 	auto&           spatial = g_pssr_spatial[id % kSlots];
+	if (reached && reader == id && g_pssr_slot_tm[id % kSlots] && g_dev.control.cpu != nullptr) {
+		// (KYTY_PSSR_TONEMAP_BRIDGE) The exposure this frame was compressed with (TakeBoundary's copy, uncached memory):
+		// a jump of more than 6x from the last bridged frame restarts the history at the next helper frame.
+		const uint32_t bits = *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kPssrExposureSamples + (id % kSlots) * 16u);
+		float          now  = 0.0f;
+		std::memcpy(&now, &bits, sizeof(now));
+		if (PssrBridge::ValidExposure(now)) {
+			const float prev     = g_pssr_last_exposure;
+			g_pssr_last_exposure = now;
+			if (PssrBridge::ExposureJump(prev, now)) {
+				g_hlx_reset.store(true);
+				if (++g_pssr_exposure_resets <= 16 || g_pssr_exposure_resets % 100 == 0) {
+					LogJson("{\"event\":\"pssr_tonemap_bridge_reset\",\"id\":%llu,\"exposure\":[%.6g,%.6g],\"count\":%llu}",
+					        static_cast<unsigned long long>(id), prev, now, static_cast<unsigned long long>(g_pssr_exposure_resets));
+				}
+			}
+		}
+	}
 	if (reached) {
 		if (reader == id) reader = 0;
 		if (spatial == id) spatial = 0;

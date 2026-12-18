@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 namespace NativeUpscaler::PssrBridge {
 
@@ -228,6 +229,14 @@ inline bool HlxContract(const Pssr::Request& r, const Pssr::Extension& e, const 
 	return true;
 }
 
+// The opt-in switches of the hlx-hdr route's colour copy (pssr_pack.s, after David's c4afec49e, where they default on
+// for GTA VI; off here until measured on the BC-250): "1" turns one on; unset, empty or any other value leaves it off.
+inline bool SwitchOn(const char* v) { return v != nullptr && std::strcmp(v, "1") == 0; }
+// pssr_pack.s's mode bits (its user SGPR s4): bit 0 the depth-gated checkerboard silhouette repair (KYTY_PSSR_CB_SIL),
+// bit 1 the perceptual exposure compression of the tonemap bridge (KYTY_PSSR_TONEMAP_BRIDGE). 0: the plain copy4.
+constexpr uint32_t kPackCbSil = 1u, kPackTonemap = 2u;
+inline uint32_t PackMode(bool cb_sil, bool tonemap) { return (cb_sil ? kPackCbSil : 0u) | (tonemap ? kPackTonemap : 0u); }
+
 inline uint32_t HlxFlags(const Pssr::Request& r, bool auto_exposure_fallback = false, bool perceptual_bridge = false) {
 	// Explicit KHL2 exposure is mutually exclusive with automatic exposure.
 	// When the reversible perceptual exposure bridge compresses exposed HDR into [0, 1)
@@ -253,6 +262,29 @@ inline float PerceptualInverse(float y, float exp) {
 	const float y2 = yc * yc;
 	const float u  = y2 / (1.0f - y2);
 	return std::min(std::max(u / e, 0.0f), 65504.0f);
+}
+
+// KYTY_PSSR_TONEMAP_BRIDGE's exposure input: the Request's 1x1 exposure image, which pssr_pack.s and
+// pssr_tm_unpack_a0.s read at (0, 0) through its own T# (component X). Only a plain 2D 1x1 float image (R32F, RG32F or
+// the base console's RGBA32F, BaseMfsr2) without metadata, X in place; without one (a zeroed descriptor is an absent
+// input) the packet keeps the HDR flags and the plain copy.
+inline bool BridgeExposure(const Pssr::Request& r) {
+	const auto x = Tex(r.exposure);
+	const auto f = static_cast<uint32_t>(x.Format());
+	if (!Temporal::SingleView(x, 1, 1) || x.Width5() != 0 || x.Height5() != 0 || x.MetaCompress() || x.DstSelX() != 4 ||
+	    (f != 22u && f != 64u && f != 77u)) return false;
+	for (const auto* w: {&r.output, &r.input, &r.depth, &r.motion}) { // (the unpack reads it while writing the output)
+		if (Tex(*w).Base40() == x.Base40()) return false;
+	}
+	return true;
+}
+// The bridge's history reset (David's c4afec49e): the title's exposure moved by more than kExposureJump either way
+// between two bridged frames, so the compressed colour the upscaler's history holds no longer matches. Values the
+// shaders would replace by 1 (SafeExposure) never reset.
+constexpr float kExposureJump = 6.0f;
+inline bool ValidExposure(float e) { return std::isfinite(e) && e > 1e-6f && e < 1e6f; }
+inline bool ExposureJump(float prev, float now) {
+	return ValidExposure(prev) && ValidExposure(now) && (now / prev > kExposureJump || prev / now > kExposureJump);
 }
 
 // The probe's log policy: the first kFirst packets, then one in kEvery, and any packet whose kind changed.
