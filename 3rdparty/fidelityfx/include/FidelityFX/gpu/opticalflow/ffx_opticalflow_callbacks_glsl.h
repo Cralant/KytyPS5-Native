@@ -213,9 +213,14 @@ uint NumWorkGroups()
     #endif
 
 #if defined(FFX_OPTICALFLOW_BIND_SRV_INPUT_COLOR)
+// Kyty: sampler 1 (binding 1001) is the static FFX_FILTER_TYPE_MINMAGMIP_LINEAR + CLAMP sampler
+// already bound by ffx_opticalflow.cpp. Sampling r_input_color directly at DisplaySize() (the OF
+// luma grid) eliminates the separate flow_color VRAM texture, downsample blit, and mid-frame barrier.
+layout (set = 0, binding = 1001) uniform sampler s_LinearClamp;
 FfxFloat32x4 LoadInputColor(FfxUInt32x2 iPxHistory)
 {
-    return texelFetch(r_input_color, FfxInt32x2(iPxHistory), 0);
+    const FfxFloat32x2 uv = (FfxFloat32x2(iPxHistory) + 0.5f) / FfxFloat32x2(DisplaySize());
+    return textureLod(sampler2D(r_input_color, s_LinearClamp), uv, 0.0f);
 }
 #endif
 

@@ -2251,7 +2251,8 @@ public:
 		}();
 		return on;
 	}
-	// A record of job `job` (0: job 1, 1: job 2) starts in `cmd` (outside a render pass); returns its first query.
+	// A record of job `job` (0: job 1, 1: job 2, 2: FSR 3 frame generation's command buffer, fixed 2x) starts in `cmd`
+	// (outside a render pass); returns its first query.
 	uint32_t Begin(const GraphicContext& ctx, vk::CommandBuffer cmd, int job) {
 		std::lock_guard lock(m_mutex);
 		if (!m_pool) {
@@ -2284,7 +2285,7 @@ public:
 private:
 	static constexpr uint32_t kRecords = 32;
 	static constexpr uint64_t kLag     = 16;
-	static constexpr uint32_t kQueries = 2 * kRecords * 3;
+	static constexpr uint32_t kQueries = 3 * kRecords * 3;
 	static constexpr size_t   kStats   = 600;
 
 	// Under m_mutex: a record written kLag records ago (normally long done; not available yet: skipped).
@@ -2302,6 +2303,9 @@ private:
 			m_v[0].push_back(ms(t0, t1)); // detile
 			m_v[1].push_back(ms(t1, t2)); // copy into the frame image
 			m_j1_end[m_j1_n++ % 128] = r[4];
+		} else if (job == 2) {
+			m_v[5].push_back(ms(t0, t1)); // frame generation's inputs: guides, HUD-less frame, optical flow's copy (Begin)
+			m_v[6].push_back(ms(t1, t2)); // frame generation's interpolation: FSR prepare, optical flow, interpolation (Record)
 		} else {
 			m_v[2].push_back(ms(t0, t1)); // job 2 start to the present pass (overlay preparation, barriers)
 			m_v[3].push_back(ms(t1, t2)); // RecordPresentCommands' work (blit into the swapchain image, overlay)
@@ -2311,13 +2315,14 @@ private:
 			}
 			if (best != 0 && ms(static_cast<double>(best), t0) < 50.0) m_v[4].push_back(ms(static_cast<double>(best), t0));
 		}
-		if (m_v[0].size() >= kStats) Report();
+		if (m_v[0].size() >= kStats || m_v[5].size() >= kStats) Report();
 	}
 	void Report() {
-		static const char* names[5] = {"job 1 detile", "job 1 copy into the frame", "job 2 before the pass",
-		                               "job 2 present pass", "job 1 end to job 2 start (GPU)"};
+		static const char* names[7] = {"job 1 detile", "job 1 copy into the frame", "job 2 before the pass",
+		                               "job 2 present pass", "job 1 end to job 2 start (GPU)", "frame generation inputs",
+		                               "frame generation interpolation"};
 		std::string line = "presenter: KYTY_PRESENT_GPU_TIMES (ms, p50/p90/mean):";
-		for (int i = 0; i < 5; i++) {
+		for (int i = 0; i < 7; i++) {
 			auto& v = m_v[i];
 			if (v.empty()) continue;
 			std::sort(v.begin(), v.end());
@@ -2338,9 +2343,9 @@ private:
 	vk::QueryPool       m_pool   = nullptr;
 	bool                m_failed = false;
 	double              m_tick_ns = 1.0;
-	uint64_t            m_next[2] {};
+	uint64_t            m_next[3] {};
 	uint64_t            m_skipped = 0;
-	std::vector<double> m_v[5];
+	std::vector<double> m_v[7];
 	uint64_t            m_j1_end[128] {};
 	uint64_t            m_j1_n = 0;
 };
@@ -3278,12 +3283,17 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 	fg->SetHdr(real.IsHdr());
 	const vk::Extent2D extent {real.image.extent.width, real.image.extent.height};
 	auto&              command = present_scheduler.BeginCommand();
+	// (KYTY_PRESENT_GPU_TIMES) Frame generation's own GPU time: its inputs (Begin) and its interpolation (Record), the
+	// diagnostic dump's copies left out. A frame Begin refuses leaves its record incomplete: counted as skipped.
+	const uint32_t fg_ts = PresentGpuTimes::On() ? PresentGpuTimes::Get().Begin(window.graphic_ctx, command.Handle(), 2)
+	                                             : PresentGpuTimes::kNone;
 	real.Transit(command.Handle(), vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
 	const FrameGen::Target source {real.image.image, real.image.format, extent, real.image.usage, real.fg_boundary, real.IsLinear()};
 	Frame*                 generated = nullptr;
 	bool                   shown     = false;
 	bool                   dumping   = false;
 	if (fg->Begin(command.Handle(), source)) {
+		PresentGpuTimes::Get().Mark(command.Handle(), fg_ts, 1);
 		generated        = frames.Acquire(extent, real.image.format);
 		generated->source_flags = real.source_flags;
 		generated->blank        = false;
@@ -3293,6 +3303,7 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 		generated->Transit(command.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
 		const FrameGen::Target output {generated->image.image, generated->image.format, extent, generated->image.usage};
 		shown = (generated->image.usage & vk::ImageUsageFlagBits::eStorage) && fg->Record(command.Handle(), source, output);
+		PresentGpuTimes::Get().Mark(command.Handle(), fg_ts, 2);
 		dumping = shown && fg->DumpRecord(command.Handle(), source, output); // (diagnostic, KYTY_FRAMEGEN_DUMP)
 		generated->image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
 		                          vk::ImageLayout::eGeneral};

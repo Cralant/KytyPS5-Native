@@ -203,6 +203,17 @@ typedef struct BackendContext_VK {
     VkPipelineStageFlags    srcStageMask = 0;
     VkPipelineStageFlags    dstStageMask = 0;
 
+    static constexpr uint32_t kKytyStaticViewCap = 16;
+    struct KytyStaticView {
+        VkImage          image;
+        FfxSurfaceFormat format;
+        uint32_t         usage;
+        int32_t          srvViewIndex;
+        int32_t          uavViewIndex;
+    };
+    KytyStaticView          kytyStaticViews[kKytyStaticViewCap] = {};
+    uint32_t                kytyStaticViewCount = 0;
+
     typedef struct alignas(32) EffectContext {
 
         // Effect identifier -- used for various resource callbacks to application
@@ -2130,6 +2141,21 @@ FfxErrorCode DestroyBackendContextVK(FfxInterface* backendInterface, FfxUInt32 e
     for (uint32_t frameIndex = 0; frameIndex < FFX_MAX_QUEUED_FRAMES; ++frameIndex)
         destroyDynamicViews(backendContext, effectContextId, frameIndex);
 
+    if (effectContext.effectId == FFX_EFFECT_SHAREDRESOURCES || backendContext->refCount <= 1) {
+        for (uint32_t v = 0; v < backendContext->kytyStaticViewCount; ++v) {
+            const auto& entry = backendContext->kytyStaticViews[v];
+            if (entry.srvViewIndex >= 0 && backendContext->pResourceViews[entry.srvViewIndex].imageView != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, backendContext->pResourceViews[entry.srvViewIndex].imageView, VK_NULL_HANDLE);
+                backendContext->pResourceViews[entry.srvViewIndex].imageView = VK_NULL_HANDLE;
+            }
+            if (entry.uavViewIndex >= 0 && backendContext->pResourceViews[entry.uavViewIndex].imageView != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, backendContext->pResourceViews[entry.uavViewIndex].imageView, VK_NULL_HANDLE);
+                backendContext->pResourceViews[entry.uavViewIndex].imageView = VK_NULL_HANDLE;
+            }
+        }
+        backendContext->kytyStaticViewCount = 0;
+    }
+
     // clean up descriptor set layouts
     if (effectContext.bindlessTextureSrvDescriptorSetLayout)
     {
@@ -2709,6 +2735,68 @@ FfxErrorCode RegisterResourceVK(
 
     // the first call of RegisterResource can be identified because
 
+
+    const auto& desc = backendResource->resourceDescription;
+
+    // Kyty: cache immutable VkImageViews for caller-owned 1-mip 2D images (depth, motion,
+    // HUD-less) that live strictly longer than the shared/effect contexts.
+    if ((desc.flags & KYTY_FFX_RESOURCE_FLAG_STATIC_VIEW) != 0 &&
+        desc.type == FFX_RESOURCE_TYPE_TEXTURE2D && desc.mipCount == 1 && desc.depth == 1)
+    {
+        for (uint32_t v = 0; v < backendContext->kytyStaticViewCount; ++v)
+        {
+            const auto& entry = backendContext->kytyStaticViews[v];
+            if (entry.image == backendResource->imageResource && entry.format == desc.format && entry.usage == desc.usage)
+            {
+                backendResource->srvViewIndex = entry.srvViewIndex;
+                backendResource->uavViewIndex = entry.uavViewIndex;
+                backendResource->uavViewCount = entry.uavViewIndex >= 0 ? 1 : 0;
+                return FFX_OK;
+            }
+        }
+        // Allocate persistent view slots from the shared context's static view range.
+        for (uint32_t i = 0; i < backendContext->maxEffectContexts; ++i)
+        {
+            auto& owner = backendContext->pEffectContexts[i];
+            if (!owner.active || owner.effectId != FFX_EFFECT_SHAREDRESOURCES)
+                continue;
+            const bool needUav = FFX_CONTAINS_FLAG(desc.usage, FFX_RESOURCE_USAGE_UAV);
+            const uint32_t needViews = needUav ? 2u : 1u;
+            const uint32_t limit = getDynamicResourceViewsStartIndex(i, 0);
+            if (backendContext->kytyStaticViewCount < BackendContext_VK::kKytyStaticViewCap &&
+                owner.nextStaticResourceView + needViews < limit)
+            {
+                VkImageViewCreateInfo iv = {};
+                iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                iv.viewType = FFX_CONTAINS_FLAG(desc.usage, FFX_RESOURCE_USAGE_ARRAYVIEW) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+                iv.image = backendResource->imageResource;
+                iv.format = getVkFormatFromSurfaceFormatAndUsage(desc.format, desc.usage);
+                iv.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+                iv.subresourceRange = {getImageAspect(desc.usage), 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+                VkImageViewUsageCreateInfo usageInfo = {};
+                addMutableViewForSRV(iv, usageInfo, desc);
+                const int32_t srvIdx = static_cast<int32_t>(owner.nextStaticResourceView++);
+                if (backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &iv, nullptr, &backendContext->pResourceViews[srvIdx].imageView) != VK_SUCCESS)
+                    return FFX_ERROR_BACKEND_API_ERROR;
+                int32_t uavIdx = -1;
+                if (needUav)
+                {
+                    iv.format = FFX_CONTAINS_FLAG(desc.usage, FFX_RESOURCE_USAGE_DEPTHTARGET) ? VK_FORMAT_D32_SFLOAT : ffxGetVKUAVFormatFromSurfaceFormat(desc.format);
+                    iv.pNext = nullptr;
+                    uavIdx = static_cast<int32_t>(owner.nextStaticResourceView++);
+                    if (backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &iv, nullptr, &backendContext->pResourceViews[uavIdx].imageView) != VK_SUCCESS)
+                        return FFX_ERROR_BACKEND_API_ERROR;
+                }
+                backendContext->kytyStaticViews[backendContext->kytyStaticViewCount++] = {
+                    backendResource->imageResource, desc.format, desc.usage, srvIdx, uavIdx};
+                backendResource->srvViewIndex = srvIdx;
+                backendResource->uavViewIndex = uavIdx;
+                backendResource->uavViewCount = needUav ? 1 : 0;
+                return FFX_OK;
+            }
+            break;
+        }
+    }
 
     //////////////////////////////////////////////////////////////////////////
     // Create SRVs and UAVs
@@ -4232,7 +4320,15 @@ FfxErrorCode ExecuteGpuJobsVK(FfxInterface* backendInterface, FfxCommandList com
         }
         case FFX_GPU_JOB_BARRIER:
         {
-            errorCode = executeGpuJobBarrier(backendContext, gpuJob, vkCommandBuffer);
+            // Kyty: batch consecutive barrier jobs into one vkCmdPipelineBarrier instead of stalling per resource.
+            addBarrier(backendContext, &gpuJob->barrierDescriptor.resource, gpuJob->barrierDescriptor.newState);
+            const bool nextIsBarrier = (i + 1 < backendContext->gpuJobCount) &&
+                                       (backendContext->pGpuJobs[i + 1].jobType == FFX_GPU_JOB_BARRIER);
+            const bool nearFull = (backendContext->scheduledImageBarrierCount >= FFX_MAX_BARRIERS - 1) ||
+                                  (backendContext->scheduledBufferBarrierCount >= FFX_MAX_BARRIERS - 1);
+            if (!nextIsBarrier || nearFull)
+                flushBarriers(backendContext, vkCommandBuffer);
+            errorCode = FFX_OK;
             break;
         }
         default:;
