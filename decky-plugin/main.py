@@ -523,7 +523,17 @@ def _image_plan(tid):
     env = _keys_read(os.path.join(ENV_DIR, tid))
     values = {k: menu[k] for k in IMAGE_KEYS if k in menu}
     values["KYTY_SHARPEN"] = _sharpen_start(menu)
-    return {"plan": plan, "values": values, "env_sets": {k: env[k] for k in IMAGE_KEYS if k in env}}
+    # Stale (G47 G5): the menu or env file changed after Kyty last wrote the plan, so its greyed options and its
+    # status (with what ran in place of what was asked) are from before the change.
+    stale = False
+    if plan is not None:
+        def mtime(p):
+            try:
+                return os.path.getmtime(p)
+            except OSError:
+                return 0.0
+        stale = max(mtime(os.path.join(MENU_DIR, tid)), mtime(os.path.join(ENV_DIR, tid))) > mtime(os.path.join(PLAN_DIR, tid + ".json"))
+    return {"plan": plan, "values": values, "env_sets": {k: env[k] for k in IMAGE_KEYS if k in env}, "stale": stale}
 # ~/.config/KytyPS5-Native/env/<title id>: the game's own variables (NAME=VALUE lines, # comments), read
 # last by the launch wrapper, so they win over everything above.
 ENV_DIR = os.path.join(CONFIG_DIR, "env")
@@ -2139,6 +2149,19 @@ def _render_resolution(tid, version, defaults, menu, env):
     return d
 
 
+def _upscaler_default(defaults, plan=None):
+    """What a start without a menu-file line runs: the title default's upscaler, except an HLX one that Kyty's last
+    start could not set up (its plan greys it with missing:hlx_helper / missing:helixsr / missing:proton), which the
+    launch wrapper turns to the game's own (kytyps5-run.sh hlx_setup; G47 A1/G7). Without a plan: the title default."""
+    up = defaults.get("upscaler") if defaults.get("upscaler") in UPSCALERS else "game"
+    if up.startswith("hlx_") and isinstance(plan, dict):
+        row = next((r for r in plan.get("rows") or [] if isinstance(r, dict) and r.get("key") == "upscaler"), {})
+        opt = next((o for o in row.get("options") or [] if isinstance(o, dict) and o.get("value") == up), {})
+        if str(opt.get("reason", "")) in ("missing:hlx_helper", "missing:helixsr", "missing:proton"):
+            return "game"
+    return up
+
+
 def _launch_settings(tid, version):
     """The game page's view of the upscaler and the flip rate cap: the choice in the menu file ("default"
     when there is none), what the game starts with without one, and any of them its env file sets (which
@@ -2152,7 +2175,7 @@ def _launch_settings(tid, version):
     hz = _vblank_read(os.path.join(VBLANK_DIR, tid)) or _vblank_read(VBLANK_DEFAULT) or "0"  # 0: the screen's
     return {
         "upscaler": menu.get("KYTY_UPSCALER") if menu.get("KYTY_UPSCALER") in UPSCALERS else "default",
-        "upscaler_default": defaults.get("upscaler") if defaults.get("upscaler") in UPSCALERS else "game",
+        "upscaler_default": _upscaler_default(defaults, _image_plan(tid)["plan"]),
         "upscaler_supported": tid == "PPSA26344" or version in versions,
         # FSR 3.1 (Kyty) is offered with a Kyty that has it, its sharpening with a wrapper that passes it.
         "fsr3_supported": _binary_has(_emulator(), FSR3_MARK),
@@ -3467,7 +3490,7 @@ class Plugin:
 
     async def get_image_plan(self, title_id):
         if not _title_ok(title_id):
-            return {"plan": None, "values": {}, "env_sets": {}}
+            return {"plan": None, "values": {}, "env_sets": {}, "stale": False}
         return await asyncio.to_thread(_image_plan, title_id)
 
     async def set_image_option(self, title_id, key, value):

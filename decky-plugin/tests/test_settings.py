@@ -946,6 +946,43 @@ class RegionTest(unittest.TestCase):
         self.assertIsNone(main._plan_steps("PPSA07631", "table"))  # another backend: Decky's own lists
         self.assertIsNone(main._plan_steps("PPSA00001", "bounds"))  # another title
 
+    def test_plan_stale_and_fallbacks(self):
+        """The game page marks a plan older than the menu file as stale and shows its fallbacks (G47)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name in ("PLAN_DIR", "MENU_DIR", "ENV_DIR"):
+            d = os.path.join(tmp.name, name)
+            os.makedirs(d)
+            saved = getattr(main, name)
+            setattr(main, name, d)
+            self.addCleanup(setattr, main, name, saved)
+        tid = "PPSA38500"
+        plan = os.path.join(main.PLAN_DIR, tid + ".json")
+        with open(plan, "w", encoding="utf-8") as f:
+            json.dump({"schema": "kyty-image-plan", "title": tid, "rows": [], "fallbacks": [{"row": "upscaler", "text": "asked a, running b: c"}]}, f)
+        self.assertFalse(main._image_plan(tid)["stale"])
+        menu = os.path.join(main.MENU_DIR, tid)
+        with open(menu, "w", encoding="utf-8") as f:
+            f.write("KYTY_UPSCALER=fsr3\n")
+        os.utime(plan, (1000, 1000))
+        info = main._image_plan(tid)
+        self.assertTrue(info["stale"])
+        self.assertEqual(info["plan"]["fallbacks"][0]["text"], "asked a, running b: c")
+        here = os.path.dirname(os.path.abspath(__file__))
+        page = open(os.path.join(here, "..", "src", "imagepipeline.tsx"), encoding="utf-8").read()
+        self.assertIn("plan?.fallbacks", page)
+        self.assertIn("info.stale", page)
+
+    def test_upscaler_default_without_helper(self):
+        """An HLX title default that Kyty's last start could not set up starts with the game's own (G47 G7)."""
+        plan = lambda reason: {"rows": [{"key": "upscaler", "options": [{"value": "hlx_fsr4", "ok": not reason, "reason": reason}]}]}
+        self.assertEqual(main._upscaler_default({"upscaler": "hlx_fsr4"}, plan("missing:proton")), "game")
+        self.assertEqual(main._upscaler_default({"upscaler": "hlx_fsr4"}, plan("")), "hlx_fsr4")
+        self.assertEqual(main._upscaler_default({"upscaler": "hlx_fsr4"}, plan("memory:+300")), "hlx_fsr4")
+        self.assertEqual(main._upscaler_default({"upscaler": "hlx_fsr4"}), "hlx_fsr4")  # (no plan yet)
+        self.assertEqual(main._upscaler_default({"upscaler": "fsr3"}, plan("missing:proton")), "fsr3")
+        self.assertEqual(main._upscaler_default({}), "game")
+
     def test_old_setters_gone(self):
         """The image rows' former setters are gone (G26): set_image_option writes every row."""
         for n in ("set_upscaler", "set_upscale_output", "set_upscaler_sharpness", "set_despeckle", "set_flip_rate"):
