@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/native_gpu/imagePipeline.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -47,6 +48,8 @@
 // IWYU pragma: no_include <intrin.h>
 
 namespace Libs::Graphics {
+
+std::atomic<bool> g_presentation_hdr {false}; // (PresentationHdr: the last swapchain made is HDR10)
 
 struct Presenter::Frame {
 	VulkanImage   image;
@@ -552,6 +555,7 @@ struct Presenter::Impl {
 	// An HDR10 swapchain ends direct flips for the session: gamescope stops taking the X window's own
 	// commits once the window has had a non-sRGB colour space, and a DRI3 pixmap carries no HDR metadata.
 	void NoteSwapchain() {
+		g_presentation_hdr.store(swapchain.HdrActive(), std::memory_order_relaxed);
 		if (swapchain.HdrActive() && !hdr_ever.exchange(true) && direct != nullptr) {
 			direct->Disable("HDR");
 		}
@@ -722,6 +726,9 @@ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
 	if (Config::HdrEnabled() && !IsHdrSupported()) {
 		LOGF("HDR10 surface unavailable; using SDR output\n");
 	}
+	if (m_hdr_requested && !m_hdr_active) { // (G47 E2: the status line, a notice, the plan file)
+		ImagePipeline::ReportFallback("hdr", "HDR", "SDR", "the display surface offers no HDR10 format");
+	}
 	if (formats.size() == 1 && formats.front().format == vk::Format::eUndefined) {
 		return {vk::Format::eR8G8B8A8Unorm, vk::ColorSpaceKHR::eSrgbNonlinear};
 	}
@@ -816,6 +823,8 @@ void Swapchain::Create() {
 	if (std::find(surface.present_modes.begin(), surface.present_modes.end(),
 	              create_info.presentMode) == surface.present_modes.end()) {
 		LOGF("warning: requested present mode is unavailable; falling back to Fifo\n");
+		ImagePipeline::ReportFallback("present_mode", vk::to_string(create_info.presentMode), "Fifo",
+		                              "the display does not offer it"); // (G47 E4)
 		create_info.presentMode = vk::PresentModeKHR::eFifo;
 	}
 	create_info.clipped = VK_TRUE;
@@ -3285,6 +3294,11 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 		mako = std::make_unique<MakoFrameGen::Generator>(window.graphic_ctx, present_scheduler);
 	}
 	if (mako->Failed()) {
+		static bool told = false; // (inventory C6/C7: MAKO off for the session; its reason is in the log above)
+		if (!told) {
+			told = true;
+			ImagePipeline::ReportFallback("framegen", "MAKO FG (2x)", "Off", "MAKO FG did not start (its program or model: see the log)");
+		}
 		return false;
 	}
 	if (real.blank || !(real.image.usage & vk::ImageUsageFlagBits::eSampled)) {
@@ -3427,6 +3441,10 @@ void Presenter::SetMainLayer(Frame& frame) {
 		m_impl->frames.Release(main.frame);
 	}
 	main = {&frame, 0, false};
+}
+
+bool PresentationHdr() noexcept {
+	return g_presentation_hdr.load(std::memory_order_relaxed);
 }
 
 bool Presenter::HdrSwapchainEverUsed() const noexcept {

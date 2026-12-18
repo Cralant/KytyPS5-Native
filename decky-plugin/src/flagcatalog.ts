@@ -410,7 +410,7 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "live_render_scale_sync",
           },
           {
-            ...f("KYTY_GTA_TEMPORAL", "TAA-route inputs (PPSA38500 01.002.001)", "On", "With HLX FSR 4, HLX DLSS or FSR 3.1 (Kyty) and a render preset: the upscaler gets GTA VI's own reactive mask (moving leaves and particles without motion vectors), the camera's near/far planes and field of view from the game instead of fixed values, and on the SDR picture FSR 4 is told it is gamma-encoded (0x158). Frames whose inputs fail stricter checks keep the game's TAA. From David's fork. Off: the cleared mask and fixed camera values used before. Other games and versions: no effect", [
+            ...f("KYTY_GTA_TEMPORAL", "TAA-route inputs (PPSA38500 01.002.001)", "On", "With HLX FSR 4, HLX DLSS or FSR 3.1.4 (Kyty) and a render preset: the upscaler gets GTA VI's own reactive mask (moving leaves and particles without motion vectors), the camera's near/far planes and field of view from the game instead of fixed values, and on the SDR picture FSR 4 is told it is gamma-encoded (0x158). Frames whose inputs fail stricter checks keep the game's TAA. From David's fork. Off: the cleared mask and fixed camera values used before. Other games and versions: no effect", [
               ["1", "On"],
               ["0", "Off"],
             ]),
@@ -422,7 +422,7 @@ export const FLAG_TABS: FlagTab[] = [
         title: "PSSR (the PS5 Pro upscaler)",
         flags: [
           {
-            ...f("KYTY_PSSR_BASE", "PSSR inputs without Pro mode", "Off", "Experimental, GTA VI 01.002.001 only: the game takes its PS5 Pro PSSR path while keeping its PS5 graphics settings, and its own PSSR inputs (colour, depth, motion vectors, jitter) go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1 (Kyty)). No Pro mode and no extra memory. The render size comes from the preset (Performance 1080p, Quality 1440p, ...) or the Render resolution row, 720p to 1440p. Needs that upscaler at start, frame generation off, FSR 3 (fixed, not dynamic) or MAKO FG with its Kyty runtime and no output size; otherwise the game runs as without this row (the log says why). Live Render resolution changes are off with it. From David's fork", [
+            ...f("KYTY_PSSR_BASE", "PSSR inputs without Pro mode", "Off", "Experimental, GTA VI 01.002.001 only: the game takes its PS5 Pro PSSR path while keeping its PS5 graphics settings, and its own PSSR inputs (colour, depth, motion vectors, jitter) go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1.4 (Kyty)). No Pro mode and no extra memory. The render size comes from the preset (Performance 1080p, Quality 1440p, ...) or the Render resolution row, 720p to 1440p. Needs that upscaler at start, frame generation off, FSR 3 (fixed, not dynamic) or MAKO FG with its Kyty runtime and no output size; otherwise the game runs as without this row (the log says why). Live Render resolution changes are off with it. From David's fork", [
               ["1", "On"],
               ["0", "Off"],
             ]),
@@ -436,7 +436,7 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "trinity",
           },
           {
-            ...f("KYTY_NATIVE_PSSR", "PSSR on the native GPU", "Off", "In Pro mode the game hands its upscale to PSSR (the PS5 Pro's upscaler); without this row nothing writes PSSR's picture on the native GPU path. Log: one line per kind of PSSR call with its inputs. Spatial: also a bicubic upscale of the game's picture into PSSR's output. HLX: GTA VI 01.002.001 only, the game's own colour, depth, motion vectors and jitter go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1 (Kyty)); calls it cannot take get the spatial upscale. From David's fork", [
+            ...f("KYTY_NATIVE_PSSR", "PSSR on the native GPU", "Off", "In Pro mode the game hands its upscale to PSSR (the PS5 Pro's upscaler); without this row nothing writes PSSR's picture on the native GPU path. Log: one line per kind of PSSR call with its inputs. Spatial: also a bicubic upscale of the game's picture into PSSR's output. HLX: GTA VI 01.002.001 only, the game's own colour, depth, motion vectors and jitter go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1.4 (Kyty)); calls it cannot take get the spatial upscale. From David's fork", [
               ["probe", "Log"],
               ["linear", "Spatial"],
               ["hlx-hdr", "HLX"],
@@ -514,11 +514,11 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "hlx_vulkan",
           },
           {
-            ...f("KYTY_UPSCALER_FIT", "Size to the job", "Off", "HLX FSR 4, HLX DLSS and FSR 3.1 (Kyty) get their shared images and context at the game's own render and output sizes instead of at least 4K: about 200-470 MB less memory, so they fit beside games that use almost all of it (Demon's Souls at 1080). If the game later renders larger, the game's own picture shows for a few seconds while the upscaler restarts larger (at most twice)"),
+            ...f("KYTY_UPSCALER_FIT", "Size to the job", "Off", "HLX FSR 4, HLX DLSS and FSR 3.1.4 (Kyty) get their shared images and context at the game's own render and output sizes instead of at least 4K: about 200-470 MB less memory, so they fit beside games that use almost all of it (Demon's Souls at 1080). If the game later renders larger, the game's own picture shows for a few seconds while the upscaler restarts larger (at most twice)"),
             needs: "upscaler_fit",
           },
           {
-            ...f("KYTY_HLX_DEFER_FREE", "Free after the GPU is done", "Off", "When HLX FSR 4, HLX DLSS or FSR 3.1 (Kyty) stops during play (out of memory, a menu switch), its images are freed only once the GPU has finished every frame that still reads them, instead of after a fixed one-second wait. Without it a frame queued behind a slow one can read freed memory and hang the GPU (Demon's Souls, 13 Dec). At most two stopped sets wait, each at most 10 s"),
+            ...f("KYTY_HLX_DEFER_FREE", "Free after the GPU is done", "Off", "When HLX FSR 4, HLX DLSS or FSR 3.1.4 (Kyty) stops during play (out of memory, a menu switch), its images are freed only once the GPU has finished every frame that still reads them, instead of after a fixed one-second wait. Without it a frame queued behind a slow one can read freed memory and hang the GPU (Demon's Souls, 13 Dec). At most two stopped sets wait, each at most 10 s"),
             needs: "hlx_defer_free",
           },
           {
@@ -545,7 +545,7 @@ export const FLAG_TABS: FlagTab[] = [
           f("KYTY_HLX_END_AT_BOUNDARY", "End the stream at the boundary", "Off", "With \"Start at the boundary\": the game's command stream ends right after the hand-off piece. Not measured here"),
           f("KYTY_HLX_EARLY_RELEASE", "Release the rest early", "Off", "The rest of the frame goes to the GPU as soon as the helper has its job, waiting there for it, instead of after the helper is done. Not measured here"),
           f("KYTY_HLX_RT", "Real-time hand-off thread", "Off", "Kyty's HLX hand-off thread (and the helper's Vulkan frame loop) at real-time priority 15. Not measured here"),
-          f("KYTY_FSR3_QUEUE", "FSR 3.1 (Kyty) on the graphics queue", "Compute queue", "FSR 3.1 (Kyty) runs on the graphics queue instead of a compute queue (where it does not wait behind the game)", [
+          f("KYTY_FSR3_QUEUE", "FSR 3.1.4 (Kyty) on the graphics queue", "Compute queue", "FSR 3.1.4 (Kyty) runs on the graphics queue instead of a compute queue (where it does not wait behind the game)", [
             ["graphics", "Graphics"],
           ]),
         ],

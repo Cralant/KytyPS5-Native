@@ -1,5 +1,6 @@
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/native_gpu/imageOptionsCatalog.h"
+#include "graphics/native_gpu/imagePipeline.h"
 #include "graphics/presentation/postFx.h" // (the Sharpening row in both branches)
 
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
@@ -163,7 +164,11 @@ std::atomic<int> g_level {-1};     // -1 dynamic, else a level of the 128x72 gri
 std::atomic<int> g_preset {0};     // Preset
 std::atomic<int> g_output_h {0};   // HLX output height (1440, 1800); 0 the title's own output
 std::atomic<bool> g_output_kept_told {false}; // hlx_output_kept logged (once a run)
-std::atomic<int> g_sharpness {-1}; // FSR 3.1 (Kyty) RCAS sharpness in tenths (0 off .. 10); -1 what the title passes
+std::atomic<bool> g_full_missing {false};     // HLX FSR 4 Full asked for at start, its DLL missing: Lite runs (FallbackTick)
+std::atomic<uint32_t> g_hlx_runs {0};         // the helper's backend from its layout reply (Wire::Runs; 0 unknown: G50)
+std::mutex            g_hlx_runs_mutex;
+std::string           g_hlx_runs_why;         // (g_hlx_runs_mutex) why not the backend asked for
+std::atomic<int> g_sharpness {-1}; // FSR 3.1.4 (Kyty) RCAS sharpness in tenths (0 off .. 10); -1 what the title passes
 std::atomic<bool> g_hlx_reset {true}; // the next HLX frame starts a new history (activation, resolution change)
 // KYTY_NATIVE_UPSCALER: test modes (probe/roundtrip/passthrough) fix the mode; "hlx" only sets the initial choice.
 Mode EnvMode() {
@@ -187,7 +192,7 @@ Mode GetMode() {
 		return env;
 	}
 	const int u = g_upscaler.load(std::memory_order_relaxed);
-	// (FSR 3.1 (Kyty) is served through the same boundary as HLX: Mode::Hlx, an in-process server.)
+	// (FSR 3.1.4 (Kyty) is served through the same boundary as HLX: Mode::Hlx, an in-process server.)
 	return u == static_cast<int>(UpscalerKind::Hlx) || u == static_cast<int>(UpscalerKind::HlxDlss) || u == static_cast<int>(UpscalerKind::Fsr3) ||
 	               u == static_cast<int>(UpscalerKind::HlxFull)
 	           ? Mode::Hlx
@@ -292,7 +297,7 @@ const TitleProfile& Prof() {
 // KYTY_UPSCALER_RR_COMPOSITE=1 (the title's env file; off by default): a Render resolution choice that the start-only
 // backend wrote (renderModeTable.cpp, Demon's Souls 01.007.000: Fixed, every display mode) counts as a startup render
 // preset for the profile's composite route. That title's TAA writes at its render size (render = output, 1920x1080 at
-// fixed:1080, measured 2026-12-12), so HLX / FSR 3.1 (Kyty) placed at the TAA would upscale nothing; on the composite
+// fixed:1080, measured 2026-12-12), so HLX / FSR 3.1.4 (Kyty) placed at the TAA would upscale nothing; on the composite
 // route they take the post-processed render-size scene at the final composite (upscale_composite) and write the
 // composite's scene at the output size, as PPSA38500's startup presets do. Before this, only a KYTY_RENDER_PRESET_PATCH
 // plan (taa_startup_presets) opened the route. The grid level of the written size (> 0), or -1; decided once, after the
@@ -630,7 +635,7 @@ std::string HlxTierNote() { // from Status() (the menu), never per frame
 // KYTY_UPSCALER_FIT=1 (default off; upscaler memory diet, upscaler-memory-diet.md): the six shared textures, and with
 // them every server's context (all three size theirs from the layout), take the job's extents instead of
 // max(extent, output, 3840x2160): inputs the title's own render target (a dynamic-resolution title moves its viewport
-// inside it), the output its output target. Measured, no game (native_fsr3_bench, 2026-12-12): FSR 3.1 (Kyty)
+// inside it), the output its output target. Measured, no game (native_fsr3_bench, 2026-12-12): FSR 3.1.4 (Kyty)
 // 706 -> 334 MiB, HLX FSR 4 677 -> 477 MiB for Demon's Souls' 2560x1440 job.
 // A later frame larger than the layout keeps the title's own output (as without the switch) and is counted; after
 // kFitMisses consecutive ones the server is retired (TeardownHlx frees everything first) and the next invocation sets
@@ -867,7 +872,7 @@ bool ConnectHlx(uint64_t total, uint32_t pssr_flags) {
 		~Result() { g_server_state = ok ? 2 : -1; }
 	} result;
 	if (g_upscaler.load() == static_cast<int>(UpscalerKind::Fsr3)) {
-		// FSR 3.1 (Kyty): the in-process server, the same protocol over a socketpair.
+		// FSR 3.1.4 (Kyty): the in-process server, the same protocol over a socketpair.
 		s = Fsr3::Start([](const char* line) { LogJson("%s", line); });
 		if (s < 0) {
 			return false;
@@ -912,7 +917,7 @@ bool ConnectHlx(uint64_t total, uint32_t pssr_flags) {
 	if (GtaTemporalWanted() && CompositeLdr() && CompositeRouteWanted()) {
 		// (KYTY_GTA_TEMPORAL) The display-referred scene is gamma-encoded; FidelityFX's LDR default is linear. FSR 4 (HLX FSR 4
 		// and Full) gets the perceptual-colour flag: GTA VI's calibrated 0x79 becomes 0x158. DLSS (its LDR mode expects
-		// encoded colour already) and FSR 3.1 (Kyty) get 0x58, as without the switch. (David's 68c0ce0f5.)
+		// encoded colour already) and FSR 3.1.4 (Kyty) get 0x58, as without the switch. (David's 68c0ce0f5.)
 		const auto backend = static_cast<UpscalerKind>(g_upscaler.load());
 		l.flags = Temporal::DisplayFlags(l.flags, backend == UpscalerKind::Hlx || backend == UpscalerKind::HlxFull);
 	} else if (CompositeLdr() && CompositeRouteWanted()) {
@@ -948,7 +953,15 @@ bool ConnectHlx(uint64_t total, uint32_t pssr_flags) {
 	m.msg_controllen = sizeof(ctl);
 	int  fds[6]      = {-1, -1, -1, -1, -1, -1};
 	bool got         = false;
-	if (recvmsg(s, &m, MSG_CMSG_CLOEXEC) == sizeof(rep) && rep.status == 0) {
+	const ssize_t rn = recvmsg(s, &m, MSG_CMSG_CLOEXEC);
+	if ((rn == static_cast<ssize_t>(sizeof(rep)) || rn == static_cast<ssize_t>(Wire::kLayoutReplyV1)) && rep.status == 0) {
+		// (an older helper's reply ends before runs: unknown, G50)
+		const bool known = rn == static_cast<ssize_t>(sizeof(rep)) && rep.runs_magic == Wire::kRunsMagic;
+		g_hlx_runs       = known ? rep.runs : static_cast<uint32_t>(Wire::kRunsUnknown);
+		{
+			std::lock_guard lock(g_hlx_runs_mutex);
+			g_hlx_runs_why = known ? std::string(rep.why, strnlen(rep.why, sizeof(rep.why))) : std::string();
+		}
 		if (auto* c = CMSG_FIRSTHDR(&m); c != nullptr && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(fds))) {
 			std::memcpy(fds, CMSG_DATA(c), sizeof(fds));
 			got = true;
@@ -977,7 +990,8 @@ bool ConnectHlx(uint64_t total, uint32_t pssr_flags) {
 	timeval tv {0, 500000}; // a frame the server cannot finish in 0.5 s keeps the title's FSR3 output
 	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	g_hlx = s;
-	LogJson("{\"event\":\"hlx_connected\",\"flags\":\"0x%x\"}", l.flags);
+	LogJson("{\"event\":\"hlx_connected\",\"flags\":\"0x%x\",\"runs\":\"%s\"}", l.flags,
+	        g_hlx_runs.load() == Wire::kRunsVulkan ? "vulkan" : g_hlx_runs.load() == Wire::kRunsD3d12 ? "d3d12" : "unknown");
 	if (g_upscaler.load() == static_cast<int>(UpscalerKind::Hlx) && g_hlx_spawned_full.load() != 1) {
 		HlxTierStart(); // (HLX FSR 4 only: Full, DLSS and FSR 3.1 have no tiers)
 	}
@@ -1659,8 +1673,17 @@ bool GpuRoomFor(const MemState& m, long need_mib) {
 	return m.gpu < 0 || m.gpu_limit <= 0 || m.gpu + need_mib <= m.gpu_limit - 256;
 }
 void SetFgStatus(const std::string& s) {
-	std::lock_guard lock(g_fg_status_mutex);
-	g_fg_status = s;
+	{
+		std::lock_guard lock(g_fg_status_mutex);
+		if (g_fg_status == s) return;
+		g_fg_status = s;
+	}
+	// A pause (memory, pressure, HLX starting: inventory C1) is a fallback while it lasts (G47)
+	if (s.empty()) {
+		ImagePipeline::ClearFallback("framegen");
+	} else {
+		ImagePipeline::ReportFallback("framegen", FrameGenName(static_cast<FrameGenMode>(g_framegen.load())), "paused", s);
+	}
 }
 struct FgState {
 	std::atomic<int>                      state {0}; // 0 none, 1 allocating (own thread), 2 ready, -1 failed
@@ -1794,7 +1817,14 @@ bool FgReady(const Snapshot& s) {
 			w = level.first;
 			h = level.second;
 		}
-		std::thread([w, h, out_w, out_h] { g_fg.state.store(FgInit(w, h, out_w, out_h) ? 2 : -1, std::memory_order_release); }).detach();
+		std::thread([w, h, out_w, out_h] {
+			const bool ok = FgInit(w, h, out_w, out_h);
+			g_fg.state.store(ok ? 2 : -1, std::memory_order_release);
+			if (!ok) { // (inventory C2: off for the session, the menu still showed it on)
+				ImagePipeline::ReportFallback("framegen", FrameGenName(static_cast<FrameGenMode>(g_framegen.load())), "Off",
+				                              "its guide buffer could not be set up (see the log)");
+			}
+		}).detach();
 	}
 	return st == 2;
 }
@@ -3207,6 +3237,11 @@ void ApplySharpen() {
 	const bool kyty = g_upscaler.load() != static_cast<int>(UpscalerKind::Game);
 	g_sharpness     = kyty ? step : -1;
 	Libs::Graphics::PostFx::SetSharpenStep(step, kyty);
+	// Where the Sharpening row's step went (gaps.md G40): the upscaler's own (FSR 3.1's RCAS, HLX's), PostFX CAS (0..100),
+	// off, or none of ours (Game: what the game asks for). Logged at start and on each change of the row or the upscaler.
+	LogJson("{\"event\":\"sharpen\",\"step\":%d,\"to\":\"%s\",\"upscaler\":\"%s\",\"cas\":%d}", step,
+	        ImagePipeline::SharpenTarget(step, kyty), UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())),
+	        !kyty && step > 0 ? step * 10 : 0);
 }
 
 void LoadSettings() {
@@ -3222,6 +3257,7 @@ void LoadSettings() {
 		for (auto* a: {&g_upscaler, &g_auto_upscaler}) {
 			if (a->load() == static_cast<int>(UpscalerKind::HlxFull) && HlxFullMissing()) {
 				a->store(static_cast<int>(UpscalerKind::Hlx));
+				g_full_missing = true;
 				LogJson("{\"event\":\"settings\",\"hlx_full_missing\":\"dlls/hlx-full\",\"upscaler\":\"HLX FSR 4\"}");
 			}
 		}
@@ -3282,6 +3318,8 @@ void LoadSettings() {
 	}
 	if (Prof().taa_dynamic_framegen_only && g_framegen.load() == static_cast<int>(FrameGenMode::Fsr3)) {
 		g_framegen = static_cast<int>(FrameGenMode::Fsr3Dynamic);
+		ImagePipeline::ReportFallback("framegen_cadence", FrameGenName(FrameGenMode::Fsr3), FrameGenName(FrameGenMode::Fsr3Dynamic),
+		                              "this game's profile takes FSR 3.1.4 FG in the dynamic mode only"); // (G47 C9)
 	}
 	if (const int l = RrCompositeLevel(); l > 0) { // the render mode table's size, whatever a preset line asked
 		g_level  = l;
@@ -3301,11 +3339,11 @@ void LoadSettings() {
 		g_auto_framegen = g_framegen.load();
 		g_framegen      = static_cast<int>(FrameGenMode::Off);
 	}
+	ApplySharpen(); // (before the settings line, so its "sharpness" is the step in effect: G40)
 	LogJson("{\"event\":\"settings\",\"upscaler\":\"%s\",\"auto\":%d,\"preset\":\"%s\",\"level\":%d,\"output_h\":%d,\"sharpness\":%d,\"framegen\":\"%s\"}",
 	        UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())), g_auto.load() ? 1 : 0, PresetName(static_cast<Preset>(g_preset.load())),
 	        g_level.load(), g_output_h.load(), g_sharpness.load(),
 	        FrameGenName(static_cast<FrameGenMode>(g_auto.load() ? g_auto_framegen.load() : g_framegen.load())));
-	ApplySharpen();
 }
 // Writes the title's own fixed-level override every frame (game thread, at prepare_inputs). A level below the
 // title's table (16+: 1792x1008 .. 768x432, same 128x72 grid) replaces level 15's entry while selected, and
@@ -3428,7 +3466,7 @@ const char* UpscalerName(UpscalerKind u) {
 	// taa_paths_v1 profile, else the FSR3 passes the profile matched. Without a profile Kyty does not know.
 	if (u == UpscalerKind::Hlx) return "HLX FSR 4.1.2 Lite";
 	if (u == UpscalerKind::HlxDlss) return "HLX DLSS (Model E)";
-	if (u == UpscalerKind::Fsr3) return "FSR 3.1 (Kyty)";
+	if (u == UpscalerKind::Fsr3) return "FSR 3.1.4 (Kyty)";
 	if (u == UpscalerKind::HlxFull) return "HLX FSR 4.1.2 Full";
 	return !Prof().usable ? "Game default" : Prof().taa ? "Game default (TAA)" : "Game default (FSR3)";
 }
@@ -3678,6 +3716,17 @@ int Despeckle() {
 void SetDespeckle(int mode) {
 	DespeckleStore(std::clamp(mode, 0, 2));
 }
+// The composite route matches the profile's SDR composite only: in HDR the title runs its HDR pass, which the profile
+// does not have, and the route never takes it (TakeComposite: variant -1), so the game's own picture shows (G47 A2).
+bool CompositeSdrOnly() {
+	return Prof().taa_composite_hash != 0 && Prof().taa_composite_hash_hdr == 0;
+}
+bool FullAskedMissing() {
+	return g_full_missing.load();
+}
+bool FgDynamicOnly() {
+	return Prof().taa_dynamic_framegen_only;
+}
 bool DespeckleApplies(UpscalerKind u) {
 	return u != UpscalerKind::Game && Prof().taa_composite_table; // (every upscaler but the title's own, on the composite route)
 }
@@ -3705,6 +3754,8 @@ void ApplySettings(const Settings& in) {
 			g_up_note = std::string(UpscalerName(in.upscaler)) + " is not in this HelixSR release (no dlls/hlx-full).";
 		}
 		LogJson("{\"event\":\"settings\",\"refused\":\"%s\",\"why\":\"missing\"}", UpscalerName(in.upscaler));
+		ImagePipeline::ReportFallback("upscaler", UpscalerName(in.upscaler), UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())),
+		                              "not in this Kyty or HelixSR release");
 		return;
 	}
 	if (in.upscaler != UpscalerKind::Game && static_cast<int>(in.upscaler) != g_upscaler.load() &&
@@ -3723,6 +3774,8 @@ void ApplySettings(const Settings& in) {
 			}
 			LogJson("{\"event\":\"settings\",\"refused\":\"%s\",\"why\":\"gpu_limit\",\"gpu_mib\":%ld,\"gpu_limit_mib\":%ld}", UpscalerName(in.upscaler),
 			        ms.gpu, ms.gpu_limit);
+			ImagePipeline::ReportFallback("upscaler", UpscalerName(in.upscaler), UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())),
+			                              "the GPU memory limit (" + std::to_string(ms.gpu) + " of " + std::to_string(ms.gpu_limit) + " MiB in use)");
 			return;
 		}
 		if (free_mib >= 0) { // (every start: a few seconds of the stand-in output are fine, the lower peak is not optional)
@@ -3741,6 +3794,8 @@ void ApplySettings(const Settings& in) {
 				}
 				LogJson("{\"event\":\"settings\",\"refused\":\"%s\",\"why\":\"memory\",\"available_mib\":%ld,\"reclaimable_mib\":%ld}",
 				        UpscalerName(in.upscaler), free_mib, reclaim);
+				ImagePipeline::ReportFallback("upscaler", UpscalerName(in.upscaler), UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())),
+				                              "not enough free memory (" + std::to_string(free_mib) + " MiB)");
 				return;
 			}
 			PoolDemoteAsync(); // room first (FSR3 is skipped from now on; it comes back if HLX fails or is switched off)
@@ -3753,6 +3808,7 @@ void ApplySettings(const Settings& in) {
 		std::lock_guard lock(g_up_note_mutex);
 		g_up_note.clear();
 	}
+	if (static_cast<int>(in.upscaler) != g_upscaler.load()) g_full_missing = false; // (another choice: Full is no longer the one asked)
 	const int output_h = in.output_h == 1800 || in.output_h == 1440 ? in.output_h : 0;
 	int       level    = in.preset == Preset::Custom ? in.level : PresetLevelFor(in.preset, TargetHeight(in.upscaler, output_h));
 	if (const int l = RrCompositeLevel(); l > 0) level = l; // (the render mode table's size holds until the next start)
@@ -4001,12 +4057,13 @@ std::string Status() {
 		std::snprintf(line, sizeof(line), "%s, %s", UpscalerName(UpscalerKind::Game), size);
 	} else if (static_cast<UpscalerKind>(g_upscaler.load()) == UpscalerKind::HlxDlss && HlxDlssMissing()) {
 		std::snprintf(line, sizeof(line), "%s is not set up on this PC yet: the next game start sets it up (a few "
-		              "minutes, needs internet). Game FSR3 is running", hlx);
+		              "minutes, needs internet). %s is running", hlx, UpscalerName(UpscalerKind::Game));
 	} else if (!g_hlx_healthy.load()) {
-		std::snprintf(line, sizeof(line), "%s stopped after an error; game FSR3 is running (%s)", hlx, size);
+		std::snprintf(line, sizeof(line), "%s stopped after an error; %s is running (%s)", hlx, UpscalerName(UpscalerKind::Game), size);
 	} else if (g_server_state.load() == -1 || g_dev.state.load() == -1) {
-		std::snprintf(line, sizeof(line), "%s could not start (see %s); game FSR3 is running", hlx,
-		              static_cast<UpscalerKind>(g_upscaler.load()) == UpscalerKind::Fsr3 ? "the emulator log, fsr3_error" : "logs/hlx_server-*.log");
+		std::snprintf(line, sizeof(line), "%s could not start (see %s); %s is running", hlx,
+		              static_cast<UpscalerKind>(g_upscaler.load()) == UpscalerKind::Fsr3 ? "the emulator log, fsr3_error" : "logs/hlx_server-*.log",
+		              UpscalerName(UpscalerKind::Game));
 	} else if (Calibrating()) {
 		std::snprintf(line, sizeof(line), "%s: measuring this game's TAA (first run only, about a minute of play): game TAA meanwhile", hlx);
 	} else if (g_dev.state.load() != 2) {
@@ -4018,6 +4075,75 @@ std::string Status() {
 		std::snprintf(line, sizeof(line), "%s, %s, %.1f ms", hlx, size, static_cast<double>(g_last_hlx_ms.load()));
 	}
 	return line;
+}
+
+// The upscaler row's fallback (gaps.md G47): what runs when it is not the upscaler asked for, from the same state
+// Status() reads, into ImagePipeline's store (the menu's status line, notice and plan file); cleared when it runs as
+// asked. The Sharpening row follows what runs (inventory F1): with the title's own upscaler running in place of Kyty's,
+// PostFX CAS takes the step; back on Kyty's, its own sharpening again. Window thread, every half second at most.
+void FallbackTick() {
+	using Clock = std::chrono::steady_clock;
+	static Clock::time_point last {};
+	static bool              cas_stand_in = false;
+	const auto               now = Clock::now();
+	if (now - last < std::chrono::milliseconds(500) || !TitleSupported()) return;
+	last                 = now;
+	const auto  up       = static_cast<UpscalerKind>(g_upscaler.load());
+	const char* asked    = g_full_missing.load() ? UpscalerName(UpscalerKind::HlxFull) : UpscalerName(up);
+	const char* game     = UpscalerName(UpscalerKind::Game);
+	std::string running, why;
+	if (up != UpscalerKind::Game) {
+		if (!RuntimeVerified() && g_fail_written.load()) {
+			std::lock_guard lock(g_check_mutex);
+			running = game, why = "the live inputs did not match the profile (" + g_check_reason + ")";
+		} else if (!RuntimeVerified()) {
+			// (the self-check runs: the title's own meanwhile, as designed; not a fallback yet)
+		} else if (up == UpscalerKind::HlxDlss && HlxDlssMissing()) {
+			running = game, why = "HLX DLSS is not set up yet (the next start sets it up)";
+		} else if (!g_hlx_healthy.load()) {
+			running = game, why = "it stopped after an error";
+		} else if (g_server_state.load() == -1 || g_dev.state.load() == -1) {
+			running = game, why = "it could not start";
+		} else if (Calibrating()) {
+			running = game, why = "measuring this game's TAA (first run only, about a minute)";
+		} else if (const std::string tier = up == UpscalerKind::Hlx ? HlxTierNote() : std::string(); !tier.empty()) {
+			running = std::string(asked) + " on " + tier, why = "HelixSR's skip list (HLX_FSR_skip.txt)";
+		} else if (CompositeSdrOnly() && g_title_hdr.load() && GetMode() == Mode::Hlx) {
+			// (an explicit choice in HDR; the run script turns the title-defaults' one to the game's own: A2)
+			running = game, why = "HDR output, and the game's profile has no HDR composite";
+		} else if (g_full_missing.load()) {
+			running = UpscalerName(UpscalerKind::Hlx), why = "HLX FSR 4.1.2 Full is not in this HelixSR release";
+		}
+	}
+	// The HLX DLSS backend row (G50): Vulkan asked, the helper says it serves on D3D12 (an older helper says nothing:
+	// unknown, not reported). The helper reads KYTYPS5_HLX_BACKEND, else KYTY_HLX_BACKEND (hlx_vulkan.cpp).
+	{
+		const char* b = std::getenv("KYTYPS5_HLX_BACKEND");
+		if (b == nullptr || b[0] == '\0') b = std::getenv("KYTY_HLX_BACKEND");
+		const bool vulkan_asked = b != nullptr && std::strcmp(b, "vulkan") == 0;
+		if (vulkan_asked && up == UpscalerKind::HlxDlss && g_hlx >= 0 && g_hlx_runs.load() == Wire::kRunsD3d12) {
+			std::string w;
+			{
+				std::lock_guard lock(g_hlx_runs_mutex);
+				w = g_hlx_runs_why;
+			}
+			ImagePipeline::ReportFallback("hlx_backend", "Vulkan", "D3D12", w.empty() ? "the helper did not take its Vulkan route" : w);
+		} else {
+			ImagePipeline::ClearFallback("hlx_backend");
+		}
+	}
+	if (running.empty()) {
+		ImagePipeline::ClearFallback("upscaler");
+	} else {
+		ImagePipeline::ReportFallback("upscaler", asked, running, why);
+	}
+	const bool stand_in = running == game;
+	if (stand_in) Libs::Graphics::PostFx::SetSharpenStep(Libs::Graphics::PostFx::SharpenStep(), false); // (CAS at step * 10; also after a row change)
+	if (stand_in != cas_stand_in) {
+		cas_stand_in = stand_in;
+		if (!stand_in) ApplySharpen();
+		LogJson("{\"event\":\"sharpen\",\"follows\":\"%s\"}", stand_in ? "the title's own upscaler (CAS)" : "Kyty's upscaler");
+	}
 }
 
 bool Enabled() {
@@ -6836,7 +6962,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	}
 	// (Matched before HLX runs: its start waits for the first one, DeviceReady, so its colour flags fit the pass.)
 	// Only while the helper is up: after a failed frame (g_hlx_healthy), a retire, or the teardown that unmaps its
-	// textures, the composite keeps the title's scene. Demon's Souls 2026-12-12 13:46 (FSR 3.1 (Kyty) failed for memory
+	// textures, the composite keeps the title's scene. Demon's Souls 2026-12-12 13:46 (FSR 3.1.4 (Kyty) failed for memory
 	// at fixed:1080): the composite kept sampling HLX's unmapped output (GPU page faults at its address), then the gfx
 	// ring timed out. (After the variant is recorded above: PPSA38500's helper start waits for it.)
 	if (!RuntimeVerified() || Calibrating() || g_dev.state.load() != 2 || !g_hlx_healthy.load() || g_hlx_retire.load() || cu + 1u >= 16u ||
@@ -7086,7 +7212,12 @@ uint32_t FgDepthFlags() {
 void SetFrameGen(FrameGenMode m) {
 	// MAKO FG (chosen at start) needs no profile: Off and Mako only. FSR 3 needs the title's profile.
 	if (Libs::Graphics::MakoFrameGen::Selected() ? m != FrameGenMode::Off && m != FrameGenMode::Mako : !TitleSupported()) return;
-	if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) m = FrameGenMode::Fsr3Dynamic;
+	if (!(Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3)) ImagePipeline::ClearFallback("framegen_cadence"); // (runs as asked)
+	if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) {
+		m = FrameGenMode::Fsr3Dynamic;
+		ImagePipeline::ReportFallback("framegen_cadence", FrameGenName(FrameGenMode::Fsr3), FrameGenName(FrameGenMode::Fsr3Dynamic),
+		                              "this game's profile takes FSR 3.1.4 FG in the dynamic mode only"); // (G47 C9)
+	}
 	g_auto_framegen.store(0); // (the menu's choice replaces a pending automatic start)
 	g_fg_changes.fetch_add(1);
 	const MemState ms     = ReadMemState(m != FrameGenMode::Off);
@@ -7194,8 +7325,8 @@ std::string FrameGenStatus() {
 const char* FrameGenName(FrameGenMode m) {
 	switch (m) {
 		case FrameGenMode::Off: return "Off";
-		case FrameGenMode::Fsr3: return "FSR 3 (2x)";
-		case FrameGenMode::Fsr3Dynamic: return "FSR 3 (dynamic 60)";
+		case FrameGenMode::Fsr3: return "FSR 3.1.4 FG (2x)";
+		case FrameGenMode::Fsr3Dynamic: return "FSR 3.1.4 FG (dynamic 60)";
 		case FrameGenMode::Mako: return "MAKO FG (2x)"; // (MAKO FG's terms: the setting names it)
 		default: return "?";
 	}
@@ -7535,6 +7666,15 @@ void SetDespeckle(int) {}
 bool DespeckleApplies(UpscalerKind) {
 	return false;
 }
+bool CompositeSdrOnly() {
+	return false;
+}
+bool FullAskedMissing() {
+	return false;
+}
+bool FgDynamicOnly() {
+	return false;
+}
 const char* PresetName(Preset) {
 	return "";
 }
@@ -7559,6 +7699,7 @@ std::pair<uint32_t, uint32_t> OutputSize() {
 std::string Status() {
 	return "Not available in this build.";
 }
+void FallbackTick() {}
 void GpuComplete(uint64_t, bool) {}
 bool PssrPacket(uint64_t, const uint32_t*, uint32_t, bool, bool, bool, Boundary*) {
 	return false;

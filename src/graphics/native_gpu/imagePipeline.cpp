@@ -8,8 +8,10 @@
 #include <cstdlib>
 #include <iterator>
 #include <cstring>
+#include <mutex>
 
-// The resolver (imagePipeline.h). Pure: no engine state, no environment. The rules mirror the engine's
+// The resolver (imagePipeline.h). Pure: no engine state, no environment (the fallback store below is the one exception:
+// a bounded list Kyty's parts report into). The rules mirror the engine's
 // (image-pipeline-design.md section 4); where each one lives today is named at the rule.
 namespace ImagePipeline {
 
@@ -56,6 +58,15 @@ static_assert(std::size(kUpscalerValues) == static_cast<size_t>(Upscaler::Count)
 } // namespace
 
 // ---- catalog helpers ----
+unsigned EnvSetRows(const char* keys) {
+	unsigned          bits = 0;
+	const std::string list = std::string(",") + (keys != nullptr ? keys : "") + ",";
+	for (int k = 0; k < kRowCount; k++) {
+		const char* m = CatRow(static_cast<RowKey>(k)).menu_key;
+		if (m != nullptr && *m != '\0' && list.find(std::string(",") + m + ",") != std::string::npos) bits |= 1u << static_cast<unsigned>(k);
+	}
+	return bits;
+}
 const char* RowName(RowKey k) {
 	return k < RowKey::Count ? CatRow(k).key : "";
 }
@@ -167,7 +178,8 @@ const char* UpscalerValue(Upscaler u) {
 	return u < Upscaler::Count ? kUpscalerValues[static_cast<int>(u)] : "game";
 }
 FrameGen FrameGenOf(const std::string& value) {
-	if (value == "fsr3" || value == "auto" || value == "fsr3_dynamic") return FrameGen::Fsr3;
+	if (value == "fsr3_dynamic") return FrameGen::Fsr3Dynamic;
+	if (value == "fsr3" || value == "auto") return FrameGen::Fsr3;
 	if (value == "mako") return FrameGen::Mako;
 	return FrameGen::Off;
 }
@@ -186,6 +198,9 @@ int SharpenFromUpscalerSharpness(const std::string& value) { // as nativeUpscale
 	const double x   = std::strtod(value.c_str(), &end);
 	if (value.empty() || end == value.c_str() || !std::isfinite(x) || x < 0.0 || x > 1.0) return -1;
 	return static_cast<int>(std::lround(x * 10.0));
+}
+const char* SharpenTarget(int step, bool kyty_upscaler) {
+	return step < 0 ? "game" : step == 0 ? "off" : kyty_upscaler ? "upscaler" : "cas";
 }
 int StartSharpen(const char* sharpen, const char* upscaler, const char* up_sharpness, const char* postfx) {
 	const auto set = [](const char* v) { return v != nullptr && *v != '\0'; };
@@ -292,7 +307,7 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 			a.upscaler  = std::max(m, 0);
 			a.partial   = a.partial || m < 0;
 		}
-		a.framegen = fg == FrameGen::Fsr3 ? C::kFrameGenFsr3MiB : fg == FrameGen::Mako ? C::kFrameGenMakoMiB : 0;
+		a.framegen = fg == FrameGen::Fsr3 || fg == FrameGen::Fsr3Dynamic ? C::kFrameGenFsr3MiB : fg == FrameGen::Mako ? C::kFrameGenMakoMiB : 0;
 		a.source   = src == Source::Pssr && caps.pssr_path && u != Upscaler::Game ? C::kPssrMiB : 0;
 		return a;
 	};
@@ -326,6 +341,10 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		r.selected          = kind == RR::Kind::Scale ? 1 : kind == RR::Kind::Fixed ? 2 : 0;
 		for (auto& o: r.options) o.when = when;
 		if (caps.backend == Backend::Tier || presets) Off(Opt(r, RowKey::Render, "scale"), "no_hook"); // (Fixed only)
+		// The level table is the 4K output's: another output keeps the game's choice (nativeUpscaler.cpp ApplyLevel; G47 B9)
+		if (caps.backend == Backend::Table && caps.output_h != 2160) {
+			for (const char* k: {"scale", "fixed"}) Off(Opt(r, RowKey::Render, k), Code("needs", RowKey::Output, "game"));
+		}
 		auto& v   = p.Row(RowKey::RenderValue);
 		v.visible = shown && !caps.backend_unavailable && kind != RR::Kind::Game;
 		v.when    = when;
@@ -344,7 +363,11 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 			const auto u = static_cast<Upscaler>(i);
 			auto&      o = r.options[static_cast<size_t>(i)];
 			o.when       = When::Apply;
+			const bool hlx = u == Upscaler::Fsr4Lite || u == Upscaler::Fsr4Full || u == Upscaler::Dlss;
+			if (hlx && !caps.hlx_missing.empty()) Off(o, caps.hlx_missing); // (the run script's hlx_setup: G47 A1)
 			if (u == Upscaler::Fsr4Full && !caps.hlx_full) Off(o, "missing:hlx_full"); // (UpscalerAvailable)
+			// HDR with a composite route that has no HDR pass: the title's own composite keeps its scene (G47 A2)
+			if (u != Upscaler::Game && disp.hdr && caps.sdr_composite_only) Off(o, "sdr_only");
 			// The PSSR route serves Kyty's upscalers only (pssrUnlockInstall.h): the game's own leaves nothing to take it.
 			if (u == Upscaler::Game && pssr && caps.pssr_path) Off(o, Code("not_with", RowKey::Source, "pssr"));
 			if (u != Upscaler::Game) memory(o, adds(u, s.output, s.framegen, s.source));
@@ -362,7 +385,7 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		// pssrUnlockInstall.h: frame generation off, FSR 3 fixed 2x, or MAKO FG with Kyty's runtime; no output size.
 		// FSR 3's dynamic cadence and its automatic start are not ported to the route (gaps.md G32).
 		if (s.framegen == FrameGen::Mako && !s.mako_kyty) Off(o, Code("needs", RowKey::FrameGen, "off"));
-		if (s.framegen == FrameGen::Fsr3 && s.fg_not_fixed) Off(o, "fg_not_fixed");
+		if ((s.framegen == FrameGen::Fsr3 && s.fg_not_fixed) || s.framegen == FrameGen::Fsr3Dynamic) Off(o, "fg_not_fixed");
 		if (s.output != 0) Off(o, Code("needs", RowKey::Output, "game"));
 		if (!caps.pssr_path) Off(o, "no_hook");
 		memory(o, adds(s.upscaler, s.output, s.framegen, Source::Pssr));
@@ -393,15 +416,23 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		r.selected      = static_cast<int>(s.framegen);
 		auto& off       = Opt(r, RowKey::FrameGen, "off");
 		auto& f3        = Opt(r, RowKey::FrameGen, "fsr3");
+		auto& dyn       = Opt(r, RowKey::FrameGen, "fsr3_dynamic");
 		auto& mk        = Opt(r, RowKey::FrameGen, "mako");
 		off.when        = When::Apply;
 		// MAKO FG starts only when chosen at start (KYTY_FRAMEGEN=mako); the menu then switches it and Off only.
-		f3.when = caps.mako_at_start ? When::NextStart : When::Apply;
-		mk.when = caps.mako_at_start ? When::Apply : When::NextStart;
+		f3.when  = caps.mako_at_start ? When::NextStart : When::Apply;
+		dyn.when = f3.when;
+		mk.when  = caps.mako_at_start ? When::Apply : When::NextStart;
 		if (!fsr3) Off(f3, "no_hook");
+		if (!fsr3) Off(dyn, "no_hook");
+		// A profile that takes the dynamic mode only runs 2x as dynamic (nativeUpscaler.cpp SetFrameGen; G37, G47 C9)
+		if (caps.fg_dynamic_only) Off(f3, "dynamic_only");
+		// The PSSR route takes fixed 2x only, until gaps.md G32 ports the dynamic cadence to it
+		if (pssr && caps.pssr_path && kyty) Off(dyn, "fg_not_fixed");
 		if (!caps.mako_package) Off(mk, "missing:mako_package");
 		if (pssr && caps.pssr_path && kyty && !s.mako_kyty) Off(mk, Code("not_with", RowKey::Source, "pssr"));
 		memory(f3, adds(s.upscaler, s.output, FrameGen::Fsr3, s.source));
+		memory(dyn, adds(s.upscaler, s.output, FrameGen::Fsr3Dynamic, s.source));
 		memory(mk, adds(s.upscaler, s.output, FrameGen::Mako, s.source));
 	}
 
@@ -415,6 +446,8 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		for (const int h: {1800, 1440}) {
 			auto& o = Opt(r, RowKey::Output, std::to_string(h).c_str());
 			if (!Has(caps.outputs_kyty, h)) Off(o, "no_hook");
+			// HLX keeps 4K for an output below the render size (nativeUpscaler.cpp TargetHeight: hlx_output_kept; G47 B8)
+			if (kyty && s.render_h > h) Off(o, "below_render");
 			if (!kyty) Off(o, Code("not_with", RowKey::Upscaler, "game"));
 			if (pssr && caps.pssr_path && kyty) Off(o, Code("not_with", RowKey::Source, "pssr"));
 			if (kyty) memory(o, adds(s.upscaler, h, s.framegen, s.source));
@@ -472,6 +505,21 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		row(RowKey::MakoPaceLead, s.mako_pace_lead);
 	}
 
+	// -- Advanced, Pro console mode (KYTYPS5_TRINITY, the run script's --trinity; next start): shown on every title, greyed
+	//    with its reason until Pro mode starts a game on the native path (gaps.md G28; ISSUES.md "native PSSR"). The env
+	//    file sets it; a menu-file line is not read by the run script. --
+	{
+		auto& r    = p.Row(RowKey::ProMode);
+		r.visible  = true;
+		r.when     = When::NextStart;
+		r.selected = s.pro_mode ? 1 : 0;
+		for (auto& o: r.options) o.when = When::NextStart;
+		if (!caps.pro_mode_ok) {
+			Off(Opt(r, RowKey::ProMode, "1"), "pro_unchecked");
+			if ((s.env_set & (1u << static_cast<unsigned>(RowKey::ProMode))) == 0) r.reason = "pro_unchecked";
+		}
+	}
+
 	// A row the env file sets: greyed, the env file wins at every start.
 	for (int k = 0; k < kRowCount; k++) {
 		if ((s.env_set & (1u << static_cast<unsigned>(k))) != 0 && p.rows[static_cast<size_t>(k)].reason.empty()) {
@@ -483,6 +531,80 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 }
 
 // ---- text ----
+std::vector<Fallback> ParseFallbacks(const char* v) {
+	std::vector<Fallback> out;
+	const std::string     all = v != nullptr ? v : "";
+	size_t                at  = 0;
+	while (at < all.size() && out.size() < kMaxFallbacks) {
+		size_t end = all.find(';', at);
+		if (end == std::string::npos) end = all.size();
+		const std::string e = all.substr(at, end - at);
+		at                  = end + 1;
+		std::string f[4];
+		size_t      n = 0, p = 0;
+		for (; n < 4; n++) {
+			const size_t q = e.find('|', p);
+			f[n]           = e.substr(p, q == std::string::npos ? std::string::npos : q - p);
+			if (q == std::string::npos) break;
+			p = q + 1;
+		}
+		if (n != 3 || f[0].empty() || f[1].empty() || f[2].empty() || f[0].size() > 32 || e.size() > 400) continue; // (exactly 4 fields)
+		out.push_back({f[0], f[1], f[2], f[3], "start"});
+	}
+	return out;
+}
+
+namespace {
+std::mutex            g_fb_mutex;
+std::vector<Fallback> g_fb;       // (g_fb_mutex) at most kMaxFallbacks
+unsigned              g_fb_rev = 0; // (g_fb_mutex)
+} // namespace
+void ReportFallback(const std::string& row, const std::string& asked, const std::string& running, const std::string& why) {
+	Fallback f {row, asked, running, why, "kyty"};
+	{
+		std::scoped_lock lock(g_fb_mutex);
+		auto             it = std::find_if(g_fb.begin(), g_fb.end(), [&](const Fallback& x) { return x.row == row; });
+		if (it != g_fb.end()) {
+			if (it->asked == asked && it->running == running && it->why == why) return; // (no news: no line, no notice)
+			g_fb.erase(it);
+		}
+		if (g_fb.size() >= kMaxFallbacks) g_fb.erase(g_fb.begin());
+		g_fb.push_back(f);
+		g_fb_rev++;
+	}
+	std::fprintf(stderr, "[image] fallback %s: %s\n", row.c_str(), FallbackText(f).c_str());
+}
+void ClearFallback(const std::string& row) {
+	std::scoped_lock lock(g_fb_mutex);
+	auto             it = std::find_if(g_fb.begin(), g_fb.end(), [&](const Fallback& x) { return x.row == row; });
+	if (it == g_fb.end()) return;
+	g_fb.erase(it);
+	g_fb_rev++;
+	std::fprintf(stderr, "[image] fallback %s: runs as asked again\n", row.c_str());
+}
+std::vector<Fallback> Fallbacks() {
+	std::scoped_lock lock(g_fb_mutex);
+	return g_fb;
+}
+unsigned FallbackRevision() {
+	std::scoped_lock lock(g_fb_mutex);
+	return g_fb_rev;
+}
+std::vector<Fallback> MergeFallbacks(const std::vector<Fallback>& start, const std::vector<Fallback>& kyty) {
+	std::vector<Fallback> out;
+	for (const auto& f: start) {
+		const bool newer = std::any_of(kyty.begin(), kyty.end(), [&](const Fallback& k) { return k.row == f.row; });
+		if (!newer && out.size() < kMaxFallbacks) out.push_back(f);
+	}
+	for (const auto& f: kyty) {
+		if (out.size() < kMaxFallbacks) out.push_back(f);
+	}
+	return out;
+}
+std::string FallbackText(const Fallback& f) {
+	return "asked " + f.asked + ", running " + f.running + (f.why.empty() ? std::string() : ": " + f.why);
+}
+
 std::string StatusLine(const Plan& plan, const TitleCaps& caps, const ImageSettings& s, const DisplayState& disp) {
 	std::string line = "Renders ";
 	const bool  drs  = caps.backend == Backend::Table || caps.backend == Backend::Step || caps.backend == Backend::Bounds;
@@ -494,11 +616,16 @@ std::string StatusLine(const Plan& plan, const TitleCaps& caps, const ImageSetti
 		} else if (caps.ps5_h > 0) {
 			line += " (" + std::to_string(static_cast<int>(std::lround(100.0 * h / caps.ps5_h))) + " %)";
 		}
+	} else if (s.render.kind == RenderResolution::Kind::Scale && caps.backend != Backend::None) {
+		// Scale before its base size is known (Ghost of Yotei: the mode's best size, found by a probe): the game's size
+		// renders until then, and the line says which choice waits (gaps.md G42)
+		line += "the game's size (Scale " + std::to_string(s.render.value) + " % once the mode's best size is known)";
 	} else {
 		line += "the game's size";
 	}
 	const bool kyty = caps.profile && s.upscaler != Upscaler::Game;
-	if (kyty && s.source == Source::Pssr && caps.pssr_path) line += " \xc2\xb7 PSSR";
+	const bool pssr_refused = std::any_of(plan.fallbacks.begin(), plan.fallbacks.end(), [](const Fallback& f) { return f.row == "source"; });
+	if (kyty && s.source == Source::Pssr && caps.pssr_path && !pssr_refused) line += " \xc2\xb7 PSSR"; // (refused: its fallback says so)
 	line += std::string(" \xe2\x86\x92 ") + (caps.profile ? OptionLabel(RowKey::Upscaler, static_cast<int>(s.upscaler)) : "the game's upscaler");
 	line += " \xe2\x86\x92 " + std::to_string(plan.output_h) + "p";
 	line += std::string(" \xc2\xb7 FG ") + (s.framegen == FrameGen::Off ? "off" : OptionLabel(RowKey::FrameGen, static_cast<int>(s.framegen)));
@@ -509,6 +636,9 @@ std::string StatusLine(const Plan& plan, const TitleCaps& caps, const ImageSetti
 	} else { // (the refresh rate not known: the catalog's words)
 		line += std::string(" \xc2\xb7 cap: ") + OptionLabel(RowKey::FpsCap, 1 + std::min(s.fps_cap, 2));
 	}
+	// What does not run as asked (G47): the first two, then a count
+	for (size_t i = 0; i < plan.fallbacks.size() && i < 2; i++) line += " \xc2\xb7 " + FallbackText(plan.fallbacks[i]);
+	if (plan.fallbacks.size() > 2) line += " \xc2\xb7 +" + std::to_string(plan.fallbacks.size() - 2) + " more";
 	return line;
 }
 
@@ -590,6 +720,12 @@ std::string PlanJson(const Plan& plan, const TitleCaps& caps, const ImageSetting
 			j += std::string(i == 0 ? "" : ", ") + "{\"value\": " + Json(r.values[i].value) + ", \"label\": " + Json(r.values[i].label) + "}";
 		}
 		j += "]}";
+	}
+	j += "], \"fallbacks\": [";
+	for (size_t i = 0; i < plan.fallbacks.size() && i < kMaxFallbacks; i++) {
+		const auto& f = plan.fallbacks[i];
+		j += std::string(i == 0 ? "" : ", ") + "{\"row\": " + Json(f.row) + ", \"asked\": " + Json(f.asked) + ", \"running\": " +
+		     Json(f.running) + ", \"why\": " + Json(f.why) + ", \"source\": " + Json(f.source) + ", \"text\": " + Json(FallbackText(f)) + "}";
 	}
 	return j + "]}\n";
 }

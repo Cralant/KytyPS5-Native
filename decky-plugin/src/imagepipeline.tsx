@@ -1,7 +1,7 @@
-import { DialogControlsSection, DialogControlsSectionHeader, DropdownItem, Field } from "@decky/ui";
+import { DialogButton, DialogControlsSection, DialogControlsSectionHeader, DropdownItem, Field, Navigation } from "@decky/ui";
 import { ReactNode, useEffect, useState } from "react";
 import catalog from "./imageOptions.json"; // (beta/image-options.json, copied by tools/image-options/gen_image_options.py)
-import { getImagePlan, ImagePlanInfo, PlanOption, PlanRow, Result, setImageOption } from "./api";
+import { getImagePlan, ImagePlanInfo, MAKO_LICENSE_URL, PlanOption, PlanRow, Result, setImageOption } from "./api";
 
 // The game page's image pipeline rows (image-pipeline-design.md section 7): the same rows, groups, labels and
 // descriptions as Kyty's Home menu (Graphics tab), from the one catalog (beta/image-options.json; its copy here is
@@ -62,12 +62,15 @@ export function ImagePipelineSection(props: {
   };
   const item = (row: CatRow) => {
     const pr = planRow(row.key);
-    const value = info.values[row.menu_key] ?? "default";
+    // Output's 4K is a 2160 line (the option value ""): over a title default's output it must be written (G41)
+    const isOut = row.menu_key === "KYTY_UPSCALE_OUTPUT";
+    const raw = info.values[row.menu_key];
+    const value = raw === undefined ? "default" : isOut && raw === "2160" ? "" : raw;
     const selected = row.options.find((o) => o.value === value);
-    // An option whose value is "" (Output's 4K) is the default (no line); else "Default" leaves the line out.
+    // An option whose value is "" is the default (no line), except Output's 4K; else "Default" leaves the line out.
     const mapped = row.options.map((o) => {
       const po = pr?.options.find((x) => x.value === o.value);
-      return { data: o.value === "" ? "default" : o.value, label: po && !po.ok ? `${o.label} (${po.hint || reasonText(po.reason)})` : o.label };
+      return { data: o.value === "" && !isOut ? "default" : o.value, label: po && !po.ok ? `${o.label} (${po.hint || reasonText(po.reason)})` : o.label };
     });
     const opts = mapped.some((o) => o.data === "default") ? mapped : [{ data: "default", label: "Default" }, ...mapped];
     const env = info.env_sets[row.menu_key];
@@ -84,7 +87,7 @@ export function ImagePipelineSection(props: {
         label={row.label}
         description={description}
         rgOptions={opts}
-        selectedOption={value === "" ? "default" : value}
+        selectedOption={value === "" && !isOut ? "default" : value}
         disabled={!!pr?.reason}
         onChange={(o) => change(row, o.data === "default" ? "default" : o.data)}
       />
@@ -92,7 +95,8 @@ export function ImagePipelineSection(props: {
   };
   const rows = (group: string) =>
     catalog.rows
-      .filter((r) => r.group === group && r.options.length > 0 && r.menu_key !== "KYTY_RENDER_RESOLUTION" && shown(r.key))
+      // (Pro console mode: the game page's PS5 Pro mode row, which writes the env file)
+      .filter((r) => r.group === group && r.options.length > 0 && r.menu_key !== "KYTY_RENDER_RESOLUTION" && r.menu_key !== "KYTYPS5_TRINITY" && shown(r.key))
       .map(item);
   const advanced = rows("advanced");
   return (
@@ -104,8 +108,22 @@ export function ImagePipelineSection(props: {
         ) : (
           <Field label={reasonText("start_once")} description="Every row is shown until then." focusable />
         )}
+        {/* What ran in place of what was asked at the game's last start (G47: never a silent fallback) */}
+        {(plan?.fallbacks || []).map((f, i) => (
+          <Field key={`fb${i}`} label="Not running as chosen" description={f.text} focusable />
+        ))}
+        {plan && info.stale ? (
+          <Field label="Changed since the game last ran" description="The status and greyed options above are from that start; the next start checks the new choices." focusable />
+        ) : null}
         {shown("render") ? props.renderRows : null}
         {rows("graphics")}
+        {shown("framegen") ? (
+          <Field label="MAKO FG licence" description="MAKO FG by Eugenio Segala, CC BY-NC 4.0: non-commercial use, with credit to the author" childrenContainerWidth="fixed">
+            <DialogButton onClick={() => Navigation.NavigateToExternalWeb(MAKO_LICENSE_URL)} style={{ minWidth: "11em" }}>
+              Open licence
+            </DialogButton>
+          </Field>
+        ) : null}
       </DialogControlsSection>
       <DialogControlsSection>
         <DialogControlsSectionHeader>{catalog.groups.find((g) => g.key === "display")?.label}</DialogControlsSectionHeader>
