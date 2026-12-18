@@ -494,6 +494,36 @@ add_executable(lru_cache_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(lru_cache_tests PRIVATE ${inc_headers})
 
+add_executable(rpf9_archive_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/Rpf9ArchiveTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/rpf9Archive.cpp"
+)
+target_include_directories(rpf9_archive_tests PRIVATE ${inc_headers})
+
+add_executable(gfx_abc_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GfxAbcTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxAbc.cpp"
+)
+target_include_directories(gfx_abc_tests PRIVATE ${inc_headers})
+
+add_executable(gfx_movie_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GfxMovieTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxMovie.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxSvg.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxAbc.cpp"
+)
+target_include_directories(gfx_movie_tests PRIVATE ${inc_headers})
+
+add_executable(pad_glyphs_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/PadGlyphsTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/padGlyphs.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxMovie.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxSvg.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxAbc.cpp"
+	"${KYTY_SOURCE_DIR}/loader/rpf9Archive.cpp"
+)
+target_include_directories(pad_glyphs_tests PRIVATE ${inc_headers})
+
 add_executable(game_restart_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/GameRestartTests.cpp"
 )
@@ -851,6 +881,10 @@ if(BUILD_TESTING)
 	add_test(NAME vdecsw COMMAND $<TARGET_FILE:vdecsw_tests>)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
+	add_test(NAME rpf9_archive COMMAND $<TARGET_FILE:rpf9_archive_tests>)
+	add_test(NAME gfx_abc COMMAND $<TARGET_FILE:gfx_abc_tests>)
+	add_test(NAME gfx_movie COMMAND $<TARGET_FILE:gfx_movie_tests>)
+	add_test(NAME pad_glyphs COMMAND $<TARGET_FILE:pad_glyphs_tests>)
 	add_test(NAME game_restart COMMAND $<TARGET_FILE:game_restart_tests>)
 	add_test(NAME video_out_vrr COMMAND $<TARGET_FILE:video_out_vrr_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
@@ -996,6 +1030,10 @@ if(BUILD_TESTING)
 		vdecsw_tests
 		bit_array_tests
 		lru_cache_tests
+		rpf9_archive_tests
+		gfx_abc_tests
+		gfx_movie_tests
+		pad_glyphs_tests
 		game_restart_tests
 		video_out_vrr_tests
 		common_tests
@@ -1105,6 +1143,15 @@ add_custom_target(kyty_touch_cursors
 	VERBATIM)
 add_dependencies(kyty_emulator kyty_touch_cursors)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/cursors" DESTINATION assets)
+
+# KYTY_PAD_GLYPHS: GTA VI's Settings controller pictures (loader/padGlyphs.h; assets/pad-glyphs/README.md)
+add_custom_target(kyty_pad_glyph_pictures
+	COMMAND ${CMAKE_COMMAND} -E copy_directory
+		"${CMAKE_CURRENT_SOURCE_DIR}/assets/pad-glyphs"
+		"$<TARGET_FILE_DIR:kyty_emulator>/assets/pad-glyphs"
+	VERBATIM)
+add_dependencies(kyty_emulator kyty_pad_glyph_pictures)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/pad-glyphs" DESTINATION assets)
 
 set(KYTY_NOTO_SANS_FONTS
 	"${KYTY_NOTO_SANS_DIR}/NotoSans-Regular.ttf"

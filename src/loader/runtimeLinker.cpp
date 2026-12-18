@@ -29,6 +29,7 @@
 #include "loader/jit.h"
 #include "loader/addressProbe.h"
 #include "loader/liveRenderScale.h"
+#include "loader/padGlyphs.h"
 #include "loader/renderResolution.h"
 #include "loader/renderDrsBounds.h"
 #include "loader/renderFixedTier.h"
@@ -1936,6 +1937,11 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	}
 	// PPSA38500 graphics settings: off unless KYTY_GRAPHICS_SETTINGS names a file (loader/graphicsSettings.h).
 	GraphicsSettings::Initialize(m_programs.empty() ? nullptr : m_programs.front());
+	// KYTY_PAD_GLYPHS (off by default; GTA VI 01.002.001 only, checks its bytes): the controller-glyph switch's prompt
+	// archive, signature skip and platform tag, after the user's game patches and before the game runs
+	if (!m_programs.empty()) {
+		PadGlyphs::Setup(m_programs.front()->base_vaddr, m_programs.front()->base_size);
+	}
 	Common::WriteFpEnv(Common::GuestFpEnv);
 	if (libc != nullptr && libc->dynamic_info->init_vaddr != 0) {
 		StartModule(libc, 0, nullptr, nullptr);
