@@ -103,6 +103,7 @@ inline constexpr Option kOptions_framegen[] = {
     {"fsr3", "fsr3", "FSR 3.1.4 FG (2x)", "AMD FSR 3.1.4 frame generation (FidelityFX SDK 1.1.4) run by Kyty, with Kyty's fixes, from the game's depth and motion."},
     {"fsr3_dynamic", "fsr3_dynamic", "FSR 3.1.4 FG (dynamic 60)", "Generates only the frames the game misses for a steady 60: none at 60 fps, 15 a second at 45, one per real frame at 30, two at 20. Less generated picture near 60 than 2x, but less even pacing. AMD FSR 3.1.4 frame generation (FidelityFX SDK 1.1.4) run by Kyty, with Kyty's fixes."},
     {"mako", "mako", "MAKO FG (2x)", "MAKO FG by Eugenio Segala, CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/), non-commercial; its model files come from your own MAKO FG package. Runs in Kyty with the real frame drawn ahead, the HUD mask and the pacing lead (each under Advanced)."},
+    {"mako_dynamic", "mako_dynamic", "MAKO FG (dynamic 60)", "Generates only the frames the game misses for a steady 60, at the time each refresh shows: none at 60 fps, 15 a second at 45, one per real frame at 30, two at 20. Less generated picture near 60 than 2x, but less even pacing. MAKO FG by Eugenio Segala, CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/), non-commercial; its model files come from your own MAKO FG package. Kyty's runtime only."},
 };
 inline constexpr Option kOptions_output[] = {
     {"game", "", "4K (PS5)", "The 4K output a PS5 reports."},
@@ -152,7 +153,7 @@ inline constexpr Row kRows[] = {
     {"source", "Image source", nullptr, "graphics", "KYTY_IMAGE_SOURCE", "What the upscaler is fed. Standard: the game's TAA inputs. PSSR: the game's PS5 Pro image path (colour, depth, motion, jitter); the chosen upscaler runs on it.", kOptions_source, 2},
     {"sharpen", "Sharpening", nullptr, "graphics", "KYTY_SHARPEN", "One sharpening for the picture: the upscaler's own with a Kyty upscaler (RCAS in FSR 3.1.4, the helper's in HLX), AMD CAS otherwise. Never both.", kOptions_sharpen, 12},
     {"despeckle", "Despeckle", nullptr, "graphics", "KYTY_HLX_DESPECKLE", "Cleans the game's picture before the upscaler on the composite route.", kOptions_despeckle, 3},
-    {"framegen", "Frame generation", nullptr, "graphics", "KYTY_FRAMEGEN", "One generated frame between two real ones: the screen shows twice the game's frame rate.", kOptions_framegen, 4},
+    {"framegen", "Frame generation", nullptr, "graphics", "KYTY_FRAMEGEN", "One generated frame between two real ones: the screen shows twice the game's frame rate.", kOptions_framegen, 5},
     {"output", "Output", nullptr, "display", "KYTY_UPSCALE_OUTPUT", "How big the upscaled image is before Kyty shows it; the screen shows it scaled.", kOptions_output, 4},
     {"fps_cap", "Frame rate cap", nullptr, "display", "KYTY_FLIP_RATE", "How often the game may show a new frame. A game whose timing follows its frames can run too fast without its own cap.", kOptions_fps_cap, 4},
     {"hlx_backend", "HLX DLSS backend", nullptr, "advanced", "KYTY_HLX_BACKEND", "The graphics API the HLX helper runs DLSS on. D3D12 measured faster (4.4 against 5.4 ms, GTA VI at 4K).", kOptions_hlx_backend, 2},
@@ -172,6 +173,7 @@ inline constexpr Text kReasons[] = {
     {"sdr_only", "SDR only"},
     {"untested", "Not checked on this game yet"},
     {"missing:mako_package", "Needs the MAKO FG package"},
+    {"missing:mako_dynamic", "Not in this Kyty build"},
     {"missing:hlx_full", "Not in this HelixSR release"},
     {"missing:hlx_helper", "The HLX helper is not on this PC"},
     {"missing:helixsr", "No HelixSR release on this PC"},
