@@ -694,6 +694,9 @@ struct Presenter::Impl {
 	// and the next one, predicted at fg_flip_t + mako_interval + mako_latency.
 	double                               fg_flip_t    = 0;
 	double                               mako_latency = 0;
+	// KYTY_MAKO_FG_PACE_LEAD=1: how much earlier than its time the real frame is asked for, so that Present() has
+	// returned at that time (wake-up and Present() itself); smoothed from each paced real frame, 0..2 ms.
+	double                               mako_lead    = 0;
 	// Last, so it is destroyed first: its event thread stops before anything else goes.
 	std::unique_ptr<DirectPresenter> direct;
 };
@@ -3025,6 +3028,22 @@ static double SteadySec();
 // the generated frame (p50, n=1), and was then held the 8.33 ms minimum in 69 % of intervals. Skipped (the pass is
 // drawn at its time as before) when no image can be had without waiting, for an animating system overlay, a direct
 // flip, an HDR or size change. Uses the images drawn ahead outside frame generation (at most kAheadImages).
+// KYTY_MAKO_FG_PACE_LEAD=1 (read once, off by default; MAKO FG's paced 2x only): the real frame is asked for early by
+// how late its Present() returned behind its time so far (smoothed, 0..2 ms; mako_lead), so it goes to the display at
+// its time. Without it the present thread wakes at the time and then presents: in GTA VI Kyty's present returned
+// 0.6-0.8 ms after the time (p50, 2026-12-18), and the real frame reached the display about 1 ms past midway.
+static bool MakoPaceLead() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MAKO_FG_PACE_LEAD");
+		const bool  b = v != nullptr && v[0] == '1';
+		if (b && MakoFrameGen::Selected()) {
+			std::fprintf(stderr, "[MAKO FG] pacing: real frame asked for early by its measured lateness (KYTY_MAKO_FG_PACE_LEAD=1)\n");
+		}
+		return b;
+	}();
+	return on;
+}
+
 static bool MakoDrawAhead() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_MAKO_FG_DRAW_AHEAD");
@@ -3076,6 +3095,7 @@ void Presenter::Impl::DrawRealAhead(Frame& real) {
 //  G <t>   its generated frame presented (Present() returned)
 //  D <t>   the generated frame seen done on the GPU (PendingFrameIn)
 //  W <ms>  the real frame's wait from D
+//  Q <t>   the present thread took the real frame (before Present())
 //  R <t>   the real frame presented (Present() returned), followed by 1 on time or 0 early
 // At most 400000 lines; flushed every 256.
 static void MakoPaceLog(char kind, double value, int extra = -1) {
@@ -3117,18 +3137,21 @@ bool Presenter::Impl::PresentPendingReal() {
 	if (main.frame != nullptr && main.frame != fg_real) {
 		frames.Release(main.frame);
 	}
-	int pace_on_time = -1;
+	int          pace_on_time = -1;
+	const double pace_due     = fg_gen_ready != 0 && fg_real_wait != 0 ? fg_gen_ready + fg_real_wait : 0;
 	if (fg_real_wait != 0) { // (MAKO FG pacing: shown at its time, or early because the next flip came first)
 		static uint64_t paced = 0, early = 0;
-		const bool      on_time = fg_gen_ready != 0 && SteadySec() >= fg_gen_ready + fg_real_wait - 0.0005;
+		const double    lead    = MakoPaceLead() ? mako_lead : 0.0;
+		const bool      on_time = fg_gen_ready != 0 && SteadySec() >= fg_gen_ready + fg_real_wait - lead - 0.0005;
+		MakoPaceLog('Q', SteadySec());
 		pace_on_time            = on_time ? 1 : 0;
 		(on_time ? paced : early)++;
 		if ((paced + early) % 1200 == 0) {
 			std::fprintf(stderr,
 			             "[MAKO FG] pacing: %llu real frames at their time, %llu early (the next flip came first); interval %.1f ms, "
-			             "generated frame done %.1f ms after its flip (smoothed)\n",
+			             "generated frame done %.1f ms after its flip (smoothed); lead %.2f ms\n",
 			             static_cast<unsigned long long>(paced), static_cast<unsigned long long>(early), mako_interval * 1000.0,
-			             mako_latency * 1000.0);
+			             mako_latency * 1000.0, lead * 1000.0);
 		}
 	}
 	main    = {fg_real, 0, false};
@@ -3136,7 +3159,12 @@ bool Presenter::Impl::PresentPendingReal() {
 	fg_real_wait = 0;
 	Present();
 	if (pace_on_time >= 0) {
-		MakoPaceLog('R', SteadySec(), pace_on_time);
+		const double done = SteadySec();
+		MakoPaceLog('R', done, pace_on_time);
+		if (MakoPaceLead() && pace_on_time == 1 && pace_due != 0) {
+			// Asked for at due - lead; returned at `done`: move the lead by a tenth of what is left.
+			mako_lead = std::clamp(mako_lead + 0.1 * (done - pace_due), 0.0, 0.002);
+		}
 	}
 	return true;
 }
@@ -3336,7 +3364,7 @@ double Presenter::PendingFrameIn() {
 		MakoPaceLog('D', now);
 		MakoPaceLog('W', impl.fg_real_wait * 1000.0);
 	}
-	return impl.fg_gen_ready + impl.fg_real_wait - now;
+	return impl.fg_gen_ready + impl.fg_real_wait - (MakoPaceLead() ? impl.mako_lead : 0.0) - now;
 }
 
 DirectPresenter* Presenter::Direct() const noexcept {
