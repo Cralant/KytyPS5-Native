@@ -165,6 +165,9 @@ std::atomic<int> g_preset {0};     // Preset
 std::atomic<int> g_output_h {0};   // HLX output height (1440, 1800); 0 the title's own output
 std::atomic<bool> g_output_kept_told {false}; // hlx_output_kept logged (once a run)
 std::atomic<bool> g_full_missing {false};     // HLX FSR 4 Full asked for at start, its DLL missing: Lite runs (FallbackTick)
+std::atomic<uint32_t> g_hlx_runs {0};         // the helper's backend from its layout reply (Wire::Runs; 0 unknown: G50)
+std::mutex            g_hlx_runs_mutex;
+std::string           g_hlx_runs_why;         // (g_hlx_runs_mutex) why not the backend asked for
 std::atomic<int> g_sharpness {-1}; // FSR 3.1 (Kyty) RCAS sharpness in tenths (0 off .. 10); -1 what the title passes
 std::atomic<bool> g_hlx_reset {true}; // the next HLX frame starts a new history (activation, resolution change)
 // KYTY_NATIVE_UPSCALER: test modes (probe/roundtrip/passthrough) fix the mode; "hlx" only sets the initial choice.
@@ -950,7 +953,15 @@ bool ConnectHlx(uint64_t total, uint32_t pssr_flags) {
 	m.msg_controllen = sizeof(ctl);
 	int  fds[6]      = {-1, -1, -1, -1, -1, -1};
 	bool got         = false;
-	if (recvmsg(s, &m, MSG_CMSG_CLOEXEC) == sizeof(rep) && rep.status == 0) {
+	const ssize_t rn = recvmsg(s, &m, MSG_CMSG_CLOEXEC);
+	if ((rn == static_cast<ssize_t>(sizeof(rep)) || rn == static_cast<ssize_t>(Wire::kLayoutReplyV1)) && rep.status == 0) {
+		// (an older helper's reply ends before runs: unknown, G50)
+		const bool known = rn == static_cast<ssize_t>(sizeof(rep)) && rep.runs_magic == Wire::kRunsMagic;
+		g_hlx_runs       = known ? rep.runs : static_cast<uint32_t>(Wire::kRunsUnknown);
+		{
+			std::lock_guard lock(g_hlx_runs_mutex);
+			g_hlx_runs_why = known ? std::string(rep.why, strnlen(rep.why, sizeof(rep.why))) : std::string();
+		}
 		if (auto* c = CMSG_FIRSTHDR(&m); c != nullptr && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(fds))) {
 			std::memcpy(fds, CMSG_DATA(c), sizeof(fds));
 			got = true;
@@ -979,7 +990,8 @@ bool ConnectHlx(uint64_t total, uint32_t pssr_flags) {
 	timeval tv {0, 500000}; // a frame the server cannot finish in 0.5 s keeps the title's FSR3 output
 	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	g_hlx = s;
-	LogJson("{\"event\":\"hlx_connected\",\"flags\":\"0x%x\"}", l.flags);
+	LogJson("{\"event\":\"hlx_connected\",\"flags\":\"0x%x\",\"runs\":\"%s\"}", l.flags,
+	        g_hlx_runs.load() == Wire::kRunsVulkan ? "vulkan" : g_hlx_runs.load() == Wire::kRunsD3d12 ? "d3d12" : "unknown");
 	if (g_upscaler.load() == static_cast<int>(UpscalerKind::Hlx) && g_hlx_spawned_full.load() != 1) {
 		HlxTierStart(); // (HLX FSR 4 only: Full, DLSS and FSR 3.1 have no tiers)
 	}
@@ -4098,6 +4110,23 @@ void FallbackTick() {
 			running = game, why = "HDR output, and the game's profile has no HDR composite";
 		} else if (g_full_missing.load()) {
 			running = UpscalerName(UpscalerKind::Hlx), why = "HLX FSR 4.1.2 Full is not in this HelixSR release";
+		}
+	}
+	// The HLX DLSS backend row (G50): Vulkan asked, the helper says it serves on D3D12 (an older helper says nothing:
+	// unknown, not reported). The helper reads KYTYPS5_HLX_BACKEND, else KYTY_HLX_BACKEND (hlx_vulkan.cpp).
+	{
+		const char* b = std::getenv("KYTYPS5_HLX_BACKEND");
+		if (b == nullptr || b[0] == '\0') b = std::getenv("KYTY_HLX_BACKEND");
+		const bool vulkan_asked = b != nullptr && std::strcmp(b, "vulkan") == 0;
+		if (vulkan_asked && up == UpscalerKind::HlxDlss && g_hlx >= 0 && g_hlx_runs.load() == Wire::kRunsD3d12) {
+			std::string w;
+			{
+				std::lock_guard lock(g_hlx_runs_mutex);
+				w = g_hlx_runs_why;
+			}
+			ImagePipeline::ReportFallback("hlx_backend", "Vulkan", "D3D12", w.empty() ? "the helper did not take its Vulkan route" : w);
+		} else {
+			ImagePipeline::ClearFallback("hlx_backend");
 		}
 	}
 	if (running.empty()) {
