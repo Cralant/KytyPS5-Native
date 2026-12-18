@@ -641,6 +641,11 @@ target_include_directories(pad_haptics_tests PRIVATE ${inc_headers})
 # The Home menu's and Decky's Render resolution choice (loader/renderResolution.h, header only).
 add_executable(render_resolution_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RenderResolutionTests.cpp")
 target_include_directories(render_resolution_tests PRIVATE ${inc_headers})
+add_executable(image_pipeline_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ImagePipelineTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/native_gpu/imagePipeline.cpp")
+target_link_libraries(image_pipeline_tests nlohmann_json::nlohmann_json)
+target_include_directories(image_pipeline_tests PRIVATE ${inc_headers})
+target_compile_definitions(image_pipeline_tests PRIVATE KYTY_IMAGE_OPTIONS_JSON="${CMAKE_CURRENT_SOURCE_DIR}/beta/image-options.json")
 
 add_executable(controller_settings_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ControllerSettingsTests.cpp"
@@ -910,6 +915,7 @@ if(BUILD_TESTING)
 	add_test(NAME pad_haptics COMMAND $<TARGET_FILE:pad_haptics_tests>)
 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
 	add_test(NAME render_resolution COMMAND $<TARGET_FILE:render_resolution_tests>)
+	add_test(NAME image_pipeline COMMAND $<TARGET_FILE:image_pipeline_tests>)
 	add_test(NAME pad_follow COMMAND $<TARGET_FILE:pad_follow_tests>)
 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
@@ -1054,6 +1060,7 @@ if(BUILD_TESTING)
 		pad_haptics_tests
 		controller_settings_tests
 		render_resolution_tests
+		image_pipeline_tests
 		pad_follow_tests
 		host_input_tests
 		save_data_memory_tests

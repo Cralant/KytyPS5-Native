@@ -1,6 +1,8 @@
 #include "graphics/presentation/gameMenu.h"
 
 #include "graphics/native_gpu/nativeShadow.h"
+#include "graphics/native_gpu/imageOptionsCatalog.h"
+#include "graphics/native_gpu/imagePipeline.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/deckyBundle.h"
 #include "graphics/presentation/exitVideo.h"
@@ -32,6 +34,8 @@
 #include <array>
 #include <atomic>
 #include <cfloat>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -119,6 +123,7 @@ std::mutex            g_mutex;
 MenuState             g_state;
 std::atomic<bool>     g_open {false};
 std::atomic<uint64_t> g_revision {0};
+std::atomic<bool>     g_plan_dirty {false}; // the plan file: write at the next overlay frame (PlanFileTick)
 std::string g_cheat_message;
 
 // Window thread only: Share and Options held, for the combination.
@@ -186,7 +191,13 @@ struct NextStart {
 	std::string output; // KYTY_UPSCALE_OUTPUT line ("" none: the 4K the PS5 reports)
 	std::string hlx_backend; // KYTY_HLX_BACKEND line ("" none: the env file's, else D3D12)
 	std::string render; // KYTY_RENDER_RESOLUTION line ("" none: the title default; loader/renderResolution.h)
+	// The image pipeline's next-start rows (menu V2, imagePipeline.h); "" none: the env file's or Kyty's default.
+	std::string source;     // KYTY_IMAGE_SOURCE: standard | pssr
+	std::string framegen;   // KYTY_FRAMEGEN for the next start (MAKO FG chosen without it at start, or FSR 3 with it)
+	std::string fit;        // KYTY_UPSCALER_FIT: 0 | 1
+	std::string mako[4];    // KYTY_MAKO_FG_RUNTIME, _DRAW_AHEAD, _HUD_MASK, _PACE_LEAD
 };
+constexpr const char* kMakoKeys[4] = {"KYTY_MAKO_FG_RUNTIME", "KYTY_MAKO_FG_DRAW_AHEAD", "KYTY_MAKO_FG_HUD_MASK", "KYTY_MAKO_FG_PACE_LEAD"};
 std::mutex g_next_mutex;
 NextStart  g_next;
 NextStart  g_next0; // the menu file's choices as this start read them (menu V2's restart count)
@@ -206,6 +217,12 @@ NextStart NextStartChoice() {
 				if (l.rfind("KYTY_UPSCALE_OUTPUT=", 0) == 0) g_next.output = l.substr(20);
 				if (l.rfind("KYTY_HLX_BACKEND=", 0) == 0) g_next.hlx_backend = l.substr(17);
 				if (l.rfind("KYTY_RENDER_RESOLUTION=", 0) == 0) g_next.render = l.substr(23);
+				if (l.rfind("KYTY_IMAGE_SOURCE=", 0) == 0) g_next.source = l.substr(18);
+				if (l.rfind("KYTY_UPSCALER_FIT=", 0) == 0) g_next.fit = l.substr(18);
+				for (int i = 0; i < 4; i++) {
+					const std::string k = std::string(kMakoKeys[i]) + "=";
+					if (l.rfind(k, 0) == 0) g_next.mako[i] = l.substr(k.size());
+				}
 			}
 			std::fclose(f);
 		}
@@ -261,6 +278,14 @@ std::vector<std::string> OutputChoices() {
 		if (h == "1800" || h == "1440" || h == "1080") out.push_back(h);
 	}
 	return out;
+}
+
+// A render preset's height at the 4K output (catalog preset_heights; 0: none, dynamic or not a preset).
+int PresetHeightOf(const std::string& p) {
+	for (const auto& ph: ImagePipeline::Catalog::kPresetHeights) {
+		if (p == ph.preset) return ph.height;
+	}
+	return 0;
 }
 
 std::string RenderChoiceName(const std::string& p) {
@@ -685,6 +710,157 @@ std::string HlxBackendNext() { // "vulkan", or anything else (D3D12)
 }
 
 // The note under the Upscaling page's rows for the selected row ("" none).
+// ---- menu V2: the image pipeline's view of this title (graphics/native_gpu/imagePipeline.h) ----
+// The Graphics tab's rows, their greyed options with reasons, the memory and status lines come from
+// ImagePipeline::Resolve over what Kyty knows of the title now. The engine still applies its own rules.
+namespace IP = ImagePipeline;
+constexpr const char* kUpscalerKeys[] = {"game", "hlx_fsr4", "hlx_dlss_e", "fsr3", "hlx_fsr4_full"}; // UpscalerKind's order
+static_assert(std::size(kUpscalerKeys) == static_cast<size_t>(NativeUpscaler::UpscalerKind::Count));
+IP::Upscaler IpUpscaler(NativeUpscaler::UpscalerKind k) {
+	return IP::UpscalerOf(kUpscalerKeys[static_cast<int>(k)]);
+}
+NativeUpscaler::UpscalerKind KindOf(IP::Upscaler u) {
+	for (int i = 0; i < static_cast<int>(std::size(kUpscalerKeys)); i++) {
+		if (std::strcmp(kUpscalerKeys[i], IP::UpscalerValue(u)) == 0) return static_cast<NativeUpscaler::UpscalerKind>(i);
+	}
+	return NativeUpscaler::UpscalerKind::Game;
+}
+// KYTY_FRAMEGEN values whose FSR 3 cadence is not fixed 2x (nativeUpscaler.cpp: auto starts when slow, fsr3_dynamic
+// changes the cadence): the PSSR route takes neither (pssrUnlockInstall.h; gaps.md G32).
+bool FgNotFixed(const char* v) {
+	return v != nullptr && (std::strcmp(v, "fsr3_dynamic") == 0 || std::strcmp(v, "auto") == 0);
+}
+IP::FrameGen IpFrameGen(NativeUpscaler::FrameGenMode m) {
+	using NativeUpscaler::FrameGenMode;
+	return m == FrameGenMode::Off ? IP::FrameGen::Off : m == FrameGenMode::Mako ? IP::FrameGen::Mako : IP::FrameGen::Fsr3;
+}
+NativeUpscaler::FrameGenMode ModeOf(IP::FrameGen f) {
+	using NativeUpscaler::FrameGenMode;
+	return f == IP::FrameGen::Off ? FrameGenMode::Off : f == IP::FrameGen::Mako ? FrameGenMode::Mako : FrameGenMode::Fsr3;
+}
+// MAKO FG's files on this PC: a package or program named, or the model the Decky plugin downloads (makoRuntime.cpp).
+bool MakoPackage() {
+	static const bool there = [] {
+		const auto set = [](const char* n) {
+			const char* v = std::getenv(n);
+			return v != nullptr && v[0] != '\0';
+		};
+		if (set("KYTY_MAKO_FG_PACKAGE") || set("KYTY_MAKO_FG_HOST")) return true;
+		std::string dir;
+		if (const char* x = std::getenv("XDG_DATA_HOME"); x != nullptr && x[0] == '/') {
+			dir = std::string(x) + "/KytyPS5-Native/mako-fg/model";
+		} else if (const char* h = std::getenv("HOME"); h != nullptr && h[0] == '/') {
+			dir = std::string(h) + "/.local/share/KytyPS5-Native/mako-fg/model";
+		}
+		std::error_code ec;
+		return !dir.empty() && std::filesystem::exists(dir + "/weights.bin", ec);
+	}();
+	return there;
+}
+std::vector<int> EnvHeights(const char* name) {
+	std::vector<int> out;
+	for (const auto& h: SplitList(std::getenv(name))) {
+		if (const int v = std::atoi(h.c_str()); v > 0 && out.size() < 8) out.push_back(v);
+	}
+	return out;
+}
+// A MAKO FG Advanced row's value: the menu file's next-start line, else this start's environment, else the default.
+bool MakoOn(const NextStart& n, int i) {
+	if (i == 0) { // the runtime: kyty | host
+		const std::string& v = n.mako[0];
+		if (!v.empty()) return v == "kyty";
+		const char* e = std::getenv(kMakoKeys[0]);
+		if (e != nullptr && e[0] != '\0') return std::strcmp(e, "kyty") == 0;
+		return std::getenv("KYTY_MAKO_FG_HOST") == nullptr;
+	}
+	if (!n.mako[i].empty()) return n.mako[i] != "0";
+	const char* e = std::getenv(kMakoKeys[i]);
+	return e == nullptr || e[0] == '\0' || e[0] == '1';
+}
+struct V2Image {
+	IP::TitleCaps     caps;
+	IP::ImageSettings now, want; // in use, and with the staged and next-start choices
+	IP::DisplayState  disp;
+	IP::Plan          plan_now, plan;
+};
+V2Image V2ImageNow() {
+	using namespace NativeUpscaler;
+	V2Image          im;
+	const RrView     v    = RrViewNow();
+	const Staged     st   = StagedNow();
+	const NextStart  next = NextStartChoice();
+	const auto&      t    = RunningTitle();
+	auto&            c    = im.caps;
+	c.title_id            = t.id;
+	c.backend             = static_cast<IP::Backend>(static_cast<int>(v.backend)); // (the same order)
+	c.backend_unavailable = v.unavailable;
+	c.backend_live        = v.live;
+	c.profile             = TitleSupported();
+	c.despeckle_route     = DespeckleApplies(UpscalerKind::Hlx);
+	c.outputs_kyty        = EnvHeights("KYTY_MENU_OUTPUT_HLX");
+	c.outputs_game        = EnvHeights("KYTY_MENU_OUTPUT_GAME");
+	c.pssr_path           = std::string(IP::Catalog::CanonicalTitle(t.id.c_str())) == "PPSA38500" && t.version == "01.002.001"; // (pssrUnlock.h)
+	c.fg_guides           = c.profile; // (the menu offers FSR 3 on every title with a profile)
+	c.hudless             = FgHasHudless();
+	c.mako_package        = MakoPackage();
+	c.mako_at_start       = MakoFrameGen::Selected();
+	c.hlx_full            = UpscalerAvailable(UpscalerKind::HlxFull);
+	c.hlx_backend_row     = HlxBackendOffered();
+	c.preset_rows         = v.backend == RrBackend::None && RenderChoices().size() > 1; // (the preset patches: G15)
+	c.ps5_h               = v.ps5_h;
+	c.output_h            = v.output_h > 0 ? v.output_h : 2160;
+	auto& n               = im.now;
+	n.render              = RrShownChoice(v).c;
+	n.render_h            = v.backend != RrBackend::None ? RrHeight(v, n.render) : 0;
+	if (c.preset_rows) { // the next start's preset as Fixed at its height (none, or dynamic: the game's own)
+		const int h = PresetHeightOf(next.preset);
+		n.render    = h > 0 ? RR::Choice {RR::Kind::Fixed, h} : RR::Choice {RR::Kind::Game, 0};
+		n.render_h  = h;
+	}
+	n.upscaler            = IpUpscaler(CurrentSettings().upscaler);
+	n.source              = next.source == "pssr" ? IP::Source::Pssr : IP::Source::Standard;
+	n.sharpen             = Sharpen();
+	n.despeckle           = Despeckle();
+	n.framegen            = IpFrameGen(FrameGen());
+	n.fg_not_fixed        = n.framegen == IP::FrameGen::Fsr3 && FgNotFixed(std::getenv("KYTY_FRAMEGEN"));
+	n.output              = std::atoi(next.output.c_str());
+	n.fps_cap             = VideoOut::VideoOutFlipRateOverride();
+	n.hlx_vulkan          = HlxBackendNext() == "vulkan";
+	if (!next.fit.empty()) {
+		n.fit = next.fit == "1";
+	} else {
+		const char* f = std::getenv("KYTY_UPSCALER_FIT");
+		n.fit         = f != nullptr && f[0] == '1';
+	}
+	n.mako_kyty       = MakoOn(next, 0);
+	n.mako_draw_ahead = MakoOn(next, 1);
+	n.mako_hud_mask   = MakoOn(next, 2);
+	n.mako_pace_lead  = MakoOn(next, 3);
+	im.want           = n;
+	if (st.rr) {
+		im.want.render   = st.render;
+		im.want.render_h = RrHeight(v, st.render);
+	}
+	if (st.up) im.want.upscaler = IpUpscaler(st.upscaler);
+	if (st.fg) {
+		im.want.framegen = IpFrameGen(st.framegen);
+	} else if (!next.framegen.empty()) {
+		im.want.framegen = IP::FrameGenOf(next.framegen);
+	}
+	// (a staged FSR 3 is fixed 2x; else the next-start line's cadence, else the start's KYTY_FRAMEGEN)
+	im.want.fg_not_fixed = im.want.framegen == IP::FrameGen::Fsr3 && !st.fg &&
+	                       (next.framegen.empty() ? im.now.fg_not_fixed : FgNotFixed(next.framegen.c_str()));
+	im.plan_now = IP::Resolve(c, n, im.disp, IP::MemBudget {});
+	im.plan     = IP::Resolve(c, im.want, im.disp, IP::MemBudget {});
+	return im;
+}
+// The option `i` of row `k` as the plan has it (ok, reason, when).
+const IP::OptionState& V2Opt(const IP::Plan& p, IP::RowKey k, int i) {
+	static const IP::OptionState none;
+	const auto& o = p.Row(k).options;
+	return i >= 0 && i < static_cast<int>(o.size()) ? o[static_cast<size_t>(i)] : none;
+}
+
 std::string UpscalingNote(UpscalingItem item) {
 	if (item == UpItemUpscaler) {
 		return Loader::LiveRenderScale::Active()
@@ -1112,7 +1288,21 @@ void SaveMenuChoiceNow() {
 	// lines are kept as they are; so are the upscaler, frame generation and flip rate lines of a title without an
 	// upscaler profile, whose page has no rows for them.
 	const bool             supported = TitleSupported();
-	const NextStart        next      = NextStartChoice();
+	NextStart              next      = NextStartChoice();
+	// Menu V2: a next-start choice the image pipeline greys (another row blocks it, a missing package) is not written:
+	// the line keeps its default (ImagePipeline::Resolve, the rows' reasons).
+	if (MenuV2()) {
+		const V2Image im      = V2ImageNow();
+		const auto    blocked = [&im](IP::RowKey k, const std::string& value) {
+            const int i = IP::OptionIndex(k, value);
+            return i >= 0 && !V2Opt(im.plan, k, i).ok;
+		};
+		if (blocked(IP::RowKey::Output, next.output)) next.output.clear();
+		if (blocked(IP::RowKey::Source, next.source)) next.source.clear();
+		if (blocked(IP::RowKey::FrameGen, next.framegen)) next.framegen.clear();
+		if (blocked(IP::RowKey::MakoRuntime, next.mako[0])) next.mako[0].clear();
+		if (blocked(IP::RowKey::MakoHudMask, next.mako[2])) next.mako[2].clear();
+	}
 	std::vector<std::string> kept;
 	bool had_upscaler = false, had_framegen = false; // (menu V2: such a line is kept up to date, not dropped)
 	if (FILE* old = std::fopen(path, "r")) {
@@ -1125,8 +1315,13 @@ void SaveMenuChoiceNow() {
 			had_upscaler = had_upscaler || key == "KYTY_UPSCALER";
 			had_framegen = had_framegen || key == "KYTY_FRAMEGEN";
 			if (key == "KYTY_UPSCALE_PRESET" || key == "KYTY_UPSCALE_OUTPUT" || key == "KYTY_HLX_BACKEND" || key == "KYTY_RENDER_RESOLUTION") continue;
-			if (supported && (key == "KYTY_UPSCALER" || key == "KYTY_FRAMEGEN" || key == "KYTY_FLIP_RATE" ||
-			                  key == "KYTY_UPSCALER_SHARPNESS" || key == "KYTY_HLX_DESPECKLE")) continue;
+			if (supported && (key == "KYTY_UPSCALER" || key == "KYTY_FRAMEGEN" || key == "KYTY_FLIP_RATE" || key == "KYTY_HLX_DESPECKLE")) continue;
+			if (!supported && MenuV2() && key == "KYTY_FRAMEGEN" && !next.framegen.empty()) continue; // (written below)
+			if (key == "KYTY_SHARPEN" || key == "KYTY_UPSCALER_SHARPNESS") continue; // (the Sharpening row's line, below)
+			if (MenuV2() && (key == "KYTY_IMAGE_SOURCE" || key == "KYTY_UPSCALER_FIT" || key == kMakoKeys[0] || key == kMakoKeys[1] ||
+			                 key == kMakoKeys[2] || key == kMakoKeys[3])) {
+				continue; // (the next-start rows' lines, below, from NextStartChoice)
+			}
 			if (key.rfind("KYTY_POSTFX_", 0) == 0 && key != "KYTY_POSTFX_LUT") continue; // (PostFx::SaveLines writes them)
 			// (the former "Audio reflections" row's lines: AudioPropagation is always on now)
 			if (key == "KYTY_AUDIO_PROPAGATION" || key == "KYTY_AUDIO_PROPAGATION_GAIN") continue;
@@ -1144,15 +1339,10 @@ void SaveMenuChoiceNow() {
 			if (!MenuV2() || had_upscaler || (user & kUserUpscaler) != 0) {
 				std::fprintf(f, "KYTY_UPSCALER=%s\n", kUpscaler[static_cast<int>(CurrentSettings().upscaler)]);
 			}
-			if (!MenuV2() || had_framegen || (user & kUserFrameGen) != 0) {
+			if (MenuV2() && !next.framegen.empty()) { // (the next start's: MAKO FG or FSR 3 across the start-only switch)
+				std::fprintf(f, "KYTY_FRAMEGEN=%s\n", next.framegen.c_str());
+			} else if (!MenuV2() || had_framegen || (user & kUserFrameGen) != 0) {
 				std::fprintf(f, "KYTY_FRAMEGEN=%s\n", fgs);
-			}
-			if (const auto s = CurrentSettings(); s.sharpness >= 0) { // (FSR 3.1 (Kyty)'s RCAS sharpness; without the line: what the game passes)
-				if (s.sharpness == 0) {
-					std::fprintf(f, "KYTY_UPSCALER_SHARPNESS=off\n");
-				} else {
-					std::fprintf(f, "KYTY_UPSCALER_SHARPNESS=%d.%d\n", s.sharpness / 10, s.sharpness % 10);
-				}
 			}
 			if (const int d = NativeUpscaler::Despeckle(); d != 1) { // (the composite route's clean-up; without the line: 1)
 				std::fprintf(f, "KYTY_HLX_DESPECKLE=%d\n", d);
@@ -1163,6 +1353,7 @@ void SaveMenuChoiceNow() {
 				std::fprintf(f, "KYTY_FLIP_RATE=title\n");
 			}
 		}
+		if (!supported && MenuV2() && !next.framegen.empty()) std::fprintf(f, "KYTY_FRAMEGEN=%s\n", next.framegen.c_str());
 		for (const auto& l: kept) {
 			std::fputs(l.c_str(), f);
 		}
@@ -1178,6 +1369,15 @@ void SaveMenuChoiceNow() {
 		if (!next.render.empty()) {
 			std::fprintf(f, "KYTY_RENDER_RESOLUTION=%s\n", next.render.c_str());
 		}
+		if (MenuV2()) {
+			if (!next.source.empty()) std::fprintf(f, "KYTY_IMAGE_SOURCE=%s\n", next.source.c_str());
+			if (!next.fit.empty()) std::fprintf(f, "KYTY_UPSCALER_FIT=%s\n", next.fit.c_str());
+			for (int i = 0; i < 4; i++) {
+				if (!next.mako[i].empty()) std::fprintf(f, "%s=%s\n", kMakoKeys[i], next.mako[i].c_str());
+			}
+		}
+		// The Sharpening row (every title; ImagePipeline: the upscaler's own or CAS). Without the line: Game.
+		if (const int sh = NativeUpscaler::Sharpen(); sh >= 0) std::fprintf(f, "KYTY_SHARPEN=%s\n", ImagePipeline::SharpenValue(sh).c_str());
 		std::fputs(PostFx::SaveLines().c_str(), f);
 		if (g_pad_prompts_set.load()) {
 			std::fprintf(f, "KYTY_PAD_GLYPHS=%s\n", Loader::PadGlyphs::ChoiceValue(Loader::PadGlyphs::CurrentChoice()));
@@ -1198,6 +1398,66 @@ void SaveMenuChoice() {
 
 // Upscaling page: the upscaler switches live (next frame). Resolution and preset come from the game's settings in
 // the launcher, because the title sizes its frame for them.
+// Menu V2, the Graphics tab: Left / Right on an image pipeline row. Options step in the catalog's order and may land
+// on a greyed one (shown with its reason); Apply leaves a greyed staged choice out (ApplyStaged), and a greyed
+// next-start choice is not written (SaveMenuChoiceNow).
+void V2StepImage(IP::RowKey k, int step) {
+	using namespace NativeUpscaler;
+	const auto cyc = [step](int at, int n) { return n <= 0 ? 0 : ((at < 0 ? 0 : at) + (step < 0 ? n - 1 : 1)) % n; };
+	const auto toggle = [](std::string& v, const char* a, const char* b, bool now_a) { v = now_a ? b : a; }; // (a -> b -> a)
+	const V2Image im = V2ImageNow();
+	NextStartChoice(); // (loaded before a change)
+	switch (k) {
+		case IP::RowKey::Upscaler: {
+			const auto kind = KindOf(static_cast<IP::Upscaler>(cyc(static_cast<int>(im.want.upscaler), IP::OptionCount(k))));
+			std::scoped_lock lock(g_stage_mutex);
+			g_staged.up       = kind != CurrentSettings().upscaler;
+			g_staged.upscaler = kind;
+			break;
+		}
+		case IP::RowKey::FrameGen: {
+			const int  to   = cyc(static_cast<int>(im.want.framegen), IP::OptionCount(k));
+			const bool next = V2Opt(im.plan, k, to).when == IP::When::NextStart;
+			{
+				std::scoped_lock lock(g_next_mutex);
+				g_next.framegen = next ? IP::OptionValue(k, to) : "";
+			}
+			std::scoped_lock lock(g_stage_mutex);
+			g_staged.fg       = !next && ModeOf(static_cast<IP::FrameGen>(to)) != FrameGen();
+			g_staged.framegen = ModeOf(static_cast<IP::FrameGen>(to));
+			break;
+		}
+		case IP::RowKey::Sharpen: SetSharpen(std::clamp(Sharpen() + (step < 0 ? -1 : 1), -1, 10)); break;
+		case IP::RowKey::Despeckle: SetDespeckle(cyc(Despeckle(), 3)); break;
+		case IP::RowKey::FpsCap: {
+			const int to      = cyc(im.now.fps_cap + 1, 4) - 1; // the game's, every refresh, every 2nd, every 3rd
+			g_flip_rate_title = to < 0;
+			VideoOut::VideoOutSetFlipRateOverride(to);
+			break;
+		}
+		default: {
+			std::scoped_lock lock(g_next_mutex);
+			switch (k) {
+				case IP::RowKey::Source: toggle(g_next.source, "pssr", "standard", im.want.source == IP::Source::Pssr); break;
+				case IP::RowKey::Output: {
+					const int at  = IP::OptionIndex(k, g_next.output);
+					g_next.output = IP::OptionValue(k, cyc(at, IP::OptionCount(k)));
+					break;
+				}
+				case IP::RowKey::Fit: toggle(g_next.fit, "1", "0", im.want.fit); break;
+				case IP::RowKey::MakoRuntime: toggle(g_next.mako[0], "kyty", "host", im.want.mako_kyty); break;
+				case IP::RowKey::MakoDrawAhead: toggle(g_next.mako[1], "1", "0", im.want.mako_draw_ahead); break;
+				case IP::RowKey::MakoHudMask: toggle(g_next.mako[2], "1", "0", im.want.mako_hud_mask); break;
+				case IP::RowKey::MakoPaceLead: toggle(g_next.mako[3], "1", "0", im.want.mako_pace_lead); break;
+				default: break;
+			}
+			break;
+		}
+	}
+	SaveMenuChoice();
+	g_revision.fetch_add(1, std::memory_order_acq_rel);
+}
+
 void StepUpscaling(UpscalingItem item, int step) {
 	using namespace NativeUpscaler;
 	if (item == UpItemRenderMode || item == UpItemRenderValue || item == UpItemRenderFloor) { // written to the menu file, applied now where live
@@ -1269,6 +1529,12 @@ void StepUpscaling(UpscalingItem item, int step) {
 	}
 	if (item == UpItemDespeckle) { // the composite route's scene clean-up, live: off -> specks -> specks and glints
 		NativeUpscaler::SetDespeckle((NativeUpscaler::Despeckle() + (step < 0 ? 2 : 1)) % 3);
+		SaveMenuChoice();
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+		return;
+	}
+	if (item == UpItemSharpness && MenuV2()) { // the Sharpening row, live: Game -> Off -> 1 .. 10 (the upscaler's own or CAS)
+		NativeUpscaler::SetSharpen(std::clamp(NativeUpscaler::Sharpen() + (step < 0 ? -1 : 1), -1, 10));
 		SaveMenuChoice();
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
 		return;
@@ -1643,6 +1909,21 @@ void ApplyStaged(MenuState after) {
 		st       = g_staged;
 		g_staged = {};
 	}
+	if (MenuV2() && (st.up || st.fg)) { // (the image pipeline's greyed options: not applied)
+		const auto        im = V2ImageNow();
+		const IP::Upscaler u  = IpUpscaler(st.upscaler);
+		const IP::FrameGen f  = IpFrameGen(st.framegen);
+		if (st.up && !V2Opt(im.plan, IP::RowKey::Upscaler, static_cast<int>(u)).ok) {
+			std::fprintf(stderr, "game menu: upscaler %s left out: %s\n", IP::UpscalerValue(u),
+			             V2Opt(im.plan, IP::RowKey::Upscaler, static_cast<int>(u)).reason.c_str());
+			st.up = false;
+		}
+		if (st.fg && !V2Opt(im.plan, IP::RowKey::FrameGen, static_cast<int>(f)).ok) {
+			std::fprintf(stderr, "game menu: frame generation %s left out: %s\n", IP::OptionValue(IP::RowKey::FrameGen, static_cast<int>(f)),
+			             V2Opt(im.plan, IP::RowKey::FrameGen, static_cast<int>(f)).reason.c_str());
+			st.fg = false;
+		}
+	}
 	if (st.Count() == 0) {
 		SetState(after);
 		return;
@@ -1690,6 +1971,7 @@ void ApplyStaged(MenuState after) {
 	if (g_repeat_event != 0) {
 		g_keep_timer = SDL_AddTimer(1000, KeepTick, nullptr);
 	}
+	g_plan_dirty.store(true); // (the plan file: at the next overlay frame)
 	std::fprintf(stderr, "game menu: applied%s%s%s; keep or revert within %llu s\n", st.up ? " upscaler" : "",
 	             st.fg ? " frame-generation" : "", st.rr ? " render-resolution" : "", static_cast<unsigned long long>(kKeepSeconds));
 	SetState({Page::ConfirmKeep, KeepKeep});
@@ -1784,7 +2066,9 @@ int NextStartChanges() {
 		z = g_next0;
 	}
 	int c = static_cast<int>(n.preset != z.preset) + static_cast<int>(n.output != z.output) +
-	        static_cast<int>(n.hlx_backend != z.hlx_backend);
+	        static_cast<int>(n.hlx_backend != z.hlx_backend) + static_cast<int>(n.source != z.source) +
+	        static_cast<int>(n.framegen != z.framegen) + static_cast<int>(n.fit != z.fit);
+	for (int i = 0; i < 4; i++) c += static_cast<int>(n.mako[i] != z.mako[i]);
 	if (const RrBackend b = RrWhich(); n.render != z.render && b != RrBackend::None && !RrLive(b)) {
 		c++;
 	}
@@ -1814,6 +2098,8 @@ struct V2Row {
 	bool        staged   = false;                    // a staged value (Apply)
 	bool        next     = false;                    // takes effect at the next start
 	bool        enabled  = true;                     // greyed with the reason as its description otherwise
+	bool        greyed   = false;                    // the value shown is a greyed option (its reason in the description); still steps
+	bool        heading  = false;                    // a group heading (Display, Advanced): not focusable
 	bool        repeat   = false;                    // a held Left / Right repeats (numbers that clamp)
 	int         grade    = 0;                        // a trophy row (1 platinum .. 4 bronze): drawn with its icon
 	int         image    = -1;                       // the trophy whose icon the row shows (-1: none, e.g. hidden)
@@ -1888,7 +2174,7 @@ int     g_v2_row[static_cast<int>(V2Tab::Count)] {};
 
 std::vector<V2Tab> V2Tabs() {
 	std::vector<V2Tab> t;
-	if (UpscalingItems().size() > 1) t.push_back(V2Tab::Graphics);
+	t.push_back(V2Tab::Graphics); // (every title: Sharpening, Frame rate cap; image-pipeline-design.md)
 	t.push_back(V2Tab::Picture);
 	if (Loader::GraphicsSettings::Snapshot().active) t.push_back(V2Tab::Game);
 	t.push_back(V2Tab::Controllers);
@@ -1967,116 +2253,143 @@ MenuState V2MainState(V2Main which) {
 }
 
 // ---- the Graphics tab: the Upscaling page's rows ----
-void V2GraphicsRows(V2Page& p, const MenuState& state) {
+// The Graphics tab (image-pipeline-design.md sections 3-7; it replaced the former rows on 2026-12-18): a memory line and
+// a status line at the top, then the Graphics group in frame order (Render resolution, its value, Lowest, Upscaler,
+// Image source, Sharpening, Despeckle, Frame generation), Display (Output, Frame rate cap) and Advanced. Which rows
+// show, when each change takes effect and which options are greyed with what reason come from ImagePipeline::Resolve;
+// labels and descriptions from the catalog (beta/image-options.json). Staged rows (Apply), next-start rows (↻) and the
+// keep / revert prompt as before.
+void V2GraphicsRows(V2Page& p, const MenuState& /*state*/) {
 	using namespace NativeUpscaler;
-	const Staged st    = StagedNow();
-	const auto   items = UpscalingItems();
-	const bool   restart_row = RestartExitCode() != 0;
-	for (const UpscalingItem item: items) {
-		if (item == UpItemBack) continue;
-		if (item == UpItemSharpness && (st.up ? st.upscaler : CurrentSettings().upscaler) != UpscalerKind::Fsr3) {
-			continue; // (RCAS sharpness is FSR 3.1 (Kyty)'s only: shown while it is in use or staged)
-		}
-		if (item == UpItemDespeckle && !DespeckleApplies(st.up ? st.upscaler : CurrentSettings().upscaler)) {
-			continue; // (the composite route's clean-up: shown while an upscaler other than the game's is in use or staged)
-		}
+	using IP::RowKey;
+	const Staged    st          = StagedNow();
+	const V2Image   im          = V2ImageNow();
+	const bool      restart_row = RestartExitCode() != 0;
+	const auto      shown       = [&im](RowKey k) { return im.plan.Row(k).visible; };
+	p.header.push_back(IP::MemoryLine(im.plan_now, &im.plan));
+	p.header.push_back(IP::StatusLine(im.plan, im.caps, im.want, im.disp));
+	// A catalog row showing option `sel`: its label, greyed with its reason, the description pane (reason, the
+	// option's text, its measured cost, when it takes effect).
+	const auto cat_row = [&](RowKey k, int sel) {
 		V2Row r;
-		r.desc = UpscalingNote(item);
-		r.step = [item](int d) { StepUpscaling(item, d); };
-		if (item == UpItemUpscaler) {
-			static const UpscalerKind kOrder[] = {UpscalerKind::Game, UpscalerKind::Hlx, UpscalerKind::HlxFull, UpscalerKind::HlxDlss, UpscalerKind::Fsr3};
-			std::vector<UpscalerKind> avail;
-			for (const auto k: kOrder) {
-				if (UpscalerAvailable(k)) avail.push_back(k);
+		r.label         = IP::RowLabel(k);
+		r.value         = IP::OptionLabel(k, sel);
+		r.step          = [k](int d) { V2StepImage(k, d); };
+		const auto& row = im.plan.Row(k);
+		V2Sides(r, sel, IP::OptionCount(k));
+		if (!row.reason.empty()) {
+			r.enabled = false;
+			r.desc    = IP::ReasonText(row.reason) + ". " + IP::RowDescription(k);
+			return r;
+		}
+		const auto& o = V2Opt(im.plan, k, sel);
+		r.next        = o.when == IP::When::NextStart;
+		if (!o.ok) {
+			r.greyed = true;
+			r.desc   = IP::ReasonText(o.reason) + ". ";
+		}
+		r.desc += IP::OptionDescription(k, sel);
+		if (const std::string cost = IP::CostText(k, IP::OptionValue(k, sel), im.caps.title_id); !cost.empty()) r.desc += " " + cost;
+		r.desc += std::string(" ") + IP::WhenText(o.when) + ".";
+		return r;
+	};
+	const auto push = [&](V2Row r) {
+		if (r.next && restart_row) r.desc += " Main page, Restart game applies it now.";
+		p.rows.push_back(std::move(r));
+	};
+	const auto heading = [&p](const char* group) {
+		for (const auto& g: IP::Catalog::kGroups) {
+			if (std::strcmp(g.key, group) != 0) continue;
+			V2Row h;
+			h.label   = g.label;
+			h.heading = true;
+			p.rows.push_back(std::move(h));
+		}
+	};
+
+	// -- Graphics --
+	if (shown(RowKey::Render) && im.caps.preset_rows) { // no backend: the preset patches as Game / Fixed <height> (G15)
+		const std::string cur     = NextStartChoice().preset;
+		const int         h       = PresetHeightOf(cur);
+		std::vector<std::string> presets; // the fixed ones offered, largest first (RenderChoices' order)
+		for (const auto& c: RenderChoices()) {
+			if (PresetHeightOf(c) > 0) presets.push_back(c);
+		}
+		const auto set = [](const std::string& preset) {
+			{
+				NextStartChoice();
+				std::scoped_lock lock(g_next_mutex);
+				g_next.preset = preset;
 			}
-			const UpscalerKind shown = st.up ? st.upscaler : CurrentSettings().upscaler;
-			const auto         it    = std::find(avail.begin(), avail.end(), shown);
-			r.label  = "Upscaler";
-			r.value  = UpscalerName(shown);
-			r.staged = st.up;
-			V2Sides(r, it != avail.end() ? static_cast<int>(it - avail.begin()) : -1, static_cast<int>(avail.size()));
-			if (st.up) r.desc = std::string("Now: ") + UpscalerName(CurrentSettings().upscaler) + ". " + kIconSquare + " applies. " + r.desc;
-		} else if (item == UpItemSharpness) {
-			const auto s = CurrentSettings();
-			char       v[32];
-			if (s.sharpness < 0) {
-				std::snprintf(v, sizeof(v), "The game's");
-			} else if (s.sharpness == 0) {
-				std::snprintf(v, sizeof(v), "Off");
-			} else {
-				std::snprintf(v, sizeof(v), "%d.%d", s.sharpness / 10, s.sharpness % 10);
-			}
-			r.label     = "FSR 3.1 sharpening";
-			r.value     = v;
-			r.can_left  = s.sharpness > -1;
-			r.can_right = s.sharpness < 10;
-			r.reset     = [] {
-                auto s      = CurrentSettings();
-                s.sharpness = -1;
-                ApplySettings(s);
-                SaveMenuChoice();
+			SaveMenuChoice();
+		};
+		V2Row m       = cat_row(RowKey::Render, h > 0 ? 2 : 0);
+		m.can_left    = h > 0;
+		m.can_right   = h == 0 && !presets.empty();
+		m.step        = [set, presets, h](int d) {
+            if (d < 0 && h > 0) set("");
+            if (d > 0 && h == 0 && !presets.empty()) {
+                const bool q = std::find(presets.begin(), presets.end(), "quality") != presets.end();
+                set(q ? "quality" : presets.front());
+            }
+		};
+		m.reset = [set] { set(""); };
+		push(std::move(m));
+		if (h > 0) {
+			const auto it = std::find(presets.begin(), presets.end(), cur);
+			const int  i  = it != presets.end() ? static_cast<int>(it - presets.begin()) : -1;
+			V2Row      r;
+			r.label = "Height";
+			r.value = std::to_string(h) + "p (" + RenderChoiceName(cur) + ")";
+			r.desc  = IP::RowDescription(RowKey::RenderValue) + std::string(" ") + IP::WhenText(IP::When::NextStart) + ".";
+			r.next  = true;
+			V2Sides(r, i, static_cast<int>(presets.size()));
+			r.step = [set, presets, i](int d) {
+				const int to = i + (d > 0 ? 1 : -1); // (largest first: right is smaller)
+				if (to >= 0 && to < static_cast<int>(presets.size())) set(presets[static_cast<size_t>(to)]);
 			};
-		} else if (item == UpItemDespeckle) {
-			static const char* const kNames[] = {"Off", "Specks", "Specks and glints"};
-			const int                d        = Despeckle();
-			r.label = "Despeckle";
-			r.value = kNames[d];
-			V2Sides(r, d, 3);
-			r.reset = [] {
-				SetDespeckle(1);
-				SaveMenuChoice();
-			};
-		} else if (item == UpItemFrameGen) {
-			const FrameGenMode shown = st.fg ? st.framegen : FrameGen();
-			const int          n     = shown == FrameGenMode::Fsr3Dynamic ? 3 : 2;
-			r.label  = "Frame generation";
-			r.value  = FrameGenName(shown);
-			r.staged = st.fg;
-			if (MakoFrameGen::Selected()) {
-				V2Sides(r, shown == FrameGenMode::Off ? 0 : 1, 2);
-			} else {
-				V2Sides(r, static_cast<int>(shown), n);
-			}
-			if (st.fg) r.desc = std::string("Now: ") + FrameGenName(FrameGen()) + ". " + kIconSquare + " applies. " + r.desc;
-		} else if (item == UpItemFlipRate) {
-			const int flip = VideoOut::VideoOutFlipRateOverride();
-			const int own  = VideoOut::VideoOutTitleFlipRate();
-			r.label = "Flip rate cap";
-			r.value = flip < 0   ? std::string("The game's own") + (own == 0 ? " (every vblank)" : own == 1 ? " (every 2nd)" : own == 2 ? " (every 3rd)" : "")
-			          : flip == 0 ? "Off (every vblank)"
-			          : flip == 1 ? "On (every 2nd vblank)"
-			                      : "On (every 3rd vblank)";
-			V2Sides(r, flip < 0 ? 0 : flip == 0 ? 1 : 2, 3);
-			r.reset = [] {
-				g_flip_rate_title = true;
-				VideoOut::VideoOutSetFlipRateOverride(-1);
-				SaveMenuChoice();
-			};
-		} else if (item == UpItemRenderMode || item == UpItemRenderValue || item == UpItemRenderFloor) {
-			const RrView  v = RrViewNow();
-			const RrShown s = RrDisplayChoice(v);
-			r.next          = !v.live;
-			r.staged        = st.rr;
+			push(std::move(r));
+		}
+	} else if (shown(RowKey::Render)) { // the render-size backend's rows (RrView), as before
+		const RrView  v    = RrViewNow();
+		const RrShown s    = RrDisplayChoice(v);
+		const bool    next = im.plan.Row(RowKey::Render).when == IP::When::NextStart;
+		for (const UpscalingItem item: {UpItemRenderMode, UpItemRenderValue, UpItemRenderFloor}) {
+			if (item == UpItemRenderValue && !shown(RowKey::RenderValue)) continue;
+			if (item == UpItemRenderFloor && !shown(RowKey::Lowest)) continue;
+			V2Row r;
+			r.step   = [item](int d) { StepUpscaling(item, d); };
+			r.next   = next;
+			r.staged = st.rr;
 			if (item == UpItemRenderMode) {
-				r.label = "Render resolution";
+				r.label = IP::RowLabel(RowKey::Render);
+				r.desc  = IP::RowDescription(RowKey::Render);
 				if (v.unavailable) {
 					r.value   = "Not available";
 					r.enabled = false;
+					r.desc    = IP::ReasonText("no_hook") + ".";
 				} else {
-					r.value     = RR::KindName(s.c.kind);
-					r.can_left  = s.c.kind == RR::Kind::Scale || s.c.kind == RR::Kind::Fixed; // (Game, Scale, Fixed)
-					r.can_right = s.c.kind != RR::Kind::Fixed;
+					const int sel = s.c.kind == RR::Kind::Scale ? 1 : s.c.kind == RR::Kind::Fixed ? 2 : 0;
+					r.value       = IP::OptionLabel(RowKey::Render, sel);
+					r.can_left    = sel > 0;
+					r.can_right   = sel < 2;
+					if (const auto& o = V2Opt(im.plan, RowKey::Render, sel); !o.ok) {
+						r.greyed = true;
+						r.desc   = IP::ReasonText(o.reason) + ". " + r.desc;
+					}
 				}
 			} else if (item == UpItemRenderFloor) {
 				const auto list = RrFloorHeights(v, s.c);
 				const int  f    = RrFloorHeight(v, s.c);
-				r.label         = "Lowest";
+				r.label         = IP::RowLabel(RowKey::Lowest);
+				r.desc          = IP::RowDescription(RowKey::Lowest);
 				r.value         = V2Strip(RrFloorText(v, s));
 				r.can_left      = RR::StepValue(list, f, -1) != f;
 				r.can_right     = RR::StepValue(list, f, 1) != f;
 			} else {
 				const auto& list = s.c.kind == RR::Kind::Scale ? v.scales : v.heights;
 				r.label          = s.c.kind == RR::Kind::Scale ? "Scale" : "Height";
+				r.desc           = IP::RowDescription(RowKey::RenderValue);
 				r.value          = V2Strip(RrValueText(v, s));
 				r.can_left       = RR::StepValue(list, s.c.value, -1) != s.c.value;
 				r.can_right      = RR::StepValue(list, s.c.value, 1) != s.c.value;
@@ -2086,55 +2399,87 @@ void V2GraphicsRows(V2Page& p, const MenuState& state) {
 				r.desc = "Now: " + V2Strip(item == UpItemRenderFloor ? RrFloorText(v, in_use) : RrValueText(v, in_use)) + ". " +
 				         kIconSquare + " applies. " + r.desc;
 			}
-		} else if (item == UpItemRender || item == UpItemOutput) {
-			const auto        choices = item == UpItemRender ? RenderChoices() : OutputChoices();
-			const NextStart   next    = NextStartChoice();
-			const std::string cur     = item == UpItemRender ? next.preset : next.output;
-			const auto        it      = std::find(choices.begin(), choices.end(), cur);
-			r.label = item == UpItemRender ? "Render resolution" : "Output";
-			r.value = item == UpItemRender ? RenderChoiceName(cur) : OutputChoiceName(cur);
-			r.next  = true;
-			V2Sides(r, it != choices.end() ? static_cast<int>(it - choices.begin()) : -1, static_cast<int>(choices.size()));
-			r.reset = [item] {
-				{
-					NextStartChoice();
-					std::scoped_lock lock(g_next_mutex);
-					(item == UpItemRender ? g_next.preset : g_next.output).clear();
-				}
-				SaveMenuChoice();
-			};
-		} else if (item == UpItemHlxBackend) {
-			const bool vulkan = HlxBackendNext() == "vulkan";
-			r.label     = "HLX DLSS backend";
-			r.value     = vulkan ? "Vulkan" : "D3D12 (default, faster)";
-			r.next      = true;
-			r.can_left  = vulkan;
-			r.can_right = !vulkan;
+			push(std::move(r));
 		}
-		if (r.next && restart_row) r.desc += r.desc.empty() || r.desc.back() == ' ' ? "Main page, Restart game applies it now." : " Main page, Restart game applies it now.";
-		p.rows.push_back(std::move(r));
 	}
-	// What runs now (as the old page's lines), the render size's status, the amber notes.
-	if (TitleSupported()) {
-		const auto s     = CurrentSettings();
-		const int  level = s.preset == Preset::Custom ? s.level : PresetLevel(s.preset);
-		p.status.push_back(Status());
-		if (s.upscaler != UpscalerKind::Game && level >= 0 && LevelSize(level).first != 0) {
-			const auto size = LevelSize(level);
-			const auto to   = TargetSize().first != 0 ? TargetSize() : OutputSize();
-			char       ratio[160];
-			std::snprintf(ratio, sizeof(ratio), "Render preset %s: %u x %u -> %u x %u", PresetName(s.preset), size.first, size.second,
-			              to.first, to.second);
-			p.status.emplace_back(ratio);
+	if (shown(RowKey::Upscaler)) {
+		V2Row r  = cat_row(RowKey::Upscaler, static_cast<int>(im.want.upscaler));
+		r.staged = st.up;
+		if (st.up) {
+			r.desc = std::string("Now: ") + IP::OptionLabel(RowKey::Upscaler, static_cast<int>(im.now.upscaler)) + ". " + kIconSquare +
+			         " applies. " + r.desc;
 		}
+		push(std::move(r));
+	}
+	if (shown(RowKey::Source)) push(cat_row(RowKey::Source, im.want.source == IP::Source::Pssr ? 1 : 0));
+	{
+		V2Row r  = cat_row(RowKey::Sharpen, im.now.sharpen < 0 ? 0 : 1 + std::min(im.now.sharpen, 10));
+		r.repeat = true;
+		r.reset  = [] {
+            SetSharpen(-1);
+            SaveMenuChoice();
+		};
+		push(std::move(r));
+	}
+	if (shown(RowKey::Despeckle)) {
+		V2Row r = cat_row(RowKey::Despeckle, std::clamp(im.now.despeckle, 0, 2));
+		r.reset = [] {
+			SetDespeckle(1);
+			SaveMenuChoice();
+		};
+		push(std::move(r));
+	}
+	if (shown(RowKey::FrameGen)) {
+		V2Row r  = cat_row(RowKey::FrameGen, static_cast<int>(im.want.framegen));
+		r.staged = st.fg;
+		if (st.fg) {
+			r.desc = std::string("Now: ") + IP::OptionLabel(RowKey::FrameGen, static_cast<int>(im.now.framegen)) + ". " + kIconSquare +
+			         " applies. " + r.desc;
+		}
+		push(std::move(r));
+	}
+
+	// -- Display --
+	heading("display");
+	if (shown(RowKey::Output)) push(cat_row(RowKey::Output, std::max(IP::OptionIndex(RowKey::Output, NextStartChoice().output), 0)));
+	{
+		V2Row r = cat_row(RowKey::FpsCap, im.now.fps_cap < 0 ? 0 : 1 + std::min(im.now.fps_cap, 2));
+		r.reset = [] {
+			g_flip_rate_title = true;
+			VideoOut::VideoOutSetFlipRateOverride(-1);
+			SaveMenuChoice();
+		};
+		push(std::move(r));
+	}
+
+	// -- Advanced --
+	bool advanced = false;
+	for (const RowKey k: {RowKey::HlxBackend, RowKey::Fit, RowKey::MakoRuntime, RowKey::MakoDrawAhead, RowKey::MakoHudMask, RowKey::MakoPaceLead}) {
+		if (!shown(k)) continue;
+		if (!advanced) heading("advanced");
+		advanced = true;
+		if (k == RowKey::HlxBackend) {
+			V2Row r = cat_row(k, im.want.hlx_vulkan ? 1 : 0);
+			r.step  = [](int d) { StepUpscaling(UpItemHlxBackend, d); };
+			push(std::move(r));
+			continue;
+		}
+		const int sel = k == RowKey::Fit           ? (im.want.fit ? 1 : 0)
+		                : k == RowKey::MakoRuntime   ? (im.want.mako_kyty ? 0 : 1)
+		                : k == RowKey::MakoDrawAhead ? (im.want.mako_draw_ahead ? 0 : 1)
+		                : k == RowKey::MakoHudMask   ? (im.want.mako_hud_mask ? 0 : 1)
+		                                             : (im.want.mako_pace_lead ? 0 : 1);
+		push(cat_row(k, sel));
+	}
+
+	// What runs now (the engine's own lines), the render size's status, the amber notes.
+	if (TitleSupported()) {
+		p.status.push_back(Status());
 		if (const std::string fg = FrameGenStatus(); !fg.empty()) p.status.push_back(fg);
-		const UpscalingItem sel = state.selected >= 0 && state.selected < static_cast<int>(items.size()) ? items[static_cast<size_t>(state.selected)] : UpItemBack;
-		if (sel == UpItemUpscaler || sel == UpItemFrameGen) {
+		if (st.up || st.fg) {
 			p.warn.emplace_back("Applying restarts the upscaler; with frame generation and little free memory that can take the "
 			                    "BC-250 down. Safer: choose before the game starts.");
 		}
-	} else {
-		p.status.push_back(NativeUpscaler::Status());
 	}
 	if (const RrView v = RrViewNow(); v.backend != RrBackend::None) {
 		if (const std::string rs = RrStatus(v); !rs.empty()) p.status.push_back(rs);
@@ -2144,7 +2489,7 @@ void V2GraphicsRows(V2Page& p, const MenuState& state) {
 void V2PictureRows(V2Page& p) {
 	using PostFx::Value;
 	static constexpr const char* kLabels[] = {"Sharpening (CAS)", "Debanding", "Saturation", "Vibrance", "Contrast", "Gamma", "Brightness", "Colour LUT"};
-	for (int i = PicSharpen; i <= PicLut; i++) {
+	for (int i = PicDeband; i <= PicLut; i++) { // (CAS: the Graphics tab's one Sharpening row)
 		const auto v = static_cast<Value>(i);
 		const auto g = PostFx::RangeOf(v);
 		const int  x = PostFx::Get(v);
@@ -2207,8 +2552,8 @@ void V2GameRows(V2Page& p) {
 	if (!snap.last_action_message.empty()) p.status.push_back(snap.last_action_message);
 }
 
-// Controller prompts (KYTY_PAD_GLYPHS, loader/padGlyphs.h): the button pictures the game shows. Only for a title with
-// a recipe (GTA VI 01.002.001). Live when the run started with them on; otherwise at the next start.
+// Controller prompts (KYTY_PAD_GLYPHS, loader/padGlyphs.h; auto by default): the button pictures the game shows. Only for
+// a title with a recipe (GTA VI 01.002.001). Live when the run started with them on; otherwise at the next start.
 struct PadPromptChoice {
 	const char* value;
 	const char* label;
@@ -2242,8 +2587,9 @@ void V2PadPromptsRow(V2Page& p) {
 		r.desc    = "Not available: " + info.message;
 	} else {
 		r.next = Loader::PadGlyphs::NeedsRestart();
-		r.desc = "The button pictures in the game's prompts and menus. Auto follows player 1's controller; the others "
-		         "keep one set. Xbox, Steam Controller and Switch Pro pictures come from your Steam install.";
+		r.desc = "The button pictures in the game's prompts and menus. Auto (the default) follows player 1's controller: "
+		         "a DualSense gets the game's own; the others keep one set; Off leaves the game's own. Xbox, Steam "
+		         "Controller and Switch Pro pictures come from your Steam install.";
 		if (info.status == 0) r.desc += " Takes effect at the next start.";
 		if (r.next && RestartExitCode() != 0) r.desc += " Main page, Restart game applies it now.";
 	}
@@ -2964,8 +3310,13 @@ bool V2Navigate(int up_down, int left_right, bool accept, bool back, bool repeat
 		return true;
 	}
 	if (up_down != 0) {
-		if (repeat && (sel + up_down < 0 || sel + up_down >= n)) return true; // a held direction stops at the ends
-		state.selected = (sel + up_down + n) % n;
+		int to = sel;
+		for (int i = 0; i < n; i++) { // (past group headings: not focusable)
+			if (repeat && (to + up_down < 0 || to + up_down >= n)) return true; // a held direction stops at the ends
+			to = (to + up_down + n) % n;
+			if (!p.rows[static_cast<size_t>(to)].heading) break;
+		}
+		state.selected = to;
 		if (state.page == Page::Settings) {
 			g_v2_tab                 = static_cast<int>(V2TabOf(state));
 			g_v2_row[g_v2_tab]       = state.selected;
@@ -3431,7 +3782,11 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	for (int i = first; i < std::min(n, first + visible); i++) {
 		const V2Row& r   = p.rows[static_cast<size_t>(i)];
 		const float  ry  = list_top + static_cast<float>(i - first) * row_h;
-		const bool   foc = i == sel;
+		const bool   foc = i == sel && !r.heading;
+		if (r.heading) {
+			draw->AddText(font, f_small, {left, ry + row_h - f_small - 22.0f * s}, c_grey, r.label.c_str());
+			continue;
+		}
 		if (foc) {
 			draw->AddRectFilled({left - 12.0f * s, ry + 6.0f * s}, {left + row_w + 12.0f * s, ry + row_h - 6.0f * s}, IM_COL32(255, 255, 255, 34), 12.0f * s);
 			draw->AddRectFilled({left - 12.0f * s, ry + 14.0f * s}, {left - 4.0f * s, ry + row_h - 14.0f * s}, c_accent, 4.0f * s);
@@ -3442,7 +3797,7 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 		const float arrow_w = V2TextSize(font, f_body, "<  ").x;
 		float       vx      = left + row_w;
 		const float vy      = ry + (row_h - f_body) * 0.5f;
-		const ImU32 vcol    = !r.enabled ? c_dim : r.staged ? c_amber : c_value;
+		const ImU32 vcol    = !r.enabled || r.greyed ? c_dim : r.staged ? c_amber : c_value;
 		if (r.submenu && !r.can_left && !r.can_right) {
 			vx -= V2TextSize(font, f_body, ">").x;
 			draw->AddText(font, f_body, {vx, vy}, c_grey, ">");
@@ -3790,6 +4145,99 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 		}
 	}
 	return false;
+}
+
+// The menu file's move to the image pipeline's keys (ImagePipeline::MigrateMenu): once, at the first overlay frame,
+// before the menu reads the file. The file as it was is kept once as <file>.bak-imagepipeline. The run script read the
+// old lines for this start: the engine reads them the same way (PostFx: ImagePipeline::StartSharpen).
+void MigrateMenuFile() {
+	const char* path = std::getenv("KYTY_MENU_SETTINGS");
+	if (path == nullptr || path[0] == '\0') return;
+	ImagePipeline::MenuLines lines;
+	std::string              raw;
+	FILE*                    f = std::fopen(path, "r");
+	if (f == nullptr) return;
+	char line[512];
+	while (std::fgets(line, sizeof(line), f) != nullptr && lines.size() < 256) {
+		raw += line;
+		std::string l(line);
+		while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+		if (l.empty()) continue;
+		const auto eq = l.find('=');
+		if (eq == std::string::npos) continue; // (not a KEY=value line: dropped, as SaveMenuChoiceNow does)
+		lines.emplace_back(l.substr(0, eq), l.substr(eq + 1));
+	}
+	std::fclose(f);
+	// A former render preset becomes a Scale step only where Kyty knows the PS5 render height: PPSA38500's 1440p at its
+	// 4K output (liveRenderScale.h Ps5Scale). Elsewhere it stays.
+	const int ps5_h = std::string(ImagePipeline::Catalog::CanonicalTitle(RunningTitle().id.c_str())) == "PPSA38500" ? 1440 : 0;
+	if (!ImagePipeline::MigrateMenu(&lines, ps5_h)) return;
+	const std::string bak = std::string(path) + ".bak-imagepipeline";
+	std::error_code   ec;
+	if (!std::filesystem::exists(bak, ec)) {
+		if (FILE* b = std::fopen(bak.c_str(), "w")) {
+			std::fputs(raw.c_str(), b);
+			std::fclose(b);
+		}
+	}
+	const std::string tmp = std::string(path) + ".new";
+	if (FILE* o = std::fopen(tmp.c_str(), "w")) {
+		for (const auto& [k, v]: lines) std::fprintf(o, "%s=%s\n", k.c_str(), v.c_str());
+		if (std::fclose(o) == 0 && std::rename(tmp.c_str(), path) == 0) {
+			std::scoped_lock lock(g_next_mutex);
+			g_next.loaded = false; // (read again)
+			std::fprintf(stderr, "game menu: menu file moved to the image pipeline's keys (old file: %s)\n", bak.c_str());
+		}
+	}
+}
+
+// The plan file (image-pipeline-design.md section 7): what the image pipeline resolved for this title, as JSON
+// (ImagePipeline::PlanJson), for the Decky plugin's game page: $XDG_STATE_HOME (else ~/.local/state)
+// /KytyPS5-Native/plan/<title id>.json, one file per title, overwritten. Checked every 5 s from 10 s after the first
+// overlay frame (the title's profile and render size are known by then) and at once after an Apply; written only when
+// it changed.
+std::string PlanPath(const std::string& id) {
+	std::string dir;
+	if (const char* x = std::getenv("XDG_STATE_HOME"); x != nullptr && x[0] == '/') {
+		dir = x;
+	} else if (const char* h = std::getenv("HOME"); h != nullptr && h[0] == '/') {
+		dir = std::string(h) + "/.local/state";
+	} else {
+		return "";
+	}
+	for (const char ch: id) {
+		if (!std::isalnum(static_cast<unsigned char>(ch))) return ""; // (a title ID only: no path from elsewhere)
+	}
+	return id.empty() ? "" : dir + "/KytyPS5-Native/plan/" + id + ".json";
+}
+void PlanFileTick() {
+	using Clock = std::chrono::steady_clock;
+	static Clock::time_point first {}, last {};
+	static std::string       written; // the last content (without its time)
+	const auto               now = Clock::now();
+	if (first == Clock::time_point {}) first = now;
+	const bool dirty = g_plan_dirty.exchange(false);
+	if (!dirty && (now - first < std::chrono::seconds(10) || now - last < std::chrono::seconds(5))) return;
+	last                 = now;
+	const auto&       t  = RunningTitle();
+	const std::string to = PlanPath(t.id);
+	if (to.empty()) return;
+	const V2Image     im      = V2ImageNow();
+	const std::string content = IP::PlanJson(im.plan, im.caps, im.want, im.disp, 0);
+	if (content == written) return;
+	std::error_code ec;
+	std::filesystem::create_directories(std::filesystem::path(to).parent_path(), ec);
+	const std::string tmp = to + ".new";
+	if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+		std::fputs(IP::PlanJson(im.plan, im.caps, im.want, im.disp, static_cast<long long>(std::time(nullptr))).c_str(), f);
+		if (std::fclose(f) == 0 && std::rename(tmp.c_str(), to.c_str()) == 0) written = content;
+	}
+}
+
+void GameMenuTick() noexcept {
+	static std::once_flag migrated;
+	std::call_once(migrated, [] { MigrateMenuFile(); });
+	PlanFileTick();
 }
 
 bool GameMenuWantsFrame() noexcept {

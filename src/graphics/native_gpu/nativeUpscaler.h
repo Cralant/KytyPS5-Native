@@ -84,6 +84,10 @@ Settings                      CurrentSettings();
 void                          ApplySettings(const Settings& s);
 // The composite route's clean-up of the title's scene before the upscaler (the menu's Despeckle row, live; the menu file's
 // KYTY_HLX_DESPECKLE at start): 0 off (the raw scene), 1 the 8-neighbour clamp (default), 2 also bright pairs (glints).
+// The Sharpening row (live; PostFx::SharpenStep holds it): -1 Game, 0 Off, 1..10. A Kyty upscaler in use sharpens
+// with its own (FSR 3.1 (Kyty)'s RCAS, the HLX helper's FSR 4 / DLSS sharpening) and CAS is off; else CAS. Never both.
+int                           Sharpen();
+void                          SetSharpen(int step);
 int                           Despeckle();
 void                          SetDespeckle(int mode);
 // Whether Despeckle does anything with upscaler `u`: an upscaler other than the title's own, on a title whose profile

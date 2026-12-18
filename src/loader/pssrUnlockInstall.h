@@ -7,6 +7,7 @@
 // 1c53e545a, e3c55e44e, bf81e0d2a (gtaPssrInstall.h).
 
 #include "common/virtualMemory.h"
+#include "graphics/native_gpu/imageOptionsCatalog.h"
 #include "kernel/memory.h"
 #include "loader/elf.h"
 #include "loader/pssrUnlock.h"
@@ -85,7 +86,8 @@ inline bool Install(Program* p) {
 	if (!SystemContentParamSfoGetString("TITLE_ID", &id) || !SystemContentParamSfoGetString("APP_VER", &ver)) {
 		return refuse("no title id or version");
 	}
-	const Title* t = Find(id.c_str(), ver.c_str());
+	// (a region's copy of a listed title: its entry, if the bytes below are the same; gaps.md G17)
+	const Title* t = Find(ImagePipeline::Catalog::CanonicalTitle(id.c_str()), ver.c_str());
 	if (t == nullptr) return refuse("no entry for this title and version: ", (id + " " + ver).c_str());
 	// The route's own conditions (what TryPssrHlx needs at the first packet; checked here so a refusal leaves the title
 	// on its base path, where the PSSR output is never left unwritten).
@@ -97,13 +99,16 @@ inline bool Install(Program* p) {
 		return refuse("the upscaler is not one the native boundary serves: ", up != nullptr ? up : "(unset)");
 	}
 	if (eq("KYTY_NATIVE_GPU", "0") || std::getenv("KYTY_NATIVE_GPU_NULL") != nullptr) return refuse("the native GPU path is off");
-	// Frame generation: off, fixed FSR 3 (fsr3), or MAKO FG with Kyty's runtime (KYTY_MAKO_FG_RUNTIME=kyty), whose guides
-	// and HUD-less frame this route provides (nativeUpscaler.cpp PssrFrameGen). FSR 3's dynamic cadence, its automatic
-	// start and MAKO's own program are not ported to it.
+	// Frame generation: off, fixed FSR 3 (fsr3), or MAKO FG with Kyty's runtime (KYTY_MAKO_FG_RUNTIME=kyty, or unset
+	// without KYTY_MAKO_FG_HOST: makoRuntime.cpp LocalSelected), whose guides and HUD-less frame this route provides
+	// (nativeUpscaler.cpp PssrFrameGen). FSR 3's dynamic cadence, its automatic start and MAKO's own program are not
+	// ported to it.
+	const char* mako_rt   = std::getenv("KYTY_MAKO_FG_RUNTIME");
+	const bool  mako_kyty = mako_rt == nullptr || *mako_rt == '\0' ? std::getenv("KYTY_MAKO_FG_HOST") == nullptr
+	                                                                : std::strcmp(mako_rt, "kyty") == 0;
 	if (const char* fg = std::getenv("KYTY_FRAMEGEN"); fg != nullptr && *fg != '\0' && std::strcmp(fg, "off") != 0 &&
-	                                                   std::strcmp(fg, "fsr3") != 0 &&
-	                                                   !(std::strcmp(fg, "mako") == 0 && eq("KYTY_MAKO_FG_RUNTIME", "kyty"))) {
-		return refuse("frame generation is on and neither fsr3 nor MAKO FG with KYTY_MAKO_FG_RUNTIME=kyty (the ones ported to this route): ", fg);
+	                                                   std::strcmp(fg, "fsr3") != 0 && !(std::strcmp(fg, "mako") == 0 && mako_kyty)) {
+		return refuse("frame generation is on and neither fsr3 nor MAKO FG in Kyty's runtime (the ones ported to this route): ", fg);
 	}
 	if (const char* o = std::getenv("KYTY_UPSCALE_OUTPUT"); o != nullptr && *o != '\0') return refuse("an output size is set: ", o);
 	if (const char* m = std::getenv("KYTY_NATIVE_PSSR"); m != nullptr && *m != '\0' && std::strcmp(m, "hlx-hdr") != 0 &&

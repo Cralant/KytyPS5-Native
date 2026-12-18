@@ -1,0 +1,197 @@
+// The image pipeline's resolver (image-pipeline-design.md sections 3-5): one pure function that turns what a title can
+// do (TitleCaps), what the player chose (ImageSettings), the display and the memory budget into a Plan: for every row
+// of the catalog (beta/image-options.json, compiled in as imageOptionsCatalog.h) whether it shows, when a change takes
+// effect, and for every option of it either ok or off with a reason code:
+//   no_hook                   the title has no hook for it
+//   memory:+<MiB>             Kyty's additions would exceed the title's budget by that much (only where one is known)
+//   needs:<row>=<value>       another row must have that value first
+//   not_with:<row>=<value>    another row's value blocks it
+//   hdr_only, sdr_only        only in that display mode
+//   untested                  not checked on this title
+//   missing:<what>            files not on this PC (missing:mako_package, missing:hlx_full)
+// A row whose options make no sense in a state is hidden (Image source without a Kyty upscaler or a PSSR path); an
+// option blocked by another row is greyed with the reason naming that row (decided 2026-12-18).
+//
+// The resolver drives the Home menu's Graphics tab and Decky's game page (they replaced the former rows on 2026-12-18;
+// not switchable). This round it drives the UI only; the engine keeps applying its own rules (nativeUpscaler.cpp,
+// pssrUnlockInstall.h, the run script), which the rules here mirror.
+#pragma once
+
+#include "loader/renderResolution.h"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ImagePipeline {
+
+// The catalog's rows, in its order (tests check the names against imageOptionsCatalog.h).
+enum class RowKey : uint8_t {
+	Render,
+	RenderValue,
+	Lowest,
+	Upscaler,
+	Source,
+	Sharpen,
+	Despeckle,
+	FrameGen,
+	Output,
+	FpsCap,
+	HlxBackend,
+	Fit,
+	MakoRuntime,
+	MakoDrawAhead,
+	MakoHudMask,
+	MakoPaceLead,
+	Count
+};
+constexpr int kRowCount = static_cast<int>(RowKey::Count);
+
+// The render-size backends (the Home menu's RrBackend, in its order).
+enum class Backend : uint8_t { None, Live, Table, Step, Mode, Bounds, Tier };
+// The Upscaler row's options in catalog order (menu-file values game, fsr3, hlx_fsr4, hlx_fsr4_full, hlx_dlss_e).
+enum class Upscaler : uint8_t { Game, Fsr31, Fsr4Lite, Fsr4Full, Dlss, Count };
+enum class Source : uint8_t { Standard, Pssr };
+enum class FrameGen : uint8_t { Off, Fsr3, Mako };
+enum class When : uint8_t { Live, Apply, NextStart };
+
+struct TitleCaps {
+	std::string      title_id;
+	Backend          backend             = Backend::None;
+	bool             backend_unavailable = false; // another version than the one the backend's controls were found in
+	bool             backend_live        = false; // the backend changes the size during play (with the upscaler in use)
+	bool             profile             = false; // an upscaler profile for this executable (the upscaler rows)
+	bool             despeckle_route     = false; // the composite route's scene clean-up applies (NativeUpscaler::DespeckleApplies)
+	std::vector<int> outputs_kyty;                // output heights a Kyty upscaler takes here (1800, 1440)
+	std::vector<int> outputs_game;                // output heights checked with the game's own upscaler (1080)
+	bool             pssr_path       = false;     // the executable has a PSSR path Kyty opens (loader/pssrUnlock.h)
+	bool             fg_guides       = false;     // the profile gives depth and motion (FSR 3 frame generation, MAKO FG in Kyty)
+	bool             hudless         = false;     // the profile gives a HUD-less frame (MAKO FG's HUD mask)
+	bool             mako_package    = false;     // the MAKO FG program or model package is on this PC
+	bool             mako_at_start   = false;     // KYTY_FRAMEGEN=mako at start: MAKO switches live, FSR 3 from the next start
+	bool             hlx_full        = true;      // HLX FSR 4.1.2 Full's DLL is in the HelixSR release
+	bool             hlx_backend_row = false;     // the HLX helper has its Vulkan route (the HLX DLSS backend row)
+	bool             preset_rows     = false;     // no backend, but render preset patches for the next start (gaps.md G15)
+	int              ps5_h           = 0;         // the game's own render height now (0 unknown)
+	int              output_h        = 2160;      // the title's output height
+};
+
+struct ImageSettings {
+	RenderResolution::Choice render {};       // Default shows as Game
+	int                      render_h  = 0;   // the height the choice comes to (0 unknown)
+	Upscaler                 upscaler  = Upscaler::Game;
+	Source                   source    = Source::Standard;
+	int                      sharpen   = -1;  // -1 Game, 0 Off, 1..10
+	int                      despeckle = 1;   // 0 off, 1 specks, 2 specks and glints
+	FrameGen                 framegen  = FrameGen::Off;
+	int                      output    = 0;   // 0 the title's (4K), 1800, 1440, 1080
+	int                      fps_cap   = -1;  // -1 the game's, 0 every refresh, 1 every 2nd, 2 every 3rd
+	bool                     hlx_vulkan = false;
+	bool                     fit        = false; // KYTY_UPSCALER_FIT
+	bool                     fg_not_fixed    = false; // FSR 3 FG at KYTY_FRAMEGEN=fsr3_dynamic or auto (not fixed 2x)
+	bool                     mako_kyty       = true; // KYTY_MAKO_FG_RUNTIME (kyty by default; host with KYTY_MAKO_FG_HOST)
+	bool                     mako_draw_ahead = true; // KYTY_MAKO_FG_DRAW_AHEAD, _HUD_MASK, _PACE_LEAD (on by default)
+	bool                     mako_hud_mask   = true;
+	bool                     mako_pace_lead  = true;
+	unsigned                 env_set    = 0;  // bit (1 << RowKey): the env file sets that row (greyed, it wins)
+};
+
+struct DisplayState {
+	bool hdr        = false;
+	int  refresh_hz = 0; // 0: not known (the status line names the cap in words)
+};
+
+struct MemBudget {
+	int budget_mib = -1; // what the title leaves for Kyty's additions; < 0: not known (no memory rule)
+};
+
+struct OptionState {
+	bool        ok = true;
+	std::string reason;          // a code (above); empty when ok
+	int         mib  = -1;       // Kyty's additions with this option (upscaler, source, framegen, output rows); -1 none
+	When        when = When::Live;
+};
+struct Value { // a step of a row whose options are the title's (render_value, lowest): filled by the caller
+	std::string value, label;
+};
+struct RowPlan {
+	bool                     visible  = false;
+	When                     when     = When::Live;
+	int                      selected = -1; // index of the chosen option (rows with catalog options)
+	std::string              reason;        // the whole row: set_by_env, no_hook (another version)
+	std::vector<OptionState> options;       // one per catalog option
+	std::vector<Value>       values;        // render_value, lowest
+};
+struct Plan {
+	std::array<RowPlan, kRowCount> rows {};
+	int  upscaler_mib = 0, framegen_mib = 0, source_mib = 0; // Kyty's additions for the settings (known parts)
+	int  kyty_mib     = 0;
+	bool mib_partial  = false; // a part is not measured
+	int  budget_mib   = -1;
+	int  output_h     = 2160;  // the upscaled image's height
+	[[nodiscard]] const RowPlan& Row(RowKey k) const { return rows[static_cast<size_t>(k)]; }
+	[[nodiscard]] RowPlan&       Row(RowKey k) { return rows[static_cast<size_t>(k)]; }
+};
+
+Plan Resolve(const TitleCaps& caps, const ImageSettings& want, const DisplayState& disp, const MemBudget& mem);
+
+// ---- catalog helpers ----
+const char* RowName(RowKey k);         // the catalog key ("render", ...)
+const char* RowLabel(RowKey k);        // "Render resolution", ...
+const char* RowGroup(RowKey k);        // "graphics", "display", "advanced"
+const char* RowDescription(RowKey k);
+int         OptionCount(RowKey k);
+const char* OptionValue(RowKey k, int i);  // the menu-file value ("" past the end)
+const char* OptionLabel(RowKey k, int i);
+const char* OptionDescription(RowKey k, int i);
+int         OptionIndex(RowKey k, const std::string& value); // -1: none
+// A reason code as the hint text ("Needs Frame generation Off", "Needs 120 MiB more than this game leaves").
+std::string ReasonText(const std::string& code);
+const char* WhenText(When w);
+const char* WhenKey(When w);
+// The measured costs of an option on this title (and on others, marked), for the description pane; "" none.
+std::string CostText(RowKey k, const char* value, const std::string& title_id);
+
+// ---- values ----
+Upscaler    UpscalerOf(const std::string& value); // menu-file value; anything else: Game
+const char* UpscalerValue(Upscaler u);
+FrameGen    FrameGenOf(const std::string& value);
+int         SharpenOf(const std::string& value);  // "game" -1, "off" 0, "1".."10"; else -1
+std::string SharpenValue(int s);
+// KYTY_UPSCALER_SHARPNESS's value (game | off | 0.1 .. 1.0) as a sharpen step (-1 game, 0 off, 1..10).
+int         SharpenFromUpscalerSharpness(const std::string& value);
+// The Sharpening row's value at start: KYTY_SHARPEN when set, else the former keys as MigrateMenu moves them
+// (KYTY_UPSCALER_SHARPNESS with a Kyty upscaler or alone, else KYTY_POSTFX_SHARPEN); -1 (Game) without any. nullptr: unset.
+int         StartSharpen(const char* sharpen, const char* upscaler, const char* up_sharpness, const char* postfx);
+// KYTY_POSTFX_SHARPEN (0..100, steps of 10) as a sharpen step: 0 is Game (no CAS), else round(v / 10).
+int         SharpenFromPostFx(int v);
+int         PostFxSharpen(int sharpen); // the CAS strength (0..100) a sharpen step gives without a Kyty upscaler
+// The render choice a former render preset (KYTY_UPSCALE_PRESET) comes to: its height at the 4K output, as a Scale step
+// of the PS5 size where that is exact (PPSA38500: quality 100 %, performance 75 %), else Fixed. Default for an unknown one.
+RenderResolution::Choice PresetChoice(const std::string& preset, int ps5_h, const std::vector<int>& scales);
+
+// ---- the menu file ----
+// The menu file's lines (KEY=value, in order) after the move to the image pipeline's keys (2026-12-18): KYTY_SHARPEN
+// from KYTY_UPSCALER_SHARPNESS (with a Kyty upscaler chosen) or KYTY_POSTFX_SHARPEN (else, or when only it is set),
+// KYTY_RENDER_RESOLUTION from KYTY_UPSCALE_PRESET when no render size is set, as a Scale step of the PS5 render height
+// `ps5_h` (0: unknown, the preset line stays); the moved keys are dropped. Returns false (lines unchanged) when nothing
+// is to move.
+using MenuLines = std::vector<std::pair<std::string, std::string>>;
+bool MigrateMenu(MenuLines* lines, int ps5_h);
+
+// ---- memory ----
+// The upscaler's footprint (MiB) at a render and output height from the measured table (fit: sized to the job; else
+// the 4K layout); -1 for the game's own (nothing of Kyty's).
+int UpscalerMiB(Upscaler u, int render_h, int output_h, bool fit);
+
+// ---- text ----
+// "Renders 1350p (75 %) → HLX FSR 4.1.2 Lite → 2160p · FG off · cap 60"
+std::string StatusLine(const Plan& plan, const TitleCaps& caps, const ImageSettings& s, const DisplayState& disp);
+// "Memory ███████░░░ upscaler +450 MiB · 310 MiB left in this game's budget" (`staged`: the staged choice too).
+std::string MemoryLine(const Plan& now, const Plan* staged);
+// The plan as JSON (the plan file, ~/.local/state/KytyPS5-Native/plan/<title>.json; Decky reads it).
+std::string PlanJson(const Plan& plan, const TitleCaps& caps, const ImageSettings& s, const DisplayState& disp, long long written);
+
+} // namespace ImagePipeline

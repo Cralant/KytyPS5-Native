@@ -497,6 +497,11 @@ user_upscaler = E.get('KYTY_UPSCALER', '')  # from the env file: the player's ch
 user_preset = E.get('KYTY_UPSCALE_PRESET', '')  # likewise: the env file's (or the launcher's) render preset
 here, config, share, title, game = E['HERE'], E['CONFIG'], E['SHARE'], E['TITLE'], E['GAME']
 out = []
+# An upscaler of Kyty's: HLX's (helper) or FSR 3.1 (Kyty), both served at the profile's composite (nativeUpscaler.cpp
+# GetMode, Mode::Hlx). The render presets, the title's output and the HDR check below are theirs alike.
+def kyty_upscaler(v): return v.startswith('hlx_') or v == 'fsr3'
+
+
 def export(name, value, force=False):
     if force or not E.get(name):
         E[name] = str(value)
@@ -514,7 +519,10 @@ def load(path):
 # scale with its own TAA, Ghost of Yotei's mapped table); no line: the title default. KYTY_UPSCALER_FIT (1): size the
 # upscaler's shared textures and context to the job (upscaler memory diet); no line: off. KYTY_HLX_DESPECKLE (0 or 2):
 # the menu's and the plugin's Despeckle row (the composite route's scene clean-up; Kyty's menu changes it live); no line: 1.
-# KYTY_PAD_GLYPHS (0, auto, ps, xbox, steam, switch): the menu's Controller prompts row; no line: off.
+# KYTY_PAD_GLYPHS (0, auto, ps, xbox, steam, switch): the menu's Controller prompts row; no line: auto (the default).
+# The image pipeline's rows (beta/image-options.json): KYTY_SHARPEN (game, off, 1..10; Kyty moves the former
+# KYTY_UPSCALER_SHARPNESS / KYTY_POSTFX_SHARPEN lines to it at the first start), KYTY_IMAGE_SOURCE (standard, pssr: below),
+# and the MAKO FG rows under Advanced (KYTY_MAKO_FG_RUNTIME, _DRAW_AHEAD, _HUD_MASK, _PACE_LEAD).
 user_output = E.get('KYTY_UPSCALE_OUTPUT', '')  # the env file's output resolution (title-defaults' is not the player's)
 menu = os.path.join(config, 'menu', title)
 export('KYTY_MENU_SETTINGS', menu, force=True)
@@ -525,7 +533,9 @@ try:
             k, _, v = line.strip().partition('=')
             if (k in ('KYTY_UPSCALER', 'KYTY_FRAMEGEN', 'KYTY_FLIP_RATE', 'KYTY_UPSCALE_PRESET', 'KYTY_UPSCALE_OUTPUT',
                      'KYTY_UPSCALER_SHARPNESS', 'KYTY_HLX_BACKEND', 'KYTY_RENDER_RESOLUTION',
-                     'KYTY_UPSCALER_FIT', 'KYTY_HLX_DESPECKLE', 'KYTY_PAD_GLYPHS') or k.startswith('KYTY_POSTFX_')) \
+                     'KYTY_UPSCALER_FIT', 'KYTY_HLX_DESPECKLE', 'KYTY_PAD_GLYPHS', 'KYTY_SHARPEN', 'KYTY_IMAGE_SOURCE',
+                     'KYTY_MAKO_FG_RUNTIME', 'KYTY_MAKO_FG_DRAW_AHEAD', 'KYTY_MAKO_FG_HUD_MASK', 'KYTY_MAKO_FG_PACE_LEAD')
+                    or k.startswith('KYTY_POSTFX_')) \
                     and v and not E.get(k):
                 export(k, v)
                 menu_set.add(k)
@@ -538,6 +548,14 @@ lut = os.path.join(config, 'lut', title + '.cube')
 if os.path.isfile(lut): export('KYTY_POSTFX_LUT', lut)
 try: version = json.loads(sys.argv[1]).get('contentVersion', '')
 except ValueError: version = ''
+# Image source PSSR (the menu's and Decky's row, KYTY_IMAGE_SOURCE=pssr): the PSSR route for a title that has one
+# (loader/pssrUnlock.h: GTA VI PPSA38500 01.002.001). Kyty checks the rest at start (pssrUnlockInstall.h) and logs why
+# it refuses. An env file's KYTY_PSSR_BASE wins.
+# Another region's ID of a title Kyty's features are keyed by (beta/image-options.json "region_of"; the Decky tests check
+# this copy): gaps.md G17. Each feature checks the version and the executable's bytes itself.
+REGION_OF = {'PPSA01547': 'PPSA38500', 'PPSA29660': 'PPSA38500', 'PPSA01342': 'PPSA01341'}
+if E.get('KYTY_IMAGE_SOURCE') == 'pssr' and REGION_OF.get(title, title) == 'PPSA38500' and version == '01.002.001':
+    export('KYTY_PSSR_BASE', '1')
 _exe = []
 def executable():  # the game's eboot.bin (read once, only when needed)
     if not _exe:
@@ -819,10 +837,11 @@ if isinstance(defaults, dict):
         if E.get('KYTY_UPSCALER', up).startswith('hlx_') and not hlx_ok:
             up = 'game'; E['KYTY_UPSCALER'] = 'game'; out.append('export KYTY_UPSCALER=game')
         if up: export('KYTY_UPSCALER', up)
-        # A tested title's preset and output are HLX's (the menu's choice of HLX sticks, and they apply from the next
-        # start): with the game's own upscaler, the default, the game keeps its own resolution, also where the profile
-        # maps its resolution controller (ApplyLevel would otherwise fix the preset's render size under the game's TAA).
-        if E.get('KYTY_UPSCALER', 'game').startswith('hlx_'):
+        # A tested title's preset and output are those of Kyty's upscalers (HLX or FSR 3.1; the menu's choice sticks, and
+        # they apply from the next start): with the game's own upscaler, the default, the game keeps its own resolution,
+        # also where the profile maps its resolution controller (ApplyLevel would otherwise fix the preset's render size
+        # under the game's TAA).
+        if kyty_upscaler(E.get('KYTY_UPSCALER', 'game')):
             if defaults.get('upscale_preset'): export('KYTY_UPSCALE_PRESET', defaults['upscale_preset'])
             if defaults.get('upscale_output'): export('KYTY_UPSCALE_OUTPUT', str(defaults['upscale_output']).split('x')[-1])
         if defaults.get('framegen'): export('KYTY_FRAMEGEN', defaults['framegen'])
@@ -851,8 +870,8 @@ if E.get('KYTY_HLX_HOME'): hlx_skip_guard(E['KYTY_HLX_HOME'])
 # pass is another shader. Without one in the profile (upscale_composite.hdr) the game keeps its own TAA and size.
 taa = (((load(shipped) or {}).get('runtime') or {}).get('taa') or {}) if shipped else {}
 comp = taa.get('upscale_composite') or {}
-if E.get('HDR') == '--hdr' and comp and not comp.get('hdr') and not user_upscaler.startswith('hlx_') \
-        and E.get('KYTY_UPSCALER', 'game').startswith('hlx_'):
+if E.get('HDR') == '--hdr' and comp and not comp.get('hdr') and not kyty_upscaler(user_upscaler) \
+        and kyty_upscaler(E.get('KYTY_UPSCALER', 'game')):
     print('kytyps5-run: HDR output, and the profile has no HDR composite: the game keeps its own TAA', file=sys.stderr)
     export('KYTY_UPSCALER', 'game', force=True)
 # Render presets: the shipped profile's patch for the preset, applied once at boot. With an HLX upscaler: the preset in
@@ -866,7 +885,7 @@ if E.get('HDR') == '--hdr' and comp and not comp.get('hdr') and not user_upscale
 # and the game asserts at start (measured 2026-12-11); shipped at the user's choice, for an output below 4K once that
 # reaches the title. ultra_quality's patch raises that budget (728 -> 896 MiB) and runs.
 fixed = ('dlaa', 'ultra_quality', 'quality', 'balanced', 'performance', 'ultra_performance')
-hlx_run = E.get('KYTY_UPSCALER', 'game').startswith('hlx_')
+hlx_run = kyty_upscaler(E.get('KYTY_UPSCALER', 'game'))  # (HLX or FSR 3.1: Kyty's upscaler at the composite)
 # With the game's own TAA, a Render resolution line in the menu file decides the render size (Kyty's live render scale
 # starts at it): a render preset the menu file also holds (the preset row's, which shows with HLX) is for HLX then.
 if not hlx_run and 'KYTY_RENDER_RESOLUTION' in menu_set and 'KYTY_UPSCALE_PRESET' in menu_set and user_preset:
@@ -914,7 +933,7 @@ if shipped and not E.get('KYTY_RENDER_PRESET_PATCH') and (hlx_run or user_preset
             if E.get('KYTY_UPSCALE_PRESET') != preset: export('KYTY_UPSCALE_PRESET', preset, force=True)
             if preset == user_preset: export('KYTY_RENDER_PRESET_PLAYER', '1', force=True)
             print('kytyps5-run: render preset %s (%s, %s)' % (preset, 'the player\'s' if preset == user_preset else 'default',
-                  'HLX' if hlx_run else 'the game\'s TAA'), file=sys.stderr)
+                  E.get('KYTY_UPSCALER') if hlx_run else 'the game\'s TAA'), file=sys.stderr)
         else:
             print('kytyps5-run: %s does not match this executable; the game keeps its render size' % os.path.basename(patch), file=sys.stderr)
 # Render and output resolution per game: what this title offers, for the Upscaling page's two rows (choices for the next
@@ -929,10 +948,12 @@ if not presets and shipped and (taa.get('startup_render_presets') or {}).get('pa
     presets = [p for p in fixed if os.path.isfile(os.path.join(os.path.dirname(shipped), tpl.replace('<preset>', p)))]
 out_game = [str(h) for h in res.get('output_game', []) if str(h) in ('2160', '1080')]
 export('KYTY_MENU_RENDER_PRESETS', ','.join(presets), force=True)
-# The preset that applies without a player's line, for the menu's label: title-defaults' for Ghost of Yotei (its mapped
-# table takes it with either upscaler) and for HLX with render patches (quality when title-defaults name none).
-td_preset = defaults.get('upscale_preset', '') if isinstance(defaults, dict) and (E.get('KYTY_UPSCALER_PROFILE') or title == 'PPSA26344') else ''
-render_default = td_preset if title == 'PPSA26344' else (td_preset if td_preset in fixed else 'quality') if hlx_run and presets else ''
+# The preset that applies without a player's line, for the menu's label: what this start runs with. Ghost of Yotei: the
+# preset exported above (its mapped table takes it with either upscaler; title-defaults' only with Kyty's upscalers, so
+# with the game's own and no line it is the game's own dynamic resolution, shown as such: gaps.md G14); HLX / FSR 3.1
+# with render patches: title-defaults' (quality when they name none).
+td_preset = defaults.get('upscale_preset', '') if isinstance(defaults, dict) and E.get('KYTY_UPSCALER_PROFILE') else ''
+render_default = E.get('KYTY_UPSCALE_PRESET', '') if title == 'PPSA26344' else (td_preset if td_preset in fixed else 'quality') if hlx_run and presets else ''
 export('KYTY_MENU_RENDER_DEFAULT', render_default, force=True)
 export('KYTY_MENU_OUTPUT_GAME', ','.join(h for h in out_game if h != '2160'), force=True)
 # HLX output below 4K is offered where the render size comes from a mapped table (Ghost of Yotei), or from startup
@@ -966,7 +987,7 @@ if out_h == '1080' and not hlx_run:
     elif '1080' not in out_game:
         print('kytyps5-run: output 1080p is not checked for this game; it keeps the 4K output', file=sys.stderr)
 elif out_h == '1080':
-    print('kytyps5-run: HLX has no 1080p output yet; it keeps the 4K output', file=sys.stderr)
+    print('kytyps5-run: Kyty\'s upscalers have no 1080p output yet; it keeps the 4K output', file=sys.stderr)
 print('\n'.join(out))
 PY
 ) && eval "$SETUP"

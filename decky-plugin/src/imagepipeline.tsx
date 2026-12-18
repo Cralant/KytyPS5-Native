@@ -1,0 +1,122 @@
+import { DialogControlsSection, DialogControlsSectionHeader, DropdownItem, Field } from "@decky/ui";
+import { ReactNode, useEffect, useState } from "react";
+import catalog from "./imageOptions.json"; // (beta/image-options.json, copied by tools/image-options/gen_image_options.py)
+import { getImagePlan, ImagePlanInfo, PlanOption, PlanRow, Result, setImageOption } from "./api";
+
+// The game page's image pipeline rows (image-pipeline-design.md section 7): the same rows, groups, labels and
+// descriptions as Kyty's Home menu (Graphics tab), from the one catalog (beta/image-options.json; its copy here is
+// bundled). Which rows
+// show and which options are greyed, with the reason naming the row that blocks them, come from the plan file Kyty
+// writes for the game (~/.local/state/KytyPS5-Native/plan/<title id>.json); without it every row shows and the page
+// asks to start the game once. Changes go to the game's menu file for its next start (the Home menu changes the same
+// lines; the last change wins); the game's env file wins over both.
+
+type CatRow = (typeof catalog.rows)[number];
+const reasonText = (code: string): string => {
+  const text = (c: string) => catalog.reasons.find((r) => r.code === c)?.text || c;
+  const colon = code.indexOf(":");
+  const kind = colon < 0 ? code : code.slice(0, colon);
+  if (kind === "memory") return text("memory").replace("{mib}", code.slice(colon + 1).replace("+", ""));
+  if (kind === "needs" || kind === "not_with") {
+    const [row, value] = code.slice(colon + 1).split("=");
+    const r = catalog.rows.find((x) => x.key === row);
+    const o = r?.options.find((x) => x.key === value || x.value === value);
+    return text(kind).replace("{row}", r?.label || row).replace("{value}", o?.label || value);
+  }
+  return text(code);
+};
+const whenText = (key: string) => catalog.when.find((w) => w.key === key)?.text || "";
+
+export function ImagePipelineSection(props: {
+  titleId: string;
+  name: string;
+  renderRows: ReactNode; // the Render resolution rows (the game page's own, as before)
+  toast: (text: string, title: string) => void;
+}) {
+  const { titleId, name } = props;
+  const [info, setInfo] = useState<ImagePlanInfo | null>(null);
+  useEffect(() => {
+    let live = true;
+    getImagePlan(titleId).then((i) => live && setInfo(i));
+    return () => {
+      live = false;
+    };
+  }, [titleId]);
+  if (!info) return null;
+  const plan = info.plan;
+  const planRow = (key: string): PlanRow | undefined => plan?.rows.find((r) => r.key === key);
+  const shown = (key: string) => !plan || !!planRow(key)?.visible;
+  const change = async (row: CatRow, value: string) => {
+    const opt: PlanOption | undefined = planRow(row.key)?.options.find((o) => o.value === value);
+    if (opt && !opt.ok) {
+      props.toast(`${row.label}: ${opt.hint || reasonText(opt.reason)}`, name);
+      return;
+    }
+    const before = info;
+    setInfo({ ...info, values: { ...info.values, [row.menu_key]: value } });
+    const r: Result = await setImageOption(titleId, row.menu_key, value);
+    if (!r.ok) {
+      props.toast(r.log || "failed", name);
+      setInfo(before);
+    }
+  };
+  const item = (row: CatRow) => {
+    const pr = planRow(row.key);
+    const value = info.values[row.menu_key] ?? "default";
+    const selected = row.options.find((o) => o.value === value);
+    // An option whose value is "" (Output's 4K) is the default (no line); else "Default" leaves the line out.
+    const mapped = row.options.map((o) => {
+      const po = pr?.options.find((x) => x.value === o.value);
+      return { data: o.value === "" ? "default" : o.value, label: po && !po.ok ? `${o.label} (${po.hint || reasonText(po.reason)})` : o.label };
+    });
+    const opts = mapped.some((o) => o.data === "default") ? mapped : [{ data: "default", label: "Default" }, ...mapped];
+    const env = info.env_sets[row.menu_key];
+    const po = pr?.options.find((x) => x.value === (selected?.value ?? ""));
+    const description =
+      (pr?.reason ? reasonText(pr.reason) + ". " : "") +
+      row.description +
+      (selected ? " " + selected.description : "") +
+      (po ? " " + whenText(po.when) + "." : pr ? " " + whenText(pr.when) + "." : " " + whenText("next_start") + ".") +
+      (env !== undefined ? ` The game's env file sets ${row.menu_key}=${env}, which wins over this.` : "");
+    return (
+      <DropdownItem
+        key={row.key}
+        label={row.label}
+        description={description}
+        rgOptions={opts}
+        selectedOption={value === "" ? "default" : value}
+        disabled={!!pr?.reason}
+        onChange={(o) => change(row, o.data === "default" ? "default" : o.data)}
+      />
+    );
+  };
+  const rows = (group: string) =>
+    catalog.rows
+      .filter((r) => r.group === group && r.options.length > 0 && r.menu_key !== "KYTY_RENDER_RESOLUTION" && shown(r.key))
+      .map(item);
+  const advanced = rows("advanced");
+  return (
+    <>
+      <DialogControlsSection>
+        <DialogControlsSectionHeader>{catalog.groups.find((g) => g.key === "graphics")?.label}</DialogControlsSectionHeader>
+        {plan ? (
+          <Field label={plan.status} description={plan.memory.line} focusable />
+        ) : (
+          <Field label={reasonText("start_once")} description="Every row is shown until then." focusable />
+        )}
+        {shown("render") ? props.renderRows : null}
+        {rows("graphics")}
+      </DialogControlsSection>
+      <DialogControlsSection>
+        <DialogControlsSectionHeader>{catalog.groups.find((g) => g.key === "display")?.label}</DialogControlsSectionHeader>
+        {rows("display")}
+      </DialogControlsSection>
+      {advanced.length ? (
+        <DialogControlsSection>
+          <DialogControlsSectionHeader>{catalog.groups.find((g) => g.key === "advanced")?.label}</DialogControlsSectionHeader>
+          {advanced}
+        </DialogControlsSection>
+      ) : null}
+    </>
+  );
+}

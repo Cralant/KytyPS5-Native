@@ -31,7 +31,8 @@ enum class Pad { Ps = 0, Xbox, Steam, Switch };
 const char* Tag(Pad pad);  // "Ps5", "Xbx", "Stm", "Nsw"
 const char* Name(Pad pad); // "PlayStation", "Xbox", "Steam Controller", "Switch Pro"
 
-// KYTY_PAD_GLYPHS: unset, "", "0", "off": off; "1", "auto": follow player 1's pad; "ps", "xbox", "steam", "switch":
+// KYTY_PAD_GLYPHS: "0", "off": off; unset, "", "1", "auto": follow player 1's pad (the default since 2026-12-18; with a
+// DualSense that is the game's own prompts; it acts only for a title with a recipe); "ps", "xbox", "steam", "switch":
 // always that set. Anything else: off (and `valid` false).
 struct Choice {
 	bool on = false, follow = false, valid = true;
