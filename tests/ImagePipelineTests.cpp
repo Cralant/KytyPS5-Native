@@ -177,7 +177,8 @@ void CatalogMatchesJson() {
 	CHECK(j["preset_heights"].size() == std::size(C::kPresetHeights));
 	// The resolver's rows are the catalog's, in its order; every option value of the upscaler row is one the engine reads.
 	const char* names[] = {"render", "render_value", "lowest", "upscaler", "source", "sharpen", "despeckle", "framegen",
-	                       "output", "fps_cap", "hlx_backend", "fit", "mako_runtime", "mako_draw_ahead", "mako_hud_mask", "mako_pace_lead"};
+	                       "output", "fps_cap", "hlx_backend", "fit", "mako_runtime", "mako_draw_ahead", "mako_hud_mask", "mako_pace_lead",
+	                       "pro_mode"};
 	CHECK(std::size(names) == static_cast<size_t>(kRowCount));
 	for (int k = 0; k < kRowCount; k++) CHECK(std::strcmp(RowName(static_cast<RowKey>(k)), names[k]) == 0);
 	for (int u = 0; u < static_cast<int>(Upscaler::Count); u++) {
@@ -645,6 +646,28 @@ void PlanValuesBlock() {
 	}
 }
 
+// Pro console mode (G28): every title, next start, greyed with its reason until Pro mode starts a game on the native path;
+// the env file's line shows as "set_by_env".
+void ProModeBlock() {
+	using namespace ImagePipeline;
+	TitleCaps c;
+	c.title_id = "PPSA38500";
+	ImageSettings s;
+	Plan p = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::ProMode).visible && p.Row(RowKey::ProMode).when == When::NextStart);
+	CHECK(p.Row(RowKey::ProMode).reason == "pro_unchecked" && p.Row(RowKey::ProMode).selected == 0);
+	CHECK(!p.Row(RowKey::ProMode).options[1].ok && p.Row(RowKey::ProMode).options[0].ok);
+	CHECK(ReasonText("pro_unchecked").find("native path") != std::string::npos);
+	s.pro_mode = true;
+	s.env_set  = EnvSetRows("KYTYPS5_TRINITY");
+	p          = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::ProMode).reason == "set_by_env" && p.Row(RowKey::ProMode).selected == 1);
+	c.pro_mode_ok = true;
+	s             = ImageSettings {};
+	p             = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::ProMode).reason.empty() && p.Row(RowKey::ProMode).options[1].ok);
+}
+
 int main() {
 	CatalogMatchesJson();
 	GtaBlock();
@@ -659,6 +682,7 @@ int main() {
 	MigrationBlock();
 	RegionBlock();
 	PresetRowsBlock();
+	ProModeBlock();
 	PlanValuesBlock();
 	EnvSetBlock();
 	StartOutputBlock();

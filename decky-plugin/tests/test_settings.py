@@ -1027,7 +1027,7 @@ class ImagePipelineTest(unittest.TestCase):
         """Every catalog row with options writes a key the backend takes, with exactly the catalog's values."""
         for row in self.catalog()["rows"]:
             self.assertIn(row["menu_key"], main.IMAGE_KEYS, row["key"])
-            if row["options"] and row["menu_key"] != "KYTY_RENDER_RESOLUTION":  # (its own setter)
+            if row["options"] and main.IMAGE_KEYS[row["menu_key"]] is not None:  # (None: its own setter)
                 self.assertEqual(tuple(o["value"] for o in row["options"]), main.IMAGE_KEYS[row["menu_key"]], row["key"])
 
     def test_sharpen_start(self):
