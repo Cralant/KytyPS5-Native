@@ -69,6 +69,29 @@ setup hlx_fsr4 0
 run
 check "upscaler game" '[ "$(envv KYTY_UPSCALER)" = game ]'
 check "no preset, no output, no patch" '[ -z "$(envv KYTY_UPSCALE_PRESET)$(envv KYTY_UPSCALE_OUTPUT)$(envv KYTY_RENDER_PRESET_PATCH)" ]'
+check "fallback reported (G47)" '[ "$(envv KYTY_FALLBACKS)" = "upscaler|HLX FSR 4.1.2 Lite|Game'"'"'s own|no HLX helper (hlx/hlx_server.exe.so)" ]'
+check "fallback notice" 'grep -q "^KYTY_NOTICE_TEXT=.*asked HLX FSR 4.1.2 Lite, running Game.s own: no HLX helper" "$T/emu-env"'
+check "fallback logged" 'grep -rq "upscaler: asked HLX FSR 4.1.2 Lite, running Game.s own" "$T/out" "$T/share" 2> /dev/null'
+rm -rf "$T"
+
+echo "== no fallback: empty list (G47)"
+setup fsr3 0
+run
+check "KYTY_FALLBACKS empty" '[ -z "$(envv KYTY_FALLBACKS)" ] && grep -q "^KYTY_FALLBACKS=$" "$T/emu-env"'
+rm -rf "$T"
+
+echo "== PSSR source on a game without a PSSR route, and output 1080 with FSR 3.1 (G47)"
+setup fsr3 0 KYTY_IMAGE_SOURCE=pssr KYTY_UPSCALE_OUTPUT=1080
+run
+check "two fallbacks" '[ "$(envv KYTY_FALLBACKS | tr ";" "\n" | cut -d"|" -f1 | tr "\n" " ")" = "source output " ]'
+check "PSSR to Standard" 'envv KYTY_FALLBACKS | grep -q "source|PSSR (as on PS5 Pro)|Standard|Kyty has no PSSR route"'
+rm -rf "$T"
+
+echo "== Dynamic preset with FSR 3.1 runs Quality, said (G47)"
+setup fsr3 0 KYTY_UPSCALE_PRESET=dynamic
+run
+check "quality patch" 'patch_is quality'
+check "said" 'envv KYTY_FALLBACKS | grep -q "^render|Dynamic (the game.s own)|Quality|FSR 3.1 (Kyty) needs a fixed render size"'
 rm -rf "$T"
 
 echo "== title-defaults game (unchanged)"
