@@ -22,6 +22,7 @@
 #include "graphics/presentation/postFx.h"
 #include "graphics/presentation/window/postFxPass.h"
 #include "graphics/presentation/window/windowInternal.h"
+#include "graphics/presentation/window/makoFrameGen.h"
 
 #include <algorithm>
 #include <array>
@@ -581,6 +582,8 @@ struct Presenter::Impl {
 	// Frame generation 2x (window/frameGen.h): a flip shows the generated frame and leaves its real frame
 	// here for the next VideoOut tick (PresentPendingReal), one vblank later.
 	bool TryFrameGen(Frame& real);
+	bool TryMakoFrameGen(Frame& real);
+	void EnsureView(Frame& frame);
 	bool PresentPendingReal();
 	// Dynamic frame generation (FrameGen::Dynamic): real frames are queued as they arrive, on vblank ticks; each tick
 	// shows the content of `tick - (M - 1)`, M the longest recent gap between real frames in ticks: a real frame
@@ -638,6 +641,9 @@ struct Presenter::Impl {
 		return a.main == nullptr || !a.main->busy || a.main->serial != a.main_serial;
 	}
 	void RenderAhead(Frame& frame);
+	// MAKO FG's paced 2x with KYTY_MAKO_FG_DRAW_AHEAD=1: the real frame's swapchain image, drawn right after the
+	// generated frame was presented (see TryMakoFrameGen).
+	void DrawRealAhead(Frame& real);
 	// A frame whose swapchain image is still to be drawn ahead.
 	struct Wanted {
 		Frame*   frame  = nullptr;
@@ -664,6 +670,7 @@ struct Presenter::Impl {
 	std::atomic<uint32_t> direct_streak {0};
 	std::atomic_bool      hdr_ever {false};
 	std::unique_ptr<FrameGen::Generator> fg;
+	std::unique_ptr<MakoFrameGen::Generator> mako; // KYTY_FRAMEGEN=mako (one at a time with fg)
 	Frame*                               fg_real = nullptr;
 	std::deque<FgReal>                   fg_reals;            // dynamic: arrived real frames, the newest last
 	std::deque<uint64_t>                 fg_gaps;             // their recent arrival gaps, in ticks
@@ -674,6 +681,25 @@ struct Presenter::Impl {
 	// A flip frame generation could not pair (no guides yet, a history reset): shown again at the next tick
 	// all the same, so the title keeps the 2x cadence (half the refresh rate) and stays paired from then on.
 	bool                                 fg_repeat = false;
+	// MAKO FG pacing (MakoFrameGen::Paced): fg_real waits fg_real_wait seconds (0: not paced) from the moment the
+	// generated frame shown ahead of it is done on the GPU (fg_gen_tick free, seen at fg_gen_ready), so both reach the
+	// screen about half a real-frame interval apart; mako_interval is that interval, smoothed.
+	double                               fg_real_wait = 0;
+	double                               fg_gen_ready = 0;
+	uint64_t                             fg_gen_tick  = 0;
+	double                               mako_interval = 0;
+	double                               mako_last_real = 0;
+	// Pace mode 2: when the current flip came (fg_flip_t) and the generated frame's latency from its flip to done on
+	// the GPU, smoothed (mako_latency). The real frame goes midway between this generated frame (done at fg_gen_ready)
+	// and the next one, predicted at fg_flip_t + mako_interval + mako_latency.
+	double                               fg_flip_t    = 0;
+	double                               mako_latency = 0;
+	// KYTY_MAKO_FG_PACE_LEAD=1: how much earlier than its time the real frame is asked for, so that Present() has
+	// returned at that time (wake-up and Present() itself); smoothed from each paced real frame, 0..2 ms.
+	double                               mako_lead    = 0;
+	// The real frame's shortest wait behind the generated one: the display's shortest frame plus 0.1 ms (so the
+	// generated frame is never cut to less than a refresh), from Vrr::Timing::min_frame; 8.4 ms until it is known.
+	double                               mako_min_wait = 0.0084;
 	// Last, so it is destroyed first: its event thread stops before anything else goes.
 	std::unique_ptr<DirectPresenter> direct;
 };
@@ -2995,6 +3021,110 @@ static void CountFgPresent(bool generated) {
 	}
 }
 
+static double SteadySec();
+
+// KYTY_MAKO_FG_DRAW_AHEAD=1 (read once, off by default; MAKO FG's paced 2x only): the real frame's presenter pass
+// (its swapchain image: the frame, the overlay layer, the system overlay) is drawn and submitted right after the
+// generated frame is presented, queued behind the generated frame's own work, and at its time Present() only hands
+// the image over (Shows). Without it the pass is submitted at that time and runs behind whatever the title queued
+// since: in GTA VI the real frame reached the display 4.3 ms after Kyty presented it, against 2.4 ms from done for
+// the generated frame (p50, n=1), and was then held the 8.33 ms minimum in 69 % of intervals. Skipped (the pass is
+// drawn at its time as before) when no image can be had without waiting, for an animating system overlay, a direct
+// flip, an HDR or size change. Uses the images drawn ahead outside frame generation (at most kAheadImages).
+// KYTY_MAKO_FG_PACE_LEAD=1 (read once, off by default; MAKO FG's paced 2x only): the real frame is asked for early by
+// how late its Present() returned behind its time so far (smoothed, 0..2 ms; mako_lead), so it goes to the display at
+// its time. Without it the present thread wakes at the time and then presents: in GTA VI Kyty's present returned
+// 0.6-0.8 ms after the time (p50, 2026-12-18), and the real frame reached the display about 1 ms past midway.
+static bool MakoPaceLead() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MAKO_FG_PACE_LEAD");
+		const bool  b = v != nullptr && v[0] == '1';
+		if (b && MakoFrameGen::Selected()) {
+			std::fprintf(stderr, "[MAKO FG] pacing: real frame asked for early by its measured lateness (KYTY_MAKO_FG_PACE_LEAD=1)\n");
+		}
+		return b;
+	}();
+	return on;
+}
+
+static bool MakoDrawAhead() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MAKO_FG_DRAW_AHEAD");
+		const bool  b = v != nullptr && v[0] == '1';
+		if (b && MakoFrameGen::Selected()) {
+			std::fprintf(stderr, "[MAKO FG] pacing: real frame's swapchain image drawn ahead (KYTY_MAKO_FG_DRAW_AHEAD=1)\n");
+		}
+		return b;
+	}();
+	return on;
+}
+
+void Presenter::Impl::DrawRealAhead(Frame& real) {
+	static uint64_t drawn = 0, skipped = 0;
+	const auto      visual = GetSystemOverlayVisualState();
+	bool            ok     = direct == nullptr && !visual.active && !real.blank && swapchain.Exists() && swapchain.ImageCount() != 0 &&
+	                         !swapchain.HdrChanges(real.IsHdr()) && !swapchain.NeedsResize();
+	if (ok) {
+		const auto stale = std::find_if(ahead.begin(), ahead.end(), Stale);
+		const bool again = stale != ahead.end();
+		if (again) {
+			swapchain.Select(stale->slot);
+			ahead.erase(stale);
+		} else if (ahead.size() >= kAheadImages ||
+		           swapchain.AcquireNextImage(present_scheduler, false) != Swapchain::Status::Success) {
+			ok = false; // (a failed acquire is handled by the Present at the frame's time)
+		}
+		if (ok) {
+			const bool overlay_wanted = PerformanceOverlayEnabled();
+			const auto tick           = Draw(&real, overlay_wanted, again);
+			real.present_tick         = tick;
+			if (layers[1].frame != nullptr) {
+				layers[1].frame->present_tick = tick;
+			}
+			ahead.push_back({swapchain.Current(), &real, real.serial, layers[1],
+			                 layers[1].frame != nullptr ? layers[1].frame->serial : 0, overlay_wanted, visual.revision});
+		}
+	}
+	(ok ? drawn : skipped)++;
+	if ((drawn + skipped) % 3600 == 0) {
+		std::fprintf(stderr, "[MAKO FG] pacing: real frame's image drawn ahead %llu times, at its time %llu times\n",
+		             static_cast<unsigned long long>(drawn), static_cast<unsigned long long>(skipped));
+	}
+}
+
+// KYTY_MAKO_FG_PACE_LOG=<file> (diagnostic, read once, off by default): one line per MAKO FG pacing event, "<kind>
+// <value>", times in CLOCK_MONOTONIC seconds (steady_clock), to line up with the kernel's vblank time stamps:
+//  F <t>   a real frame taken for generation (TryMakoFrameGen)
+//  G <t>   its generated frame presented (Present() returned)
+//  D <t>   the generated frame seen done on the GPU (PendingFrameIn)
+//  W <ms>  the real frame's wait from D
+//  Q <t>   the present thread took the real frame (before Present())
+//  R <t>   the real frame presented (Present() returned), followed by 1 on time or 0 early
+// At most 400000 lines; flushed every 256.
+static void MakoPaceLog(char kind, double value, int extra = -1) {
+	static FILE* const file = [] {
+		const char* path = std::getenv("KYTY_MAKO_FG_PACE_LOG");
+		return path != nullptr && path[0] != '\0' ? std::fopen(path, "w") : nullptr;
+	}();
+	if (file == nullptr) {
+		return;
+	}
+	static std::mutex mutex;
+	static uint64_t   lines = 0;
+	std::lock_guard   lock(mutex);
+	if (lines >= 400000) {
+		return;
+	}
+	if (extra >= 0) {
+		std::fprintf(file, "%c %.6f %d\n", kind, value, extra);
+	} else {
+		std::fprintf(file, "%c %.6f\n", kind, value);
+	}
+	if (++lines % 256 == 0 || lines == 400000) {
+		std::fflush(file);
+	}
+}
+
 bool Presenter::Impl::PresentPendingReal() {
 	if (fg_real == nullptr) {
 		if (fg_repeat && layers[0].frame != nullptr) {
@@ -3010,17 +3140,51 @@ bool Presenter::Impl::PresentPendingReal() {
 	if (main.frame != nullptr && main.frame != fg_real) {
 		frames.Release(main.frame);
 	}
+	int          pace_on_time = -1;
+	const double pace_due     = fg_gen_ready != 0 && fg_real_wait != 0 ? fg_gen_ready + fg_real_wait : 0;
+	if (fg_real_wait != 0) { // (MAKO FG pacing: shown at its time, or early because the next flip came first)
+		static uint64_t paced = 0, early = 0;
+		const double    lead    = MakoPaceLead() ? mako_lead : 0.0;
+		const bool      on_time = fg_gen_ready != 0 && SteadySec() >= fg_gen_ready + fg_real_wait - lead - 0.0005;
+		MakoPaceLog('Q', SteadySec());
+		pace_on_time            = on_time ? 1 : 0;
+		(on_time ? paced : early)++;
+		if ((paced + early) % 1200 == 0) {
+			std::fprintf(stderr,
+			             "[MAKO FG] pacing: %llu real frames at their time, %llu early (the next flip came first); interval %.1f ms, "
+			             "generated frame done %.1f ms after its flip (smoothed); lead %.2f ms\n",
+			             static_cast<unsigned long long>(paced), static_cast<unsigned long long>(early), mako_interval * 1000.0,
+			             mako_latency * 1000.0, lead * 1000.0);
+		}
+	}
 	main    = {fg_real, 0, false};
 	fg_real = nullptr;
+	fg_real_wait = 0;
 	Present();
+	if (pace_on_time >= 0) {
+		const double done = SteadySec();
+		MakoPaceLog('R', done, pace_on_time);
+		if (MakoPaceLead() && pace_on_time == 1 && pace_due != 0) {
+			// Asked for at due - lead; returned at `done`: move the lead by a tenth of what is left.
+			mako_lead = std::clamp(mako_lead + 0.1 * (done - pace_due), 0.0, 0.002);
+		}
+	}
 	return true;
 }
 
 // Called with present_mutex held and `real` this flip's main-bus frame (owned: busy).
 bool Presenter::Impl::TryFrameGen(Frame& real) {
-	if (!FrameGen::Active()) {
+	if (!FrameGen::Active() || FrameGen::Mako()) {
 		fg.reset(); // off or paused: its FidelityFX contexts and images go (about 200 MB; RAM is scarce here)
+	}
+	if (!FrameGen::Active() || !FrameGen::Mako()) {
+		mako.reset(); // (its program ends and the shared images go: about 3 frames' worth)
+	}
+	if (!FrameGen::Active()) {
 		return false;
+	}
+	if (FrameGen::Mako()) {
+		return TryMakoFrameGen(real);
 	}
 	if (fg == nullptr) {
 		fg = std::make_unique<FrameGen::Generator>(window.graphic_ctx);
@@ -3084,6 +3248,134 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 	CountFgPresent(true);
 	fg_real = &real;
 	return true;
+}
+
+void Presenter::Impl::EnsureView(Frame& frame) {
+	if (frame.view != nullptr) {
+		return;
+	}
+	vk::ImageViewCreateInfo view {};
+	view.image            = frame.image.image;
+	view.viewType         = vk::ImageViewType::e2D;
+	view.format           = frame.image.format;
+	view.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+	RequireVulkanSuccess(window.graphic_ctx.device.createImageView(&view, nullptr, &frame.view), "create frame image view");
+}
+
+// MAKO FG (makoFrameGen.h): as TryFrameGen, the generated frame now and `real` at the next vblank. Two submissions:
+// the real frame into the program's input (signalling its timeline), then, after the program was asked for the frame
+// between it and the one before, the program's output into a presenter frame (waiting for the program on the GPU).
+static double SteadySec() {
+	return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
+	{
+		// The real frames' interval (a gap over 250 ms, a pause or a load, starts over).
+		const double now = SteadySec();
+		const double gap = now - mako_last_real;
+		mako_interval    = mako_last_real == 0 || gap > 0.25 ? 0 : mako_interval == 0 ? gap : 0.8 * mako_interval + 0.2 * gap;
+		if (mako_interval == 0) mako_latency = 0;
+		mako_last_real = now;
+		fg_flip_t      = now;
+		MakoPaceLog('F', now);
+	}
+	if (mako == nullptr) {
+		mako = std::make_unique<MakoFrameGen::Generator>(window.graphic_ctx, present_scheduler);
+	}
+	if (mako->Failed()) {
+		return false;
+	}
+	if (real.blank || !(real.image.usage & vk::ImageUsageFlagBits::eSampled)) {
+		mako->Reset();
+		return false;
+	}
+	const vk::Extent2D extent {real.image.extent.width, real.image.extent.height};
+	Frame*             generated = frames.Acquire(extent, real.image.format);
+	generated->source_flags      = real.source_flags;
+	generated->blank             = false;
+	generated->fg_boundary       = 0;
+	generated->Configure(window.graphic_ctx, extent, real.image.format);
+	if (!(generated->image.usage & vk::ImageUsageFlagBits::eStorage)) {
+		frames.Release(generated);
+		mako->Reset();
+		return false;
+	}
+	EnsureView(real);
+	EnsureView(*generated);
+	const MakoFrameGen::FrameRef source {real.view, extent, real.IsHdr(), real.IsLinear(), real.image.format, real.fg_boundary};
+	auto&                        input = present_scheduler.BeginCommand();
+	real.Transit(input.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+	SubmitInfo     in_submit;
+	const bool     recorded = mako->RecordInput(input.Handle(), source, &in_submit);
+	const uint64_t in_tick  = present_scheduler.Submit(in_submit);
+	mako->Submitted(in_tick);
+	if (!recorded || !mako->Schedule()) {
+		frames.Release(generated);
+		// The first frame of a history only primes it: shown now and again at the next vblank, as a skipped FSR 3 one.
+		fg_repeat = recorded && !mako->Failed();
+		return false;
+	}
+	auto& output = present_scheduler.BeginCommand();
+	generated->Transit(output.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
+	SubmitInfo out_submit;
+	mako->RecordOutput(output.Handle(), {generated->view, extent, real.IsHdr(), real.IsLinear(), generated->image.format, 0, generated->image.image}, &out_submit);
+	generated->image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral};
+	const uint64_t tick    = present_scheduler.Submit(out_submit);
+	mako->Submitted(tick);
+	generated->present_tick = tick;
+	auto& main              = layers[0];
+	if (main.frame != nullptr) {
+		frames.Release(main.frame);
+	}
+	main = {generated, 0, false};
+	Present();
+	MakoPaceLog('G', SteadySec());
+	CountFgPresent(true);
+	fg_real = &real;
+	// Paced: half an interval from the generated frame's completion (mode 2 sets the midpoint once it is done, in
+	// PendingFrameIn), at least a 120 Hz refresh, at most 50 ms.
+	fg_real_wait = MakoFrameGen::Paced() && mako_interval > 0 ? std::clamp(mako_interval * 0.5, mako_min_wait, 0.05) : 0;
+	fg_gen_tick  = tick;
+	fg_gen_ready = 0;
+	if (fg_real_wait != 0 && MakoDrawAhead()) {
+		DrawRealAhead(real);
+	}
+	return true;
+}
+
+double Presenter::PendingFrameIn(double min_frame) {
+	Common::LockGuard lock(m_impl->present_mutex);
+	auto& impl = *m_impl;
+	if (min_frame > 0) {
+		const double w = std::clamp(min_frame + 0.0001, 0.004, 0.025);
+		if (w != impl.mako_min_wait && MakoFrameGen::Selected()) {
+			std::fprintf(stderr, "[MAKO FG] pacing: shortest wait %.2f ms (the display's shortest frame %.2f ms + 0.1)\n", w * 1000.0,
+			             min_frame * 1000.0);
+		}
+		impl.mako_min_wait = w;
+	}
+	if (impl.fg_real == nullptr || impl.fg_real_wait == 0) {
+		return std::numeric_limits<double>::infinity();
+	}
+	const double now = SteadySec();
+	if (impl.fg_gen_ready == 0) {
+		if (!impl.present_scheduler.IsFree(impl.fg_gen_tick)) {
+			return 0.0005; // (asked again in 0.5 ms: the generated frame is still on the GPU)
+		}
+		impl.fg_gen_ready = now;
+		const double latency = now - impl.fg_flip_t;
+		if (MakoFrameGen::PaceMode() == 2 && impl.mako_latency > 0 && impl.mako_interval > 0) {
+			// Midway to the next generated frame: (interval + its latency - this latency) / 2, at least a 120 Hz refresh.
+			impl.fg_real_wait = std::clamp((impl.mako_interval + impl.mako_latency - latency) * 0.5, impl.mako_min_wait, 0.05);
+		}
+		if (latency > 0 && latency < 0.1) {
+			impl.mako_latency = impl.mako_latency == 0 ? latency : 0.9 * impl.mako_latency + 0.1 * latency;
+		}
+		MakoPaceLog('D', now);
+		MakoPaceLog('W', impl.fg_real_wait * 1000.0);
+	}
+	return impl.fg_gen_ready + impl.fg_real_wait - (MakoPaceLead() ? impl.mako_lead : 0.0) - now;
 }
 
 DirectPresenter* Presenter::Direct() const noexcept {
