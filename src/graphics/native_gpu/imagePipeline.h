@@ -73,6 +73,7 @@ struct TitleCaps {
 	bool             mako_at_start   = false;     // KYTY_FRAMEGEN=mako at start: MAKO switches live, FSR 3 from the next start
 	bool             hlx_full        = true;      // HLX FSR 4.1.2 Full's DLL is in the HelixSR release
 	bool             hlx_backend_row = false;     // the HLX helper has its Vulkan route (the HLX DLSS backend row)
+	bool             preset_rows     = false;     // no backend, but render preset patches for the next start (gaps.md G15)
 	int              ps5_h           = 0;         // the game's own render height now (0 unknown)
 	int              output_h        = 2160;      // the title's output height
 };

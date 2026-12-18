@@ -280,6 +280,14 @@ std::vector<std::string> OutputChoices() {
 	return out;
 }
 
+// A render preset's height at the 4K output (catalog preset_heights; 0: none, dynamic or not a preset).
+int PresetHeightOf(const std::string& p) {
+	for (const auto& ph: ImagePipeline::Catalog::kPresetHeights) {
+		if (p == ph.preset) return ph.height;
+	}
+	return 0;
+}
+
 std::string RenderChoiceName(const std::string& p) {
 	if (p.empty()) {
 		const std::string d = RenderDefault();
@@ -793,11 +801,17 @@ V2Image V2ImageNow() {
 	c.mako_at_start       = MakoFrameGen::Selected();
 	c.hlx_full            = UpscalerAvailable(UpscalerKind::HlxFull);
 	c.hlx_backend_row     = HlxBackendOffered();
+	c.preset_rows         = v.backend == RrBackend::None && RenderChoices().size() > 1; // (the preset patches: G15)
 	c.ps5_h               = v.ps5_h;
 	c.output_h            = v.output_h > 0 ? v.output_h : 2160;
 	auto& n               = im.now;
 	n.render              = RrShownChoice(v).c;
 	n.render_h            = v.backend != RrBackend::None ? RrHeight(v, n.render) : 0;
+	if (c.preset_rows) { // the next start's preset as Fixed at its height (none, or dynamic: the game's own)
+		const int h = PresetHeightOf(next.preset);
+		n.render    = h > 0 ? RR::Choice {RR::Kind::Fixed, h} : RR::Choice {RR::Kind::Game, 0};
+		n.render_h  = h;
+	}
 	n.upscaler            = IpUpscaler(CurrentSettings().upscaler);
 	n.source              = next.source == "pssr" ? IP::Source::Pssr : IP::Source::Standard;
 	n.sharpen             = Sharpen();
@@ -2285,7 +2299,49 @@ void V2GraphicsRows(V2Page& p, const MenuState& /*state*/) {
 	};
 
 	// -- Graphics --
-	if (shown(RowKey::Render)) { // the render-size backend's rows (RrView), as before
+	if (shown(RowKey::Render) && im.caps.preset_rows) { // no backend: the preset patches as Game / Fixed <height> (G15)
+		const std::string cur     = NextStartChoice().preset;
+		const int         h       = PresetHeightOf(cur);
+		std::vector<std::string> presets; // the fixed ones offered, largest first (RenderChoices' order)
+		for (const auto& c: RenderChoices()) {
+			if (PresetHeightOf(c) > 0) presets.push_back(c);
+		}
+		const auto set = [](const std::string& preset) {
+			{
+				NextStartChoice();
+				std::scoped_lock lock(g_next_mutex);
+				g_next.preset = preset;
+			}
+			SaveMenuChoice();
+		};
+		V2Row m       = cat_row(RowKey::Render, h > 0 ? 2 : 0);
+		m.can_left    = h > 0;
+		m.can_right   = h == 0 && !presets.empty();
+		m.step        = [set, presets, h](int d) {
+            if (d < 0 && h > 0) set("");
+            if (d > 0 && h == 0 && !presets.empty()) {
+                const bool q = std::find(presets.begin(), presets.end(), "quality") != presets.end();
+                set(q ? "quality" : presets.front());
+            }
+		};
+		m.reset = [set] { set(""); };
+		push(std::move(m));
+		if (h > 0) {
+			const auto it = std::find(presets.begin(), presets.end(), cur);
+			const int  i  = it != presets.end() ? static_cast<int>(it - presets.begin()) : -1;
+			V2Row      r;
+			r.label = "Height";
+			r.value = std::to_string(h) + "p (" + RenderChoiceName(cur) + ")";
+			r.desc  = IP::RowDescription(RowKey::RenderValue) + std::string(" ") + IP::WhenText(IP::When::NextStart) + ".";
+			r.next  = true;
+			V2Sides(r, i, static_cast<int>(presets.size()));
+			r.step = [set, presets, i](int d) {
+				const int to = i + (d > 0 ? 1 : -1); // (largest first: right is smaller)
+				if (to >= 0 && to < static_cast<int>(presets.size())) set(presets[static_cast<size_t>(to)]);
+			};
+			push(std::move(r));
+		}
+	} else if (shown(RowKey::Render)) { // the render-size backend's rows (RrView), as before
 		const RrView  v    = RrViewNow();
 		const RrShown s    = RrDisplayChoice(v);
 		const bool    next = im.plan.Row(RowKey::Render).when == IP::When::NextStart;
