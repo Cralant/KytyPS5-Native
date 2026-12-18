@@ -640,8 +640,8 @@ def hlx_setup():
                os.path.expanduser('~/.local/share/Steam/steamapps/common/Proton 11.0/files')]
     proton = next((p for p in protons if p and os.access(os.path.join(p, 'bin/wine'), os.X_OK)), None)
     if not (os.path.isfile(os.path.join(helper, 'hlx_server.exe.so')) and zips and proton):
-        hlx_why[:] = ['no HLX helper (hlx/hlx_server.exe.so)' if not os.path.isfile(os.path.join(helper, 'hlx_server.exe.so'))
-                      else 'no HelixSR release (HelixSR-*.zip)' if not zips else 'no Proton 11.0']
+        hlx_why[:] = [('no HLX helper (hlx/hlx_server.exe.so)', 'missing:hlx_helper') if not os.path.isfile(os.path.join(helper, 'hlx_server.exe.so'))
+                      else ('no HelixSR release (HelixSR-*.zip)', 'missing:helixsr') if not zips else ('no Proton 11.0', 'missing:proton')]
         return False
     home = os.path.join(share, 'hlx')
     release = os.path.basename(zips[-1])[:-4]
@@ -666,7 +666,7 @@ def hlx_setup():
             with open(stamp, 'w') as f: f.write(release + '\n')
     except (OSError, KeyError, zipfile.BadZipFile) as e:
         print('kytyps5-run: HLX could not be set up (%s); games keep their own upscaler' % e, file=sys.stderr)
-        hlx_why[:] = ['HLX could not be set up (%s)' % e]
+        hlx_why[:] = [('HLX could not be set up (%s)' % e, 'missing:hlx_helper')]
         return False
     hlx_full_setup(zips[-1], release, os.path.join(home, 'dlls/hlx-full'))
     # The helper's Wine prefix, made once before the game starts: Kyty waits 40 s for the helper, less than a first
@@ -864,9 +864,11 @@ if isinstance(defaults, dict):
     if E.get('KYTY_UPSCALER_PROFILE') or title == 'PPSA26344':
         up = defaults.get('upscaler', '')
         hlx_ok = hlx_setup()  # also when the game starts with its own: the menu can switch to HLX during play
+        # (not set up: the menu greys HLX with the reason, catalog missing:hlx_helper / missing:helixsr / missing:proton)
+        export('KYTY_HLX_MISSING', '' if hlx_ok else (hlx_why or [('', 'missing:hlx_helper')])[0][1], force=True)
         if E.get('KYTY_UPSCALER', up).startswith('hlx_') and not hlx_ok:
             asked = E.get('KYTY_UPSCALER', up)
-            fallback('upscaler', UPSCALER_LABEL.get(asked, asked), UPSCALER_LABEL['game'], (hlx_why or ['HLX is not set up'])[0])
+            fallback('upscaler', UPSCALER_LABEL.get(asked, asked), UPSCALER_LABEL['game'], (hlx_why or [('HLX is not set up', '')])[0][0])
             up = 'game'; E['KYTY_UPSCALER'] = 'game'; out.append('export KYTY_UPSCALER=game')
         if up: export('KYTY_UPSCALER', up)
         # A tested title's preset and output are those of Kyty's upscalers (HLX or FSR 3.1; the menu's choice sticks, and

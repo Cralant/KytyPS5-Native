@@ -93,6 +93,7 @@ void                          SetDespeckle(int mode);
 // Whether Despeckle does anything with upscaler `u`: an upscaler other than the title's own, on a title whose profile
 // names its final composite (PPSA38500).
 bool                          DespeckleApplies(UpscalerKind u);
+bool                          CompositeSdrOnly(); // the profile's composite route has no HDR pass (Kyty's upscalers: SDR only)
 const char*                   PresetName(Preset p);
 const char*                   UpscalerName(UpscalerKind u);
 // Whether the upscaler's files are on this PC: false for HlxFull without dlls/hlx-full (a HelixSR release without it),

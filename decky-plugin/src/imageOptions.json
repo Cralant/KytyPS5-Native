@@ -508,6 +508,22 @@
       "text": "Not in this HelixSR release"
     },
     {
+      "code": "missing:hlx_helper",
+      "text": "The HLX helper is not on this PC"
+    },
+    {
+      "code": "missing:helixsr",
+      "text": "No HelixSR release on this PC"
+    },
+    {
+      "code": "missing:proton",
+      "text": "Needs Proton 11.0 on this PC"
+    },
+    {
+      "code": "below_render",
+      "text": "Smaller than the render size"
+    },
+    {
       "code": "set_by_env",
       "text": "Set by the env file"
     },

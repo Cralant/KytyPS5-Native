@@ -825,6 +825,8 @@ V2Image V2ImageNow() {
 	c.mako_package        = MakoPackage();
 	c.mako_at_start       = MakoFrameGen::Selected();
 	c.hlx_full            = UpscalerAvailable(UpscalerKind::HlxFull);
+	if (const char* m = std::getenv("KYTY_HLX_MISSING")) c.hlx_missing = m; // (run script: HLX not set up; G47)
+	c.sdr_composite_only  = CompositeSdrOnly();
 	c.hlx_backend_row     = HlxBackendOffered();
 	c.preset_rows         = v.backend == RrBackend::None && RenderChoices().size() > 1; // (the preset patches: G15)
 	c.ps5_h               = v.ps5_h;

@@ -340,6 +340,10 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		r.selected          = kind == RR::Kind::Scale ? 1 : kind == RR::Kind::Fixed ? 2 : 0;
 		for (auto& o: r.options) o.when = when;
 		if (caps.backend == Backend::Tier || presets) Off(Opt(r, RowKey::Render, "scale"), "no_hook"); // (Fixed only)
+		// The level table is the 4K output's: another output keeps the game's choice (nativeUpscaler.cpp ApplyLevel; G47 B9)
+		if (caps.backend == Backend::Table && caps.output_h != 2160) {
+			for (const char* k: {"scale", "fixed"}) Off(Opt(r, RowKey::Render, k), Code("needs", RowKey::Output, "game"));
+		}
 		auto& v   = p.Row(RowKey::RenderValue);
 		v.visible = shown && !caps.backend_unavailable && kind != RR::Kind::Game;
 		v.when    = when;
@@ -358,7 +362,11 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 			const auto u = static_cast<Upscaler>(i);
 			auto&      o = r.options[static_cast<size_t>(i)];
 			o.when       = When::Apply;
+			const bool hlx = u == Upscaler::Fsr4Lite || u == Upscaler::Fsr4Full || u == Upscaler::Dlss;
+			if (hlx && !caps.hlx_missing.empty()) Off(o, caps.hlx_missing); // (the run script's hlx_setup: G47 A1)
 			if (u == Upscaler::Fsr4Full && !caps.hlx_full) Off(o, "missing:hlx_full"); // (UpscalerAvailable)
+			// HDR with a composite route that has no HDR pass: the title's own composite keeps its scene (G47 A2)
+			if (u != Upscaler::Game && disp.hdr && caps.sdr_composite_only) Off(o, "sdr_only");
 			// The PSSR route serves Kyty's upscalers only (pssrUnlockInstall.h): the game's own leaves nothing to take it.
 			if (u == Upscaler::Game && pssr && caps.pssr_path) Off(o, Code("not_with", RowKey::Source, "pssr"));
 			if (u != Upscaler::Game) memory(o, adds(u, s.output, s.framegen, s.source));
@@ -429,6 +437,8 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		for (const int h: {1800, 1440}) {
 			auto& o = Opt(r, RowKey::Output, std::to_string(h).c_str());
 			if (!Has(caps.outputs_kyty, h)) Off(o, "no_hook");
+			// HLX keeps 4K for an output below the render size (nativeUpscaler.cpp TargetHeight: hlx_output_kept; G47 B8)
+			if (kyty && s.render_h > h) Off(o, "below_render");
 			if (!kyty) Off(o, Code("not_with", RowKey::Upscaler, "game"));
 			if (pssr && caps.pssr_path && kyty) Off(o, Code("not_with", RowKey::Source, "pssr"));
 			if (kyty) memory(o, adds(s.upscaler, h, s.framegen, s.source));
