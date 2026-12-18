@@ -382,7 +382,7 @@ void TestBaseViews() {
 	p.r.exposure[0] = p.r.motion[0];
 	Check(!base().LinearReady(), "exposure aliases motion");
 	U::g_active.store(nullptr);
-	// The reversible exposure curve (David's e7bc2feec/c4afec49e, header-only here; the bridge that uses it is not ported)
+	// The reversible exposure curve (David's e7bc2feec/c4afec49e; KYTY_PSSR_TONEMAP_BRIDGE uses it, TestPerceptualBridge)
 	for (float c: {0.0f, 0.01f, 0.5f, 1.0f, 8.0f, 100.0f}) {
 		const float y = PerceptualForward(c, 2.0f);
 		Check(y >= 0.0f && y < 1.0f && std::abs(PerceptualInverse(y, 2.0f) - c) <= 0.02f * c + 1e-4f, "exposure curve inverts");
@@ -400,6 +400,62 @@ void TestPackSwitches() {
 	Check(PackMode(true, true) == 3, "both");
 }
 
+// KYTY_PSSR_TONEMAP_BRIDGE: the flags, the curve and its inverse (David's c4afec49e TestPerceptualBridge), the exposure
+// image it takes and the history reset.
+void TestPerceptualBridge() {
+	const Packet p = Gta1080();
+	namespace T    = NativeUpscaler::Temporal;
+	Check(HlxFlags(p.r, false, false) == (T::kDynamic | T::kHdr | T::kInverted), "default HDR flags unchanged");
+	Check(HlxFlags(p.r, true, false) == (T::kDynamic | T::kHdr | T::kInverted | T::kAutoExposure), "auto-exposure flag preserved");
+	Check(HlxFlags(p.r, true, true) == (T::kDynamic | T::kInverted), "perceptual bridge clears HDR and AutoExposure");
+	Check(HlxFlags(p.r, false, true) == 0x48, "the bridge's helper flags: SDR, inverted, dynamic");
+	Check(SafeExposure(0.0f) == 1.0f && SafeExposure(-2.0f) == 1.0f && SafeExposure(NAN) == 1.0f && SafeExposure(1e7f) == 1.0f,
+	      "invalid exposure falls back to 1.0");
+	Check(std::fabs(SafeExposure(0.009145f) - 0.009145f) < 1e-7f && std::fabs(SafeExposure(173.0f) - 173.0f) < 1e-5f,
+	      "valid noon and evening exposures preserved");
+	// Round-trip accuracy across evening (exp=173), sunset (exp=3.2), and noon (exp=0.009145).
+	const float cases[][2] = {{0.0009f, 173.0f}, {0.02f, 173.0f}, {0.1f, 3.2f}, {17.4f, 0.009145f}, {88.1f, 0.009145f}};
+	for (const auto& kv: cases) {
+		const float y = PerceptualForward(kv[0], kv[1]);
+		const float r = PerceptualInverse(y, kv[1]);
+		Check(y >= 0.0f && y < 1.0f, "forward output strictly in [0, 1)");
+		Check(std::fabs(r - kv[0]) / std::max(kv[0], 1e-5f) < 1e-3f, "perceptual round-trip within 0.1%");
+	}
+	Check(PerceptualForward(-5.0f, 1.0f) == 0.0f && PerceptualForward(NAN, 1.0f) == 0.0f, "forward clamps negative and NaN to 0");
+	Check(PerceptualInverse(-1.0f, 1.0f) == 0.0f && PerceptualInverse(NAN, 1.0f) == 0.0f, "inverse clamps negative and NaN to 0");
+	const float hi = PerceptualInverse(1.5f, 0.001f);
+	Check(std::isfinite(hi) && hi <= 65504.0f && hi > 0.0f, "inverse clamps overshoot safely within finite FP16");
+	Check(PerceptualForward(1e9f, 1.0f) <= std::sqrt(0.999f) && PerceptualInverse(PerceptualForward(1e9f, 1.0f), 1.0f) <= 65504.0f,
+	      "the brightest colour stays below 1 and comes back finite");
+
+	// The exposure image: the base console's 1x1 RGBA32F (BaseMfsr2), R32F and RG32F; nothing else.
+	Packet q = Gta1080();
+	Check(!BridgeExposure(q.r), "no exposure image (the Pro-mode reference packet): no bridge");
+	SetTexture(q.r.exposure, 1, 1, 77, 0x500000000ull);
+	Check(BridgeExposure(q.r), "1x1 RGBA32F");
+	SetTexture(q.r.exposure, 1, 1, kR32f, 0x500000000ull);
+	Check(BridgeExposure(q.r), "1x1 R32F");
+	SetTexture(q.r.exposure, 1, 1, 64, 0x500000000ull);
+	Check(BridgeExposure(q.r), "1x1 RG32F");
+	SetTexture(q.r.exposure, 1, 1, kRgba16f, 0x500000000ull);
+	Check(!BridgeExposure(q.r), "a 16-bit format is not the exposure the curve was made for");
+	SetTexture(q.r.exposure, 2, 1, 77, 0x500000000ull);
+	Check(!BridgeExposure(q.r), "not 1x1");
+	SetTexture(q.r.exposure, 1, 1, 77, 0x500000000ull);
+	q.r.exposure[6] |= 1u << 21u;
+	Check(!BridgeExposure(q.r), "compressed");
+	SetTexture(q.r.exposure, 1, 1, 77, 0x500000000ull);
+	q.r.exposure[3] = (q.r.exposure[3] & ~4095u) | 0xfadu; // X reads Y
+	Check(!BridgeExposure(q.r), "X not in place");
+	SetTexture(q.r.exposure, 1, 1, 77, 0x100000000ull);
+	Check(!BridgeExposure(q.r), "aliases the output the unpack writes");
+
+	// The history reset: more than 6x either way between two valid exposures.
+	Check(!ExposureJump(1.0f, 1.0f) && !ExposureJump(1.0f, 5.9f) && !ExposureJump(5.9f, 1.0f), "small changes keep the history");
+	Check(ExposureJump(0.009145f, 173.0f) && ExposureJump(173.0f, 0.009145f) && ExposureJump(1.0f, 6.5f), "noon <-> evening resets");
+	Check(!ExposureJump(0.0f, 173.0f) && !ExposureJump(173.0f, NAN) && !ExposureJump(1e7f, 1.0f), "invalid values never reset");
+}
+
 } // namespace
 
 int main() {
@@ -411,6 +467,7 @@ int main() {
 	TestPssrUnlock();
 	TestBaseViews();
 	TestPackSwitches();
+	TestPerceptualBridge();
 	std::printf("NativeGpuPssrBridgeTests: %d checks passed\n", g_checks);
 	return 0;
 }

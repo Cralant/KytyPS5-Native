@@ -450,6 +450,13 @@ export const FLAG_TABS: FlagTab[] = [
             ]),
             needs: "pssr_cb_sil",
           },
+          {
+            ...f("KYTY_PSSR_TONEMAP_BRIDGE", "PSSR: DLSS tone bridge", "Off", "Experimental, GTA VI on the HLX PSSR route with HLX DLSS only (does nothing with HLX FSR 4 or FSR 3.1 (Kyty)): the game's HDR picture is compressed with its own exposure before DLSS, DLSS runs in SDR mode, and the compression is undone exactly afterwards. Against white speckles DLSS leaves on thin bright edges such as wires against the sky. A large exposure change (more than 6x) restarts DLSS's history. Not yet checked on this machine. From David's fork", [
+              ["1", "On"],
+              ["0", "Off"],
+            ]),
+            needs: "pssr_tonemap_bridge",
+          },
         ],
       },
       {
