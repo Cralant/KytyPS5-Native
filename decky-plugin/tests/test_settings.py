@@ -933,6 +933,18 @@ class RegionTest(unittest.TestCase):
         self.assertEqual(main.TITLE_REGION_OF, cat)
         self.assertEqual(ast.literal_eval(m.group(1)), cat)
 
+    def test_env_file_row_keys(self):
+        """The run script's IMAGE_ROW_KEYS (KYTY_ENV_FILE_KEYS, G21) are the catalog's menu keys."""
+        import ast
+        import re
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "beta", "image-options.json"), encoding="utf-8") as f:
+            cat = {r["menu_key"] for r in json.load(f)["rows"] if r.get("menu_key")}
+        with open(os.path.join(here, "..", "..", "tools", "kytyps5-native", "kytyps5-run.sh"), encoding="utf-8") as f:
+            m = re.search(r"^IMAGE_ROW_KEYS = (\([^)]*\))", f.read(), re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(set(ast.literal_eval(m.group(1))), cat)
+
     def test_preset_heights(self):
         """The run script's render preset heights (G39) are the catalog's."""
         import ast

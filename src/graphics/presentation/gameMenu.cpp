@@ -849,6 +849,7 @@ V2Image V2ImageNow() {
 	n.output              = std::atoi(next.output.c_str());
 	n.fps_cap             = VideoOut::VideoOutFlipRateOverride();
 	n.hlx_vulkan          = HlxBackendNext() == "vulkan";
+	n.env_set             = IP::EnvSetRows(std::getenv("KYTY_ENV_FILE_KEYS")); // (greyed: the env file wins; G21)
 	if (!next.fit.empty()) {
 		n.fit = next.fit == "1";
 	} else {
