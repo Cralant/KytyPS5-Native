@@ -812,6 +812,9 @@ V2Image V2ImageNow() {
 	auto& n               = im.now;
 	n.render              = RrShownChoice(v).c;
 	n.render_h            = v.backend != RrBackend::None ? RrHeight(v, n.render) : 0;
+	if (v.backend == RrBackend::Live) { // the size the title renders at now: with a Kyty upscaler, its startup preset's (G39)
+		if (const auto sz = Loader::LiveRenderScale::RenderSize(); sz.second > 0) n.render_h = static_cast<int>(sz.second);
+	}
 	if (c.preset_rows) { // the next start's preset as Fixed at its height (none, or dynamic: the game's own)
 		const int h = PresetHeightOf(next.preset);
 		n.render    = h > 0 ? RR::Choice {RR::Kind::Fixed, h} : RR::Choice {RR::Kind::Game, 0};

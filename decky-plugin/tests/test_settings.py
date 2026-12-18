@@ -933,6 +933,18 @@ class RegionTest(unittest.TestCase):
         self.assertEqual(main.TITLE_REGION_OF, cat)
         self.assertEqual(ast.literal_eval(m.group(1)), cat)
 
+    def test_preset_heights(self):
+        """The run script's render preset heights (G39) are the catalog's."""
+        import ast
+        import re
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "beta", "image-options.json"), encoding="utf-8") as f:
+            cat = {p["preset"]: p["height"] for p in json.load(f)["preset_heights"]}
+        with open(os.path.join(here, "..", "..", "tools", "kytyps5-native", "kytyps5-run.sh"), encoding="utf-8") as f:
+            m = re.search(r"^PRESET_HEIGHTS = (\{[^}]*\})", f.read(), re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(ast.literal_eval(m.group(1)), cat)
+
     def test_profiles_list_the_regions(self):
         """A profile shipped for a title lists its regions' IDs (GTA VI): those are in the table."""
         here = os.path.dirname(os.path.abspath(__file__))

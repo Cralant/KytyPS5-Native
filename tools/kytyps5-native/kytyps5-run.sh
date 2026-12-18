@@ -495,6 +495,7 @@ import filecmp, glob, hashlib, json, os, shlex, shutil, subprocess, sys, time, z
 E = os.environ
 user_upscaler = E.get('KYTY_UPSCALER', '')  # from the env file: the player's choice, kept as it is
 user_preset = E.get('KYTY_UPSCALE_PRESET', '')  # likewise: the env file's (or the launcher's) render preset
+env_preset = user_preset  # (the env file's alone: the menu file's is added to user_preset below)
 here, config, share, title, game = E['HERE'], E['CONFIG'], E['SHARE'], E['TITLE'], E['GAME']
 out = []
 # An upscaler of Kyty's: HLX's (helper) or FSR 3.1 (Kyty), both served at the profile's composite (nativeUpscaler.cpp
@@ -892,6 +893,40 @@ if not hlx_run and 'KYTY_RENDER_RESOLUTION' in menu_set and 'KYTY_UPSCALE_PRESET
     print('kytyps5-run: render preset %s from the menu file left for HLX: the Render resolution choice (%s) decides with the '
           'game\'s TAA' % (user_preset, E['KYTY_RENDER_RESOLUTION']), file=sys.stderr)
     user_preset = ''
+# With Kyty's upscalers (HLX, FSR 3.1) the render size is the startup preset patch's (which also opens the composite
+# route, nativeUpscaler.cpp StartupSized; the live render scale applies a choice at start only with the game's TAA,
+# runtimeLinker.cpp). A Render resolution line (menu file or env file) picks that preset (gaps.md G39): game = the
+# game's own size (the preset of its height), fixed:<H> = the largest preset not above H (the smallest when none is),
+# scale:<N> = N % of the game's own height, then the same. The env file's KYTY_UPSCALE_PRESET still wins; one from the
+# menu file or title-defaults gives way. A title whose own height is not known here takes fixed:<H> only.
+PRESET_HEIGHTS = {'dlaa': 2160, 'ultra_quality': 1656, 'quality': 1440, 'balanced': 1296, 'performance': 1080,
+                  'ultra_performance': 720}  # (beta/image-options.json preset_heights; the Decky tests compare them)
+OWN_H = {'PPSA38500': 1440, 'PPSA01547': 1440, 'PPSA29660': 1440}  # the game's own render height at the 4K output
+
+
+def rr_preset(value, own_h, offered):
+    v = (value or '').split(',')[0].strip().lower()
+    kind, _, n = v.partition(':')
+    try:
+        h = own_h if kind == 'game' else int(n) if kind == 'fixed' else round(own_h * int(n) / 100) if kind == 'scale' else 0
+    except ValueError:
+        h = 0
+    offered = [p for p in offered if p in PRESET_HEIGHTS]
+    if h <= 0 or not offered: return ''
+    below = [p for p in offered if PRESET_HEIGHTS[p] <= h]
+    return max(below, key=PRESET_HEIGHTS.get) if below else min(offered, key=PRESET_HEIGHTS.get)
+
+
+if shipped and hlx_run and not env_preset and not E.get('KYTY_RENDER_PRESET_PATCH') and E.get('KYTY_RENDER_RESOLUTION'):
+    rp = taa.get('startup_render_presets') or {}
+    tpl = rp.get('patch') or ''
+    offered = [p for p in fixed if tpl and os.path.isfile(os.path.join(os.path.dirname(shipped), tpl.replace('<preset>', p)))]
+    p = rr_preset(E['KYTY_RENDER_RESOLUTION'], OWN_H.get(title, 0), offered)
+    if p:
+        print('kytyps5-run: render preset %s from the Render resolution choice %s (%s; %dp)' % (p, E['KYTY_RENDER_RESOLUTION'],
+              E.get('KYTY_UPSCALER'), PRESET_HEIGHTS[p]), file=sys.stderr)
+        export('KYTY_UPSCALE_PRESET', p, force=True)
+        user_preset = p  # (the player's choice: KYTY_RENDER_PRESET_PLAYER below)
 if shipped and not E.get('KYTY_RENDER_PRESET_PATCH') and (hlx_run or user_preset in fixed):
     rp = taa.get('startup_render_presets') or {}
     preset = E.get('KYTY_UPSCALE_PRESET', '') if hlx_run else user_preset
