@@ -3014,6 +3014,38 @@ static void CountFgPresent(bool generated) {
 
 static double SteadySec();
 
+// KYTY_MAKO_FG_PACE_LOG=<file> (diagnostic, read once, off by default): one line per MAKO FG pacing event, "<kind>
+// <value>", times in CLOCK_MONOTONIC seconds (steady_clock), to line up with the kernel's vblank time stamps:
+//  F <t>   a real frame taken for generation (TryMakoFrameGen)
+//  G <t>   its generated frame presented (Present() returned)
+//  D <t>   the generated frame seen done on the GPU (PendingFrameIn)
+//  W <ms>  the real frame's wait from D
+//  R <t>   the real frame presented (Present() returned), followed by 1 on time or 0 early
+// At most 400000 lines; flushed every 256.
+static void MakoPaceLog(char kind, double value, int extra = -1) {
+	static FILE* const file = [] {
+		const char* path = std::getenv("KYTY_MAKO_FG_PACE_LOG");
+		return path != nullptr && path[0] != '\0' ? std::fopen(path, "w") : nullptr;
+	}();
+	if (file == nullptr) {
+		return;
+	}
+	static std::mutex mutex;
+	static uint64_t   lines = 0;
+	std::lock_guard   lock(mutex);
+	if (lines >= 400000) {
+		return;
+	}
+	if (extra >= 0) {
+		std::fprintf(file, "%c %.6f %d\n", kind, value, extra);
+	} else {
+		std::fprintf(file, "%c %.6f\n", kind, value);
+	}
+	if (++lines % 256 == 0 || lines == 400000) {
+		std::fflush(file);
+	}
+}
+
 bool Presenter::Impl::PresentPendingReal() {
 	if (fg_real == nullptr) {
 		if (fg_repeat && layers[0].frame != nullptr) {
@@ -3029,9 +3061,11 @@ bool Presenter::Impl::PresentPendingReal() {
 	if (main.frame != nullptr && main.frame != fg_real) {
 		frames.Release(main.frame);
 	}
+	int pace_on_time = -1;
 	if (fg_real_wait != 0) { // (MAKO FG pacing: shown at its time, or early because the next flip came first)
 		static uint64_t paced = 0, early = 0;
 		const bool      on_time = fg_gen_ready != 0 && SteadySec() >= fg_gen_ready + fg_real_wait - 0.0005;
+		pace_on_time            = on_time ? 1 : 0;
 		(on_time ? paced : early)++;
 		if ((paced + early) % 1200 == 0) {
 			std::fprintf(stderr,
@@ -3045,6 +3079,9 @@ bool Presenter::Impl::PresentPendingReal() {
 	fg_real = nullptr;
 	fg_real_wait = 0;
 	Present();
+	if (pace_on_time >= 0) {
+		MakoPaceLog('R', SteadySec(), pace_on_time);
+	}
 	return true;
 }
 
@@ -3154,6 +3191,7 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 		if (mako_interval == 0) mako_latency = 0;
 		mako_last_real = now;
 		fg_flip_t      = now;
+		MakoPaceLog('F', now);
 	}
 	if (mako == nullptr) {
 		mako = std::make_unique<MakoFrameGen::Generator>(window.graphic_ctx, present_scheduler);
@@ -3205,6 +3243,7 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 	}
 	main = {generated, 0, false};
 	Present();
+	MakoPaceLog('G', SteadySec());
 	CountFgPresent(true);
 	fg_real = &real;
 	// Paced: half an interval from the generated frame's completion (mode 2 sets the midpoint once it is done, in
@@ -3235,6 +3274,8 @@ double Presenter::PendingFrameIn() {
 		if (latency > 0 && latency < 0.1) {
 			impl.mako_latency = impl.mako_latency == 0 ? latency : 0.9 * impl.mako_latency + 0.1 * latency;
 		}
+		MakoPaceLog('D', now);
+		MakoPaceLog('W', impl.fg_real_wait * 1000.0);
 	}
 	return impl.fg_gen_ready + impl.fg_real_wait - now;
 }
