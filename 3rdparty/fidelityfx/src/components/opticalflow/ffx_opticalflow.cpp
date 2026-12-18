@@ -920,8 +920,10 @@ FfxErrorCode ffxOpticalflowContextDispatch(FfxOpticalflowContext* context, const
     FfxOpticalflowContext_Private* contextPrivate = (FfxOpticalflowContext_Private*)(context);
 
     FFX_RETURN_ON_ERROR(contextPrivate->device, FFX_ERROR_NULL_DEVICE);
-    FFX_RETURN_ON_ERROR(dispatchParams->color.description.width <= contextPrivate->contextDescription.resolution.width, FFX_ERROR_INVALID_ARGUMENT);
-    FFX_RETURN_ON_ERROR(dispatchParams->color.description.height <= contextPrivate->contextDescription.resolution.height, FFX_ERROR_INVALID_ARGUMENT);
+    // Kyty: PrepareLuma samples r_input_color with hardware bilinear filtering across the OF luma grid,
+    // allowing full-resolution input directly without a separate downsampled flow_color texture/blit.
+    FFX_RETURN_ON_ERROR(dispatchParams->color.description.width > 0, FFX_ERROR_INVALID_ARGUMENT);
+    FFX_RETURN_ON_ERROR(dispatchParams->color.description.height > 0, FFX_ERROR_INVALID_ARGUMENT);
 
     const FfxErrorCode errorCode = dispatch(contextPrivate, dispatchParams);
     return errorCode;
