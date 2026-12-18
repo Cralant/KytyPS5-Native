@@ -487,6 +487,26 @@ def _sharpen_start(menu):
     return "game"
 
 
+def _plan_steps(tid, backend):
+    """The render rows' steps from Kyty's plan file (gaps.md G27): {"scales", "heights", "floors"} when the plan is this
+    title's, its backend is `backend` and it lists them; else None (the lists below stand)."""
+    try:
+        with open(os.path.join(PLAN_DIR, tid + ".json"), encoding="utf-8") as f:
+            data = json.loads(f.read(PLAN_MAX))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != "kyty-image-plan" or data.get("title") != tid or \
+            not backend or data.get("backend") != backend:
+        return None
+    rows = {r.get("key"): r for r in data.get("rows") or [] if isinstance(r, dict)}
+    vals = lambda k: [v.get("value") for v in (rows.get(k) or {}).get("values") or [] if isinstance(v, dict)][:32]
+    num = lambda s, lo, hi: int(s) if isinstance(s, str) and s.isdigit() and lo <= int(s) <= hi else None
+    scales = [n for v in vals("render_value") if v and v.startswith("scale:") and (n := num(v[6:], 1, 400)) is not None]
+    heights = [n for v in vals("render_value") if v and v.startswith("fixed:") and (n := num(v[6:], 144, 4320)) is not None]
+    floors = [n for v in vals("lowest") if (n := num(v, 144, 4320)) is not None]
+    return {"scales": scales, "heights": heights, "floors": floors} if scales or heights else None
+
+
 def _image_plan(tid):
     """The game page's image pipeline rows: Kyty's plan file for the game (None before its first start with a Kyty that
     writes one), the menu file's values of the rows' keys and the ones its env file sets (which win)."""
@@ -2086,7 +2106,7 @@ def _render_resolution(tid, version, defaults, menu, env):
     preset = env.get("KYTY_UPSCALE_PRESET") or menu.get("KYTY_UPSCALE_PRESET") or (
         defaults.get("upscale_preset") if up.startswith("hlx_") or up == "fsr3" else "")
     preset = preset if backend == "table" and preset in RENDER_PRESETS else ""
-    return {
+    d = {
         "rr_backend": backend,
         "rr_supported": bool(backend) and _binary_has(_emulator(), RENDER_RES_MARK) and _wrapper_has(RENDER_RES_WRAPPER_MARK)
         and (backend != "step" or _binary_has(_emulator(), RENDER_RES_STEP_MARK))
@@ -2110,6 +2130,12 @@ def _render_resolution(tid, version, defaults, menu, env):
         "rr_default": preset,
         "title_key": _canon(tid),  # the ID the title's rows are keyed by (G17)
     }
+    steps = _plan_steps(tid, backend)  # (the steps Kyty offered at the title's last start, when its plan file has them)
+    if steps:
+        d["rr_scales"], d["rr_heights"] = steps["scales"], steps["heights"]
+        if backend == "bounds" and steps["floors"]:
+            d["rr_floors"] = steps["floors"]
+    return d
 
 
 def _launch_settings(tid, version):

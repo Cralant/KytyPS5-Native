@@ -929,6 +929,23 @@ class RegionTest(unittest.TestCase):
         self.assertEqual(main.TITLE_REGION_OF, cat)
         self.assertEqual(ast.literal_eval(m.group(1)), cat)
 
+    def test_plan_steps(self):
+        """The render rows' steps come from Kyty's plan file when it lists them for this backend (G27)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = tmp.name
+        saved, main.PLAN_DIR = main.PLAN_DIR, d
+        self.addCleanup(setattr, main, "PLAN_DIR", saved)
+        self.assertIsNone(main._plan_steps("PPSA07631", "bounds"))  # no plan file
+        rows = [{"key": "render_value", "values": [{"value": "scale:100", "label": "x"}, {"value": "scale:75", "label": "x"},
+                                                   {"value": "fixed:1440", "label": "x"}, {"value": "fixed:oops", "label": "x"}]},
+                {"key": "lowest", "values": [{"value": "1080", "label": "1080p"}, {"value": "720", "label": "720p"}]}]
+        with open(os.path.join(d, "PPSA07631.json"), "w", encoding="utf-8") as f:
+            json.dump({"schema": "kyty-image-plan", "title": "PPSA07631", "backend": "bounds", "rows": rows}, f)
+        self.assertEqual(main._plan_steps("PPSA07631", "bounds"), {"scales": [100, 75], "heights": [1440], "floors": [1080, 720]})
+        self.assertIsNone(main._plan_steps("PPSA07631", "table"))  # another backend: Decky's own lists
+        self.assertIsNone(main._plan_steps("PPSA00001", "bounds"))  # another title
+
     def test_old_setters_gone(self):
         """The image rows' former setters are gone (G26): set_image_option writes every row."""
         for n in ("set_upscaler", "set_upscale_output", "set_upscaler_sharpness", "set_despeckle", "set_flip_rate"):
