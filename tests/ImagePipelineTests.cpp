@@ -707,8 +707,50 @@ void FallbackBlock() {
 	CHECK(StatusLine(p, c, ImageSettings {}, DisplayState {}).find("+1 more") != std::string::npos);
 }
 
+// G47 commit 3: what the start cannot run is greyed beforehand with its reason (A1, A2, B8, B9).
+void GreyBeforehandBlock() {
+	using namespace ImagePipeline;
+	TitleCaps c;
+	c.title_id     = "PPSA38500";
+	c.profile      = true;
+	c.outputs_kyty = {1800, 1440};
+	ImageSettings s;
+	c.hlx_missing = "missing:proton";
+	Plan p        = Resolve(c, s, DisplayState {}, MemBudget {});
+	const auto& u = p.Row(RowKey::Upscaler).options;
+	CHECK(u[0].ok && u[1].ok && !u[2].ok && u[2].reason == "missing:proton" && !u[3].ok && !u[4].ok);
+	CHECK(ReasonText("missing:proton") == "Needs Proton 11.0 on this PC");
+	CHECK(ReasonText("missing:hlx_helper").find("HLX helper") != std::string::npos && ReasonText("missing:helixsr").find("HelixSR") != std::string::npos);
+	c.hlx_missing        = "";
+	c.sdr_composite_only = true;
+	DisplayState hdr;
+	hdr.hdr = true;
+	p       = Resolve(c, s, hdr, MemBudget {});
+	CHECK(p.Row(RowKey::Upscaler).options[0].ok && !p.Row(RowKey::Upscaler).options[1].ok && p.Row(RowKey::Upscaler).options[1].reason == "sdr_only");
+	p = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::Upscaler).options[1].ok && p.Row(RowKey::Upscaler).options[2].ok);
+	c.sdr_composite_only = false;
+	s.upscaler           = Upscaler::Fsr4Lite;
+	s.render_h           = 1656; // (Ultra Quality's)
+	p                    = Resolve(c, s, DisplayState {}, MemBudget {});
+	const auto& out      = p.Row(RowKey::Output);
+	CHECK(!out.options[static_cast<size_t>(OptionIndex(RowKey::Output, "1440"))].ok && out.options[static_cast<size_t>(OptionIndex(RowKey::Output, "1440"))].reason == "below_render");
+	CHECK(out.options[static_cast<size_t>(OptionIndex(RowKey::Output, "1800"))].ok);
+	TitleCaps t;
+	t.title_id = "PPSA01341";
+	t.backend  = Backend::Table;
+	t.output_h = 1080;
+	p          = Resolve(t, ImageSettings {}, DisplayState {}, MemBudget {});
+	CHECK(!p.Row(RowKey::Render).options[1].ok && ReasonText(p.Row(RowKey::Render).options[1].reason) == "Needs Output 4K (PS5)");
+	CHECK(!p.Row(RowKey::Render).options[2].ok && p.Row(RowKey::Render).options[0].ok);
+	t.output_h = 2160;
+	p          = Resolve(t, ImageSettings {}, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::Render).options[1].ok && p.Row(RowKey::Render).options[2].ok);
+}
+
 int main() {
 	CatalogMatchesJson();
+	GreyBeforehandBlock();
 	GtaBlock();
 	DesBlock();
 	YoteiBlock();

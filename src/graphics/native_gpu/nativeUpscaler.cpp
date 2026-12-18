@@ -3306,6 +3306,8 @@ void LoadSettings() {
 	}
 	if (Prof().taa_dynamic_framegen_only && g_framegen.load() == static_cast<int>(FrameGenMode::Fsr3)) {
 		g_framegen = static_cast<int>(FrameGenMode::Fsr3Dynamic);
+		ImagePipeline::ReportFallback("framegen_cadence", FrameGenName(FrameGenMode::Fsr3), FrameGenName(FrameGenMode::Fsr3Dynamic),
+		                              "this game's profile takes FSR 3 frame generation in the dynamic mode only"); // (G47 C9)
 	}
 	if (const int l = RrCompositeLevel(); l > 0) { // the render mode table's size, whatever a preset line asked
 		g_level  = l;
@@ -3702,6 +3704,11 @@ int Despeckle() {
 void SetDespeckle(int mode) {
 	DespeckleStore(std::clamp(mode, 0, 2));
 }
+// The composite route matches the profile's SDR composite only: in HDR the title runs its HDR pass, which the profile
+// does not have, and the route never takes it (TakeComposite: variant -1), so the game's own picture shows (G47 A2).
+bool CompositeSdrOnly() {
+	return Prof().taa_composite_hash != 0 && Prof().taa_composite_hash_hdr == 0;
+}
 bool DespeckleApplies(UpscalerKind u) {
 	return u != UpscalerKind::Game && Prof().taa_composite_table; // (every upscaler but the title's own, on the composite route)
 }
@@ -4082,6 +4089,9 @@ void FallbackTick() {
 			running = game, why = "measuring this game's TAA (first run only, about a minute)";
 		} else if (const std::string tier = up == UpscalerKind::Hlx ? HlxTierNote() : std::string(); !tier.empty()) {
 			running = std::string(asked) + " on " + tier, why = "HelixSR's skip list (HLX_FSR_skip.txt)";
+		} else if (CompositeSdrOnly() && g_title_hdr.load() && GetMode() == Mode::Hlx) {
+			// (an explicit choice in HDR; the run script turns the title-defaults' one to the game's own: A2)
+			running = game, why = "HDR output, and the game's profile has no HDR composite";
 		} else if (g_full_missing.load()) {
 			running = UpscalerName(UpscalerKind::Hlx), why = "HLX FSR 4.1.2 Full is not in this HelixSR release";
 		}
@@ -7166,7 +7176,11 @@ uint32_t FgDepthFlags() {
 void SetFrameGen(FrameGenMode m) {
 	// MAKO FG (chosen at start) needs no profile: Off and Mako only. FSR 3 needs the title's profile.
 	if (Libs::Graphics::MakoFrameGen::Selected() ? m != FrameGenMode::Off && m != FrameGenMode::Mako : !TitleSupported()) return;
-	if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) m = FrameGenMode::Fsr3Dynamic;
+	if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) {
+		m = FrameGenMode::Fsr3Dynamic;
+		ImagePipeline::ReportFallback("framegen_cadence", FrameGenName(FrameGenMode::Fsr3), FrameGenName(FrameGenMode::Fsr3Dynamic),
+		                              "this game's profile takes FSR 3 frame generation in the dynamic mode only"); // (G47 C9)
+	}
 	g_auto_framegen.store(0); // (the menu's choice replaces a pending automatic start)
 	g_fg_changes.fetch_add(1);
 	const MemState ms     = ReadMemState(m != FrameGenMode::Off);
@@ -7613,6 +7627,9 @@ int Despeckle() {
 }
 void SetDespeckle(int) {}
 bool DespeckleApplies(UpscalerKind) {
+	return false;
+}
+bool CompositeSdrOnly() {
 	return false;
 }
 const char* PresetName(Preset) {
