@@ -65,11 +65,17 @@ struct Layout {
 	WireRegion r[kRegions];
 	uint32_t   flags, pad;
 };
+// Ends with what serves the frames (Kyty's hlxWire.h WireLayoutReply, gaps.md G50; an older Kyty reads the first 56
+// bytes only).
+constexpr uint32_t kRunsMagic = 0x3152484bu, kRunsD3d12 = 1, kRunsVulkan = 2;
 struct LayoutReply {
 	uint32_t magic;
 	int32_t  status;
 	uint64_t size[kRegions]; // followed by kRegions fds (SCM_RIGHTS), in region order
+	uint32_t runs_magic, runs;
+	char     why[96];
 };
+static_assert(sizeof(LayoutReply) == 160, "Kyty's WireLayoutReply");
 struct Frame {
 	uint32_t magic, reset;
 	uint64_t id;
@@ -253,6 +259,7 @@ struct WineVk {
 };
 
 int HlxVulkanTry(int conn, const void* layout, size_t layout_size, const char* dlss_path, const char* dlss_appdata);
+extern char g_hlx_vk_why[96]; // (hlx_vulkan.cpp: why the Vulkan route asked for was not taken; "" otherwise)
 
 int main(int argc, char** argv) {
 	setvbuf(stdout, nullptr, _IONBF, 0);
@@ -389,7 +396,8 @@ int main(int argc, char** argv) {
 	// and read the output directly.
 	ID3D12Resource* tex[kRegions] {};
 	int             fds[kRegions];
-	LayoutReply     rep {kLayoutMagic, 0, {}};
+	LayoutReply     rep {kLayoutMagic, 0, {}, kRunsMagic, kRunsD3d12, {}};
+	snprintf(rep.why, sizeof(rep.why), "%s", g_hlx_vk_why);
 	WineVk          vk;
 	if (!vk.Init()) return 7;
 	for (uint32_t i = 0; i < kRegions; i++) {
