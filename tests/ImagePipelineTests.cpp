@@ -624,6 +624,11 @@ void StartOutputBlock() {
 void EnvSetBlock() {
 	using namespace ImagePipeline;
 	CHECK(EnvSetRows(nullptr) == 0 && EnvSetRows("") == 0 && EnvSetRows("KYTY_UPSCALER_X") == 0);
+	// G62: an env-set row shows the env file's value; a row it does not set, or an empty value, keeps the menu file's
+	const unsigned src = EnvSetRows("KYTY_IMAGE_SOURCE");
+	CHECK(EnvRowValue(src, RowKey::Source, "pssr") != nullptr && std::string(EnvRowValue(src, RowKey::Source, "pssr")) == "pssr");
+	CHECK(EnvRowValue(src, RowKey::Upscaler, "hlx_fsr4") == nullptr && EnvRowValue(src, RowKey::Source, "") == nullptr);
+	CHECK(EnvRowValue(src, RowKey::Source, nullptr) == nullptr && EnvRowValue(0, RowKey::Source, "pssr") == nullptr);
 	const unsigned b = EnvSetRows("KYTY_UPSCALER,KYTY_FLIP_RATE");
 	CHECK(b == ((1u << static_cast<unsigned>(RowKey::Upscaler)) | (1u << static_cast<unsigned>(RowKey::FpsCap))));
 	// KYTY_RENDER_RESOLUTION is the render rows' key (Render, its value row, Lowest)

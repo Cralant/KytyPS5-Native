@@ -179,6 +179,9 @@ const char* RowName(RowKey k);         // the catalog key ("render", ...)
 // The rows whose menu key is in `keys` (comma-separated names, the run script's KYTY_ENV_FILE_KEYS): ImageSettings::env_set
 // bits (gaps.md G21). nullptr or "": none.
 unsigned EnvSetRows(const char* keys);
+// A row the env file sets (bit in env_set) shows the env file's value, which wins at start, not the menu file's
+// (gaps.md G62): `value` (the env var, getenv) when the row is env-set and it is not empty, else nullptr.
+const char* EnvRowValue(unsigned env_set, RowKey k, const char* value);
 const char* RowLabel(RowKey k);        // "Render resolution", ...
 const char* RowGroup(RowKey k);        // "graphics", "display", "advanced"
 const char* RowDescription(RowKey k);

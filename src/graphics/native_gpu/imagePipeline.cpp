@@ -58,6 +58,11 @@ static_assert(std::size(kUpscalerValues) == static_cast<size_t>(Upscaler::Count)
 } // namespace
 
 // ---- catalog helpers ----
+const char* EnvRowValue(unsigned env_set, RowKey k, const char* value) {
+	if ((env_set & (1u << static_cast<unsigned>(k))) == 0 || value == nullptr || *value == '\0') return nullptr;
+	return value;
+}
+
 unsigned EnvSetRows(const char* keys) {
 	unsigned          bits = 0;
 	const std::string list = std::string(",") + (keys != nullptr ? keys : "") + ",";

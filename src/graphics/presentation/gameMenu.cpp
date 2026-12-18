@@ -845,7 +845,11 @@ V2Image V2ImageNow() {
 	im.disp.hdr           = PresentationHdr(); // (the presenter's swapchain: HDR10 or SDR; G38)
 	im.disp.refresh_hz    = static_cast<int>(VideoOut::VideoOutVblankHz()); // (the title's vblank rate: "cap 30"; G22)
 	auto& n               = im.now;
+	n.env_set             = IP::EnvSetRows(std::getenv("KYTY_ENV_FILE_KEYS")); // (greyed: the env file wins; G21)
+	// A row the env file sets shows the env file's value (G62); the menu file's line stays as it is.
+	const auto env_row    = [&](IP::RowKey k, const char* key) { return IP::EnvRowValue(n.env_set, k, std::getenv(key)); };
 	n.render              = RrShownChoice(v).c;
+	if (const char* e = env_row(IP::RowKey::Render, "KYTY_RENDER_RESOLUTION")) n.render = RR::Parse(e);
 	n.render_h            = v.backend != RrBackend::None ? RrHeight(v, n.render) : 0;
 	if (v.backend == RrBackend::Live) { // the size the title renders at now: with a Kyty upscaler, its startup preset's (G39)
 		if (const auto sz = Loader::LiveRenderScale::RenderSize(); sz.second > 0) n.render_h = static_cast<int>(sz.second);
@@ -858,14 +862,16 @@ V2Image V2ImageNow() {
 	n.upscaler            = IpUpscaler(CurrentSettings().upscaler);
 	// The row shows what was asked (greyed with its reason); the status line says what runs (G47 G2)
 	if (n.upscaler == IP::Upscaler::Fsr4Lite && FullAskedMissing()) n.upscaler = IP::Upscaler::Fsr4Full;
-	n.source              = next.source == "pssr" ? IP::Source::Pssr : IP::Source::Standard;
+	const char* src_env   = env_row(IP::RowKey::Source, "KYTY_IMAGE_SOURCE");
+	n.source              = (src_env != nullptr ? std::string(src_env) : next.source) == "pssr" ? IP::Source::Pssr : IP::Source::Standard;
 	n.sharpen             = Sharpen();
 	n.despeckle           = Despeckle();
 	n.framegen            = IpFrameGen(FrameGen());
-	n.output              = std::atoi(next.output.c_str());
+	const char* out_env   = env_row(IP::RowKey::Output, "KYTY_UPSCALE_OUTPUT");
+	n.output              = std::atoi(out_env != nullptr ? out_env : next.output.c_str());
 	n.fps_cap             = VideoOut::VideoOutFlipRateOverride();
-	n.hlx_vulkan          = HlxBackendNext() == "vulkan";
-	n.env_set             = IP::EnvSetRows(std::getenv("KYTY_ENV_FILE_KEYS")); // (greyed: the env file wins; G21)
+	const char* hb_env    = env_row(IP::RowKey::HlxBackend, "KYTY_HLX_BACKEND");
+	n.hlx_vulkan          = (hb_env != nullptr ? std::string(hb_env) : HlxBackendNext()) == "vulkan";
 	if (const char* tr = std::getenv("KYTYPS5_TRINITY")) n.pro_mode = std::strcmp(tr, "1") == 0; // (this start's; G28)
 	if (!next.fit.empty()) {
 		n.fit = next.fit == "1";
