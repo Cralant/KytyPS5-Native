@@ -187,6 +187,9 @@ int SharpenFromUpscalerSharpness(const std::string& value) { // as nativeUpscale
 	if (value.empty() || end == value.c_str() || !std::isfinite(x) || x < 0.0 || x > 1.0) return -1;
 	return static_cast<int>(std::lround(x * 10.0));
 }
+const char* SharpenTarget(int step, bool kyty_upscaler) {
+	return step < 0 ? "game" : step == 0 ? "off" : kyty_upscaler ? "upscaler" : "cas";
+}
 int StartSharpen(const char* sharpen, const char* upscaler, const char* up_sharpness, const char* postfx) {
 	const auto set = [](const char* v) { return v != nullptr && *v != '\0'; };
 	if (set(sharpen)) return SharpenOf(sharpen);
