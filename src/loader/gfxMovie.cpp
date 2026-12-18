@@ -166,8 +166,9 @@ void SkipLineStyles(Bits* r) {
 }
 
 struct ShapeInfo {
-	int32_t x0 = 0, x1 = 0, y0 = 0, y1 = 0;
-	bool    edges = false;
+	int32_t         x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+	bool            edges = false;
+	std::vector<Pt> pts; // edge ends, and curves at eight steps (for Reach)
 };
 
 bool ReadShape3(const std::vector<uint8_t>& d, const Tag& t, uint16_t* id, ShapeInfo* s) {
@@ -179,25 +180,39 @@ bool ReadShape3(const std::vector<uint8_t>& d, const Tag& t, uint16_t* id, Shape
 	r.Align();
 	if (!SkipFillStyles(&r)) return false;
 	SkipLineStyles(&r);
-	int nf = static_cast<int>(r.U(4)), nl = static_cast<int>(r.U(4));
+	int     nf = static_cast<int>(r.U(4)), nl = static_cast<int>(r.U(4));
+	int64_t x = 0, y = 0;
 	while (!r.bad) {
 		if (r.U(1)) {
 			s->edges = true;
 			if (r.U(1)) {
-				int k = static_cast<int>(r.U(4)) + 2;
-				if (r.U(1)) r.S(k), r.S(k);
+				int     k  = static_cast<int>(r.U(4)) + 2;
+				int64_t dx = 0, dy = 0;
+				if (r.U(1)) dx = r.S(k), dy = r.S(k);
+				else if (r.U(1))
+					dy = r.S(k);
 				else
-					r.U(1), r.S(k);
+					dx = r.S(k);
+				s->pts.push_back({static_cast<double>(x), static_cast<double>(y)});
+				x += dx, y += dy;
+				s->pts.push_back({static_cast<double>(x), static_cast<double>(y)});
 			} else {
-				int k = static_cast<int>(r.U(4)) + 2;
-				for (int q = 0; q < 4; q++) r.S(k);
+				int     k  = static_cast<int>(r.U(4)) + 2;
+				int64_t cx = r.S(k), cy = r.S(k), ax = r.S(k), ay = r.S(k);
+				Pt      p0 {static_cast<double>(x), static_cast<double>(y)}, c {static_cast<double>(x + cx), static_cast<double>(y + cy)},
+				    p1 {static_cast<double>(x + cx + ax), static_cast<double>(y + cy + ay)};
+				for (int i = 0; i <= 8; i++) {
+					double t = i / 8.0, u = 1.0 - t;
+					s->pts.push_back({u * u * p0.x + 2 * u * t * c.x + t * t * p1.x, u * u * p0.y + 2 * u * t * c.y + t * t * p1.y});
+				}
+				x += cx + ax, y += cy + ay;
 			}
 		} else {
 			uint32_t fl = r.U(5);
 			if (fl == 0) break;
 			if (fl & 1) {
 				int k = static_cast<int>(r.U(5));
-				r.S(k), r.S(k);
+				x = r.S(k), y = r.S(k);
 			}
 			if (fl & 2) r.U(nf);
 			if (fl & 4) r.U(nf);
@@ -432,6 +447,28 @@ bool Number(const std::string& name, int* num) {
 	return true;
 }
 
+// The farthest point of a sprite's shapes from (cx, cy), in the sprite's space.
+double SpriteReach(const Movie& m, const std::vector<Place>& pl, double cx, double cy) {
+	double r = 0;
+	for (const auto& p: pl) {
+		auto s = m.shapes.find(static_cast<uint16_t>(p.id));
+		if (p.id < 0 || s == m.shapes.end()) continue;
+		double tx = p.has_matrix ? p.m.tx : 0, ty = p.has_matrix ? p.m.ty : 0;
+		for (const auto& q: s->second.pts) r = std::max(r, std::hypot(q.x + tx - cx, q.y + ty - cy));
+	}
+	return r;
+}
+
+// The same for glyph layers drawn at scale sc with offset off.
+double GlyphReach(const std::vector<Layer>& layers, double sc, Pt off, double cx, double cy) {
+	double r = 0;
+	for (const auto& l: layers)
+		for (const auto& it: l.items)
+			for (const auto& c: it.contours)
+				for (const auto& q: GfxSvg::Poly(c)) r = std::max(r, std::hypot(q.x * sc + off.x - cx, q.y * sc + off.y - cy));
+	return r;
+}
+
 // {shape id: new DefineShape3 body} for the icons in glyphs: the glyph's colour layers go to the sprite's shapes in
 // depth order, scaled with one scale for the whole set (the PS cross disc, Main_Button_30, over the glyph for 30)
 bool ShapeBodies(const Movie& m, const GlyphSet& glyphs, const GfxSvg::SvgSource& svg, std::map<uint16_t, std::vector<uint8_t>>* out,
@@ -450,6 +487,7 @@ bool ShapeBodies(const Movie& m, const GlyphSet& glyphs, const GfxSvg::SvgSource
 	double e[4];
 	if (!GfxSvg::Extent(l30, &e[0], &e[1], &e[2], &e[3])) return Fail(error, "glyph 30: empty");
 	double scale = (b30[3] - b30[2]) / (e[3] - e[2]);
+	const Pt rc {static_cast<double>(b30[0] + b30[1]) / 2, static_cast<double>(b30[2] + b30[3]) / 2}; // icon centre
 	for (const auto& [sid, name]: m.symbols) {
 		int num = 0;
 		if (!Number(name, &num)) continue;
@@ -480,7 +518,22 @@ bool ShapeBodies(const Movie& m, const GlyphSet& glyphs, const GfxSvg::SvgSource
 			double big = scale * spec.grow;
 			sc         = fit < big ? fit : big;
 		}
-		Pt off {static_cast<double>(b[0] + b[1]) / 2 - (s[0] + s[1]) / 2 * sc, static_cast<double>(b[2] + b[3]) / 2 - (s[2] + s[3]) / 2 * sc};
+		auto place = [&](double scale_now) {
+			return Pt {static_cast<double>(b[0] + b[1]) / 2 - (s[0] + s[1]) / 2 * scale_now,
+			           static_cast<double>(b[2] + b[3]) / 2 - (s[2] + s[3]) / 2 * scale_now};
+		};
+		if (num >= 34 && num <= 37) {
+			// Shoulders and triggers: the game draws its hold ring round the icon (InputIconV2, around a 64 px circle
+			// at the face button's centre). Steam's L/R/ZL/ZR shapes are larger than the PS ones and covered it, so
+			// none reaches further from that centre than the game's own icon in the slot.
+			const double own = SpriteReach(m, pl, rc.x, rc.y);
+			for (int i = 0; i < 3 && own > 0; i++) {
+				const double ours = GlyphReach(layers, sc, place(sc), rc.x, rc.y);
+				if (ours <= own) break;
+				sc *= own / ours;
+			}
+		}
+		Pt off = place(sc);
 		for (size_t k = 0; k < pl.size(); k++) {
 			auto   id = static_cast<uint16_t>(pl[k].id);
 			double tx = pl[k].has_matrix ? pl[k].m.tx : 0, ty = pl[k].has_matrix ? pl[k].m.ty : 0;
