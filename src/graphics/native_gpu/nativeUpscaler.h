@@ -225,6 +225,11 @@ struct FgFrame {
 // a HUD-less composite in the profile, its buffer allocated).
 bool FgHudlessWanted();
 bool FgHudlessShaderMatch(uint64_t shader);
+// MAKO FG on GTA VI's PSSR route (KYTY_PSSR_BASE with KYTY_FRAMEGEN=mako, Kyty runtime): the title's scene blit into
+// the display, after which the translator copies the display (FgHudlessDisplayCopy) as the HUD-less frame.
+bool FgPssrHudlessMatch(uint64_t shader);
+// (diagnostic, same route) logs the first full-screen draws into a video-out buffer: shader hash and CB format.
+void FgPssrDisplayDraw(uint64_t shader, uint64_t target, uint32_t format);
 // keep_taa_shader_hashes: the translator notes a full-screen draw's pixel shader or a dispatch's compute shader (TAA
 // titles only); a listed one keeps the title's TAA running for a short hold (CompositeKeepsTaa). `dispatch`: the shader
 // is a compute dispatch's, else a draw's (KYTY_UPSCALER_KEEP_TAA_LOG=1 names it).

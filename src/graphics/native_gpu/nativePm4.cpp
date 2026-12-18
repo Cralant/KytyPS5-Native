@@ -8654,7 +8654,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				// composite route is not the one drawing it (the game's dynamic resolution): once this draw has run the
 				// target holds this frame's scene without UI, so copy it as the frame generation HUD-less frame.
 				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && bptr[0] == 3 &&
-				    NativeUpscaler::FgHudlessDisplayWanted() && NativeUpscaler::FgHudlessShaderMatch(raster_ps)) {
+				    ((NativeUpscaler::FgHudlessDisplayWanted() && NativeUpscaler::FgHudlessShaderMatch(raster_ps)) ||
+				     NativeUpscaler::FgPssrHudlessMatch(raster_ps))) { // (MAKO FG on the PSSR route: its scene blit)
 					const uint32_t info = reg(cx, kCbColor0Info), a2 = reg(cx, kCbColor0Attrib2), a3 = reg(cx, kCbColor0Attrib3);
 					NativeUpscaler::HudlessDisplay::DisplayTarget target {};
 					target.base    = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
@@ -8691,6 +8692,12 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				}
 #endif
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && bptr[0] == 3) {
+					NativeUpscaler::FgPssrDisplayDraw(raster_ps,
+					                                  (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
+					                                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u),
+					                                  (reg(cx, kCbColor0Info) >> 2u) & 0x1fu);
+				}
 				if (composite_ud != 0) {
 					EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, PatchSh(0x00Cu + composite_user, reg(sh, 0x00Cu + composite_user)), false);
 					EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, PatchSh(0x00Du + composite_user, reg(sh, 0x00Du + composite_user)), false);

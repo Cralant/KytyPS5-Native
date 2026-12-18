@@ -75,6 +75,7 @@ bool CalibratedHlxFlags(uint32_t* flags); // (taa_static_v1 calibration; defined
 bool CompositeRouteWanted();               // (the startup-preset composite route; defined with TakeComposite's helpers)
 bool GtaTemporalWanted();                  // (KYTY_GTA_TEMPORAL; defined with TakeComposite's helpers)
 bool PssrSession();                        // (KYTY_NATIVE_PSSR=hlx-hdr in Pro mode on GTA VI; defined with PssrPacket)
+bool PssrMakoFg();                         // (KYTY_FRAMEGEN=mako on that route; defined with PssrSession)
 int  DespeckleMode();                      // (the composite route's colour copy; defined with TakeComposite's helpers)
 void DespeckleStore(int mode);
 int  TargetHeight(UpscalerKind u, int output_h); // (the composite route's HLX output)
@@ -1902,7 +1903,7 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 			p[16 + v * 4 + 3] = 4u | (5u << 3u) | (6u << 6u) | (7u << 9u) | ((fmts[v] & 0x7fu) << 12u) | (1u << 24u);
 		}
 		p[24] = w - 1u;
-		p[25] = Prof().taa_display_mirror_x && s.stage != 5 ? 1u : 0u;
+		p[25] = Prof().taa_display_mirror_x && s.stage != 5 && s.stage != kPssrStage ? 1u : 0u;
 		p[26] = FgDepthFlags() & 1u;
 		p[27] = Prof().taa_depth_linear ? 1u : 0u; // fg_guides.s converts linear view depth
 	}
@@ -4734,6 +4735,31 @@ bool FgHudlessShaderMatch(uint64_t ps) {
  // An HDR composite counts only while the title's HDR final pass is in use: in SDR the profile's 8_8_8_8 composites do.
  return it->second == 1 || (it->second == 2 && CompositeHdr());
 }
+// MAKO FG on the PSSR route (PssrMakoFg): GTA VI 01.002.001's scene blit, the full-screen triangle that writes PSSR's
+// tone-mapped output (with the title's blue-noise dither) into the video-out buffer before a separate draw blends the
+// UI onto it (8b5f492d9: 0x8331313a188faafa, seen in SDR). The display right after it is the frame without UI.
+// Bounded: at most 4096 shader addresses, then the map starts again.
+namespace {
+constexpr uint64_t       kPssrSceneBlitHash = 0x8331313a188faafaull;
+std::mutex               g_pssr_hl_mutex;
+std::map<uint64_t, bool> g_pssr_hl_shaders;
+} // namespace
+bool FgPssrHudlessMatch(uint64_t ps) {
+	if (ps == 0 || !PssrMakoFg() || !FgHudlessWanted()) return false;
+	std::lock_guard lock(g_pssr_hl_mutex);
+	auto            it = g_pssr_hl_shaders.find(ps);
+	if (it == g_pssr_hl_shaders.end()) {
+		const auto hash = CodeHash64(ps);
+		if (hash == 0) return false;
+		if (g_pssr_hl_shaders.size() >= 4096) g_pssr_hl_shaders.clear();
+		it = g_pssr_hl_shaders.emplace(ps, hash == kPssrSceneBlitHash).first;
+		if (it->second) {
+			LogJson("{\"event\":\"pssr_hudless_blit\",\"address\":\"0x%llx\",\"hash\":\"0x%016llx\"}", static_cast<unsigned long long>(ps),
+			        static_cast<unsigned long long>(hash));
+		}
+	}
+	return it->second;
+}
 bool FgHudlessWanted() {
 	return g_fg.hl_bytes != 0 && g_fg.state.load(std::memory_order_relaxed) == 2 && FgWanted();
 }
@@ -4937,8 +4963,9 @@ bool FgHudlessReplayCopy(uint64_t display, uint32_t w, uint32_t h, uint32_t tile
 }
 
 bool FgHudlessDisplayCopy(const HudlessDisplay::DisplayTarget& target, std::vector<uint32_t>& ib) {
-	if (!FgHudlessDisplayWanted()) return false;
-	if (const char* why = HudlessDisplay::Refuse(target, g_fg.hl_w, g_fg.hl_h, !Prof().taa_hl_hashes_hdr.empty()); why != nullptr) {
+	const bool pssr = PssrMakoFg() && FgHudlessWanted(); // (the PSSR route's scene blit, FgPssrHudlessMatch)
+	if (!FgHudlessDisplayWanted() && !pssr) return false;
+	if (const char* why = HudlessDisplay::Refuse(target, g_fg.hl_w, g_fg.hl_h, !Prof().taa_hl_hashes_hdr.empty() || pssr); why != nullptr) {
 		static std::atomic<unsigned> refused {0};
 		if (refused.fetch_add(1) < 3) {
 			LogJson("{\"event\":\"hudless_skipped\",\"why\":\"%s\",\"size\":[%u,%u],\"tile\":%u,\"format\":%u,\"order\":%u,"
@@ -6222,10 +6249,11 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 	// The title's own FSR3 (Mode::Off) inserts nothing unless frame generation wants this frame's guides.
 	// (a statically discovered TAA still calibrating: guide and luminance planes only; the title's TAA stays)
 	// (KYTY_NATIVE_PSSR=hlx-hdr) A PSSR packet's boundary has no title TAA for RuntimeVerified/Decide: PssrPacket has checked
-	// the packet's contract and the helper's layout. No frame generation guides, calibration or FSR3 pool on it.
+	// the packet's contract and the helper's layout. No calibration or FSR3 pool on it; frame generation guides only for
+	// MAKO FG (PssrMakoFg), from the packet's own depth and motion.
 	const bool pssr        = s->stage == kPssrStage;
 	const bool calibrating = !pssr && Calibrating();
-	const bool fg      = !pssr && FgGuidesWanted() && RuntimeVerified() && FgReady(*s) && g_dev.control.cpu != nullptr;
+	const bool fg      = (pssr ? PssrMakoFg() : RuntimeVerified()) && FgGuidesWanted() && FgReady(*s) && g_dev.control.cpu != nullptr;
 	// (and, for a resolve with two outputs, until the displayed one is known)
 	const bool upscale = pssr ? mode == Mode::Hlx
 	                     : calibrating || !OutputsDecided() || mode == Mode::Off ? false
@@ -6299,6 +6327,14 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 	// Frame generation's guide copies alone: no gate (the title's FSR3 output stays as it is), only the EOP.
 	auto guides_only = [&]() {
 		if (s->fg_set < 0) {
+			return false;
+		}
+		if (pssr) {
+			// (8b5f492d9) No title pass to keep: PssrPacket drops this boundary (its guide copies too) and writes the
+			// spatial fallback. The reserved set never completes, so no flip pairs with it.
+			int expect = 1;
+			g_fg.set[s->fg_set].compare_exchange_strong(expect, 0);
+			s->fg_set = -1;
 			return false;
 		}
 		out->gate     = 0;
@@ -6514,6 +6550,16 @@ bool PssrSession() {
 	return PssrMode() == PssrBridge::Mode::HlxHdr &&
 	       (Loader::SystemContentIsTrinityMode() || Loader::PssrUnlock::Enabled()) && PssrTitle();
 }
+// MAKO FG on the PSSR route: KYTY_FRAMEGEN=mako with Kyty's own runtime (KYTY_MAKO_FG_RUNTIME=kyty), the only frame
+// generation this route takes (the loader refuses the others, pssrUnlockInstall.h). Its guides are the PSSR packet's
+// same-frame depth and motion (TakeBoundaryLocked), its HUD-less frame the display right after the title's scene blit
+// (FgPssrHudlessMatch). After David's 8b5f492d9, which does this for FSR 3 2x; MAKO needs no camera (makoFlow.comp
+// uses depth only to order surfaces), so the projection match his guides wait for is not needed here.
+bool PssrMakoFg() {
+	return g_framegen.load(std::memory_order_relaxed) == static_cast<int>(FrameGenMode::Mako) &&
+	       Libs::Graphics::MakoFrameGen::LocalSelected() && PssrSession();
+}
+std::atomic<bool> g_pssr_reverse_depth {true}; // the last queued packet's kReverseDepth (FgDepthFlags)
 struct PssrState {
 	std::mutex          m;
 	PssrBridge::LogGate gate;
@@ -6540,7 +6586,9 @@ constexpr uint64_t kPssrShaderKey = ~0ull;
 // else why not (the caller writes the spatial output instead).
 const char* QueuePssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::Graphics::Pssr::Request& r,
                          const Libs::Graphics::Pssr::Extension& e, bool* reset_out, Temporal::History* next_out) {
-	if (GetMode() != Mode::Hlx || g_framegen.load() != static_cast<int>(FrameGenMode::Off) || g_output_h.load() != 0) return "settings";
+	if (GetMode() != Mode::Hlx || (g_framegen.load() != static_cast<int>(FrameGenMode::Off) && !PssrMakoFg()) || g_output_h.load() != 0)
+		return "settings";
+	g_pssr_reverse_depth.store((r.flags & Libs::Graphics::Pssr::kReverseDepth) != 0, std::memory_order_relaxed);
 	if (!g_hlx_healthy.load() || g_hlx_retire.load() || g_dev.state.load() < 0) return "unavailable";
 	if (g_dev.state.load() == 0) { // (the helper starts only with room for it)
 		const auto mem  = ReadMemState(true);
@@ -6989,6 +7037,7 @@ bool FgHasHudless() {
 	return Prof().taa_hl_hash != 0;
 }
 uint32_t FgDepthFlags() {
+	if (PssrMakoFg()) return g_pssr_reverse_depth.load(std::memory_order_relaxed) ? 1u : 0u; // (the packet's: finite)
 	const TitleProfile& P = Prof();
 	if (P.taa && P.taa_depth_linear) return 3u; // converted to reversed Z, infinite far (copy1_rz.s, fg_guides.s)
 	if (uint32_t f = 0; CalibratedHlxFlags(&f)) {
@@ -7230,6 +7279,30 @@ bool FgNoteDisplayWrite(uint64_t target) {
 	r->ids[r->n % 4] = id;
 	r->n++;
 	return true;
+}
+// (MAKO FG on the PSSR route, diagnostic) The first 8 distinct shaders that draw a full-screen triangle into a registered
+// video-out buffer, with the target's CB format: finds the scene blit of an output mode FgPssrHudlessMatch does not
+// know (HDR). Ends after 8 lines; at most 64 shader addresses looked at.
+void FgPssrDisplayDraw(uint64_t ps, uint64_t target, uint32_t format) {
+	static std::atomic<bool> done {false};
+	if (done.load(std::memory_order_relaxed) || ps == 0 || target == 0 || !PssrMakoFg()) return;
+	bool registered = false;
+	for (unsigned i = 0; i < g_disp_addr.size() && !registered; i++) registered = g_disp_addr[i].load(std::memory_order_acquire) == target;
+	if (!registered) return;
+	static std::mutex          m;
+	static std::vector<uint64_t> seen;
+	std::lock_guard            lock(m);
+	if (std::find(seen.begin(), seen.end(), ps) != seen.end()) return;
+	if (seen.size() >= 64) {
+		done.store(true, std::memory_order_relaxed);
+		return;
+	}
+	seen.push_back(ps);
+	static unsigned logged = 0;
+	const uint64_t  hash   = CodeHash64(ps);
+	LogJson("{\"event\":\"pssr_display_draw\",\"hash\":\"0x%016llx\",\"format\":%u,\"blit\":%d}", static_cast<unsigned long long>(hash),
+	        format, hash == kPssrSceneBlitHash ? 1 : 0);
+	if (++logged >= 8) done.store(true, std::memory_order_relaxed);
 }
 // The image decides: the guides of the frame that drew the flipped buffer, the newest one no later than the flip
 // itself (its GPU-order tag). Titles that flip the previous frame's buffer (the flip follows the next frame's TAA)
@@ -7496,6 +7569,8 @@ bool FgHudlessWanted() {
 	return false;
 }
 bool FgHudlessShaderMatch(uint64_t) { return false; }
+bool FgPssrHudlessMatch(uint64_t) { return false; }
+void FgPssrDisplayDraw(uint64_t, uint64_t, uint32_t) {}
 void NoteKeepTaaShader(uint64_t, bool) {}
 bool FgHudlessReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHudlessReplayCopy(uint64_t, uint32_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }
