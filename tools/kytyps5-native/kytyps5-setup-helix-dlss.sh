@@ -173,8 +173,10 @@ while True:
         line = line.removeprefix("[helixsr-setup]").strip()
         m = bar.search(line)
         if m:
-            percent = max(percent, int(m.group(1)))
-            write(percent, m.group(2).strip()[:90] or "Building...")
+            text = m.group(2).strip()
+            if not text.startswith("download"):  # (the download's own bar, 100 % at its end, is not the set-up's)
+                percent = max(percent, int(m.group(1)))
+            write(percent, text[:90] or "Building...")
         elif line.startswith(("downloading", "using", "shader compiler", "python", "done")):
             write(percent, line[:90])
 ' || true
