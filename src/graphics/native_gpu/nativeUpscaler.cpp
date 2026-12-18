@@ -78,7 +78,8 @@ bool CompositeRouteWanted();               // (the startup-preset composite rout
 bool GtaTemporalWanted();                  // (KYTY_GTA_TEMPORAL; defined with TakeComposite's helpers)
 bool PssrSession();                        // (KYTY_NATIVE_PSSR=hlx-hdr in Pro mode on GTA VI; defined with PssrPacket)
 bool PssrMakoFg();                         // (KYTY_FRAMEGEN=mako on that route; defined with PssrSession)
-bool PssrFrameGen();                       // (PssrMakoFg or KYTY_FRAMEGEN=fsr3 on that route; defined with PssrSession)
+bool PssrFrameGen();                       // (PssrMakoFg or FSR 3 FG on that route; defined with PssrSession)
+void FgWhenSlow(int fg, const std::atomic<int>& frames); // (KYTY_FRAMEGEN=auto; defined before OnVerified)
 int  DespeckleMode();                      // (the composite route's colour copy; defined with TakeComposite's helpers)
 void DespeckleStore(int mode);
 int  TargetHeight(UpscalerKind u, int output_h); // (the composite route's HLX output)
@@ -3887,6 +3888,28 @@ void WriteRuntimeResults(bool verified) {
 	}
 }
 
+// KYTY_FRAMEGEN=auto: frame generation `fg` starts once the title runs slow. `frames` counts completed real frames
+// (TAA route: verified upscaler invocations; PSSR route: packets handed to the upscaler). Blocks: run on its own thread.
+void FgWhenSlow(int fg, const std::atomic<int>& frames) {
+	// Real frames a second = completed upscaler invocations a second (one per frame). Measured once the
+	// upscaler has settled (an HLX start takes ~10 s), then every 10 s until the title is slow or the menu
+	// changes frame generation; once on, it stays on.
+	const int changes = g_fg_changes.load();
+	std::this_thread::sleep_for(std::chrono::seconds(15));
+	for (int window = 0; g_fg_changes.load() == changes; window++) {
+		const int    n0 = frames.load();
+		const double t0 = MonoSec();
+		std::this_thread::sleep_for(std::chrono::seconds(10));
+		const double fps = (frames.load() - n0) / (MonoSec() - t0);
+		if (window < 3 || window % 30 == 0) LogJson("{\"event\":\"auto_framegen\",\"real_fps\":%.1f}", fps);
+		if (fps > 1.0 && fps < kFgAutoBelowFps && g_fg_changes.load() == changes) {
+			SetFrameGen(static_cast<FrameGenMode>(fg));
+			LogJson("{\"event\":\"auto\",\"framegen\":\"%s\",\"real_fps\":%.1f}", FrameGenName(static_cast<FrameGenMode>(fg)), fps);
+			break;
+		}
+	}
+}
+
 void OnVerified() {
 	LogJson("{\"event\":\"runtime_check\",\"verified\":1,\"invocations\":%d,\"rejected\":%d,\"mismatches\":%d}", g_verified_n.load(),
 	        g_rejected_n.load(), g_mismatch_n.load());
@@ -3905,23 +3928,7 @@ void OnVerified() {
 			SetFrameGen(static_cast<FrameGenMode>(fg));
 			LogJson("{\"event\":\"auto\",\"framegen\":\"%s\"}", FrameGenName(static_cast<FrameGenMode>(fg)));
 		} else if (fg != 0) {
-			// Real frames a second = completed upscaler invocations a second (one per frame). Measured once the
-			// upscaler has settled (an HLX start takes ~10 s), then every 10 s until the title is slow or the menu
-			// changes frame generation; once on, it stays on.
-			const int changes = g_fg_changes.load();
-			std::this_thread::sleep_for(std::chrono::seconds(15));
-			for (int window = 0; g_fg_changes.load() == changes; window++) {
-				const int    n0 = g_verified_n.load();
-				const double t0 = MonoSec();
-				std::this_thread::sleep_for(std::chrono::seconds(10));
-				const double fps = (g_verified_n.load() - n0) / (MonoSec() - t0);
-				if (window < 3 || window % 30 == 0) LogJson("{\"event\":\"auto_framegen\",\"real_fps\":%.1f}", fps);
-				if (fps > 1.0 && fps < kFgAutoBelowFps && g_fg_changes.load() == changes) {
-					SetFrameGen(static_cast<FrameGenMode>(fg));
-					LogJson("{\"event\":\"auto\",\"framegen\":\"%s\",\"real_fps\":%.1f}", FrameGenName(static_cast<FrameGenMode>(fg)), fps);
-					break;
-				}
-			}
+			FgWhenSlow(fg, g_verified_n);
 		}
 	}).detach();
 }
@@ -6583,12 +6590,16 @@ bool PssrMakoFg() {
 	return g_framegen.load(std::memory_order_relaxed) == static_cast<int>(FrameGenMode::Mako) &&
 	       Libs::Graphics::MakoFrameGen::LocalSelected() && PssrSession();
 }
-// FSR 3 FG on the PSSR route (KYTY_FRAMEGEN=fsr3, fixed 2x; the dynamic cadence is not taken): the same guides and
+// FSR 3 FG on the PSSR route (KYTY_FRAMEGEN=fsr3, fsr3_dynamic, or auto once it starts): the same guides and
 // HUD-less frame as PssrMakoFg, its camera planes from the packet's depth_range (FgEmit). After David's 8b5f492d9
-// (KYTY_PSSR_FRAMEGEN on his gtaPssrInstall.h route).
+// (KYTY_PSSR_FRAMEGEN on his gtaPssrInstall.h route, fixed 2x only).
 bool PssrFrameGen() {
-	return PssrMakoFg() || (g_framegen.load(std::memory_order_relaxed) == static_cast<int>(FrameGenMode::Fsr3) && PssrSession());
+	const int m = g_framegen.load(std::memory_order_relaxed);
+	return PssrMakoFg() || ((m == static_cast<int>(FrameGenMode::Fsr3) || m == static_cast<int>(FrameGenMode::Fsr3Dynamic)) && PssrSession());
 }
+// (KYTY_FRAMEGEN=auto on the PSSR route) Packets handed to the upscaler: the real frames FgWhenSlow counts there (the
+// TAA self-check that starts it on the TAA route never runs on this route).
+std::atomic<int> g_pssr_frames {0};
 std::atomic<bool> g_pssr_reverse_depth {true}; // the last queued packet's kReverseDepth (FgDepthFlags)
 struct PssrState {
 	std::mutex          m;
@@ -6733,6 +6744,11 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 					g_pssr.history            = next;
 					g_pssr.context_generation = e.context_generation;
 					g_pssr.hlx++;
+					if (g_pssr_frames.fetch_add(1) == 0 && g_fg_when_slow.load()) {
+						if (const int fg = g_auto_framegen.exchange(0); fg != 0) {
+							std::thread([fg] { FgWhenSlow(fg, g_pssr_frames); }).detach();
+						}
+					}
 				} else {
 					reason = "pack";
 				}
