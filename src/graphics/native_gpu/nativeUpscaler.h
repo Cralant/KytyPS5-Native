@@ -186,7 +186,13 @@ uint64_t RefDoneAddr(uint64_t id, bool compute);
 // the vblanks the title misses (60 real frames: none; 45: 15; 30: one per real frame; 20: two).
 // Mako: MAKO FG by Eugenio Segala in its own program (presentation/window/makoFrameGen.h), 2x as Fsr3, for any title
 // (no profile or guides needed); only with KYTY_FRAMEGEN=mako at start, and the menu then offers Off and it alone.
-enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Mako = 3, Count };
+enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Mako = 3, MakoDynamic = 4, Count };
+// MAKO FG, fixed 2x (mako) or the dynamic cadence (mako_dynamic: the presenter's DynamicTick drives it, gaps.md G52).
+// (Defined with MakoDynamic: the menu offers mako_dynamic only in a build that runs it, gameMenu.cpp.)
+#define KYTY_MAKO_DYNAMIC 1
+constexpr bool IsMako(FrameGenMode m) {
+	return m == FrameGenMode::Mako || m == FrameGenMode::MakoDynamic;
+}
 // The title may run two frames ahead of the flip that shows one (with HLX's gate, further), and dynamic mode holds a
 // set from its flip until the generator has read it: 4 recycled a set still waiting for its flip every other frame.
 constexpr int kFgSets = 6;
@@ -235,6 +241,8 @@ bool FgHudlessWanted();
 bool FgHudlessShaderMatch(uint64_t shader);
 // (diagnostic, MAKO FG on GTA VI's PSSR route) logs the first full-screen draws into a video-out buffer: shader hash and CB format.
 void FgPssrDisplayDraw(uint64_t shader, uint64_t target, uint32_t format);
+// (KYTY_PSSR_FG_LIVE_FOV, PSSR route) A gfx-ring compute dispatch: its shader and descriptor table (user data 2-3).
+void PssrObserveDispatch(uint64_t shader, uint64_t table);
 // keep_taa_shader_hashes: the translator notes a full-screen draw's pixel shader or a dispatch's compute shader (TAA
 // titles only); a listed one keeps the title's TAA running for a short hold (CompositeKeepsTaa). `dispatch`: the shader
 // is a compute dispatch's, else a draw's (KYTY_UPSCALER_KEEP_TAA_LOG=1 names it).

@@ -56,6 +56,9 @@ public:
 	// VideoOut PresentThread, each tick after its flips: dynamic frame generation presents what this vblank shows (a
 	// queued real frame or one generated between two). True when it presented.
 	[[nodiscard]] bool           FrameGenTick();
+	// FSR 3 dynamic frame generation holds the real frames for FrameGenTick (VideoOut's VRR path then gives it a
+	// vblank every period instead of one per flip).
+	[[nodiscard]] bool           FrameGenDynamic();
 	void                         ClearLayer(int bus);
 	// Frame generation: the native upscaler boundary whose guides belong to `frame` (NativeUpscaler::FgFlipBoundary).
 	void                         SetFrameGuides(Frame& frame, uint64_t boundary);

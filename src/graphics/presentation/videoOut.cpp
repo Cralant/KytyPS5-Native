@@ -1287,15 +1287,20 @@ static double DirectNow();
 double VideoOutDriver::Impl::VrrWaitForVblank(std::stop_token& token, double last_vblank, bool& for_flip,
                                               double& scheduled) {
 	const auto timing = VrrTimingNow();
+	// FSR 3 dynamic frame generation (Presenter::FrameGenDynamic): a flip only queues its frame and FrameGenTick shows
+	// a real or generated frame per vblank, counting vblanks as time. So the vblanks come one period apart, not for
+	// the flips (a flip is taken at the next one).
+	const bool dynamic_fg = m_presenter.FrameGenDynamic();
 	// A flip the last vblank came for but did not show (its port closed meanwhile) waits for the next
 	// change of the queue, so the vblanks do not follow it every millisecond.
 	for (;;) {
 		uint64_t     serial  = 0;
 		bool         pending = false;
 		double       due     = m_flip_queue.VrrShowableAt(timing, serial, pending);
-		if (serial == m_vrr_skip_serial) {
+		if (serial == m_vrr_skip_serial || dynamic_fg) {
 			due = std::numeric_limits<double>::infinity();
 		}
+		if (dynamic_fg) pending = false;
 		const double next = Vrr::NextVblank(last_vblank, due, pending, timing);
 		const double now  = DirectNow();
 		if (now >= next || token.stop_requested()) {
@@ -1389,6 +1394,8 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			// A direct flip held back until it is due goes to the display at its vblank.
 			bool presented = m_flip_queue.PumpDirect();
 			presented |= m_flip_queue.Flip(true, at);
+			// FSR 3 dynamic frame generation: this vblank's image (as on the fixed-rate path below).
+			if (m_presenter.FrameGenDynamic()) presented = m_presenter.FrameGenTick() || presented;
 			// KYTY_VRR_TRACE=<file> (diagnostic, read once): one CSV row per VRR vblank: when the thread woke, when the
 			// vblank was scheduled, the time it counts from, whether it came for a flip and showed one, and for a shown
 			// flip when the title submitted it and when its frame was done. Buffered, closed at exit; ~60 rows a second.

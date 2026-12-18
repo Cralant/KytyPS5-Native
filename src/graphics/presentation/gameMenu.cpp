@@ -740,18 +740,16 @@ NativeUpscaler::UpscalerKind KindOf(IP::Upscaler u) {
 	}
 	return NativeUpscaler::UpscalerKind::Game;
 }
-// KYTY_FRAMEGEN values whose FSR 3 cadence is not fixed 2x (nativeUpscaler.cpp: auto starts when slow, fsr3_dynamic
-// changes the cadence): the PSSR route takes neither (pssrUnlockInstall.h; gaps.md G32).
-bool FgNotFixed(const char* v) {
-	return v != nullptr && (std::strcmp(v, "fsr3_dynamic") == 0 || std::strcmp(v, "auto") == 0);
-}
 IP::FrameGen IpFrameGen(NativeUpscaler::FrameGenMode m) {
 	using NativeUpscaler::FrameGenMode;
-	return m == FrameGenMode::Off ? IP::FrameGen::Off : m == FrameGenMode::Mako ? IP::FrameGen::Mako : m == FrameGenMode::Fsr3Dynamic ? IP::FrameGen::Fsr3Dynamic : IP::FrameGen::Fsr3;
+	return m == FrameGenMode::Off ? IP::FrameGen::Off : IsMako(m) ? IP::FrameGen::Mako : m == FrameGenMode::Fsr3Dynamic ? IP::FrameGen::Fsr3Dynamic : IP::FrameGen::Fsr3;
 }
 NativeUpscaler::FrameGenMode ModeOf(IP::FrameGen f) {
 	using NativeUpscaler::FrameGenMode;
-	return f == IP::FrameGen::Off ? FrameGenMode::Off : f == IP::FrameGen::Mako ? FrameGenMode::Mako : f == IP::FrameGen::Fsr3Dynamic ? FrameGenMode::Fsr3Dynamic : FrameGenMode::Fsr3;
+	return f == IP::FrameGen::Off ? FrameGenMode::Off
+	       : f == IP::FrameGen::Mako ? (MakoFrameGen::DynamicSelected() ? FrameGenMode::MakoDynamic : FrameGenMode::Mako) // (the cadence chosen at start)
+	       : f == IP::FrameGen::Fsr3Dynamic ? FrameGenMode::Fsr3Dynamic
+	                                        : FrameGenMode::Fsr3;
 }
 // MAKO FG's files on this PC: a package or program named, or the model the Decky plugin downloads (makoRuntime.cpp).
 bool MakoPackage() {
@@ -852,7 +850,6 @@ V2Image V2ImageNow() {
 	n.sharpen             = Sharpen();
 	n.despeckle           = Despeckle();
 	n.framegen            = IpFrameGen(FrameGen());
-	n.fg_not_fixed        = n.framegen == IP::FrameGen::Fsr3 && FgNotFixed(std::getenv("KYTY_FRAMEGEN"));
 	n.output              = std::atoi(next.output.c_str());
 	n.fps_cap             = VideoOut::VideoOutFlipRateOverride();
 	n.hlx_vulkan          = HlxBackendNext() == "vulkan";
@@ -879,9 +876,6 @@ V2Image V2ImageNow() {
 	} else if (!next.framegen.empty()) {
 		im.want.framegen = IP::FrameGenOf(next.framegen);
 	}
-	// (a staged FSR 3 is fixed 2x; else the next-start line's cadence, else the start's KYTY_FRAMEGEN)
-	im.want.fg_not_fixed = im.want.framegen == IP::FrameGen::Fsr3 && !st.fg &&
-	                       (next.framegen.empty() ? im.now.fg_not_fixed : FgNotFixed(next.framegen.c_str()));
 	im.plan_now = IP::Resolve(c, n, im.disp, IP::MemBudget {});
 	im.plan     = IP::Resolve(c, im.want, im.disp, IP::MemBudget {});
 	// What runs other than asked (G47): the run script's (KYTY_FALLBACKS, read once) and Kyty's own since
@@ -1332,6 +1326,7 @@ void SaveMenuChoiceNow() {
 	const char* fgs = fg == FrameGenMode::Off           ? "off"
 	                  : fg == FrameGenMode::Fsr3Dynamic ? "fsr3_dynamic"
 	                  : fg == FrameGenMode::Mako        ? "mako"
+	                  : fg == FrameGenMode::MakoDynamic ? "mako_dynamic"
 	                                                    : "fsr3";
 	// The render (KYTY_UPSCALE_PRESET, KYTY_RENDER_RESOLUTION) and output (KYTY_UPSCALE_OUTPUT) lines come from the
 	// rows' choice. Other
@@ -1565,7 +1560,7 @@ void StepUpscaling(UpscalingItem item, int step) {
 		const FrameGenMode from = MenuV2() && st.fg ? st.framegen : FrameGen();
 		// (KYTY_FRAMEGEN=mako at start: Off <-> MAKO FG instead.)
 		const int n = static_cast<int>(FrameGenMode::Fsr3Dynamic) + 1;
-		const auto to = MakoFrameGen::Selected() ? (from == FrameGenMode::Off ? FrameGenMode::Mako : FrameGenMode::Off)
+		const auto to = MakoFrameGen::Selected() ? (from == FrameGenMode::Off ? (MakoFrameGen::DynamicSelected() ? FrameGenMode::MakoDynamic : FrameGenMode::Mako) : FrameGenMode::Off)
 		                                         : static_cast<FrameGenMode>((static_cast<int>(from) + (step < 0 ? n - 1 : 1)) % n);
 		if (MenuV2()) { // staged until Apply
 			{
@@ -4711,6 +4706,8 @@ void DrawGameMenu(vk::Extent2D extent) {
                 ImGui::TextWrapped("Frame generation: one interpolated frame between real frames (FSR 3.1.4 FG); the game runs at half the refresh rate.");
             } else if (FrameGen() == FrameGenMode::Fsr3Dynamic) {
                 ImGui::TextWrapped("Frame generation: interpolated frames (FSR 3.1.4 FG) only for the refreshes the game misses; none at 60 FPS.");
+            } else if (FrameGen() == FrameGenMode::MakoDynamic) {
+                ImGui::TextWrapped("Frame generation: interpolated frames (MAKO FG by Eugenio Segala) only for the refreshes the game misses; none at 60 FPS.");
             } else if (FrameGen() == FrameGenMode::Mako) {
                 ImGui::TextWrapped("Frame generation: one interpolated frame between real frames (MAKO FG by Eugenio Segala, its own program); the game runs at half the refresh rate.");
             }

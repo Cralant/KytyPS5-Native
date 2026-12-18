@@ -178,7 +178,6 @@ inline constexpr Text kReasons[] = {
     {"missing:proton", "Needs Proton 11.0 on this PC"},
     {"below_render", "Smaller than the render size"},
     {"set_by_env", "Set by the env file"},
-    {"fg_not_fixed", "Not with FSR 3.1.4 FG's dynamic or automatic cadence: the PSSR route takes fixed 2x only"},
     {"dynamic_only", "This game's profile takes the dynamic mode only"},
     {"start_once", "Start the game once to check what this game supports"},
     {"pro_unchecked", "Pro mode has not started a game on Kyty's native path yet"},

@@ -534,10 +534,6 @@
       "text": "Set by the env file"
     },
     {
-      "code": "fg_not_fixed",
-      "text": "Not with FSR 3.1.4 FG's dynamic or automatic cadence: the PSSR route takes fixed 2x only"
-    },
-    {
       "code": "dynamic_only",
       "text": "This game's profile takes the dynamic mode only"
     },

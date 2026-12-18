@@ -429,6 +429,13 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "pssr_base",
           },
           {
+            ...f("KYTY_PSSR_FG_LIVE_FOV", "PSSR route: FSR 3.1.4 FG camera from the game", "Off", "Experimental, GTA VI with the PSSR inputs row and FSR 3.1.4 frame generation: FSR 3.1.4 takes the vertical field of view from the game's own projection of each frame (when it matches the PSSR inputs) instead of a fixed placeholder. Near and far planes come from the PSSR inputs either way. From David's fork", [
+              ["1", "On"],
+              ["0", "Off"],
+            ]),
+            needs: "pssr_base",
+          },
+          {
             ...f("KYTYPS5_TRINITY", "PS5 Pro mode", "Off", "Experimental, set per game: the game starts as on a PS5 Pro (--trinity) if it supports it (the game's log says \"Trinity support=yes\"). Pro mode uses more memory (Kyty adds 1216 MiB to the game's) and GPU time, and no game has been checked in it on this machine yet. On the native GPU path the game's PSSR upscale is only written with the PSSR row below", [
               ["1", "On"],
               ["0", "Off"],

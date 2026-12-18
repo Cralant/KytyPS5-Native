@@ -205,10 +205,21 @@ public:
 		m_state_valid = false;
 	}
 
-	bool RecordInput(vk::CommandBuffer cmd, const FrameRef& real, SubmitInfo* /*submit*/) {
-		m_flow_ok = false;
-		if (failed) return false;
-		if (!EnsureTargets(real)) return false;
+	// `dyn` (the dynamic cadence): the guides come in `given` (consumed; null: none) instead of FgTake, and the pair's
+	// set is kept until the next input, since each RecordOutputAt with another t re-runs the flow pass from it.
+	bool RecordInput(vk::CommandBuffer cmd, const FrameRef& real, SubmitInfo* /*submit*/, const NativeUpscaler::FgFrame* given = nullptr,
+	                 bool dyn = false) {
+		m_flow_ok    = false;
+		m_flow_pc_ok = false;
+		m_dyn        = dyn;
+		if (m_pair_set >= 0) { // the last pair's guides: released once the last submission that read them is done
+			m_held.push_back({m_pair_set, m_last_tick});
+			m_pair_set = -1;
+		}
+		if (failed || !EnsureTargets(real)) {
+			if (given != nullptr) NativeUpscaler::FgRelease(given->set);
+			return false;
+		}
 		DumpWrite(false);
 		ReleaseGuides(false);
 		if (!m_layout_set) {
@@ -238,7 +249,7 @@ public:
 		// Held-out frame (KYTY_MAKO_FG_HOLDOUT): 1 = this frame is N+1 (to the dump, not into the history), 2 = N+2.
 		DumpInit();
 		int ho = 0;
-		if (m_dump.holdout && m_dump.on && !m_dump.pending) {
+		if (m_dump.holdout && m_dump.on && !m_dump.pending && !dyn) {
 			if (m_dump.ho_stage == 1) ho = 2;
 			else if (m_prev_valid && DumpDue()) ho = 1;
 		}
@@ -279,8 +290,17 @@ public:
 		}
 		// This frame's guides into the flow tensor.
 		NativeUpscaler::FgFrame f {};
-		if (NativeUpscaler::FgTake(m_last_seq, &f, real.guides)) {
-			m_last_seq = f.seq;
+		bool took = false;
+		if (dyn) {
+			if (given != nullptr) {
+				f    = *given;
+				took = true;
+			}
+		} else {
+			took = NativeUpscaler::FgTake(m_last_seq, &f, real.guides);
+		}
+		if (took) {
+			m_last_seq = std::max(m_last_seq, f.seq);
 			const bool usable = f.motion.width == f.depth.width && f.motion.height == f.depth.height && f.motion.width >= 8 &&
 			                    f.motion.height >= 8 && EnsureGuideBuffer() && EnsureFlow(f.motion.width, f.motion.height);
 			const bool hud_now = usable && Hud().on && m_state[0].buffer != nullptr && f.hudless_ok && f.hudless.width == m_extent.width &&
@@ -308,14 +328,7 @@ public:
 				w[1].dstBinding      = 1;
 				w[1].pBufferInfo     = &fi;
 				m_g.device.updateDescriptorSets(w, {});
-				struct {
-					uint32_t mv_offset, mv_pitch, depth_offset, depth_pitch;
-					int32_t  size[2];
-					float    mv_scale[2];
-					float    t;
-					uint32_t inverted;
-					uint32_t zero_static;
-				} pc {static_cast<uint32_t>(f.motion.offset / 4), f.motion.pitch, static_cast<uint32_t>(f.depth.offset / 4), f.depth.pitch,
+				const FlowPc pc {static_cast<uint32_t>(f.motion.offset / 4), f.motion.pitch, static_cast<uint32_t>(f.depth.offset / 4), f.depth.pitch,
 				      {static_cast<int32_t>(f.motion.width), static_cast<int32_t>(f.motion.height)},
 				      {f.mv_scale[0] * (ho == 2 ? 2.0f : 1.0f), f.mv_scale[1] * (ho == 2 ? 2.0f : 1.0f)}, 0.5f,
 				      (NativeUpscaler::FgDepthFlags() & 1u) != 0 ? 1u : 0u, hud_now ? 1u : 0u};
@@ -323,6 +336,9 @@ public:
 				cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, m_flow_layout, 0, 1, &slot.flow, 0, nullptr);
 				cmd.pushConstants(m_flow_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
 				cmd.dispatch((f.motion.width + 7) / 8, (f.motion.height + 7) / 8, 1);
+				m_flow_pc    = pc;
+				m_flow_t     = pc.t;
+				m_flow_pc_ok = dyn;
 				m_flow_w  = f.motion.width;
 				m_flow_h  = f.motion.height;
 				m_flow_ok = true;
@@ -345,18 +361,43 @@ public:
 		if (m_generated == 1 || m_generated % 3600 == 0) {
 			std::fprintf(stderr,
 			             "[MAKO FG] Kyty's runtime: %llu frames generated (flow %ux%u from the title's motion vectors; %llu real frames "
-			             "without guides; HUD mask on %llu frames, %llu without the HUD-less frame)\n",
+			             "without guides; HUD mask on %llu frames, %llu without the HUD-less frame; %llu flows re-timed for the dynamic cadence)\n",
 			             static_cast<unsigned long long>(m_generated), m_flow_w, m_flow_h, static_cast<unsigned long long>(m_missed),
-			             static_cast<unsigned long long>(m_hud_frames), static_cast<unsigned long long>(m_hud_missed));
+			             static_cast<unsigned long long>(m_hud_frames), static_cast<unsigned long long>(m_hud_missed),
+			             static_cast<unsigned long long>(m_retimed));
 		}
 		return true;
 	}
 
-	void RecordOutput(vk::CommandBuffer cmd, const FrameRef& output, SubmitInfo* /*submit*/) {
+	// t: the generated frame's time between the pair (0.5 at 2x; the dynamic cadence's phase otherwise).
+	void RecordOutput(vk::CommandBuffer cmd, const FrameRef& output, SubmitInfo* /*submit*/, float t = 0.5f) {
 		if (failed) return;
 		const vk::Pipeline pipeline = output.format == vk::Format::eA2B10G10R10UnormPack32 ? m_transport_hdr : m_transport_sdr;
 		Barrier(cmd);
 		auto&                    slot = Slot();
+		if (m_flow_pc_ok && t != m_flow_t) { // (dynamic cadence) the flow tensor for this t: F0 = t m, F1 = -(1 - t) m
+			vk::DescriptorBufferInfo              gi {m_guides, 0, VK_WHOLE_SIZE};
+			vk::DescriptorBufferInfo              fi {m_flow.buffer, 0, VK_WHOLE_SIZE};
+			std::array<vk::WriteDescriptorSet, 2> fw {};
+			fw[0].dstSet          = slot.flow;
+			fw[0].dstBinding      = 0;
+			fw[0].descriptorCount = 1;
+			fw[0].descriptorType  = vk::DescriptorType::eStorageBuffer;
+			fw[0].pBufferInfo     = &gi;
+			fw[1]                 = fw[0];
+			fw[1].dstBinding      = 1;
+			fw[1].pBufferInfo     = &fi;
+			m_g.device.updateDescriptorSets(fw, {});
+			FlowPc pc = m_flow_pc;
+			pc.t      = t;
+			cmd.bindPipeline(vk::PipelineBindPoint::eCompute, m_flow_pipeline);
+			cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, m_flow_layout, 0, 1, &slot.flow, 0, nullptr);
+			cmd.pushConstants(m_flow_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+			cmd.dispatch((static_cast<uint32_t>(pc.size[0]) + 7) / 8, (static_cast<uint32_t>(pc.size[1]) + 7) / 8, 1);
+			Barrier(cmd);
+			m_flow_t = t;
+			m_retimed++;
+		}
 		vk::DescriptorImageInfo  out {nullptr, output.view, vk::ImageLayout::eGeneral};
 		vk::DescriptorImageInfo  a {m_sampler, m_hist[m_cur ^ 1u].view, vk::ImageLayout::eGeneral};
 		vk::DescriptorImageInfo  b {m_sampler, m_hist[m_cur].view, vk::ImageLayout::eGeneral};
@@ -389,7 +430,7 @@ public:
 		} pc {{static_cast<int32_t>(m_extent.width), static_cast<int32_t>(m_extent.height), static_cast<int32_t>(m_flow_w * m_flow_h), 2,
 		       static_cast<int32_t>(m_flow_w), static_cast<int32_t>(m_flow_h), static_cast<int32_t>(m_extent.width),
 		       static_cast<int32_t>(m_extent.height)},
-		      0.5f};
+		      t};
 		cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
 		cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, m_transport_layout, 0, 1, &slot.transport, 0, nullptr);
 		cmd.pushConstants(m_transport_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
@@ -403,9 +444,22 @@ public:
 		for (uint32_t i: m_used) m_slots[i].tick = tick;
 		m_used.clear();
 		if (m_pending_set >= 0) {
-			m_held.push_back({m_pending_set, tick});
+			if (m_dyn) {
+				m_pair_set = m_pending_set; // (kept for re-timed flows until the next input: RecordInput)
+			} else {
+				m_held.push_back({m_pending_set, tick});
+			}
 			m_pending_set = -1;
 		}
+	}
+
+	bool TakeGuides(NativeUpscaler::FgFrame* out, uint64_t boundary) {
+		if (failed) return false;
+		NativeUpscaler::FgFrame f {};
+		if (!NativeUpscaler::FgTake(m_last_seq, &f, boundary)) return false;
+		m_last_seq = f.seq;
+		*out       = f;
+		return true;
 	}
 
 private:
@@ -1005,6 +1059,7 @@ private:
 		FreeBuffer(m_dump.buf);
 		ReleaseGuides(true);
 		if (m_pending_set >= 0) NativeUpscaler::FgRelease(m_pending_set);
+		if (m_pair_set >= 0) NativeUpscaler::FgRelease(m_pair_set);
 		FreeTargets();
 		FreeBuffer(m_flow);
 		FreeBuffer(m_weights);
@@ -1057,6 +1112,21 @@ private:
 	uint64_t         m_last_seq   = 0;
 	int              m_pending_set = -1;
 	std::deque<std::pair<int, uint64_t>> m_held;
+	// The dynamic cadence: the pair's guide set (kept until the next input) and its flow pass's constants, re-run for
+	// another t (m_retimed counts those).
+	struct FlowPc {
+		uint32_t mv_offset, mv_pitch, depth_offset, depth_pitch;
+		int32_t  size[2];
+		float    mv_scale[2];
+		float    t;
+		uint32_t inverted;
+		uint32_t zero_static;
+	};
+	bool     m_dyn = false, m_flow_pc_ok = false;
+	int      m_pair_set = -1;
+	FlowPc   m_flow_pc {};
+	float    m_flow_t   = 0.5f;
+	uint64_t m_retimed  = 0;
 
 	uint64_t m_last_tick = 0, m_generated = 0, m_missed = 0;
 };
@@ -1099,6 +1169,15 @@ void LocalRecordOutput(Local& l, vk::CommandBuffer command, const FrameRef& outp
 void LocalSubmitted(Local& l, uint64_t tick) {
 	l.Submitted(tick);
 }
+bool LocalTakeGuides(Local& l, NativeUpscaler::FgFrame* out, uint64_t boundary) {
+	return l.TakeGuides(out, boundary);
+}
+bool LocalRecordInputDynamic(Local& l, vk::CommandBuffer command, const FrameRef& real, const NativeUpscaler::FgFrame* guides) {
+	return l.RecordInput(command, real, nullptr, guides, true);
+}
+void LocalRecordOutputAt(Local& l, vk::CommandBuffer command, const FrameRef& output, float t) {
+	l.RecordOutput(command, output, nullptr, t);
+}
 
 #else // the guide buffer is a DMA-BUF: Linux only
 
@@ -1120,6 +1199,13 @@ bool LocalSchedule(Local& /*l*/) {
 }
 void LocalRecordOutput(Local& /*l*/, vk::CommandBuffer /*command*/, const FrameRef& /*output*/, SubmitInfo* /*submit*/) {}
 void LocalSubmitted(Local& /*l*/, uint64_t /*tick*/) {}
+bool LocalTakeGuides(Local& /*l*/, NativeUpscaler::FgFrame* /*out*/, uint64_t /*boundary*/) {
+	return false;
+}
+bool LocalRecordInputDynamic(Local& /*l*/, vk::CommandBuffer /*command*/, const FrameRef& /*real*/, const NativeUpscaler::FgFrame* /*guides*/) {
+	return false;
+}
+void LocalRecordOutputAt(Local& /*l*/, vk::CommandBuffer /*command*/, const FrameRef& /*output*/, float /*t*/) {}
 
 #endif
 
