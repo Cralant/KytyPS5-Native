@@ -5,6 +5,7 @@ import asyncio
 import base64
 import collections
 import glob
+import hashlib
 import http.client
 import json
 import os
@@ -561,6 +562,93 @@ def _get(url, path=None):
         with open(path, "wb") as f:
             shutil.copyfileobj(r, f)
     return None
+
+
+# MAKO FG's model (MAKO FG by Eugenio Segala, CC BY-NC 4.0): neither this plugin nor Kyty ships it. It is downloaded
+# only when the user asks on the Setup tab and accepts its licence, from the author's Hugging Face repository at a fixed
+# commit, and each file must match its size and SHA-256 before it is put in place. Kyty's own MAKO FG runtime
+# (KYTY_MAKO_FG_RUNTIME=kyty) reads it from MAKO_DIR when KYTY_MAKO_FG_PACKAGE is not set. Only the two files that
+# runtime reads, and the licence.
+MAKO_REPO = "https://huggingface.co/eugeniosegala/MAKO-FG"
+MAKO_COMMIT = "5756c98390729436fd9a0b2fbb0930b9f1accdeb"
+MAKO_VERSION = "V1.33"
+MAKO_LICENSE_URL = "https://creativecommons.org/licenses/by-nc/4.0/"
+MAKO_FILES = {  # repository path: (file name, size, SHA-256)
+    "model/transport.spv": ("transport.spv", 74224, "e3538ff85fec5c4d2adb45964419e7960cb90456b2315fff26456d0506c94f9c"),
+    "model/weights.bin": ("weights.bin", 914, "0169b959f5d09789fb920bd5c0fbade8df560afdf1f9b580d01770bdb0b4f85f"),
+    "LICENSE": ("LICENSE", 1918, "0040257d9a708834f6337b77b0fc11b0c1141af43321cb341760bd781e76db3c"),
+}
+
+
+def _mako_dir():
+    return os.path.join(SHARE, "mako-fg", "model")
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 16), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def _mako_model():
+    """The downloaded model: installed (the folder is there), ok (every file matches its hash)."""
+    d = _mako_dir()
+    files = [os.path.join(d, n) for n, _, _ in MAKO_FILES.values()]
+    installed = os.path.isdir(d)
+    ok = installed
+    for p, (_, size, sha) in zip(files, MAKO_FILES.values()):
+        try:
+            ok = ok and os.path.getsize(p) == size and _sha256(p) == sha
+        except OSError:
+            ok = False
+    return {"installed": installed, "ok": ok, "version": MAKO_VERSION, "path": d, "source": MAKO_REPO,
+            "commit": MAKO_COMMIT, "license_url": MAKO_LICENSE_URL,
+            "size": sum(size for _, size, _ in MAKO_FILES.values())}
+
+
+def _mako_install(get=None):
+    """Downloads MAKO_FILES into a new folder, checks each, then swaps it in for the old one (kept until then)."""
+    get = get or _get
+    d = _mako_dir()
+    _mkdir_user(os.path.dirname(d))
+    new, old = d + ".new", d + ".old"
+    shutil.rmtree(new, ignore_errors=True)
+    shutil.rmtree(old, ignore_errors=True)
+    os.makedirs(new)
+    try:
+        for src, (name, size, sha) in MAKO_FILES.items():
+            path = os.path.join(new, name)
+            get(f"{MAKO_REPO}/resolve/{MAKO_COMMIT}/{src}", path)
+            got = os.path.getsize(path)
+            if got != size or _sha256(path) != sha:
+                raise ValueError(f"{name} is not the expected file ({got} bytes): nothing changed")
+        with open(os.path.join(new, "SOURCE.txt"), "w") as f:
+            f.write(f"MAKO FG {MAKO_VERSION} by Eugenio Segala, CC BY-NC 4.0 ({MAKO_LICENSE_URL}, see LICENSE).\n"
+                    f"Downloaded from {MAKO_REPO} at commit {MAKO_COMMIT} on "
+                    f"{time.strftime('%Y-%m-%d %H:%M:%S %z')}, after the licence was accepted in the KytyPS5-Native "
+                    f"Decky plugin. Not part of KytyPS5-Native; read by its MAKO FG runtime.\n")
+        uid, gid = _ids()
+        for p in [new] + [os.path.join(new, n) for n in os.listdir(new)]:
+            os.lchown(p, uid, gid)
+        if os.path.lexists(d):
+            os.rename(d, old)
+        os.rename(new, d)
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
+        shutil.rmtree(old, ignore_errors=True)
+    return _mako_model()
+
+
+def _mako_remove():
+    d = _mako_dir()
+    shutil.rmtree(d, ignore_errors=True)
+    try:
+        os.rmdir(os.path.dirname(d))
+    except OSError:
+        pass
+    return _mako_model()
 
 
 def _read(path):
@@ -2782,6 +2870,24 @@ class Plugin:
         except Exception as e:
             decky.logger.exception("install")
             return {"ok": False, "log": str(e)}
+
+    async def mako_model_status(self):
+        """MAKO FG's downloaded model (see MAKO_FILES)."""
+        return await asyncio.to_thread(_mako_model)
+
+    async def install_mako_model(self):
+        """Downloads MAKO FG's model. The Setup tab calls it only after the user accepted the licence."""
+        try:
+            m = await asyncio.to_thread(_mako_install)
+        except Exception as e:
+            decky.logger.exception("mako model")
+            return {"ok": False, "log": str(e)}
+        decky.logger.info("MAKO FG model %s from %s at %s (licence accepted by the user)", MAKO_VERSION, MAKO_REPO, MAKO_COMMIT)
+        return {"ok": m["ok"], "log": "" if m["ok"] else "the files do not match after the download"}
+
+    async def remove_mako_model(self):
+        m = await asyncio.to_thread(_mako_remove)
+        return {"ok": not m["installed"], "log": "" if not m["installed"] else "could not remove " + m["path"]}
 
     async def rollback_kyty(self):
         """Back to the Kyty the last install replaced; the one installed now becomes the previous."""

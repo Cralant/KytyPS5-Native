@@ -480,7 +480,7 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "mako_fg",
           },
           {
-            ...f("KYTY_MAKO_FG_RUNTIME", "MAKO FG runtime", "MAKO FG's program", "Kyty: Kyty runs MAKO FG's frame blend itself, from the model files in KYTY_MAKO_FG_PACKAGE, with the title's own motion vectors in place of MAKO's motion search. Only for titles with a frame generation profile (GTA VI). Fixed HUD text can look doubled unless MAKO FG HUD mask is on. Measured on GTA VI only", [
+            ...f("KYTY_MAKO_FG_RUNTIME", "MAKO FG runtime", "MAKO FG's program", "Kyty: Kyty runs MAKO FG's frame blend itself, from MAKO FG's model files (KYTY_MAKO_FG_PACKAGE, else the model downloaded on the Setup tab), with the title's own motion vectors in place of MAKO's motion search. Only for titles with a frame generation profile (GTA VI). Fixed HUD text can look doubled unless MAKO FG HUD mask is on. Measured on GTA VI only", [
               ["kyty", "Kyty"],
             ]),
             needs: "mako_fg",
