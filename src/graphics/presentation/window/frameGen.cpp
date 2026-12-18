@@ -431,17 +431,17 @@ struct Generator::Impl {
 		}();
 		return on;
 	}
-	// KYTY_FRAMEGEN_FLOW_DIRECT=1 (dmorazasanchez, a49d9386c): in fixed 2x, optical flow samples its source itself (the
+	// KYTY_FRAMEGEN_FLOW_DIRECT (dmorazasanchez, a49d9386c), on by default: in fixed 2x, optical flow samples its source itself (the
 	// HUD-less frame, else the real one, both SHADER_READ_ONLY by then) at its own grid with the linear sampler, instead of
 	// reading flow_color, a 1/2- or 1/4-size copy blitted from that source every frame: one blit, its barriers and the
 	// image (8 MiB at 4K) less. The same filter as the blit (bilinear at each grid texel's centre), without the copy's
 	// 10- or 8-bit rounding. Not with KYTY_FRAMEGEN_MV_CHECK_CHAIN (the vector check's copy is scaled from flow_color).
 	// The dynamic cadence keeps flow_color (its real frame is a transfer source while optical flow runs there); the image
-	// is then made at its first use. Unset: flow_color as before. Read once.
+	// is then made at its first use. KYTY_FRAMEGEN_FLOW_DIRECT=0: flow_color as before. Read once.
 	static bool FlowDirect() {
 		static const bool on = [] {
 			const char* v = std::getenv("KYTY_FRAMEGEN_FLOW_DIRECT");
-			return v != nullptr && v[0] == '1';
+			return v == nullptr || v[0] != '0';
 		}();
 		return on && !MvcChainWanted();
 	}
