@@ -164,6 +164,7 @@ std::atomic<int> g_level {-1};     // -1 dynamic, else a level of the 128x72 gri
 std::atomic<int> g_preset {0};     // Preset
 std::atomic<int> g_output_h {0};   // HLX output height (1440, 1800); 0 the title's own output
 std::atomic<bool> g_output_kept_told {false}; // hlx_output_kept logged (once a run)
+std::atomic<bool> g_full_missing {false};     // HLX FSR 4 Full asked for at start, its DLL missing: Lite runs (FallbackTick)
 std::atomic<int> g_sharpness {-1}; // FSR 3.1 (Kyty) RCAS sharpness in tenths (0 off .. 10); -1 what the title passes
 std::atomic<bool> g_hlx_reset {true}; // the next HLX frame starts a new history (activation, resolution change)
 // KYTY_NATIVE_UPSCALER: test modes (probe/roundtrip/passthrough) fix the mode; "hlx" only sets the initial choice.
@@ -3228,6 +3229,7 @@ void LoadSettings() {
 		for (auto* a: {&g_upscaler, &g_auto_upscaler}) {
 			if (a->load() == static_cast<int>(UpscalerKind::HlxFull) && HlxFullMissing()) {
 				a->store(static_cast<int>(UpscalerKind::Hlx));
+				g_full_missing = true;
 				LogJson("{\"event\":\"settings\",\"hlx_full_missing\":\"dlls/hlx-full\",\"upscaler\":\"HLX FSR 4\"}");
 			}
 		}
@@ -3711,6 +3713,8 @@ void ApplySettings(const Settings& in) {
 			g_up_note = std::string(UpscalerName(in.upscaler)) + " is not in this HelixSR release (no dlls/hlx-full).";
 		}
 		LogJson("{\"event\":\"settings\",\"refused\":\"%s\",\"why\":\"missing\"}", UpscalerName(in.upscaler));
+		ImagePipeline::ReportFallback("upscaler", UpscalerName(in.upscaler), UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())),
+		                              "not in this Kyty or HelixSR release");
 		return;
 	}
 	if (in.upscaler != UpscalerKind::Game && static_cast<int>(in.upscaler) != g_upscaler.load() &&
@@ -3729,6 +3733,8 @@ void ApplySettings(const Settings& in) {
 			}
 			LogJson("{\"event\":\"settings\",\"refused\":\"%s\",\"why\":\"gpu_limit\",\"gpu_mib\":%ld,\"gpu_limit_mib\":%ld}", UpscalerName(in.upscaler),
 			        ms.gpu, ms.gpu_limit);
+			ImagePipeline::ReportFallback("upscaler", UpscalerName(in.upscaler), UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())),
+			                              "the GPU memory limit (" + std::to_string(ms.gpu) + " of " + std::to_string(ms.gpu_limit) + " MiB in use)");
 			return;
 		}
 		if (free_mib >= 0) { // (every start: a few seconds of the stand-in output are fine, the lower peak is not optional)
@@ -3747,6 +3753,8 @@ void ApplySettings(const Settings& in) {
 				}
 				LogJson("{\"event\":\"settings\",\"refused\":\"%s\",\"why\":\"memory\",\"available_mib\":%ld,\"reclaimable_mib\":%ld}",
 				        UpscalerName(in.upscaler), free_mib, reclaim);
+				ImagePipeline::ReportFallback("upscaler", UpscalerName(in.upscaler), UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())),
+				                              "not enough free memory (" + std::to_string(free_mib) + " MiB)");
 				return;
 			}
 			PoolDemoteAsync(); // room first (FSR3 is skipped from now on; it comes back if HLX fails or is switched off)
@@ -4007,12 +4015,13 @@ std::string Status() {
 		std::snprintf(line, sizeof(line), "%s, %s", UpscalerName(UpscalerKind::Game), size);
 	} else if (static_cast<UpscalerKind>(g_upscaler.load()) == UpscalerKind::HlxDlss && HlxDlssMissing()) {
 		std::snprintf(line, sizeof(line), "%s is not set up on this PC yet: the next game start sets it up (a few "
-		              "minutes, needs internet). Game FSR3 is running", hlx);
+		              "minutes, needs internet). %s is running", hlx, UpscalerName(UpscalerKind::Game));
 	} else if (!g_hlx_healthy.load()) {
-		std::snprintf(line, sizeof(line), "%s stopped after an error; game FSR3 is running (%s)", hlx, size);
+		std::snprintf(line, sizeof(line), "%s stopped after an error; %s is running (%s)", hlx, UpscalerName(UpscalerKind::Game), size);
 	} else if (g_server_state.load() == -1 || g_dev.state.load() == -1) {
-		std::snprintf(line, sizeof(line), "%s could not start (see %s); game FSR3 is running", hlx,
-		              static_cast<UpscalerKind>(g_upscaler.load()) == UpscalerKind::Fsr3 ? "the emulator log, fsr3_error" : "logs/hlx_server-*.log");
+		std::snprintf(line, sizeof(line), "%s could not start (see %s); %s is running", hlx,
+		              static_cast<UpscalerKind>(g_upscaler.load()) == UpscalerKind::Fsr3 ? "the emulator log, fsr3_error" : "logs/hlx_server-*.log",
+		              UpscalerName(UpscalerKind::Game));
 	} else if (Calibrating()) {
 		std::snprintf(line, sizeof(line), "%s: measuring this game's TAA (first run only, about a minute of play): game TAA meanwhile", hlx);
 	} else if (g_dev.state.load() != 2) {
@@ -4024,6 +4033,55 @@ std::string Status() {
 		std::snprintf(line, sizeof(line), "%s, %s, %.1f ms", hlx, size, static_cast<double>(g_last_hlx_ms.load()));
 	}
 	return line;
+}
+
+// The upscaler row's fallback (gaps.md G47): what runs when it is not the upscaler asked for, from the same state
+// Status() reads, into ImagePipeline's store (the menu's status line, notice and plan file); cleared when it runs as
+// asked. The Sharpening row follows what runs (inventory F1): with the title's own upscaler running in place of Kyty's,
+// PostFX CAS takes the step; back on Kyty's, its own sharpening again. Window thread, every half second at most.
+void FallbackTick() {
+	using Clock = std::chrono::steady_clock;
+	static Clock::time_point last {};
+	static bool              cas_stand_in = false;
+	const auto               now = Clock::now();
+	if (now - last < std::chrono::milliseconds(500) || !TitleSupported()) return;
+	last                 = now;
+	const auto  up       = static_cast<UpscalerKind>(g_upscaler.load());
+	const char* asked    = g_full_missing.load() ? UpscalerName(UpscalerKind::HlxFull) : UpscalerName(up);
+	const char* game     = UpscalerName(UpscalerKind::Game);
+	std::string running, why;
+	if (up != UpscalerKind::Game) {
+		if (!RuntimeVerified() && g_fail_written.load()) {
+			std::lock_guard lock(g_check_mutex);
+			running = game, why = "the live inputs did not match the profile (" + g_check_reason + ")";
+		} else if (!RuntimeVerified()) {
+			// (the self-check runs: the title's own meanwhile, as designed; not a fallback yet)
+		} else if (up == UpscalerKind::HlxDlss && HlxDlssMissing()) {
+			running = game, why = "HLX DLSS is not set up yet (the next start sets it up)";
+		} else if (!g_hlx_healthy.load()) {
+			running = game, why = "it stopped after an error";
+		} else if (g_server_state.load() == -1 || g_dev.state.load() == -1) {
+			running = game, why = "it could not start";
+		} else if (Calibrating()) {
+			running = game, why = "measuring this game's TAA (first run only, about a minute)";
+		} else if (const std::string tier = up == UpscalerKind::Hlx ? HlxTierNote() : std::string(); !tier.empty()) {
+			running = std::string(asked) + " on " + tier, why = "HelixSR's skip list (HLX_FSR_skip.txt)";
+		} else if (g_full_missing.load()) {
+			running = UpscalerName(UpscalerKind::Hlx), why = "HLX FSR 4.1.2 Full is not in this HelixSR release";
+		}
+	}
+	if (running.empty()) {
+		ImagePipeline::ClearFallback("upscaler");
+	} else {
+		ImagePipeline::ReportFallback("upscaler", asked, running, why);
+	}
+	const bool stand_in = running == game;
+	if (stand_in) Libs::Graphics::PostFx::SetSharpenStep(Libs::Graphics::PostFx::SharpenStep(), false); // (CAS at step * 10; also after a row change)
+	if (stand_in != cas_stand_in) {
+		cas_stand_in = stand_in;
+		if (!stand_in) ApplySharpen();
+		LogJson("{\"event\":\"sharpen\",\"follows\":\"%s\"}", stand_in ? "the title's own upscaler (CAS)" : "Kyty's upscaler");
+	}
 }
 
 bool Enabled() {
@@ -7565,6 +7623,7 @@ std::pair<uint32_t, uint32_t> OutputSize() {
 std::string Status() {
 	return "Not available in this build.";
 }
+void FallbackTick() {}
 void GpuComplete(uint64_t, bool) {}
 bool PssrPacket(uint64_t, const uint32_t*, uint32_t, bool, bool, bool, Boundary*) {
 	return false;

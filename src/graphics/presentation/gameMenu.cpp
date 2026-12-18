@@ -1984,6 +1984,8 @@ void ApplyStaged(MenuState after) {
 		s.upscaler = st.upscaler;
 		ApplySettings(s);
 		g_user_set.fetch_or(kUserUpscaler);
+		// Refused (missing, GPU limit, memory: ApplySettings reported why, G47): nothing to keep or revert for the upscaler
+		if (CurrentSettings().upscaler != st.upscaler) k.up = false;
 	}
 	if (st.fg) {
 		k.fg       = true;
@@ -4294,6 +4296,7 @@ void PlanFileTick() {
 void GameMenuTick() noexcept {
 	static std::once_flag migrated;
 	std::call_once(migrated, [] { MigrateMenuFile(); });
+	NativeUpscaler::FallbackTick();
 	FallbackNoticeTick();
 	PlanFileTick();
 }
