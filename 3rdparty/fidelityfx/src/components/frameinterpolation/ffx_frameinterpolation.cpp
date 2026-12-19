@@ -1097,23 +1097,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
 
     // Schedule work for the interpolation command list
     {
-        FfxResourceInternal aliasableResources[] = {
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_GAME_MOTION_VECTOR_FIELD_X],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_GAME_MOTION_VECTOR_FIELD_Y],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_INPAINTING_PYRAMID],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OPTICAL_FLOW_MOTION_VECTOR_FIELD_X],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OPTICAL_FLOW_MOTION_VECTOR_FIELD_Y],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_INPAINTING_MASK],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_DISOCCLUSION_MASK]
-        };
-        for (int i = 0; i < _countof(aliasableResources); ++i)
-        {
-            FfxGpuJobDescription discardJob        = {FFX_GPU_JOB_DISCARD};
-            discardJob.discardJobDescriptor.target = aliasableResources[i];
-            contextPrivate->contextDescription.backendInterface.fpScheduleGpuJob(&contextPrivate->contextDescription.backendInterface, &discardJob);
-        }
-
+        // Kyty: skip FFX_GPU_JOB_DISCARD (no-op in ffx_vk.cpp).
         scheduleDispatch(contextPrivate, &contextPrivate->pipelineFiSetup, renderDispatchSizeX, renderDispatchSizeY);
 
             // game vector field inpainting pyramid
@@ -1144,22 +1128,8 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
         // only execute FG data preparation passes when reset wasnt triggered
         if (bExecutePreparationPasses)
         {
-            // clear estimated depth resources
-            {
-                FfxGpuJobDescription clearJob = {FFX_GPU_JOB_CLEAR_FLOAT};
-
-                const bool bInverted =
-                    (contextPrivate->contextDescription.flags & FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED) == FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED;
-                const float clearDepthValue[]{bInverted ? 0.f : 1.f, bInverted ? 0.f : 1.f, bInverted ? 0.f : 1.f, bInverted ? 0.f : 1.f};
-                memcpy(clearJob.clearJobDescriptor.color, clearDepthValue, 4 * sizeof(float));
-
-                wcscpy_s(clearJob.jobLabel, L"Clear Reconstructed Depth Interpolated Frame");
-                clearJob.clearJobDescriptor.target =
-                    contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME];
-                contextPrivate->contextDescription.backendInterface.fpScheduleGpuJob(&contextPrivate->contextDescription.backendInterface, &clearJob);
-            }
-
-            scheduleDispatch(contextPrivate, &contextPrivate->pipelineFiReconstructPreviousDepth, renderDispatchSizeX, renderDispatchSizeY);
+            // Kyty: ReconstructedDepthInterpolatedFrame clear is fused into SETUP, and
+            // ReconstructPreviousDepth LDS scatter is fused into GAME_MOTION_VECTOR_FIELD.
             scheduleDispatch(contextPrivate, &contextPrivate->pipelineFiGameMotionVectorField, renderDispatchSizeX, renderDispatchSizeY);
 
             scheduleDispatchGameVectorFieldInpaintingPyramid();
@@ -1218,39 +1188,9 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
             }
         }
 
-        // declare internal resources needed
-        struct FfxInternalResourceStates
-        {
-            FfxUInt32 id;
-            FfxResourceUsage usage;
-        };
-        const FfxInternalResourceStates internalSurfaceDesc[] = {
-
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME, FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_GAME_MOTION_VECTOR_FIELD_X,             FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_GAME_MOTION_VECTOR_FIELD_Y,             FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_INPAINTING_PYRAMID,                     FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_COUNTERS,                               FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OPTICAL_FLOW_MOTION_VECTOR_FIELD_X,     FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OPTICAL_FLOW_MOTION_VECTOR_FIELD_Y,     FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE,          FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_DISOCCLUSION_MASK,                      FFX_RESOURCE_USAGE_UAV},
-        };
-
-        for (int32_t currentSurfaceIndex = 0; currentSurfaceIndex < FFX_ARRAY_ELEMENTS(internalSurfaceDesc); ++currentSurfaceIndex) {
-
-            const FfxInternalResourceStates* currentSurfaceDescription = &internalSurfaceDesc[currentSurfaceIndex];
-            FfxResourceStates initialState = FFX_RESOURCE_STATE_UNORDERED_ACCESS;
-            if (currentSurfaceDescription->usage == FFX_RESOURCE_USAGE_READ_ONLY) initialState = FFX_RESOURCE_STATE_COMPUTE_READ;
-            if (currentSurfaceDescription->usage == FFX_RESOURCE_USAGE_RENDERTARGET) initialState = FFX_RESOURCE_STATE_RENDER_TARGET;
-
-            FfxGpuJobDescription barrier = {FFX_GPU_JOB_BARRIER};
-            barrier.barrierDescriptor.resource = contextPrivate->srvResources[currentSurfaceDescription->id];
-            barrier.barrierDescriptor.subResourceID = 0;
-            barrier.barrierDescriptor.newState = (currentSurfaceDescription->id == FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_COUNTERS) ? FFX_RESOURCE_STATE_COPY_DEST : initialState;
-            barrier.barrierDescriptor.barrierType = FFX_BARRIER_TYPE_TRANSITION;
-            contextPrivate->contextDescription.backendInterface.fpScheduleGpuJob(&contextPrivate->contextDescription.backendInterface, &barrier);
-        }
+        // Kyty: internal FI surfaces remain state-tracked inside BackendContext_VK across frames;
+        // skipping end-of-frame transitions avoids 8 redundant vkCmdPipelineBarrier stalls (and
+        // avoids flipping COUNTERS to COPY_DEST only to flip it back to UAV on the next SETUP).
 
         // schedule optical flow and frame interpolation
         contextPrivate->contextDescription.backendInterface.fpExecuteGpuJobs(&contextPrivate->contextDescription.backendInterface, params->commandList, contextPrivate->effectContextId);

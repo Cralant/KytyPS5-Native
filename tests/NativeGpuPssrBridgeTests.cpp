@@ -1,0 +1,480 @@
+// PSSR packets on the BC-250 native path (upscaler/pssrBridge.h): which packets the GPU-side spatial upscale may take
+// (KYTY_NATIVE_PSSR=linear), the opt-in HLX HDR contract, and the probe's bounded
+// log policy. Pure, so it runs everywhere. The reference packet is the one GTA VI 01.002.001's PS5 Pro path would
+// send at a 1080p render size (its static stores: output 4K, colour/depth/motion slots filled, no particle mask,
+// flags 1) with the image formats libPsml requires (11_11_10 float output, standard 256B).
+#include "graphics/native_gpu/upscaler/pssrBridge.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <array>
+#include <cmath>
+#include <initializer_list>
+
+using namespace NativeUpscaler::PssrBridge;
+
+namespace {
+
+int g_checks = 0;
+void Check(bool value, const char* message) {
+	++g_checks;
+	if (!value) {
+		std::fprintf(stderr, "NativeGpuPssrBridgeTests: failed: %s\n", message);
+		std::abort();
+	}
+}
+
+constexpr uint32_t kRgba16f = 71, kR11g11b10f = 36, kR32f = 22, kRg16f = 29, kRgba8 = 10, kR8 = 1;
+
+void SetTexture(uint32_t (&t)[8], uint32_t w, uint32_t h, uint32_t format, uint64_t address, uint32_t tile = 1) {
+	std::memset(t, 0, sizeof(t));
+	t[0] = static_cast<uint32_t>(address >> 8u);
+	t[1] = static_cast<uint32_t>(address >> 40u) | (((w - 1u) & 3u) << 30u) | (format << 20u);
+	t[2] = ((w - 1u) >> 2u) | ((h - 1u) << 14u);
+	t[3] = (9u << 28u) | (tile << 20u) | 0xfacu; // 2D, X Y Z W in order
+}
+
+struct Packet {
+	Pssr::Request   r {};
+	Pssr::Extension e {};
+};
+Packet Gta1080() {
+	Packet p;
+	SetTexture(p.r.output, 3840, 2160, kR11g11b10f, 0x100000000ull);
+	SetTexture(p.r.input, 2560, 1440, kRgba16f, 0x200000000ull, 27);
+	SetTexture(p.r.depth, 2560, 1440, kR32f, 0x300000000ull, 27);
+	SetTexture(p.r.motion, 2560, 1440, kRg16f, 0x400000000ull, 27);
+	p.r.width        = 1920;
+	p.r.height       = 1080;
+	p.r.flags        = Pssr::kReverseDepth;
+	p.r.pre_exposure = 1.0f;
+	p.r.motion_scale[0] = p.r.motion_scale[1] = 1;
+	p.r.context = 42;
+	p.e.context_width = 3840;
+	p.e.context_height = 2160;
+	p.e.title_flags = p.r.flags;
+	p.e.magic        = Pssr::ExtensionMagic;
+	p.e.dwords       = Pssr::ExtensionDwords;
+	p.e.source       = static_cast<uint32_t>(Pssr::Source::Mfsr2);
+	p.e.present      = Pssr::kHasColorSpace;
+	return p;
+}
+Verdict AssessGpu(const Packet& p, bool ext = true) { return Assess(true, p.r, ext ? &p.e : nullptr, false, false, true); }
+
+void TestReference() {
+	const Packet p = Gta1080();
+	const Verdict v = AssessGpu(p);
+	Check(v.linear == 0, "the GTA VI reference packet passes the linear checks");
+	Check(v.temporal == 0, "and has every input a temporal bridge needs");
+	Check(v.LinearReady() && v.TemporalReady(), "ready either way");
+	Check(AssessGpu(p, false).temporal == kNoExtension, "a version 1 packet: only the extension is unknown");
+	Check(AssessGpu(p, false).LinearReady(), "a version 1 packet still takes the linear path");
+	Packet q = p;
+	q.r.width  = 2560;
+	q.r.height = 1440;
+	Check(AssessGpu(q).LinearReady(), "1440p render (the cap) is in scope");
+}
+
+void TestLinearRefusals() {
+	const auto refused = [](const Packet& p, uint32_t bit, const char* what, bool compute = false, bool cond = false, bool barrier = true) {
+		const Verdict v = Assess(true, p.r, &p.e, compute, cond, barrier);
+		Check((v.linear & bit) != 0, what);
+		Check(!v.LinearReady() && !v.TemporalReady(), what);
+	};
+	const Packet base = Gta1080();
+	refused(base, kComputeRing, "compute ring", true);
+	refused(base, kInCondExec, "inside COND_EXEC", false, true);
+	refused(base, kNoBarrier, "no fence for the barrier", false, false, false);
+	Packet p = base;
+	SetTexture(p.r.output, 3840, 2160, kRgba16f, 0x100000000ull);
+	refused(p, kOutputFormat, "output not 11_11_10 float");
+	p = base;
+	SetTexture(p.r.output, 3840, 2160, kR11g11b10f, 0x100000000ull, 27);
+	refused(p, kOutputTiling, "output not standard 256B");
+	p = base;
+	p.r.output[6] |= 1u << 21u;
+	refused(p, kOutputCompressed, "DCC on the output");
+	p = base;
+	p.r.output[3] = (p.r.output[3] & ~0xfffu) | 0xc6eu; // Z Y X W: BGR order
+	refused(p, kOutputSwizzle, "output channels not in order");
+	p = base;
+	p.r.output[3] |= 1u << 16u; // last level 1
+	refused(p, kOutputNot2D, "output with two levels");
+	p = base;
+	std::memset(p.r.output, 0, sizeof(p.r.output));
+	refused(p, kOutputNot2D, "null output");
+	p = base;
+	SetTexture(p.r.input, 2560, 1440, kRgba8, 0x200000000ull, 27);
+	refused(p, kColorFormat, "colour not a PSSR colour format");
+	p = base;
+	p.r.input[3] = (p.r.input[3] & ~(0xfu << 28u)) | (10u << 28u); // 3D
+	refused(p, kColorNot2D, "3D colour");
+	p = base;
+	p.r.input[3] |= (1u << 12u) | (1u << 16u); // base level 1 of two
+	refused(p, kColorNot2D, "a selected colour mip (scale4 normalises by level 0)");
+	p = base;
+	p.r.x = 8;
+	refused(p, kRenderRect, "render rectangle not at the origin");
+	p = base;
+	p.r.width = 2561;
+	refused(p, kRenderRect, "render rectangle wider than the colour image");
+	p = base;
+	p.r.height = 0;
+	refused(p, kRenderRect, "empty render rectangle");
+	p = base;
+	SetTexture(p.r.input, 3840, 2160, kRgba16f, 0x100000000ull, 27);
+	refused(p, kAliasing, "colour at the output's address");
+	p = base;
+	SetTexture(p.r.input, 2944, 1656, kRgba16f, 0x200000000ull, 27);
+	p.r.width  = 2944;
+	p.r.height = 1656;
+	refused(p, kRenderTooLarge, "1656p render: above the GTA VI memory cap");
+	p = base;
+	SetTexture(p.r.output, 7680, 4320, kR11g11b10f, 0x100000000ull);
+	refused(p, kOutputTooLarge, "8K output");
+	const Verdict s = Assess(false, base.r, &base.e, false, false, true);
+	Check(s.linear == kShortPacket && !s.LinearReady(), "no Request: nothing else is judged");
+	// Every bit alone blocks the path (the readiness test is the whole word).
+	for (uint32_t bit = 1; bit <= kOutputTooLarge; bit <<= 1u) {
+		Verdict v;
+		v.linear = bit;
+		Check(!v.LinearReady() && !v.TemporalReady(), "any linear bit blocks");
+	}
+}
+
+void TestTemporalReport() {
+	const Packet base = Gta1080();
+	const auto only = [](const Packet& p, uint32_t bits, const char* what) {
+		const Verdict v = AssessGpu(p);
+		Check(v.linear == 0, what); // the spatial path is unaffected
+		Check(v.temporal == bits, what);
+		Check(v.LinearReady() && !v.TemporalReady(), what);
+	};
+	Packet p = base;
+	p.r.flags |= Pssr::kSpatialOnly;
+	only(p, kSpatialOnly, "spatial-only flag");
+	p = base;
+	std::memset(p.r.depth, 0, sizeof(p.r.depth));
+	only(p, kNoDepth, "no depth");
+	p = base;
+	std::memset(p.r.motion, 0, sizeof(p.r.motion));
+	only(p, kNoMotion, "no motion");
+	p = base;
+	SetTexture(p.r.motion, 2560, 1440, kRgba16f, 0x400000000ull, 27);
+	only(p, kMotionFormat, "four-channel motion");
+	p = base;
+	SetTexture(p.r.depth, 2560, 1440, kR8, 0x300000000ull, 27);
+	only(p, kDepthFormat, "8-bit depth");
+	p = base;
+	SetTexture(p.r.depth, 1280, 720, kR32f, 0x300000000ull, 27);
+	only(p, kDepthUnusable, "depth short of the render rectangle");
+	p = base;
+	p.e.issues = Pssr::kMotionInvalid;
+	only(p, kMotionUnusable, "motion flagged by the library");
+	p = base;
+	p.e.present |= Pssr::kHasParticleMask;
+	only(p, kOptionalUnused, "a particle mask nothing may take yet");
+	p = base;
+	p.e.present |= Pssr::kHasPreviousDepth;
+	only(p, kOptionalUnused, "a previous depth nothing may take yet");
+	p = base;
+	SetTexture(p.r.output, 2560, 1440, kR11g11b10f, 0x100000000ull);
+	only(p, kOutputNot4K, "1440p output: not HLX's 4K layout");
+}
+
+void TestHlxContract() {
+	namespace T = NativeUpscaler::Temporal;
+	auto usable = [](const Packet& p) { return HlxContract(p.r, p.e, AssessGpu(p)); };
+	Packet p = Gta1080();
+	Check(ParseMode("hlx-hdr") == Mode::HlxHdr, "explicit HDR choice");
+	Check(usable(p) && HlxFlags(p.r) == 0x49, "HDR, inverted, dynamic, finite, no implicit auto exposure");
+	p.r.flags |= Pssr::kReset | Pssr::kAutoExposure;
+	p.e.title_flags |= Pssr::kAutoExposure;
+	Check(usable(p) && HlxFlags(p.r) == 0x69, "auto exposure requested, reset is per frame");
+	p.r.jitter[0] = -0.5f;
+	p.r.motion_scale[1] = -1080;
+	Check(usable(p), "signed scale and limiting jitter");
+	p.r.jitter[0] = NAN;
+	Check(!usable(p), "invalid phase");
+	p = Gta1080();
+	p.r.pre_exposure = 0;
+	Check(!usable(p), "not a pre-exposure");
+	p = Gta1080();
+	p.e.motion_offset[1] = 0.1f;
+	Check(!usable(p), "no motion bias mapping");
+	p = Gta1080();
+	p.e.context_width = 1920;
+	Check(!usable(p), "owner size mismatch");
+	p = Gta1080();
+	p.e.source = 1;
+	Check(!usable(p), "wrong library");
+	p = Gta1080();
+	p.r.motion[0] = p.r.output[0];
+	Check(!usable(p), "motion aliases output");
+	p = Gta1080();
+	p.r.depth[3] ^= 1;
+	Check(!usable(p), "depth X swizzle");
+	p = Gta1080();
+	p.e.present |= Pssr::kHasParticleMask;
+	Check(!usable(p), "unknown optional mask semantics");
+	p = Gta1080();
+	SetTexture(p.r.depth, 1920, 1080, static_cast<uint32_t>(Gpu::BufferFormat::k16UNorm), 0x300000000ull);
+	SetTexture(p.r.motion, 1920, 1080, static_cast<uint32_t>(Gpu::BufferFormat::k32_32Float), 0x400000000ull);
+	Check(usable(p), "convert through original typed views");
+	Check(T::DisplayFlags(0x79, true) == 0x158 && T::DisplayFlags(0x179, false) == 0x58,
+	      "SDR drops HDR and auto exposure, perceptual for FSR only");
+	p = Gta1080();
+	auto views = [&] { return T::GtaViews(Tex(p.r.input), Tex(p.r.depth), Tex(p.r.motion), Tex(p.r.output), 2560, 1440); };
+	Check(!views(), "TAA does not write R11");
+	SetTexture(p.r.output, 2560, 1440, kRgba16f, 0x100000000ull);
+	Check(views(), "native TAA views");
+	p.r.motion[3] ^= 8u;
+	Check(!views(), "motion swizzle");
+	const T::History h {1, 4, 1920, 1080, 2.0}, next {2, 4, 1920, 1080, 2.033};
+	Check(T::History{}.Reset(h, false) && !h.Reset(next, false) && h.Reset(next, true), "start, track and explicit reset");
+	Check(h.Reset({3,4,1920,1080,2.033}, false) && h.Reset({2,5,1920,1080,2.033}, false), "gap or new owner");
+	Check(h.Reset({2,4,2560,1440,2.033}, false) && h.Reset({2,4,1920,1080,2.5}, false), "resize or pause");
+	Check(std::fabs(h.FrameMs(next.time) - 33.0) < .001, "elapsed milliseconds");
+}
+
+void TestModeAndLogGate() {
+	Check(ParseMode(nullptr) == Mode::Off && ParseMode("0") == Mode::Off && ParseMode("hlx") == Mode::Off, "unset/unknown: off");
+	Check(ParseMode("probe") == Mode::Probe && ParseMode("linear") == Mode::Linear, "probe, linear");
+	Check(std::strcmp(ModeName(Mode::Linear), "linear") == 0, "mode name");
+
+	LogGate g;
+	int logged = 0;
+	for (int i = 0; i < 900; i++) logged += g.Take(42) ? 1 : 0;
+	Check(logged == 8 + 3, "same kind: the first 8, then the 300th, 600th and 900th");
+	Check(g.Take(42) == false, "901st: not logged");
+	Check(g.Take(43) == true, "a new kind is logged at once");
+	Check(g.Take(43) == false, "and not again");
+	const Packet p = Gta1080();
+	Packet q = p;
+	q.r.flags |= Pssr::kReset;
+	Check(Kind(p.r, &p.e, AssessGpu(p)) == Kind(q.r, &q.e, AssessGpu(q)), "a reset does not make a new kind");
+	q.r.width = 1280;
+	Check(Kind(p.r, &p.e, AssessGpu(p)) != Kind(q.r, &q.e, AssessGpu(q)), "a new render size does");
+}
+
+
+// loader/pssrUnlock.h (KYTY_PSSR_BASE): the pure parts of the base-console PSSR path's installer.
+void TestPssrUnlock() {
+	namespace U = Loader::PssrUnlock;
+	const U::Title* t = U::Find("PPSA38500", "01.002.001");
+	Check(t != nullptr && U::Find("PPSA38500", "01.002.000") == nullptr && U::Find("PPSA07631", "01.002.001") == nullptr,
+	      "one entry: GTA VI 01.002.001 only");
+	Check(t->site_count == 22 && t->shared_blocks == 123 && t->context_blocks == 32, "David's 22 sites and block counts");
+	// cmp byte [rip+disp], 1 at an RVA whose operand is the SoC byte
+	uint8_t       cmp[7]  = {0x80, 0x3d, 0, 0, 0, 0, 1};
+	const int32_t disp    = static_cast<int32_t>(t->soc) - static_cast<int32_t>(t->sites[0]) - 7;
+	std::memcpy(cmp + 2, &disp, 4);
+	Check(U::SiteMatches(cmp, t->sites[0], t->soc), "a site compare");
+	Check(!U::SiteMatches(cmp, t->sites[0] + 1, t->soc), "the same bytes at another RVA point elsewhere");
+	cmp[6] = 0;
+	Check(!U::SiteMatches(cmp, t->sites[0], t->soc), "a compare with 0 is not a site (already changed, or another compare)");
+	// The scale load: David's bytes (movabs rax; vmovss xmm0, [rax]; jmp +0x32 to 0x62e6c07)
+	std::array<uint8_t, 16> code {};
+	Check(U::ScaleLoad(0x1122334455667788ull, t->scale_site, t->scale_resume, &code), "the resume is in rel8 reach");
+	const uint8_t want[16] = {0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xc5, 0xfa, 0x10, 0x00, 0xeb, 0x32};
+	Check(std::memcmp(code.data(), want, 16) == 0, "scale load bytes as David's");
+	Check(!U::ScaleLoad(0, 0x1000, 0x2000, &code), "a resume out of reach is refused");
+	// The render height: Render resolution, else the HLX preset, else 1080p; 720..1440
+	Check(U::RenderHeight(*t, nullptr, 0, 0) == 1080, "default 1080p (David's Performance)");
+	Check(U::RenderHeight(*t, "performance", 0, 0) == 1080 && U::RenderHeight(*t, "quality", 0, 0) == 1440 &&
+	          U::RenderHeight(*t, "balanced", 0, 0) == 1270 && U::RenderHeight(*t, "ultra_performance", 0, 0) == 720,
+	      "HLX presets by their ratio at 2160");
+	Check(U::RenderHeight(*t, "dlaa", 0, 0) == 1440 && U::RenderHeight(*t, "ultra_quality", 0, 0) == 1440,
+	      "above 1440p is clamped (the title's pool)");
+	Check(U::RenderHeight(*t, "quality", 900, 0) == 900, "a Fixed Render resolution wins over the preset");
+	Check(U::RenderHeight(*t, nullptr, 0, 75) == 1080 && U::RenderHeight(*t, nullptr, 0, 50) == 720,
+	      "Scale is a percent of the base console's 1440p");
+	Check(U::RenderHeight(*t, nullptr, 540, 0) == 720, "below 720p is clamped");
+	for (uint32_t h: {720u, 900u, 1080u, 1270u, 1296u, 1440u}) {
+		const float s = U::ScaleFor(*t, h);
+		Check(static_cast<uint32_t>(s * 2160.0f) == h || static_cast<uint32_t>(s * 2160.0f) + 1 == h, "scale gives the height back");
+	}
+	Check(U::RenderSizeOk(*t, 1920, 1080) && U::RenderSizeOk(*t, 1280, 720) && U::RenderSizeOk(*t, 2560, 1440),
+	      "720p..1440p 16:9");
+	Check(!U::RenderSizeOk(*t, 2944, 1656) && !U::RenderSizeOk(*t, 960, 540) && !U::RenderSizeOk(*t, 1920, 1440),
+	      "outside the range or the aspect");
+	// The renderer's state at a PSSR stage
+	U::Renderer st {0, 0x30, 5, 1920, 1080, 3840, 2160, 3840, 2160, 0x2d80};
+	Check(U::Ready(*t, st, 1080), "base console, PSSR mode, the chosen size, 4K post chain, the pool");
+	Check(!U::Ready(*t, st, 1440), "another size than asked for");
+	st.soc = 1;
+	Check(!U::Ready(*t, st, 1080), "a Pro SoC");
+	st.soc  = 0;
+	st.mode = 6;
+	Check(!U::Ready(*t, st, 1080), "not the PSSR mode");
+	st.mode   = 5;
+	st.post_w = 1920;
+	Check(!U::Ready(*t, st, 1080), "a smaller post chain");
+	// The library's blocks inside the title's direct memory (any size, not a fixed 12800 MiB)
+	struct Block {
+		uint64_t offset, size;
+	} blocks[] = {{0, U::kBlock}, {U::kBlock, U::kBlock}};
+	Check(U::Contiguous(blocks, 2, 2, 12000 * U::kMiB), "two contiguous blocks");
+	Check(!U::Contiguous(blocks, 2, 3, 12000 * U::kMiB), "another count than the title's");
+	blocks[1].offset *= 2;
+	Check(!U::Contiguous(blocks, 2, 2, 12000 * U::kMiB), "a hole");
+	blocks[0].offset = 12000 * U::kMiB - U::kBlock;
+	blocks[1].offset = 12000 * U::kMiB;
+	Check(!U::Contiguous(blocks, 2, 2, 12000 * U::kMiB), "past the direct memory");
+	Check(U::Contiguous(blocks, 2, 2, 12800 * U::kMiB), "inside a larger direct memory");
+	Check(!U::Enabled() && U::SharedBlocks() == 0 && !U::OutputIs(3840, 2160), "nothing active without the installer");
+}
+
+// The base-console path's views (David's ff960df01 / 1c53e545a test, with the session's render range).
+void TestBaseViews() {
+	namespace U = Loader::PssrUnlock;
+	Packet p = Gta1080();
+	p.e.dispatch_id = p.e.context_generation = 1;
+	SetTexture(p.r.output, 3840, 2160, kRgba16f, 0x100000000ull, 27);
+	SetTexture(p.r.input, 1920, 1080, kRgba16f, 0x200000000ull, 27);
+	SetTexture(p.r.depth, 1920, 1080, kR32f, 0x300000000ull, 24);
+	SetTexture(p.r.motion, 1920, 1080, kRg16f, 0x400000000ull, 27);
+	SetTexture(p.r.exposure, 1, 1, 77, 0x500000000ull);
+	p.r.depth[6] = p.r.motion[6] = 1u << 21u;
+	p.r.depth[3]  = (p.r.depth[3] & ~4095u) | 516;
+	p.r.motion[3] = (p.r.motion[3] & ~4095u) | 556;
+	p.e.present |= Pssr::kHasDepthRange;
+	p.e.depth_range[0] = 0.15f;
+	p.e.depth_range[1] = 10000;
+	float proj[16] {};
+	proj[5]  = 6.249f;
+	proj[0]  = proj[5] * 9 / 16;
+	proj[8]  = 0.09375f / 960;
+	proj[9]  = -0.0185185671f / 540;
+	proj[10] = 0.15f / (10000 - 0.15f);
+	proj[11] = -1;
+	proj[14] = proj[10] * 10000;
+	p.r.jitter[0] = -0.09375f;
+	p.r.jitter[1] = -0.0185185671f;
+	NativeUpscaler::Temporal::CameraPlanes camera;
+	Check(MatchProjection(p.r, p.e, proj, &camera), "same scene camera and jitter");
+	proj[8] *= -1;
+	Check(!MatchProjection(p.r, p.e, proj, &camera), "jitter sign mismatch");
+	proj[8] *= -1;
+	const auto base = [&] { return Assess(true, p.r, &p.e, false, false, true, {}, true); };
+	Check(!base().LinearReady(), "the RGBA16F render-target output is refused without a session");
+	static const U::Session session {0, U::Find("PPSA38500", "01.002.001"), 1920, 1080, 12800 * U::kMiB, nullptr};
+	U::g_active.store(&session);
+	Check(base().TemporalReady() && HlxContract(p.r, p.e, base()), "the title's mfsr2 views with a session");
+	// KYTY_PSSR_LIVE: the live height is clamped to the path's range and becomes the load's scale.
+	Check(U::WantedRenderHeight() == 1080, "the start's height until a live request");
+	Check(U::SetLiveHeight(500) == 720 && U::WantedRenderHeight() == 720 && U::g_scale == U::ScaleFor(*session.title, 720),
+	      "a live request below 720p is clamped, the scale follows");
+	Check(U::SetLiveHeight(1441) == 1440 && U::SetLiveHeight(1297) == 1296, "above 1440p clamped; odd heights made even");
+	U::g_live_h.store(0);
+	U::g_scale = 0.5f;
+	Check(!AssessGpu(p).LinearReady(), "and still refused by the Pro-mode contract");
+	Packet q = p; // 720p (the lower end of the session's range)
+	q.r.width  = 1280;
+	q.r.height = 720;
+	SetTexture(q.r.input, 1280, 720, kRgba16f, 0x200000000ull, 27);
+	SetTexture(q.r.depth, 1280, 720, kR32f, 0x300000000ull, 24);
+	SetTexture(q.r.motion, 1280, 720, kRg16f, 0x400000000ull, 27);
+	q.r.depth[6] = q.r.motion[6] = 1u << 21u;
+	q.r.depth[3]  = (q.r.depth[3] & ~4095u) | 516;
+	q.r.motion[3] = (q.r.motion[3] & ~4095u) | 556;
+	Check(Assess(true, q.r, &q.e, false, false, true, {}, true).LinearReady(), "a 720p render on the base path");
+	p.r.output[6] |= 1u << 21u;
+	Check(!base().LinearReady(), "compressed output");
+	p.r.output[6]   = 0;
+	p.e.dispatch_id = 0;
+	Check(!base().LinearReady(), "no dispatch serial");
+	p.e.dispatch_id = 3;
+	p.r.exposure[0] = p.r.motion[0];
+	Check(!base().LinearReady(), "exposure aliases motion");
+	U::g_active.store(nullptr);
+	// The reversible exposure curve (David's e7bc2feec/c4afec49e; KYTY_PSSR_TONEMAP_BRIDGE uses it, TestPerceptualBridge)
+	for (float c: {0.0f, 0.01f, 0.5f, 1.0f, 8.0f, 100.0f}) {
+		const float y = PerceptualForward(c, 2.0f);
+		Check(y >= 0.0f && y < 1.0f && std::abs(PerceptualInverse(y, 2.0f) - c) <= 0.02f * c + 1e-4f, "exposure curve inverts");
+	}
+}
+
+// The colour copy's opt-in switches (KYTY_PSSR_CB_SIL, KYTY_PSSR_TONEMAP_BRIDGE) and pssr_pack.s's mode bits.
+void TestPackSwitches() {
+	Check(SwitchOn("1"), "1 turns a switch on");
+	Check(!SwitchOn(nullptr) && !SwitchOn("") && !SwitchOn("0") && !SwitchOn("10") && !SwitchOn("on") && !SwitchOn(" 1"),
+	      "unset, empty and anything but 1 leave it off (default off)");
+	Check(PackMode(false, false) == 0, "neither: the plain copy4");
+	Check(PackMode(true, false) == kPackCbSil && kPackCbSil == 1, "silhouette repair is pssr_pack.s bit 0");
+	Check(PackMode(false, true) == kPackTonemap && kPackTonemap == 2, "exposure compression is bit 1");
+	Check(PackMode(true, true) == 3, "both");
+}
+
+// KYTY_PSSR_TONEMAP_BRIDGE: the flags, the curve and its inverse (David's c4afec49e TestPerceptualBridge), the exposure
+// image it takes and the history reset.
+void TestPerceptualBridge() {
+	const Packet p = Gta1080();
+	namespace T    = NativeUpscaler::Temporal;
+	Check(HlxFlags(p.r, false, false) == (T::kDynamic | T::kHdr | T::kInverted), "default HDR flags unchanged");
+	Check(HlxFlags(p.r, true, false) == (T::kDynamic | T::kHdr | T::kInverted | T::kAutoExposure), "auto-exposure flag preserved");
+	Check(HlxFlags(p.r, true, true) == (T::kDynamic | T::kInverted), "perceptual bridge clears HDR and AutoExposure");
+	Check(HlxFlags(p.r, false, true) == 0x48, "the bridge's helper flags: SDR, inverted, dynamic");
+	Check(SafeExposure(0.0f) == 1.0f && SafeExposure(-2.0f) == 1.0f && SafeExposure(NAN) == 1.0f && SafeExposure(1e7f) == 1.0f,
+	      "invalid exposure falls back to 1.0");
+	Check(std::fabs(SafeExposure(0.009145f) - 0.009145f) < 1e-7f && std::fabs(SafeExposure(173.0f) - 173.0f) < 1e-5f,
+	      "valid noon and evening exposures preserved");
+	// Round-trip accuracy across evening (exp=173), sunset (exp=3.2), and noon (exp=0.009145).
+	const float cases[][2] = {{0.0009f, 173.0f}, {0.02f, 173.0f}, {0.1f, 3.2f}, {17.4f, 0.009145f}, {88.1f, 0.009145f}};
+	for (const auto& kv: cases) {
+		const float y = PerceptualForward(kv[0], kv[1]);
+		const float r = PerceptualInverse(y, kv[1]);
+		Check(y >= 0.0f && y < 1.0f, "forward output strictly in [0, 1)");
+		Check(std::fabs(r - kv[0]) / std::max(kv[0], 1e-5f) < 1e-3f, "perceptual round-trip within 0.1%");
+	}
+	Check(PerceptualForward(-5.0f, 1.0f) == 0.0f && PerceptualForward(NAN, 1.0f) == 0.0f, "forward clamps negative and NaN to 0");
+	Check(PerceptualInverse(-1.0f, 1.0f) == 0.0f && PerceptualInverse(NAN, 1.0f) == 0.0f, "inverse clamps negative and NaN to 0");
+	const float hi = PerceptualInverse(1.5f, 0.001f);
+	Check(std::isfinite(hi) && hi <= 65504.0f && hi > 0.0f, "inverse clamps overshoot safely within finite FP16");
+	Check(PerceptualForward(1e9f, 1.0f) <= std::sqrt(0.999f) && PerceptualInverse(PerceptualForward(1e9f, 1.0f), 1.0f) <= 65504.0f,
+	      "the brightest colour stays below 1 and comes back finite");
+
+	// The exposure image: the base console's 1x1 RGBA32F (BaseMfsr2), R32F and RG32F; nothing else.
+	Packet q = Gta1080();
+	Check(!BridgeExposure(q.r), "no exposure image (the Pro-mode reference packet): no bridge");
+	SetTexture(q.r.exposure, 1, 1, 77, 0x500000000ull);
+	Check(BridgeExposure(q.r), "1x1 RGBA32F");
+	SetTexture(q.r.exposure, 1, 1, kR32f, 0x500000000ull);
+	Check(BridgeExposure(q.r), "1x1 R32F");
+	SetTexture(q.r.exposure, 1, 1, 64, 0x500000000ull);
+	Check(BridgeExposure(q.r), "1x1 RG32F");
+	SetTexture(q.r.exposure, 1, 1, kRgba16f, 0x500000000ull);
+	Check(!BridgeExposure(q.r), "a 16-bit format is not the exposure the curve was made for");
+	SetTexture(q.r.exposure, 2, 1, 77, 0x500000000ull);
+	Check(!BridgeExposure(q.r), "not 1x1");
+	SetTexture(q.r.exposure, 1, 1, 77, 0x500000000ull);
+	q.r.exposure[6] |= 1u << 21u;
+	Check(!BridgeExposure(q.r), "compressed");
+	SetTexture(q.r.exposure, 1, 1, 77, 0x500000000ull);
+	q.r.exposure[3] = (q.r.exposure[3] & ~4095u) | 0xfadu; // X reads Y
+	Check(!BridgeExposure(q.r), "X not in place");
+	SetTexture(q.r.exposure, 1, 1, 77, 0x100000000ull);
+	Check(!BridgeExposure(q.r), "aliases the output the unpack writes");
+
+	// The history reset: more than 6x either way between two valid exposures.
+	Check(!ExposureJump(1.0f, 1.0f) && !ExposureJump(1.0f, 5.9f) && !ExposureJump(5.9f, 1.0f), "small changes keep the history");
+	Check(ExposureJump(0.009145f, 173.0f) && ExposureJump(173.0f, 0.009145f) && ExposureJump(1.0f, 6.5f), "noon <-> evening resets");
+	Check(!ExposureJump(0.0f, 173.0f) && !ExposureJump(173.0f, NAN) && !ExposureJump(1e7f, 1.0f), "invalid values never reset");
+}
+
+} // namespace
+
+int main() {
+	TestReference();
+	TestLinearRefusals();
+	TestTemporalReport();
+	TestHlxContract();
+	TestModeAndLogGate();
+	TestPssrUnlock();
+	TestBaseViews();
+	TestPackSwitches();
+	TestPerceptualBridge();
+	std::printf("NativeGpuPssrBridgeTests: %d checks passed\n", g_checks);
+	return 0;
+}

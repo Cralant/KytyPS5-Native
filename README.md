@@ -221,7 +221,7 @@ The only things you provide:
 
 - **Your games** (PS5 games you own, as extracted folders or `.zar` archives).
 - **Optionally, your Lossless Scaling** (from Steam), only if you want Lossless Scaling frame generation. Everything
-  else, including HLX FSR 4 upscaling and native FSR 3 frame generation, works without it.
+  else, including HLX FSR 4 upscaling and native FSR 3.1.4 frame generation, works without it.
 
 > [!IMPORTANT]
 > Unaffiliated with Sony Interactive Entertainment or PlayStation. No games, firmware, keys or saves are included.
@@ -405,7 +405,7 @@ The [tested games](#tested-games) start with their tested choice.
 | **Upscaler → Auto** | HLX FSR 4 once KytyPS5 has verified the game's upscaler inputs; the game's own otherwise. | Nothing. |
 | **Upscaler → Game** | The game's own upscaler. | Nothing. |
 | **Render preset** | Render resolution the upscaler starts from: DLAA, Ultra Quality, **Quality** (2560×1440 for 4K), Balanced, Performance, or Dynamic (the game's own). | |
-| **Native frame generation → FSR 3** | KytyPS5's own FSR 3.1 frame interpolation from the game's depth and motion vectors. **Auto** turns it on below 50 FPS. | Free RAM (it pauses itself rather than run the game out of memory). |
+| **Native frame generation → FSR 3.1.4 FG** | KytyPS5's own FSR 3.1.4 frame generation (AMD FidelityFX SDK 1.1.4, with Kyty's fixes) from the game's depth and motion vectors. **Auto** turns it on below 50 FPS. | Free RAM (it pauses itself rather than run the game out of memory). |
 | **Lossless Scaling FG → Fixed 2× / Adaptive 60 FPS** | Lossless Scaling frame generation through the bundled [MAKO Renderer](https://github.com/eugeniosegala/MAKO) 4.6.0. Replaces native frame generation for that launch. | **Your** Lossless Scaling. |
 
 Only one game upscaler interface is replaced; titles KytyPS5 has no verified route for keep their own upscaler, and
@@ -447,7 +447,7 @@ With the stock amdgpu, frame generation can still stay paused in the heaviest sc
 
 ### The streaming open-world title on CachyOS
 
-**Helix Performance + FSR 3 frame generation is the best-performing preset for that title on BC-250.** It renders at 1080p, upscales to 4K with Helix FSR 4, and interpolates using a 1440p working image. The CachyOS gameplay test measured about **30 rendered FPS and 60 displayed FPS** with FIFO and VRR. **Balanced and Quality have performance issues with frame generation enabled.** Balanced dipped to about 25–28 rendered FPS in the FIFO and VRR test. For either higher-resolution preset, turn off frame generation if you prefer steadier rendering.
+**Helix Performance + FSR 3.1.4 frame generation is the best-performing preset for that title on BC-250.** It renders at 1080p, upscales to 4K with Helix FSR 4, and interpolates using a 1440p working image. The CachyOS gameplay test measured about **30 rendered FPS and 60 displayed FPS** with FIFO and VRR. **Balanced and Quality have performance issues with frame generation enabled.** Balanced dipped to about 25–28 rendered FPS in the FIFO and VRR test. For either higher-resolution preset, turn off frame generation if you prefer steadier rendering.
 
 KytyPS5 automatically applies the tested profile for its version **01.002.001** when the executable matches. The frame generation fix captures depth and motion vectors during the game's TAA pass, before later passes reuse those buffers. Helix FSR 4 is bundled and sets itself up on first run. VRR depends on the active compositor and display.
 
@@ -471,7 +471,8 @@ version-specific fixes only to the exact versions listed.
 | --- | --- | --- | --- | --- |
 | **Ghost of Yōtei** (Complete Edition) | PPSA26344 | 02.002.000 | the game's own TAA; HLX FSR 4 (Quality, 4K output) in the menu | Plays on SteamOS and CachyOS. Complete Edition add-on licences registered automatically (fixes the endless loading screen); VideoDec2 frame-size fix for its videos; ray tracing mode uses the reserved graphics VMID fix (verified in a bounded test, not long sessions). Cheats available. |
 | **Demon's Souls** (Deluxe Edition) | PPSA01341 | 01.007.000 | Scream assertion recovery on | Tested on CachyOS. Recovery skips the in-game "Scream" assertion that otherwise stops the game; turn it off in the game's settings if you do not need it. The optional HDR-pass skip only applies to 01.004.000 / 01.007.000. Cheats available. |
-| **ASTRO BOT** (EU) | PPSA21567 | 01.018.000 | the game's own TAA; HLX FSR 4 (Performance preset) in the menu | Tested on CachyOS. Its manual upscaling presets are applied only to the exact 01.018.000 EU executable; other regions keep the automatic route. |
+| **Demon's Souls** (EU) | PPSA01342 | 01.007.000 | the game's own TAA; Demon's Souls' upscaler settings | The upscaler profile is shipped for this ID without a check on an EU copy (marked "Not checked on this game yet" in the menu); Kyty refuses it if the executable differs. Memory setting measured on this copy. |
+| **ASTRO BOT** (EU) | PPSA21567 | 01.018.000 | the game's own TAA; HLX FSR 4 or FSR 3.1 (Performance preset) in the menu | Upscaler profile and render presets by David from his EU copy (c300ac2bc), shipped without a check on an EU copy here (marked "Not checked on this game yet" in the menu). Kyty refuses the profile for a different executable and applies a render preset only to an executable holding its original bytes. |
 | **Marvel's Wolverine** | PPSA03671 | 01.001.005 | the game's own TAA; HLX FSR 4 (Balanced preset) in the menu | Tested on CachyOS. Runs at its PS5 frame rates (Fidelity 30, Performance ~60) after fixing the emulator's TSC rate and leaving out the game's GPU frame pacer; the shader scanner handles split shaders, and the emulator restores each compute queue’s active shader when the next command buffer starts. A player confirmed that this build passed the previous opening-area crash. HLX and frame generation use a profile tested with this exact executable; every render preset works in both graphics modes (Fidelity upscales to 4K, Performance to 1440p, which the game stretches to 4K). With frame generation on, Fidelity renders at most 1920x1080: larger sizes leave its 30 fps no room for frame generation and drop to 20-28. For the sharpest Fidelity image, turn frame generation off and use Quality (a steady 30). |
 
 **Cheats:** *game → Settings → Cheats* lists the included cheats for Ghost of Yōtei 02.002.000 (infinite health,
