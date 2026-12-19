@@ -3,6 +3,7 @@
 // (nativeFsr3.cpp). SOCK_SEQPACKET: Kyty -> WireLayout, server -> WireLayoutReply + six DMA-BUF fds (SCM_RIGHTS, in
 // kHlxOrder), then per boundary Kyty -> WireFrame, server -> WireDone.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace NativeUpscaler::Wire {
@@ -20,11 +21,22 @@ struct WireLayout {
 	WireRegion r[kRegions];
 	uint32_t   flags, pad; // FidelityFX upscale context flags (FFX_UPSCALE_ENABLE_*; bits 0..6 equal FFX_FSR3UPSCALER_ENABLE_*)
 };
+// What serves the frames (gaps.md G50): a helper from 2026-12-18 on ends its reply with runs_magic, runs and why. An
+// older helper (or the in-process FSR 3.1 server, which sends zeros) leaves them out: unknown, never taken as Vulkan.
+// Kyty reads either length (SOCK_SEQPACKET: the shorter message arrives whole); an older Kyty reading a newer reply
+// gets its first kLayoutReplyV1 bytes (the rest is cut off without an error).
+constexpr uint32_t kRunsMagic = 0x3152484bu; // "KHR1"
+enum Runs : uint32_t { kRunsUnknown = 0, kRunsD3d12 = 1, kRunsVulkan = 2 };
 struct WireLayoutReply {
 	uint32_t magic;
 	int32_t  status;
 	uint64_t size[kRegions]; // followed by six fds (SCM_RIGHTS), in region order
+	uint32_t runs_magic;     // kRunsMagic when runs and why are filled
+	uint32_t runs;           // Runs: the backend this helper serves frames on
+	char     why[96];        // why it is not the one asked for (KYTY_HLX_BACKEND=vulkan), "" otherwise; NUL-terminated
 };
+constexpr size_t kLayoutReplyV1 = offsetof(WireLayoutReply, runs_magic);
+static_assert(kLayoutReplyV1 == 56 && sizeof(WireLayoutReply) == 160, "the HLX helper's copies (hlx_server.cpp, vk/hlx_wire.h) match");
 // Backends a frame asks for: the HLX helper serves 0 and 1, the in-process server 2.
 enum Backend : uint32_t { kBackendHlxFsr4 = 0, kBackendHlxDlss = 1, kBackendFsr3 = 2 };
 struct WireFrame {

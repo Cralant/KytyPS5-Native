@@ -47,9 +47,18 @@ public:
 	// VideoOut PresentThread, each tick before flips: frame generation 2x leaves a flip's real frame for the
 	// tick after the one that showed its generated frame. True when it was presented now.
 	[[nodiscard]] bool           PresentPendingFrame();
+	// VideoOut PresentThread, VRR path (it has no ticks between flips): seconds until the real frame a generated frame
+	// went ahead of is due, +inf when none is waiting or its time is not paced (only MAKO FG's 2x is, makoFrameGen.h
+	// KYTY_MAKO_FG_PACE). Due: PresentPendingFrame then shows it, with no vblank for the title.
+	// min_frame: the display's shortest frame (Vrr::Timing::min_frame, 0 when not known); the real frame then stays at
+	// least that long behind the generated one.
+	[[nodiscard]] double         PendingFrameIn(double min_frame);
 	// VideoOut PresentThread, each tick after its flips: dynamic frame generation presents what this vblank shows (a
 	// queued real frame or one generated between two). True when it presented.
 	[[nodiscard]] bool           FrameGenTick();
+	// FSR 3 dynamic frame generation holds the real frames for FrameGenTick (VideoOut's VRR path then gives it a
+	// vblank every period instead of one per flip).
+	[[nodiscard]] bool           FrameGenDynamic();
 	void                         ClearLayer(int bus);
 	// Frame generation: the native upscaler boundary whose guides belong to `frame` (NativeUpscaler::FgFlipBoundary).
 	void                         SetFrameGuides(Frame& frame, uint64_t boundary);
@@ -75,6 +84,10 @@ private:
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;
 };
+// Whether the Vulkan presentation is HDR10 (PQ) now: the last swapchain made (any thread). The Home menu's status line
+// and the plan file read it (gaps.md G38).
+[[nodiscard]] bool PresentationHdr() noexcept;
+
 } // namespace Libs::Graphics
 
 #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_PRESENTER_H_

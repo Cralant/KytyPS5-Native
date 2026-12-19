@@ -34,6 +34,7 @@ struct Boundary {
 	std::vector<uint32_t> after;        // PM4 after the gate (COND_EXEC-guarded unpack); may be empty
 	bool                  skip_dispatch = false; // HLX replaces the title's FSR3: drop the accumulate dispatch itself
 	bool                  reads_later   = false; // (composite route) the title's draw after the boundary reads HLX's output
+	uint64_t              retire_id     = 0;     // (KYTY_NATIVE_PSSR=hlx-hdr) a tracker point after `after`: OutputComplete(id)
 };
 
 // Compute SH registers (dword offsets from 0x2c00) the inserted dispatches write. The translator
@@ -55,7 +56,7 @@ struct Settings {
 	Preset       preset   = Preset::Dynamic;
 	int          level    = -1; // -1: the title's own dynamic resolution
 	int          output_h = 0;  // HLX's output resolution: 1800 (3200x1800) or 1440 (2560x1440); 0 the title's (4K)
-	// FSR 3.1 (Kyty)'s RCAS sharpening in tenths: 0 off, 1..10 = 0.1..1.0; -1 what the title passes its own upscaler (a
+	// FSR 3.1.4 (Kyty)'s RCAS sharpening in tenths: 0 off, 1..10 = 0.1..1.0; -1 what the title passes its own upscaler (a
 	// TAA title: none). Per game (the menu file), live.
 	int          sharpness = -1;
 };
@@ -81,11 +82,26 @@ void                          RenderResolutionSet(int kind, int value, bool now)
 void                          RenderResolutionReprobe(); // Scale in effect: find the mode's best level again
 Settings                      CurrentSettings();
 void                          ApplySettings(const Settings& s);
+// The composite route's clean-up of the title's scene before the upscaler (the menu's Despeckle row, live; the menu file's
+// KYTY_HLX_DESPECKLE at start): 0 off (the raw scene), 1 the 8-neighbour clamp (default), 2 also bright pairs (glints).
+// The Sharpening row (live; PostFx::SharpenStep holds it): -1 Game, 0 Off, 1..10. A Kyty upscaler in use sharpens
+// with its own (FSR 3.1.4 (Kyty)'s RCAS, the HLX helper's FSR 4 / DLSS sharpening) and CAS is off; else CAS. Never both.
+int                           Sharpen();
+void                          SetSharpen(int step);
+int                           Despeckle();
+void                          SetDespeckle(int mode);
+// Whether Despeckle does anything with upscaler `u`: an upscaler other than the title's own, on a title whose profile
+// names its final composite (PPSA38500).
+bool                          DespeckleApplies(UpscalerKind u);
+bool                          CompositeSdrOnly(); // the profile's composite route has no HDR pass (Kyty's upscalers: SDR only)
+bool                          FullAskedMissing(); // HLX FSR 4.1.2 Full asked at start, its DLL missing: Lite runs (G47 A3)
+bool                          FgDynamicOnly();    // the profile takes FSR 3.1.4 FG in the dynamic mode only (G37)
 const char*                   PresetName(Preset p);
 const char*                   UpscalerName(UpscalerKind u);
 // Whether the upscaler's files are on this PC: false for HlxFull without dlls/hlx-full (a HelixSR release without it),
 // true for the others (their own checks: HLX DLSS's one-time setup, the status line).
 bool                          UpscalerAvailable(UpscalerKind u);
+bool                          HlxDlssBuilt(); // HLX DLSS's network on this PC (KYTY_HLX_HOME/dlls/hlx-dlss; true without HLX)
 int                         PresetLevel(Preset p); // -1 dynamic; relative to the current upscaler's output
 std::pair<uint32_t, uint32_t> LevelSize(int level);   // internal resolution of a level
 std::pair<uint32_t, uint32_t> OutputSize();           // the title's output (its FSR3's)
@@ -93,6 +109,7 @@ std::pair<uint32_t, uint32_t> OutputSize();           // the title's output (its
 // the title's output), else OutputSize().
 std::pair<uint32_t, uint32_t> TargetSize();
 std::string                   Status(); // one line for the menu
+void                          FallbackTick(); // the upscaler row's fallback into ImagePipeline's store (window thread)
 
 bool Enabled();
 // From AgcCbDispatch: `pc` its return address, `frame` its frame address, `packet` the guest command
@@ -132,6 +149,18 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 // From the translator at every DISPATCH_DIRECT: true for the title's prepare_inputs, prepare_reactivity and
 // luma_instability dispatches of an invocation HLX replaces (KYTY_NATIVE_UPSCALER_SKIP_FSR3=1, hlx mode).
 bool SkipFsr3Dispatch(uint64_t packet);
+// From the translator at libPsml's R_PSSR NOP (`body`: its `count` body dwords, the Request and, version 2, the
+// Extension; graphics/guest_gpu/pssr.h). KYTY_NATIVE_PSSR (upscaler/pssrBridge.h): unset, nothing but a first-packet
+// log line; probe, a bounded log line per packet kind; linear, also a boundary (no gate) that writes a spatial upscale of
+// the colour into the output through the title's T#s when the packet passes the linear checks; hlx-hdr, a gated HLX
+// boundary for packets that pass HlxContract (GTA VI in Pro mode), the spatial write otherwise. `barrier`: the translator
+// can emit its full barrier (fence). True when *out holds work to emit.
+bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool compute_ring, bool cond_exec, bool barrier,
+                Boundary* out);
+// (KYTY_NATIVE_PSSR=hlx-hdr) Before the first translated stream: the control buffer, never on the translation thread.
+void PreparePssr();
+// (KYTY_NATIVE_PSSR=hlx-hdr) From the label tracker at a boundary's retire_id point (`reached` false: abandoned).
+void OutputComplete(uint64_t id, bool reached);
 // From the label tracker once the boundary EOP has passed (`reached`) or was abandoned (drain/stop).
 void GpuComplete(uint64_t id, bool reached);
 // KYTY_HLX_EARLY_START (with KYTY_HLX_PRERECORD; dmorazasanchez's): whether the shadow notes which CS holds each boundary
@@ -156,7 +185,15 @@ uint64_t RefDoneAddr(uint64_t id, bool compute);
 // the flip that shows that frame.
 // Fsr3: one generated frame per real one, the title at half the refresh rate. Fsr3Dynamic: frames generated only for
 // the vblanks the title misses (60 real frames: none; 45: 15; 30: one per real frame; 20: two).
-enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Count };
+// Mako: MAKO FG by Eugenio Segala in its own program (presentation/window/makoFrameGen.h), 2x as Fsr3, for any title
+// (no profile or guides needed); only with KYTY_FRAMEGEN=mako at start, and the menu then offers Off and it alone.
+enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Mako = 3, MakoDynamic = 4, Count };
+// MAKO FG, fixed 2x (mako) or the dynamic cadence (mako_dynamic: the presenter's DynamicTick drives it, gaps.md G52).
+// (Defined with MakoDynamic: the menu offers mako_dynamic only in a build that runs it, gameMenu.cpp.)
+#define KYTY_MAKO_DYNAMIC 1
+constexpr bool IsMako(FrameGenMode m) {
+	return m == FrameGenMode::Mako || m == FrameGenMode::MakoDynamic;
+}
 // The title may run two frames ahead of the flip that shows one (with HLX's gate, further), and dynamic mode holds a
 // set from its flip until the generator has read it: 4 recycled a set still waiting for its flip every other frame.
 constexpr int kFgSets = 6;
@@ -203,6 +240,10 @@ struct FgFrame {
 // a HUD-less composite in the profile, its buffer allocated).
 bool FgHudlessWanted();
 bool FgHudlessShaderMatch(uint64_t shader);
+// (diagnostic, MAKO FG on GTA VI's PSSR route) logs the first full-screen draws into a video-out buffer: shader hash and CB format.
+void FgPssrDisplayDraw(uint64_t shader, uint64_t target, uint32_t format);
+// (KYTY_PSSR_FG_LIVE_FOV, PSSR route) A gfx-ring compute dispatch: its shader and descriptor table (user data 2-3).
+void PssrObserveDispatch(uint64_t shader, uint64_t table);
 // keep_taa_shader_hashes: the translator notes a full-screen draw's pixel shader or a dispatch's compute shader (TAA
 // titles only); a listed one keeps the title's TAA running for a short hold (CompositeKeepsTaa). `dispatch`: the shader
 // is a compute dispatch's, else a draw's (KYTY_UPSCALER_KEEP_TAA_LOG=1 names it).
@@ -234,6 +275,9 @@ bool FgHudlessDisplayCopy(const HudlessDisplay::DisplayTarget& target, std::vect
 //   whose T# of that target reads the snapshot. The translator draws the composite once with it, copies the display
 //   as the HUD-less frame (FgHudlessDisplayCopy), restores user data 0-1, and the title's own draw then covers the
 //   display again. The T# is learned at a composite and used from the next frame on.
+// Both run when FgHdrReplayWanted: frame generation's HUD-less frame wanted, the profile lists the UI blend and the HDR
+// composite, the HDR pass in use; on the title's own path and on HLX's composite route alike.
+bool FgHdrReplayWanted();
 bool FgHdrUiSnapshot(uint64_t ps, uint64_t target, uint32_t w, uint32_t h, uint32_t format, bool dcc, std::vector<uint32_t>& ib);
 bool FgHdrReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib);
 // Right after FgHdrUiSnapshot emitted this frame's copy: user data 0-1 pointed at a copy of the UI blend's descriptor

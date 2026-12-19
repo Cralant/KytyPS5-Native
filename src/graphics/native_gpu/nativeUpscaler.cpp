@@ -1,4 +1,7 @@
 #include "graphics/native_gpu/nativeUpscaler.h"
+#include "graphics/native_gpu/imageOptionsCatalog.h"
+#include "graphics/native_gpu/imagePipeline.h"
+#include "graphics/presentation/postFx.h" // (the Sharpening row in both branches)
 
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 #include "graphics/native_gpu/gemBacking.h"
@@ -8,14 +11,19 @@
 #include "graphics/native_gpu/upscaler/frameGenGuard.h"
 #include "graphics/native_gpu/upscaler/hlxSkipNote.h"
 #include "graphics/native_gpu/upscaler/hlxWire.h"
+#include "graphics/native_gpu/upscaler/pssrBridge.h"
 #include "graphics/native_gpu/upscaler/taaCalibration.h"
+#include "graphics/native_gpu/upscaler/temporalInputs.h"
 #include "loader/systemContent.h"
 #include "graphics/native_gpu/upscaler/titleProfile.h"
 #include "graphics/native_gpu/upscaler/upscalerShaders.h"
 #include "graphics/shader/shaderBindings.h"
+#include "graphics/presentation/window/makoFrameGen.h"
+#include "graphics/presentation/window/makoRuntime.h"
 #include "kernel/memory.h"
 #include "loader/renderModeTable.h"
 #include "loader/renderResolution.h"
+#include "loader/pssrUnlock.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -57,6 +65,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <spawn.h>
 #include <nlohmann/json.hpp>
 
@@ -68,6 +77,13 @@ using Libs::Graphics::ShaderTextureResource;
 namespace Prospero = Libs::Graphics::Prospero;
 bool CalibratedHlxFlags(uint32_t* flags); // (taa_static_v1 calibration; defined with it)
 bool CompositeRouteWanted();               // (the startup-preset composite route; defined with TakeComposite's helpers)
+bool GtaTemporalWanted();                  // (KYTY_GTA_TEMPORAL; defined with TakeComposite's helpers)
+bool PssrSession();                        // (KYTY_NATIVE_PSSR=hlx-hdr in Pro mode on GTA VI; defined with PssrPacket)
+bool PssrMakoFg();                         // (KYTY_FRAMEGEN=mako on that route; defined with PssrSession)
+bool PssrFrameGen();                       // (PssrMakoFg or FSR 3 FG on that route; defined with PssrSession)
+void FgWhenSlow(int fg, const std::atomic<int>& frames); // (KYTY_FRAMEGEN=auto; defined before OnVerified)
+int  DespeckleMode();                      // (the composite route's colour copy; defined with TakeComposite's helpers)
+void DespeckleStore(int mode);
 int  TargetHeight(UpscalerKind u, int output_h); // (the composite route's HLX output)
 thread_local bool       t_blocking_reads = false; // a thread that may wait for GemBacking's lock (never the translator)
 thread_local bool       t_no_retry       = false; // one attempt only (the calibration snapshot's size-halving reads on the translator)
@@ -114,6 +130,8 @@ struct Resource {
 	ShaderTextureResource t {};
 	bool                  present = false;
 };
+// Snapshot::stage of a PSSR packet's boundary (KYTY_NATIVE_PSSR=hlx-hdr); 0..4 FSR3 jobs, 4 a TAA, 5 a final composite.
+constexpr uint32_t kPssrStage = 6;
 struct Snapshot {
 	uint64_t                   id = 0, params = 0, packet = 0, shader = 0;
 	uint32_t                   stage = 0;
@@ -125,6 +143,15 @@ struct Snapshot {
 	bool                       keep_taa = false; // title constant flag requires keeping TAA this frame (e.g. auxiliary masks)
 	bool                       compute_ring   = false; // the boundary is on a compute ring (KYTY_HLX_EARLY_RELEASE: not released early)
 	bool                       released_early = false; // KYTY_HLX_EARLY_RELEASE: its rest went to the GPU at the helper's note
+	// KYTY_GTA_TEMPORAL: the TAA invocation's index, whether the early copies hold its depth/motion, and the live camera
+	uint64_t                   source_id    = 0;
+	bool                       early_guides = false, live_camera = false;
+	Temporal::CameraPlanes     camera {};
+	float                      pssr_range[2] {}; // (stage kPssrStage) the packet's depth_range, for FSR 3 FG's camera planes
+	float                      pssr_fov = 0;     // (stage kPssrStage, KYTY_PSSR_FG_LIVE_FOV) the matched projection's vertical FOV
+	uint32_t                   pssr_flags = 0; // (KYTY_NATIVE_PSSR=hlx-hdr, stage kPssrStage) the helper's creation flags
+	uint32_t                   pssr_pack  = 0; // (stage kPssrStage) pssr_pack.s's mode bits for the colour copy (PssrBridge::PackMode); 0 copy4
+	ShaderTextureResource      pssr_exposure {}; // (KYTY_PSSR_TONEMAP_BRIDGE, mode bit kPackTonemap) the packet's 1x1 exposure image
 	std::array<Resource, kResCount> res {};
 	std::array<std::array<uint32_t, 2>, kResCount> dims {}; // this frame's packed extent per resource
 	std::array<uint8_t, 0x730> p {};
@@ -142,7 +169,11 @@ std::atomic<int> g_level {-1};     // -1 dynamic, else a level of the 128x72 gri
 std::atomic<int> g_preset {0};     // Preset
 std::atomic<int> g_output_h {0};   // HLX output height (1440, 1800); 0 the title's own output
 std::atomic<bool> g_output_kept_told {false}; // hlx_output_kept logged (once a run)
-std::atomic<int> g_sharpness {-1}; // FSR 3.1 (Kyty) RCAS sharpness in tenths (0 off .. 10); -1 what the title passes
+std::atomic<bool> g_full_missing {false};     // HLX FSR 4 Full asked for at start, its DLL missing: Lite runs (FallbackTick)
+std::atomic<uint32_t> g_hlx_runs {0};         // the helper's backend from its layout reply (Wire::Runs; 0 unknown: G50)
+std::mutex            g_hlx_runs_mutex;
+std::string           g_hlx_runs_why;         // (g_hlx_runs_mutex) why not the backend asked for
+std::atomic<int> g_sharpness {-1}; // FSR 3.1.4 (Kyty) RCAS sharpness in tenths (0 off .. 10); -1 what the title passes
 std::atomic<bool> g_hlx_reset {true}; // the next HLX frame starts a new history (activation, resolution change)
 // KYTY_NATIVE_UPSCALER: test modes (probe/roundtrip/passthrough) fix the mode; "hlx" only sets the initial choice.
 Mode EnvMode() {
@@ -166,7 +197,7 @@ Mode GetMode() {
 		return env;
 	}
 	const int u = g_upscaler.load(std::memory_order_relaxed);
-	// (FSR 3.1 (Kyty) is served through the same boundary as HLX: Mode::Hlx, an in-process server.)
+	// (FSR 3.1.4 (Kyty) is served through the same boundary as HLX: Mode::Hlx, an in-process server.)
 	return u == static_cast<int>(UpscalerKind::Hlx) || u == static_cast<int>(UpscalerKind::HlxDlss) || u == static_cast<int>(UpscalerKind::Fsr3) ||
 	               u == static_cast<int>(UpscalerKind::HlxFull)
 	           ? Mode::Hlx
@@ -221,11 +252,36 @@ using Profiles::JStr;
 using Profiles::TitleProfile;
 // Without KYTY_UPSCALER_PROFILE only the title the built-in profile was made for gets it; any other title runs with
 // no profile (no upscaler), instead of checking another title's addresses and logging its name.
+// The upscaler scanner's store (KYTY_UPSCALER_PROFILE_DIR or KYTYPS5_UPSCALER_PROFILE_DIR, else
+// ~/.config/KytyPS5-Native/upscaler-profiles) holds "<title>-<version>-<sha>.json" profiles, but only KYTY_UPSCALER_PROFILE
+// selects one: a log line says when the running title has one there unselected. From David's 4ed7d8297 (ebowwa's PR #20).
+static void NoteUnselectedProfile(const std::string& title_id) {
+	if (title_id.empty()) return;
+	const char* env = std::getenv("KYTY_UPSCALER_PROFILE_DIR");
+	if (env == nullptr || env[0] == 0) env = std::getenv("KYTYPS5_UPSCALER_PROFILE_DIR");
+	const char*       home = std::getenv("HOME");
+	const std::string dir  = env != nullptr && env[0] != 0 ? std::string(env)
+	                                                       : std::string(home != nullptr ? home : "/tmp") + "/.config/KytyPS5-Native/upscaler-profiles";
+	DIR* d = opendir(dir.c_str());
+	if (d == nullptr) return;
+	while (const dirent* e = readdir(d)) {
+		const std::string name = e->d_name;
+		if (name.size() <= title_id.size() || name.compare(0, title_id.size(), title_id) != 0 || name[title_id.size()] != '-' ||
+		    !name.ends_with(".json") || name.ends_with(".runtime.json") || name.ends_with(".calibration.json")) {
+			continue;
+		}
+		LogJson("{\"event\":\"profile_available\",\"title\":\"%s\",\"path\":\"%s\",\"set\":\"KYTY_UPSCALER_PROFILE\"}", title_id.c_str(),
+		        (dir + "/" + name).c_str());
+		break;
+	}
+	closedir(d);
+}
 TitleProfile LoadProfile() {
 	const char* path = std::getenv("KYTY_UPSCALER_PROFILE");
 	if (path != nullptr && path[0] != 0) return Profiles::LoadProfileFile(path);
 	std::string title_id;
 	Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id);
+	NoteUnselectedProfile(title_id);
 	if (title_id.empty() || title_id == "PPSA26344") return Profiles::BuiltinYotei();
 	TitleProfile none;
 	none.title = title_id + " (no profile)";
@@ -246,7 +302,7 @@ const TitleProfile& Prof() {
 // KYTY_UPSCALER_RR_COMPOSITE=1 (the title's env file; off by default): a Render resolution choice that the start-only
 // backend wrote (renderModeTable.cpp, Demon's Souls 01.007.000: Fixed, every display mode) counts as a startup render
 // preset for the profile's composite route. That title's TAA writes at its render size (render = output, 1920x1080 at
-// fixed:1080, measured 2026-12-12), so HLX / FSR 3.1 (Kyty) placed at the TAA would upscale nothing; on the composite
+// fixed:1080, measured 2026-12-12), so HLX / FSR 3.1.4 (Kyty) placed at the TAA would upscale nothing; on the composite
 // route they take the post-processed render-size scene at the final composite (upscale_composite) and write the
 // composite's scene at the output size, as PPSA38500's startup presets do. Before this, only a KYTY_RENDER_PRESET_PATCH
 // plan (taa_startup_presets) opened the route. The grid level of the written size (> 0), or -1; decided once, after the
@@ -320,6 +376,7 @@ bool StartupSized() {
 std::atomic<bool> g_title_hdr {false};
 std::atomic<int>  g_composite_seen {-1}; // -1 none matched yet, 0 SDR, 1 HDR
 std::atomic<int>  g_layout_hdr {-1};     // the variant HLX's flags were sent for
+std::atomic<uint32_t> g_layout_flags {0}; // the creation flags the running helper got (KYTY_GTA_TEMPORAL's camera convention)
 bool CompositeHdr() {
 	if (Prof().taa_composite_hash_hdr == 0) return false;
 	const int seen = g_composite_seen.load(std::memory_order_relaxed);
@@ -401,7 +458,28 @@ constexpr uint64_t kTransparentUi = 0x18000; // linear 32x32 RGBA16F; Astro UI a
 // upscale_composite table_bicubic_v1 (the open-world title): kSlots private {table (64 bytes), constants (256 bytes)}, 320 bytes each
 constexpr uint64_t kCompositeWideTables = 0x1A000;
 constexpr uint64_t kCompositeWideBytes  = 320;
-constexpr uint64_t kControlSize  = 0x20000;
+// (KYTY_NATIVE_PSSR=linear) scale4_a0 tables for the spatial write: a ring of kPssrTableCount, 128 bytes each (the
+// translator runs at most a few frames ahead).
+constexpr uint64_t kPssrTables     = 0x20000;
+constexpr uint32_t kPssrTableCount = 32;
+// (KYTY_NATIVE_PSSR=hlx-hdr, KYTY_PSSR_CB_SIL) pssr_pack.s, the route's colour copy with its opt-in repairs, and its
+// tables: one 128-byte table per slot {colour T#, HLX colour T#, depth T#, exposure T#} (kept with the slot until its
+// retire point, as the slot's own tables).
+constexpr uint64_t kCodePssrPack   = 0x21000; // (up to 0x800 bytes)
+constexpr uint64_t kPssrPackTables = 0x21800;
+// (KYTY_PSSR_TONEMAP_BRIDGE) pssr_tm_unpack_a0.s, the inverse of pssr_pack.s's exposure compression into the title's
+// output; per slot the exposure the frame was compressed with (16 bytes, pack.s from the exposure image) and 192 bytes
+// of tables: the unpack's {HLX output T#, title output T#, exposure T#} at +0, that exposure copy's table at +128.
+constexpr uint64_t kCodePssrTmUnpackA0  = 0x23800; // (up to 0x200 bytes)
+constexpr uint64_t kPssrExposureSamples = 0x23A00;
+constexpr uint64_t kPssrTmTables        = 0x24000;
+constexpr uint64_t kPssrTmTableBytes    = 192;
+constexpr uint64_t kControlSize  = 0x27000;
+static_assert(kPssrTables + kPssrTableCount * 128u <= kCodePssrPack && kPssrPackTables + kSlots * 128u <= kCodePssrTmUnpackA0 &&
+              kPssrExposureSamples + kSlots * 16u <= kPssrTmTables && kPssrTmTables + kSlots * kPssrTmTableBytes <= kControlSize);
+// (KYTY_GTA_TEMPORAL) The early reactive-mask copy: one 64-byte table per slot, after the composite tables.
+constexpr uint64_t kEarlyMaskTables = 0x1F000;
+static_assert(kCompositeWideTables + kSlots * kCompositeWideBytes <= kEarlyMaskTables && kEarlyMaskTables + kSlots * 64u <= kControlSize);
 // (2026-11-28) Early guides: the TAA pass's depth/motion copies into HLX's regions, two 64-byte tables per slot.
 constexpr uint64_t kEarlyTables  = 0xB000;
 static_assert(kTables + kSlots * kTablesPerSlot * 64u <= kEarlyTables && kEarlyTables + kSlots * 128u <= kFlags);
@@ -427,6 +505,15 @@ std::mutex                            g_mutex;
 std::map<uint64_t, Snapshot>          g_building;
 std::deque<std::shared_ptr<Snapshot>> g_pending;
 std::map<uint64_t, std::shared_ptr<Snapshot>> g_inflight;
+// (KYTY_NATIVE_PSSR=hlx-hdr) A PSSR boundary's unpack reads the helper's output after the gate: its slot's tables and the
+// helper's imports stay until its retire point passes (OutputComplete). Per slot the id of the HLX boundary or of the
+// spatial write still reading. Under g_mutex.
+std::array<uint64_t, kSlots> g_pssr_readers {}, g_pssr_spatial {};
+// (KYTY_PSSR_TONEMAP_BRIDGE) Per slot whether its HLX boundary went through the bridge (its exposure is in
+// kPssrExposureSamples), and the exposure of the last bridged frame that retired. Under g_mutex.
+std::array<bool, kSlots> g_pssr_slot_tm {};
+float                    g_pssr_last_exposure = 0.0f;
+uint64_t                 g_pssr_exposure_resets = 0;
 uint64_t                              g_sequence = 0;
 
 uint32_t BytesPerElement(uint32_t format) {
@@ -571,7 +658,7 @@ std::string HlxTierNote() { // from Status() (the menu), never per frame
 // KYTY_UPSCALER_FIT=1 (default off; upscaler memory diet, upscaler-memory-diet.md): the six shared textures, and with
 // them every server's context (all three size theirs from the layout), take the job's extents instead of
 // max(extent, output, 3840x2160): inputs the title's own render target (a dynamic-resolution title moves its viewport
-// inside it), the output its output target. Measured, no game (native_fsr3_bench, 2026-12-12): FSR 3.1 (Kyty)
+// inside it), the output its output target. Measured, no game (native_fsr3_bench, 2026-12-12): FSR 3.1.4 (Kyty)
 // 706 -> 334 MiB, HLX FSR 4 677 -> 477 MiB for Demon's Souls' 2560x1440 job.
 // A later frame larger than the layout keeps the title's own output (as without the switch) and is counted; after
 // kFitMisses consecutive ones the server is retired (TeardownHlx frees everything first) and the next invocation sets
@@ -774,7 +861,7 @@ std::string SpawnHlxServer() {
 
 void FreeImports(const std::vector<uint64_t>& handles);
 
-bool ConnectHlx(uint64_t total) {
+bool ConnectHlx(uint64_t total, uint32_t pssr_flags) {
 	g_server_state = 1;
 	int s          = -1;
 	auto cleanup   = [&]() {
@@ -808,7 +895,7 @@ bool ConnectHlx(uint64_t total) {
 		~Result() { g_server_state = ok ? 2 : -1; }
 	} result;
 	if (g_upscaler.load() == static_cast<int>(UpscalerKind::Fsr3)) {
-		// FSR 3.1 (Kyty): the in-process server, the same protocol over a socketpair.
+		// FSR 3.1.4 (Kyty): the in-process server, the same protocol over a socketpair.
 		s = Fsr3::Start([](const char* line) { LogJson("%s", line); });
 		if (s < 0) {
 			return false;
@@ -850,11 +937,22 @@ bool ConnectHlx(uint64_t total) {
 	if (Prof().taa && Prof().taa_hlx_flags != 0) l.flags = Prof().taa_hlx_flags; // (the TAA title's depth / HDR conventions)
 	CalibratedHlxFlags(&l.flags); // (a calibrated static TAA: its measured depth convention)
 	g_layout_hdr.store(CompositeHdr() ? 1 : 0);
-	if (CompositeLdr() && CompositeRouteWanted()) l.flags &= ~(0x1u | 0x20u); // (display-referred scene: no HDR, no auto exposure)
+	if (GtaTemporalWanted() && CompositeLdr() && CompositeRouteWanted()) {
+		// (KYTY_GTA_TEMPORAL) The display-referred scene is gamma-encoded; FidelityFX's LDR default is linear. FSR 4 (HLX FSR 4
+		// and Full) gets the perceptual-colour flag: GTA VI's calibrated 0x79 becomes 0x158. DLSS (its LDR mode expects
+		// encoded colour already) and FSR 3.1.4 (Kyty) get 0x58, as without the switch. (David's 68c0ce0f5.)
+		const auto backend = static_cast<UpscalerKind>(g_upscaler.load());
+		l.flags = Temporal::DisplayFlags(l.flags, backend == UpscalerKind::Hlx || backend == UpscalerKind::HlxFull);
+	} else if (CompositeLdr() && CompositeRouteWanted()) {
+		l.flags &= ~(0x1u | 0x20u); // (display-referred scene: no HDR, no auto exposure)
+	}
 	if (const char* f = std::getenv("KYTY_NATIVE_UPSCALER_HLX_FLAGS")) l.flags = static_cast<uint32_t>(std::strtoul(f, nullptr, 0));
+	if (pssr_flags != 0) l.flags = pssr_flags; // (KYTY_NATIVE_PSSR=hlx-hdr: the PSSR Request's conventions, PssrBridge::HlxFlags)
+	g_layout_flags.store(l.flags, std::memory_order_release);
 	// HLX pipelining: notes for any of the three switches, early start for its own. A server without them ignores pad.
 	// The in-process FSR 3.1 server gets none of it.
-	const bool pipelining = g_upscaler.load() != static_cast<int>(UpscalerKind::Fsr3);
+	// (KYTY_NATIVE_PSSR=hlx-hdr: none of it either; its boundary is released at Done.)
+	const bool pipelining = g_upscaler.load() != static_cast<int>(UpscalerKind::Fsr3) && pssr_flags == 0;
 	l.pad = pipelining ? ((HlxPrerecordWanted() || EarlyReleaseWanted() || EarlyStartOn() ? Wire::kLayoutWantSubmitted : 0u) |
 	                      (EarlyStartOn() ? Wire::kLayoutEarlyStart : 0u))
 	                   : 0u;
@@ -878,7 +976,15 @@ bool ConnectHlx(uint64_t total) {
 	m.msg_controllen = sizeof(ctl);
 	int  fds[6]      = {-1, -1, -1, -1, -1, -1};
 	bool got         = false;
-	if (recvmsg(s, &m, MSG_CMSG_CLOEXEC) == sizeof(rep) && rep.status == 0) {
+	const ssize_t rn = recvmsg(s, &m, MSG_CMSG_CLOEXEC);
+	if ((rn == static_cast<ssize_t>(sizeof(rep)) || rn == static_cast<ssize_t>(Wire::kLayoutReplyV1)) && rep.status == 0) {
+		// (an older helper's reply ends before runs: unknown, G50)
+		const bool known = rn == static_cast<ssize_t>(sizeof(rep)) && rep.runs_magic == Wire::kRunsMagic;
+		g_hlx_runs       = known ? rep.runs : static_cast<uint32_t>(Wire::kRunsUnknown);
+		{
+			std::lock_guard lock(g_hlx_runs_mutex);
+			g_hlx_runs_why = known ? std::string(rep.why, strnlen(rep.why, sizeof(rep.why))) : std::string();
+		}
 		if (auto* c = CMSG_FIRSTHDR(&m); c != nullptr && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(fds))) {
 			std::memcpy(fds, CMSG_DATA(c), sizeof(fds));
 			got = true;
@@ -907,7 +1013,8 @@ bool ConnectHlx(uint64_t total) {
 	timeval tv {0, 500000}; // a frame the server cannot finish in 0.5 s keeps the title's FSR3 output
 	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	g_hlx = s;
-	LogJson("{\"event\":\"hlx_connected\",\"flags\":\"0x%x\"}", l.flags);
+	LogJson("{\"event\":\"hlx_connected\",\"flags\":\"0x%x\",\"runs\":\"%s\"}", l.flags,
+	        g_hlx_runs.load() == Wire::kRunsVulkan ? "vulkan" : g_hlx_runs.load() == Wire::kRunsD3d12 ? "d3d12" : "unknown");
 	if (g_upscaler.load() == static_cast<int>(UpscalerKind::Hlx) && g_hlx_spawned_full.load() != 1) {
 		HlxTierStart(); // (HLX FSR 4 only: Full, DLSS and FSR 3.1 have no tiers)
 	}
@@ -963,6 +1070,10 @@ bool EnsureControl() {
 	std::memcpy(control.cpu + kCodeFgHudless, k_upscaler_fg_hudless, sizeof(k_upscaler_fg_hudless));
 	static_assert(sizeof(k_upscaler_cal_luma) <= 0x200 && kCodeCalLuma + 0x200 <= kCalTables && kCalTables + 0x300 <= kControlSize);
 	std::memcpy(control.cpu + kCodeCalLuma, k_upscaler_cal_luma, sizeof(k_upscaler_cal_luma));
+	static_assert(sizeof(k_upscaler_pssr_pack) <= 0x800 && kCodePssrPack + 0x800 <= kPssrPackTables);
+	std::memcpy(control.cpu + kCodePssrPack, k_upscaler_pssr_pack, sizeof(k_upscaler_pssr_pack));
+	static_assert(sizeof(k_upscaler_pssr_tm_unpack_a0) <= 0x200 && kCodePssrTmUnpackA0 + 0x200 <= kPssrExposureSamples);
+	std::memcpy(control.cpu + kCodePssrTmUnpackA0, k_upscaler_pssr_tm_unpack_a0, sizeof(k_upscaler_pssr_tm_unpack_a0));
 	*reinterpret_cast<volatile uint32_t*>(control.cpu + kRefDone)      = 0;
 	*reinterpret_cast<volatile uint32_t*>(control.cpu + kRefDone + 4u) = 0;
 	__builtin_ia32_sfence();
@@ -1005,8 +1116,13 @@ bool InitDevice(const Snapshot& s) {
 	g_fit_out_extent.store(false); // (set below only when this layout's output took the target's extent)
 	for (unsigned i = 0; i < kResCount; i++) {
 		// A TAA title supplies no reactive / composition masks: HLX gets its own, cleared every frame (clear1.s).
-		const bool mask = GetMode() == Mode::Hlx && Prof().taa && (i == kReactive || i == kComposition) && !s.res[i].present;
-		if (i == kExposure || (!mask && (!s.res[i].present || !Plain2D(s.res[i].t))) ||
+		// (KYTY_GTA_TEMPORAL: the reactive region keeps this layout when the title's own mask is present; the TAA pass copies
+		// that mask into it, a frame without one gets the clear.)
+		const bool mask = GetMode() == Mode::Hlx && Prof().taa && (i == kReactive || i == kComposition) &&
+		                  (!s.res[i].present || (i == kReactive && GtaTemporalWanted()));
+		// (KYTY_NATIVE_PSSR=hlx-hdr: a PSSR packet's images are copied through their own T#s, which convert any 2D view.)
+		const bool pssr = s.stage == kPssrStage;
+		if (i == kExposure || (!mask && (!s.res[i].present || (!pssr && !Plain2D(s.res[i].t)))) ||
 		    (GetMode() == Mode::Hlx && (i == kDilatedMotion || i == kDilatedDepth))) {
 			continue;
 		}
@@ -1018,8 +1134,12 @@ bool InitDevice(const Snapshot& s) {
 				r.w = level.first;
 				r.h = level.second;
 			}
+			if (pssr) { // the packet's render size (the clear runs over it)
+				r.w = s.Field<uint32_t>(0x6f8);
+				r.h = s.Field<uint32_t>(0x6fc);
+			}
 			full_bytes(r.w, r.h, 1);
-			if (fit && !fixed) fit_size(r, s.res[kColor].t.Width5() + 1u, s.res[kColor].t.Height5() + 1u, need_in); // (the colour's extent)
+			if (fit && !fixed && !pssr) fit_size(r, s.res[kColor].t.Width5() + 1u, s.res[kColor].t.Height5() + 1u, need_in); // (the colour's extent)
 			r.format = 1; // 8_UNORM
 			r.bpp    = 1;
 			r.pitch  = ((r.w * r.bpp + 255u) & ~255u) / r.bpp;
@@ -1035,6 +1155,20 @@ bool InitDevice(const Snapshot& s) {
 			r.h = std::max<uint32_t>(r.h, 2160);
 		}
 		const uint32_t base_w = r.w, base_h = r.h; // (before a preset or the output setting sizes it)
+		if (pssr) {
+			// The packet's render size for the inputs, its context's output size for the output; none of the presets, output
+			// settings or KYTY_UPSCALER_FIT below. The helper's fixed formats; the copies convert through the title's T#s.
+			r.w      = i == kOutput ? out_w : s.Field<uint32_t>(0x6f8);
+			r.h      = i == kOutput ? out_h : s.Field<uint32_t>(0x6fc);
+			r.format = i == kDepth ? 22u : i == kMotion ? 29u : 71u;
+			r.bpp    = BytesPerElement(r.format);
+			full_bytes(r.w, r.h, r.bpp);
+			r.pitch  = ((r.w * r.bpp + 255u) & ~255u) / r.bpp;
+			r.offset = at;
+			r.bytes  = static_cast<uint64_t>(r.pitch) * r.h * r.bpp;
+			at       = (at + r.bytes + 0xffffu) & ~0xffffull;
+			continue;
+		}
 		if (fixed && i != kOutput) {
 			r.w = level.first;
 			r.h = level.second;
@@ -1089,7 +1223,7 @@ bool InitDevice(const Snapshot& s) {
 	if (GetMode() == Mode::Off) {
 		at = 0; // frame generation alone: its guide buffer is its own (FgInit)
 	} else if (GetMode() == Mode::Hlx) {
-		if (at == 0 || !ConnectHlx(at)) {
+		if (at == 0 || !ConnectHlx(at, s.stage == kPssrStage ? s.pssr_flags : 0u)) {
 			LogJson("{\"event\":\"error\",\"what\":\"hlx server\",\"bytes\":%llu}", static_cast<unsigned long long>(at));
 			return false;
 		}
@@ -1163,6 +1297,28 @@ void WriteCopyTable(uint64_t table_off, const ShaderTextureResource& src, const 
 	for (unsigned i = 0; i < 8; i++) {
 		p[i]     = src.fields[i];
 		p[8 + i] = dst.fields[i];
+	}
+}
+// Table for pssr_pack.s (128 bytes): source colour T# at +0, destination T# at +32, depth T# at +64 (read with mode
+// bit 0), exposure T# at +96 (read with mode bit 1). After David's c4afec49e (WritePssrPackTable).
+void WritePssrPackTable(uint64_t table_off, const ShaderTextureResource& src, const ShaderTextureResource& dst,
+                        const ShaderTextureResource& depth, const ShaderTextureResource& exposure) {
+	auto* p = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + table_off);
+	for (unsigned i = 0; i < 8; i++) {
+		p[i]      = src.fields[i];
+		p[8 + i]  = dst.fields[i];
+		p[16 + i] = depth.fields[i];
+		p[24 + i] = exposure.fields[i];
+	}
+}
+// Table for pssr_tm_unpack_a0.s (96 bytes): source T# (HLX's output) at +0, destination T# at +32, exposure T# at +64.
+void WritePssrTmUnpackTable(uint64_t table_off, const ShaderTextureResource& src, const ShaderTextureResource& dst,
+                            const ShaderTextureResource& exposure) {
+	auto* p = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + table_off);
+	for (unsigned i = 0; i < 8; i++) {
+		p[i]      = src.fields[i];
+		p[8 + i]  = dst.fields[i];
+		p[16 + i] = exposure.fields[i];
 	}
 }
 // Table for scale4_a0 (two 64-byte entries): source T#, destination T#, a bilinear clamp-to-edge S#, the scale.
@@ -1446,7 +1602,10 @@ void PoolPromoteAsync() {
 }
 
 // ---- Frame generation guides --------------------------------------------------------------------------
-std::atomic<int> g_framegen {0}; // FrameGenMode
+// (KYTY_FRAMEGEN=mako is set here: it needs no title profile, so LoadSettings may never run.)
+std::atomic<int> g_framegen {Libs::Graphics::MakoFrameGen::Selected()
+                                 ? static_cast<int>(Libs::Graphics::MakoFrameGen::DynamicSelected() ? FrameGenMode::MakoDynamic : FrameGenMode::Mako)
+                                 : 0}; // FrameGenMode
 // Memory guard. On the BC-250 the GPU's memory is the system's: Yotei holds ~12.7 GB of 15.2. Running out
 // makes the kernel evict GPU buffers under the native rings (GPU page fault, reset) and kill processes.
 // Frame generation needs about 260 MB (FidelityFX 145, guides 50, images 30, one more 4K frame 33).
@@ -1565,8 +1724,17 @@ bool GpuRoomFor(const MemState& m, long need_mib) {
 	return m.gpu < 0 || m.gpu_limit <= 0 || m.gpu + need_mib <= m.gpu_limit - 256;
 }
 void SetFgStatus(const std::string& s) {
-	std::lock_guard lock(g_fg_status_mutex);
-	g_fg_status = s;
+	{
+		std::lock_guard lock(g_fg_status_mutex);
+		if (g_fg_status == s) return;
+		g_fg_status = s;
+	}
+	// A pause (memory, pressure, HLX starting: inventory C1) is a fallback while it lasts (G47)
+	if (s.empty()) {
+		ImagePipeline::ClearFallback("framegen");
+	} else {
+		ImagePipeline::ReportFallback("framegen", FrameGenName(static_cast<FrameGenMode>(g_framegen.load())), "paused", s);
+	}
 }
 struct FgState {
 	std::atomic<int>                      state {0}; // 0 none, 1 allocating (own thread), 2 ready, -1 failed
@@ -1595,17 +1763,47 @@ bool Calibrating(); // (taa_static_v1: the title's TAA is still being calibrated
 // Guide / calibration planes hold at most this many lines: the profile's (the open-world title 1080, full resolution for the
 // image-measured jitter) while calibrating; 720 for frame generation (its factor-2 path, tested on DeS and Wolverine;
 // the open-world title's full-resolution guides gave speckled generated frames, 11-27). The buffer is sized for the larger.
+//
+// KYTY_MAKO_FG_GUIDE_LINES=<360..2160> (off by default): with MAKO FG the planes hold at most this many lines instead
+// of 720 (the profile's guide_lines does not cap it). The factor stays a whole number, ceil(h / lines): a 1080p render
+// gets 960x540 guides at 720 and 1920x1080 at 1080. MAKO builds its flow at the guide size and warps the output-sized
+// frames with it, so the cap sets the flow's resolution. Costs: the guide buffer and MAKO's flow tensor grow with the
+// lines (1080p render, 1080 lines: planes 2.2x those at 540; the flow tensor 66 MB instead of 17 MB). Read once.
+uint32_t MakoGuideLinesEnv() {
+	static const uint32_t v = [] {
+		const char* e = std::getenv("KYTY_MAKO_FG_GUIDE_LINES");
+		const long  n = e != nullptr ? std::strtol(e, nullptr, 10) : 0;
+		return n >= 360 && n <= 2160 ? static_cast<uint32_t>(n) : 0u;
+	}();
+	return v;
+}
 inline uint32_t GuideLines() {
-	return Calibrating() ? Prof().taa_guide_lines : std::min<uint32_t>(720u, Prof().taa_guide_lines);
+	if (Calibrating()) return Prof().taa_guide_lines;
+	if (const uint32_t m = MakoGuideLinesEnv(); m != 0 && IsMako(static_cast<FrameGenMode>(g_framegen.load(std::memory_order_relaxed)))) {
+		return m;
+	}
+	return std::min<uint32_t>(720u, Prof().taa_guide_lines);
+}
+// The whole-number reduction of a w x h render for the guide planes: ceil(h / GuideLines()), raised until it fits
+// the buffer made at FgInit (the lines can differ from then on: frame generation switched live between MAKO with
+// KYTY_MAKO_FG_GUIDE_LINES and another mode, or a calibration that finished).
+uint32_t GuideFactor(uint32_t w, uint32_t h) {
+	uint32_t f = std::max<uint32_t>(1, (h + GuideLines() - 1) / GuideLines());
+	while (f < 16 && g_fg.cap_h != 0 && ((w + f - 1) / f > g_fg.cap_w || (h + f - 1) / f > g_fg.cap_h)) f++;
+	return f;
 }
 // Frame generation for the presenter: on, not paused, and (a statically discovered TAA) calibrated.
 bool FgWanted() {
-	return g_framegen.load(std::memory_order_relaxed) != static_cast<int>(FrameGenMode::Off) &&
-	       !g_fg_paused.load(std::memory_order_relaxed) && !Calibrating();
+	const int m = g_framegen.load(std::memory_order_relaxed);
+	return m != static_cast<int>(FrameGenMode::Off) && !g_fg_paused.load(std::memory_order_relaxed) &&
+	       (IsMako(static_cast<FrameGenMode>(m)) || !Calibrating());
 }
-// The guide planes: for frame generation, or for the calibration (which reads them itself).
+// The guide planes: for frame generation, or for the calibration (which reads them itself). MAKO FG's program reads
+// none; Kyty's MAKO FG runtime (KYTY_MAKO_FG_RUNTIME=kyty) reads the depth and motion vectors.
 bool FgGuidesWanted() {
-	return FgWanted() || Calibrating();
+	return (FgWanted() && (!IsMako(static_cast<FrameGenMode>(g_framegen.load(std::memory_order_relaxed))) ||
+	                       Libs::Graphics::MakoFrameGen::LocalSelected())) ||
+	       Calibrating();
 }
 // KYTY_FRAMEGEN_TRIM_CAL_PLANES=1 (dmorazasanchez, 4ef35f53): the calibration's two luminance planes per guide set only
 // when the guide buffer is made while the calibration still collects (Calibrating()), not for every profile with a
@@ -1628,7 +1826,8 @@ bool FgInit(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h
 		return false;
 	}
 	// Planes are 1/factor of the render size with factor = ceil(height / 720): never more than 720 lines, and
-	// never wider than 720 lines at the largest render size's aspect (a margin for the rounding up).
+	// never wider than 720 lines at the largest render size's aspect (a margin for the rounding up). (GuideLines():
+	// the profile's lines while calibrating, KYTY_MAKO_FG_GUIDE_LINES with MAKO FG.)
 	const uint32_t rw = std::clamp<uint32_t>(render_w, 64, 8192), rh = std::clamp<uint32_t>(render_h, 64, 8192);
 	const uint32_t lines = GuideLines(); // (720; the open-world title 1080 while calibrating: full-resolution planes for the image-measured jitter)
 	g_fg.cap_h       = std::min<uint32_t>(rh, lines);
@@ -1651,8 +1850,9 @@ bool FgInit(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h
 		return false;
 	}
 	g_fg.generation.fetch_add(1);
-	LogJson("{\"event\":\"framegen_guides\",\"sets\":%d,\"capacity\":[%u,%u],\"bytes\":%llu,\"va\":\"0x%llx\"}", kFgSets, g_fg.cap_w,
-	        g_fg.cap_h, static_cast<unsigned long long>(g_fg.buf.size), static_cast<unsigned long long>(g_fg.buf.va));
+	LogJson("{\"event\":\"framegen_guides\",\"sets\":%d,\"capacity\":[%u,%u],\"lines\":%u,\"planes\":%u,\"bytes\":%llu,\"va\":\"0x%llx\"}",
+	        kFgSets, g_fg.cap_w, g_fg.cap_h, lines, g_fg.planes, static_cast<unsigned long long>(g_fg.buf.size),
+	        static_cast<unsigned long long>(g_fg.buf.va));
 	return true;
 }
 // Never allocates on the translation worker (see DeviceReady): the buffer comes from its own thread.
@@ -1668,7 +1868,14 @@ bool FgReady(const Snapshot& s) {
 			w = level.first;
 			h = level.second;
 		}
-		std::thread([w, h, out_w, out_h] { g_fg.state.store(FgInit(w, h, out_w, out_h) ? 2 : -1, std::memory_order_release); }).detach();
+		std::thread([w, h, out_w, out_h] {
+			const bool ok = FgInit(w, h, out_w, out_h);
+			g_fg.state.store(ok ? 2 : -1, std::memory_order_release);
+			if (!ok) { // (inventory C2: off for the session, the menu still showed it on)
+				ImagePipeline::ReportFallback("framegen", FrameGenName(static_cast<FrameGenMode>(g_framegen.load())), "Off",
+				                              "its guide buffer could not be set up (see the log)");
+			}
+		}).detach();
 	}
 	return st == 2;
 }
@@ -1739,7 +1946,7 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 		return;
 	}
 	const uint32_t w = s.dims[kDepth][0], h = s.dims[kDepth][1];
-	const uint32_t fit_factor = std::max<uint32_t>(1, (h + GuideLines() - 1) / GuideLines());
+	const uint32_t fit_factor = GuideFactor(w, h);
 	if ((w + fit_factor - 1) / fit_factor > g_fg.cap_w || (h + fit_factor - 1) / fit_factor > g_fg.cap_h || s.dims[kMotion] != s.dims[kDepth] ||
 	    table + 2 > kTablesPerSlot) {
 		static std::atomic<unsigned> told {0};
@@ -1788,7 +1995,7 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 	if (k < 0) {
 		return;
 	}
-	const uint32_t factor = std::max<uint32_t>(1, (h + GuideLines() - 1) / GuideLines());
+	const uint32_t factor = GuideFactor(w, h);
 	const uint32_t ow = (w + factor - 1) / factor, oh = (h + factor - 1) / factor;
 	const uint64_t depth_off = static_cast<uint64_t>(g_fg.planes) * k * g_fg.plane_bytes, motion_off = depth_off + g_fg.plane_bytes;
 	// Table (two slots): depth T#, motion T#, then a V# over each plane (4-byte elements, untyped stores).
@@ -1809,7 +2016,7 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 			p[16 + v * 4 + 3] = 4u | (5u << 3u) | (6u << 6u) | (7u << 9u) | ((fmts[v] & 0x7fu) << 12u) | (1u << 24u);
 		}
 		p[24] = w - 1u;
-		p[25] = Prof().taa_display_mirror_x && s.stage != 5 ? 1u : 0u;
+		p[25] = Prof().taa_display_mirror_x && s.stage != 5 && s.stage != kPssrStage ? 1u : 0u;
 		p[26] = FgDepthFlags() & 1u;
 		p[27] = Prof().taa_depth_linear ? 1u : 0u; // fg_guides.s converts linear view depth
 	}
@@ -1868,6 +2075,13 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 	f.near_plane = s.Field<float>(0x71c);
 	f.far_plane  = s.Field<float>(0x720);
 	f.fov_y      = s.Field<float>(0x724);
+	if (s.stage == kPssrStage && s.pssr_range[0] > 0.0f && s.pssr_range[1] > s.pssr_range[0]) {
+		// (PSSR route) The packet's depth_range: GTA VI's projection near and far planes (David's 1c53e545a matched them
+		// against the scene's projection matrix). The FOV stays the profile's: the packet carries none.
+		f.near_plane = s.pssr_range[0];
+		f.far_plane  = s.pssr_range[1];
+	}
+	if (s.stage == kPssrStage && s.pssr_fov > 0.0f) f.fov_y = s.pssr_fov; // (KYTY_PSSR_FG_LIVE_FOV: the scene's projection)
 	{
 		std::lock_guard lock(g_fg.mutex);
 		g_fg.frame[k]      = f;
@@ -2406,6 +2620,7 @@ void EarlyReleaseOff(const char* why, int err) {
 	}
 }
 bool EarlyRelease(const Snapshot& s) {
+	if (s.stage == kPssrStage) return false; // (KYTY_NATIVE_PSSR=hlx-hdr: released at Done only)
 	if (!g_early_ok.load(std::memory_order_relaxed) || g_hlx_out_fd < 0) {
 		return false;
 	}
@@ -2600,6 +2815,9 @@ void MaybeRetireHlx() {
 		for (const auto& [id, snap]: g_inflight) {
 			if (snap->gated) return;
 		}
+		for (const uint64_t reader: g_pssr_readers) { // (KYTY_NATIVE_PSSR=hlx-hdr: an unpack not yet past its retire point)
+			if (reader != 0) return;
+		}
 	}
 	if (MonoSec() - g_hlx_last_release.load() < 1.0) return;
 	TeardownHlx();
@@ -2654,9 +2872,10 @@ void Worker() {
 		f.meters_per_unit = s.Field<float>(0x728);
 		f.sharpen         = s.Field<uint8_t>(0x708);
 		f.sharpness       = s.Field<float>(0x70c);
-		// FSR 3.1 (Kyty): the player's RCAS sharpness for this game, else (-1) what the title passes its own upscaler
-		// (a TAA title passes none: TaaCapture fills its description with sharpening off).
-		if (const int sharp = g_sharpness.load(); up == static_cast<int>(UpscalerKind::Fsr3) && sharp >= 0) {
+		// A Kyty upscaler (FSR 3.1's RCAS, the HLX helper's FSR 4 and DLSS sharpening, hlx_server.cpp): the Sharpening
+		// row's for this game, else (-1, Game) what the title passes its own upscaler (a TAA title passes none:
+		// TaaCapture fills its description with sharpening off).
+		if (const int sharp = g_sharpness.load(); up != static_cast<int>(UpscalerKind::Game) && sharp >= 0) {
 			f.sharpen   = sharp > 0 ? 1u : 0u;
 			f.sharpness = static_cast<float>(sharp) / 10.0f;
 		}
@@ -2808,6 +3027,7 @@ void Worker() {
 		const Mode mode = GetMode();
 		if (!w.reached) {
 			if (prepared_id == s->id) cancel_prepared();
+			if (s->stage == kPssrStage) g_hlx_reset.store(true); // (a PSSR frame the helper never saw: its history restarts)
 			LogJson("{\"event\":\"fallback\",\"invocation\":%llu,\"why\":\"boundary_not_reached\"}", static_cast<unsigned long long>(w.id));
 			if (!s->released_early) Release(*s, false); // (released early: its rest is on the GPU already)
 			continue;
@@ -2963,8 +3183,12 @@ void Worker() {
 				g_hlx_healthy.store(false); // FSR3 runs again from the next invocation on
 				g_hlx_good.store(0);
 				g_hlx_retire.store(true);  // and the helper's memory goes
-			} else if (g_hlx_good.fetch_add(1) + 1 >= 180) {
+			} else if (g_hlx_good.fetch_add(1) + 1 >= 180 && s->stage != kPssrStage) {
 				PoolDemoteAsync(); // FSR3's working memory has been idle for ~3 s
+			}
+			if (!ok && s->stage == kPssrStage) {
+				std::fprintf(stderr, "[native PSSR] helper failed for boundary %llu (packet %llu): spatial output\n",
+				             static_cast<unsigned long long>(s->id), static_cast<unsigned long long>(s->source_id));
 			}
 			if (!released_early) {
 				Release(*s, ok); // not ok: the unpack is skipped and the title's own FSR3 output stays
@@ -3044,13 +3268,6 @@ UpscalerKind UpscalerFromKey(const char* k) {
 	       : std::strcmp(k, "hlx_fsr4_full") == 0 ? UpscalerKind::HlxFull
 	                                              : UpscalerKind::Game;
 }
-int SharpnessFromKey(const char* v) {
-	if (std::strcmp(v, "off") == 0) return 0;
-	char*        end = nullptr;
-	const double x   = std::strtod(v, &end);
-	if (end == v || !std::isfinite(x) || x < 0.0 || x > 1.0) return -1; // "game", or anything else
-	return static_cast<int>(std::lround(x * 10.0));
-}
 // ---- The Home menu's Render resolution rows on a mapped table (loader/renderResolution.h) ----
 // The choice in effect (KYTY_RENDER_RESOLUTION at start, or the menu's), the current graphics mode's best level as a
 // probe saw it, and what ApplyLevel saw the game render (for the menu's status line).
@@ -3066,6 +3283,19 @@ RR::Choice RrChoice() {
 int  RrLevel(const RR::Choice& c); // (after TargetHeight)
 int  PresetOfLevel(int level);
 void RrResolve(uint32_t h, int32_t index, bool steady);
+// The Sharpening row to the upscaler in use: its own sharpening (g_sharpness, the frame message) and CAS off, or CAS.
+void ApplySharpen() {
+	const int  step = Libs::Graphics::PostFx::SharpenStep();
+	const bool kyty = g_upscaler.load() != static_cast<int>(UpscalerKind::Game);
+	g_sharpness     = kyty ? step : -1;
+	Libs::Graphics::PostFx::SetSharpenStep(step, kyty);
+	// Where the Sharpening row's step went (gaps.md G40): the upscaler's own (FSR 3.1's RCAS, HLX's), PostFX CAS (0..100),
+	// off, or none of ours (Game: what the game asks for). Logged at start and on each change of the row or the upscaler.
+	LogJson("{\"event\":\"sharpen\",\"step\":%d,\"to\":\"%s\",\"upscaler\":\"%s\",\"cas\":%d}", step,
+	        ImagePipeline::SharpenTarget(step, kyty), UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())),
+	        !kyty && step > 0 ? step * 10 : 0);
+}
+
 void LoadSettings() {
 	if (const char* u = std::getenv("KYTY_UPSCALER")) {
 		g_upscaler = static_cast<int>(UpscalerFromKey(u));
@@ -3079,14 +3309,13 @@ void LoadSettings() {
 		for (auto* a: {&g_upscaler, &g_auto_upscaler}) {
 			if (a->load() == static_cast<int>(UpscalerKind::HlxFull) && HlxFullMissing()) {
 				a->store(static_cast<int>(UpscalerKind::Hlx));
+				g_full_missing = true;
 				LogJson("{\"event\":\"settings\",\"hlx_full_missing\":\"dlls/hlx-full\",\"upscaler\":\"HLX FSR 4\"}");
 			}
 		}
 	}
-	// KYTY_UPSCALER_SHARPNESS (the menu file): game | off | 0.1 .. 1.0, FSR 3.1 (Kyty)'s RCAS sharpness for this game.
-	if (const char* v = std::getenv("KYTY_UPSCALER_SHARPNESS")) {
-		g_sharpness = SharpnessFromKey(v);
-	}
+	// The Sharpening row (KYTY_SHARPEN, else the former KYTY_UPSCALER_SHARPNESS: PostFx::SharpenStep) goes to the
+	// upscaler in use (ApplySharpen, at the end).
 	if (const char* o = std::getenv("KYTY_UPSCALE_OUTPUT")) { // 2160 (or native) | 1800 | 1440: HLX's output resolution
 		const int h = std::atoi(o);
 		g_output_h  = h == 1800 || h == 1440 ? h : 0;
@@ -3122,9 +3351,11 @@ void LoadSettings() {
 			             c.kind == RR::Kind::Scale ? " (the game's own until the mode's best level is found)" : "");
 		}
 	}
-	if (const char* f = std::getenv("KYTY_FRAMEGEN")) { // per-game profile: off | fsr3 | auto
+	if (const char* f = std::getenv("KYTY_FRAMEGEN")) { // per-game profile: off | fsr3 | auto | fsr3_dynamic | mako | mako_dynamic
 		g_framegen = std::strcmp(f, "fsr3") == 0 || std::strcmp(f, "auto") == 0 ? static_cast<int>(FrameGenMode::Fsr3)
 		             : std::strcmp(f, "fsr3_dynamic") == 0                      ? static_cast<int>(FrameGenMode::Fsr3Dynamic)
+		             : std::strcmp(f, "mako") == 0                              ? static_cast<int>(FrameGenMode::Mako)
+		             : std::strcmp(f, "mako_dynamic") == 0                      ? static_cast<int>(FrameGenMode::MakoDynamic)
 		                                                                        : 0;
 		g_fg_when_slow = std::strcmp(f, "auto") == 0;
 	}
@@ -3140,6 +3371,8 @@ void LoadSettings() {
 	}
 	if (Prof().taa_dynamic_framegen_only && g_framegen.load() == static_cast<int>(FrameGenMode::Fsr3)) {
 		g_framegen = static_cast<int>(FrameGenMode::Fsr3Dynamic);
+		ImagePipeline::ReportFallback("framegen_cadence", FrameGenName(FrameGenMode::Fsr3), FrameGenName(FrameGenMode::Fsr3Dynamic),
+		                              "this game's profile takes FSR 3.1.4 FG in the dynamic mode only"); // (G47 C9)
 	}
 	if (const int l = RrCompositeLevel(); l > 0) { // the render mode table's size, whatever a preset line asked
 		g_level  = l;
@@ -3155,10 +3388,11 @@ void LoadSettings() {
 		g_output_h = 0;
 	}
 	if (g_auto.load()) g_upscaler = static_cast<int>(UpscalerKind::Game); // the game's upscaler until the self-check passes
-	if (g_auto.load() || g_fg_when_slow.load()) { // frame generation starts from OnVerified
+	if ((g_auto.load() || g_fg_when_slow.load()) && !IsMako(static_cast<FrameGenMode>(g_framegen.load()))) { // frame generation starts from OnVerified
 		g_auto_framegen = g_framegen.load();
 		g_framegen      = static_cast<int>(FrameGenMode::Off);
 	}
+	ApplySharpen(); // (before the settings line, so its "sharpness" is the step in effect: G40)
 	LogJson("{\"event\":\"settings\",\"upscaler\":\"%s\",\"auto\":%d,\"preset\":\"%s\",\"level\":%d,\"output_h\":%d,\"sharpness\":%d,\"framegen\":\"%s\"}",
 	        UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())), g_auto.load() ? 1 : 0, PresetName(static_cast<Preset>(g_preset.load())),
 	        g_level.load(), g_output_h.load(), g_sharpness.load(),
@@ -3285,12 +3519,15 @@ const char* UpscalerName(UpscalerKind u) {
 	// taa_paths_v1 profile, else the FSR3 passes the profile matched. Without a profile Kyty does not know.
 	if (u == UpscalerKind::Hlx) return "HLX FSR 4.1.2 Lite";
 	if (u == UpscalerKind::HlxDlss) return "HLX DLSS (Model E)";
-	if (u == UpscalerKind::Fsr3) return "FSR 3.1 (Kyty)";
+	if (u == UpscalerKind::Fsr3) return "FSR 3.1.4 (Kyty)";
 	if (u == UpscalerKind::HlxFull) return "HLX FSR 4.1.2 Full";
 	return !Prof().usable ? "Game default" : Prof().taa ? "Game default (TAA)" : "Game default (FSR3)";
 }
 bool UpscalerAvailable(UpscalerKind u) {
 	return u != UpscalerKind::HlxFull || !HlxFullMissing();
+}
+bool HlxDlssBuilt() {
+	return !HlxDlssMissing(); // (checked at each call: the Decky plugin may build it before a game)
 }
 namespace {
 // The output height presets are relative to: HLX's chosen output resolution, else the title's (4K) output.
@@ -3522,6 +3759,33 @@ Settings CurrentSettings() {
 	return {static_cast<UpscalerKind>(g_upscaler.load()), static_cast<Preset>(g_preset.load()), g_level.load(), g_output_h.load(),
 	        g_sharpness.load()};
 }
+int Sharpen() {
+	return Libs::Graphics::PostFx::SharpenStep();
+}
+void SetSharpen(int step) {
+	Libs::Graphics::PostFx::SetSharpenStep(step, false);
+	ApplySharpen(); // (to the upscaler in use; the game's own on a title without a profile)
+}
+int Despeckle() {
+	return DespeckleMode();
+}
+void SetDespeckle(int mode) {
+	DespeckleStore(std::clamp(mode, 0, 2));
+}
+// The composite route matches the profile's SDR composite only: in HDR the title runs its HDR pass, which the profile
+// does not have, and the route never takes it (TakeComposite: variant -1), so the game's own picture shows (G47 A2).
+bool CompositeSdrOnly() {
+	return Prof().taa_composite_hash != 0 && Prof().taa_composite_hash_hdr == 0;
+}
+bool FullAskedMissing() {
+	return g_full_missing.load();
+}
+bool FgDynamicOnly() {
+	return Prof().taa_dynamic_framegen_only;
+}
+bool DespeckleApplies(UpscalerKind u) {
+	return u != UpscalerKind::Game && Prof().taa_composite_table; // (every upscaler but the title's own, on the composite route)
+}
 
 // Starting HLX (a Wine/vkd3d helper with the network loaded) takes RAM, which on this machine is the GPU's too.
 // Measured helper footprints: HLX FSR 4 ~520 MB and HLX DLSS ~585 MB at 4K output, HLX FSR 4 ~460 MB at 1440p.
@@ -3546,6 +3810,8 @@ void ApplySettings(const Settings& in) {
 			g_up_note = std::string(UpscalerName(in.upscaler)) + " is not in this HelixSR release (no dlls/hlx-full).";
 		}
 		LogJson("{\"event\":\"settings\",\"refused\":\"%s\",\"why\":\"missing\"}", UpscalerName(in.upscaler));
+		ImagePipeline::ReportFallback("upscaler", UpscalerName(in.upscaler), UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())),
+		                              "not in this Kyty or HelixSR release");
 		return;
 	}
 	if (in.upscaler != UpscalerKind::Game && static_cast<int>(in.upscaler) != g_upscaler.load() &&
@@ -3564,6 +3830,8 @@ void ApplySettings(const Settings& in) {
 			}
 			LogJson("{\"event\":\"settings\",\"refused\":\"%s\",\"why\":\"gpu_limit\",\"gpu_mib\":%ld,\"gpu_limit_mib\":%ld}", UpscalerName(in.upscaler),
 			        ms.gpu, ms.gpu_limit);
+			ImagePipeline::ReportFallback("upscaler", UpscalerName(in.upscaler), UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())),
+			                              "the GPU memory limit (" + std::to_string(ms.gpu) + " of " + std::to_string(ms.gpu_limit) + " MiB in use)");
 			return;
 		}
 		if (free_mib >= 0) { // (every start: a few seconds of the stand-in output are fine, the lower peak is not optional)
@@ -3582,6 +3850,8 @@ void ApplySettings(const Settings& in) {
 				}
 				LogJson("{\"event\":\"settings\",\"refused\":\"%s\",\"why\":\"memory\",\"available_mib\":%ld,\"reclaimable_mib\":%ld}",
 				        UpscalerName(in.upscaler), free_mib, reclaim);
+				ImagePipeline::ReportFallback("upscaler", UpscalerName(in.upscaler), UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())),
+				                              "not enough free memory (" + std::to_string(free_mib) + " MiB)");
 				return;
 			}
 			PoolDemoteAsync(); // room first (FSR3 is skipped from now on; it comes back if HLX fails or is switched off)
@@ -3594,6 +3864,7 @@ void ApplySettings(const Settings& in) {
 		std::lock_guard lock(g_up_note_mutex);
 		g_up_note.clear();
 	}
+	if (static_cast<int>(in.upscaler) != g_upscaler.load()) g_full_missing = false; // (another choice: Full is no longer the one asked)
 	const int output_h = in.output_h == 1800 || in.output_h == 1440 ? in.output_h : 0;
 	int       level    = in.preset == Preset::Custom ? in.level : PresetLevelFor(in.preset, TargetHeight(in.upscaler, output_h));
 	if (const int l = RrCompositeLevel(); l > 0) level = l; // (the render mode table's size holds until the next start)
@@ -3615,7 +3886,9 @@ void ApplySettings(const Settings& in) {
 	g_preset    = static_cast<int>(in.preset);
 	g_level     = level;
 	g_output_h  = output_h;
-	g_sharpness = in.sharpness >= 0 && in.sharpness <= 10 ? in.sharpness : -1; // (live: the next frame's)
+	// (live: the next frame's) A sharpness other than the one in use is the former menu's FSR 3.1 row (KYTY_MENU_LEGACY).
+	if (in.sharpness != g_sharpness.load()) Libs::Graphics::PostFx::SetSharpenStep(in.sharpness >= 0 && in.sharpness <= 10 ? in.sharpness : -1, false);
+	ApplySharpen();
 	LogJson("{\"event\":\"settings\",\"upscaler\":\"%s\",\"preset\":\"%s\",\"level\":%d,\"output_h\":%d,\"sharpness\":%d}",
 	        UpscalerName(in.upscaler), PresetName(in.preset), level, output_h, g_sharpness.load());
 }
@@ -3726,6 +3999,28 @@ void WriteRuntimeResults(bool verified) {
 	}
 }
 
+// KYTY_FRAMEGEN=auto: frame generation `fg` starts once the title runs slow. `frames` counts completed real frames
+// (TAA route: verified upscaler invocations; PSSR route: packets handed to the upscaler). Blocks: run on its own thread.
+void FgWhenSlow(int fg, const std::atomic<int>& frames) {
+	// Real frames a second = completed upscaler invocations a second (one per frame). Measured once the
+	// upscaler has settled (an HLX start takes ~10 s), then every 10 s until the title is slow or the menu
+	// changes frame generation; once on, it stays on.
+	const int changes = g_fg_changes.load();
+	std::this_thread::sleep_for(std::chrono::seconds(15));
+	for (int window = 0; g_fg_changes.load() == changes; window++) {
+		const int    n0 = frames.load();
+		const double t0 = MonoSec();
+		std::this_thread::sleep_for(std::chrono::seconds(10));
+		const double fps = (frames.load() - n0) / (MonoSec() - t0);
+		if (window < 3 || window % 30 == 0) LogJson("{\"event\":\"auto_framegen\",\"real_fps\":%.1f}", fps);
+		if (fps > 1.0 && fps < kFgAutoBelowFps && g_fg_changes.load() == changes) {
+			SetFrameGen(static_cast<FrameGenMode>(fg));
+			LogJson("{\"event\":\"auto\",\"framegen\":\"%s\",\"real_fps\":%.1f}", FrameGenName(static_cast<FrameGenMode>(fg)), fps);
+			break;
+		}
+	}
+}
+
 void OnVerified() {
 	LogJson("{\"event\":\"runtime_check\",\"verified\":1,\"invocations\":%d,\"rejected\":%d,\"mismatches\":%d}", g_verified_n.load(),
 	        g_rejected_n.load(), g_mismatch_n.load());
@@ -3744,23 +4039,7 @@ void OnVerified() {
 			SetFrameGen(static_cast<FrameGenMode>(fg));
 			LogJson("{\"event\":\"auto\",\"framegen\":\"%s\"}", FrameGenName(static_cast<FrameGenMode>(fg)));
 		} else if (fg != 0) {
-			// Real frames a second = completed upscaler invocations a second (one per frame). Measured once the
-			// upscaler has settled (an HLX start takes ~10 s), then every 10 s until the title is slow or the menu
-			// changes frame generation; once on, it stays on.
-			const int changes = g_fg_changes.load();
-			std::this_thread::sleep_for(std::chrono::seconds(15));
-			for (int window = 0; g_fg_changes.load() == changes; window++) {
-				const int    n0 = g_verified_n.load();
-				const double t0 = MonoSec();
-				std::this_thread::sleep_for(std::chrono::seconds(10));
-				const double fps = (g_verified_n.load() - n0) / (MonoSec() - t0);
-				if (window < 3 || window % 30 == 0) LogJson("{\"event\":\"auto_framegen\",\"real_fps\":%.1f}", fps);
-				if (fps > 1.0 && fps < kFgAutoBelowFps && g_fg_changes.load() == changes) {
-					SetFrameGen(static_cast<FrameGenMode>(fg));
-					LogJson("{\"event\":\"auto\",\"framegen\":\"%s\",\"real_fps\":%.1f}", FrameGenName(static_cast<FrameGenMode>(fg)), fps);
-					break;
-				}
-			}
+			FgWhenSlow(fg, g_verified_n);
 		}
 	}).detach();
 }
@@ -3840,12 +4119,13 @@ std::string Status() {
 		std::snprintf(line, sizeof(line), "%s, %s", UpscalerName(UpscalerKind::Game), size);
 	} else if (static_cast<UpscalerKind>(g_upscaler.load()) == UpscalerKind::HlxDlss && HlxDlssMissing()) {
 		std::snprintf(line, sizeof(line), "%s is not set up on this PC yet: the next game start sets it up (a few "
-		              "minutes, needs internet). Game FSR3 is running", hlx);
+		              "minutes, needs internet). %s is running", hlx, UpscalerName(UpscalerKind::Game));
 	} else if (!g_hlx_healthy.load()) {
-		std::snprintf(line, sizeof(line), "%s stopped after an error; game FSR3 is running (%s)", hlx, size);
+		std::snprintf(line, sizeof(line), "%s stopped after an error; %s is running (%s)", hlx, UpscalerName(UpscalerKind::Game), size);
 	} else if (g_server_state.load() == -1 || g_dev.state.load() == -1) {
-		std::snprintf(line, sizeof(line), "%s could not start (see %s); game FSR3 is running", hlx,
-		              static_cast<UpscalerKind>(g_upscaler.load()) == UpscalerKind::Fsr3 ? "the emulator log, fsr3_error" : "logs/hlx_server-*.log");
+		std::snprintf(line, sizeof(line), "%s could not start (see %s); %s is running", hlx,
+		              static_cast<UpscalerKind>(g_upscaler.load()) == UpscalerKind::Fsr3 ? "the emulator log, fsr3_error" : "logs/hlx_server-*.log",
+		              UpscalerName(UpscalerKind::Game));
 	} else if (Calibrating()) {
 		std::snprintf(line, sizeof(line), "%s: measuring this game's TAA (first run only, about a minute of play): game TAA meanwhile", hlx);
 	} else if (g_dev.state.load() != 2) {
@@ -3857,6 +4137,75 @@ std::string Status() {
 		std::snprintf(line, sizeof(line), "%s, %s, %.1f ms", hlx, size, static_cast<double>(g_last_hlx_ms.load()));
 	}
 	return line;
+}
+
+// The upscaler row's fallback (gaps.md G47): what runs when it is not the upscaler asked for, from the same state
+// Status() reads, into ImagePipeline's store (the menu's status line, notice and plan file); cleared when it runs as
+// asked. The Sharpening row follows what runs (inventory F1): with the title's own upscaler running in place of Kyty's,
+// PostFX CAS takes the step; back on Kyty's, its own sharpening again. Window thread, every half second at most.
+void FallbackTick() {
+	using Clock = std::chrono::steady_clock;
+	static Clock::time_point last {};
+	static bool              cas_stand_in = false;
+	const auto               now = Clock::now();
+	if (now - last < std::chrono::milliseconds(500) || !TitleSupported()) return;
+	last                 = now;
+	const auto  up       = static_cast<UpscalerKind>(g_upscaler.load());
+	const char* asked    = g_full_missing.load() ? UpscalerName(UpscalerKind::HlxFull) : UpscalerName(up);
+	const char* game     = UpscalerName(UpscalerKind::Game);
+	std::string running, why;
+	if (up != UpscalerKind::Game) {
+		if (!RuntimeVerified() && g_fail_written.load()) {
+			std::lock_guard lock(g_check_mutex);
+			running = game, why = "the live inputs did not match the profile (" + g_check_reason + ")";
+		} else if (!RuntimeVerified()) {
+			// (the self-check runs: the title's own meanwhile, as designed; not a fallback yet)
+		} else if (up == UpscalerKind::HlxDlss && HlxDlssMissing()) {
+			running = game, why = "HLX DLSS is not set up yet (the next start sets it up)";
+		} else if (!g_hlx_healthy.load()) {
+			running = game, why = "it stopped after an error";
+		} else if (g_server_state.load() == -1 || g_dev.state.load() == -1) {
+			running = game, why = "it could not start";
+		} else if (Calibrating()) {
+			running = game, why = "measuring this game's TAA (first run only, about a minute)";
+		} else if (const std::string tier = up == UpscalerKind::Hlx ? HlxTierNote() : std::string(); !tier.empty()) {
+			running = std::string(asked) + " on " + tier, why = "HelixSR's skip list (HLX_FSR_skip.txt)";
+		} else if (CompositeSdrOnly() && g_title_hdr.load() && GetMode() == Mode::Hlx) {
+			// (an explicit choice in HDR; the run script turns the title-defaults' one to the game's own: A2)
+			running = game, why = "HDR output, and the game's profile has no HDR composite";
+		} else if (g_full_missing.load()) {
+			running = UpscalerName(UpscalerKind::Hlx), why = "HLX FSR 4.1.2 Full is not in this HelixSR release";
+		}
+	}
+	// The HLX DLSS backend row (G50): Vulkan asked, the helper says it serves on D3D12 (an older helper says nothing:
+	// unknown, not reported). The helper reads KYTYPS5_HLX_BACKEND, else KYTY_HLX_BACKEND (hlx_vulkan.cpp).
+	{
+		const char* b = std::getenv("KYTYPS5_HLX_BACKEND");
+		if (b == nullptr || b[0] == '\0') b = std::getenv("KYTY_HLX_BACKEND");
+		const bool vulkan_asked = b != nullptr && std::strcmp(b, "vulkan") == 0;
+		if (vulkan_asked && up == UpscalerKind::HlxDlss && g_hlx >= 0 && g_hlx_runs.load() == Wire::kRunsD3d12) {
+			std::string w;
+			{
+				std::lock_guard lock(g_hlx_runs_mutex);
+				w = g_hlx_runs_why;
+			}
+			ImagePipeline::ReportFallback("hlx_backend", "Vulkan", "D3D12", w.empty() ? "the helper did not take its Vulkan route" : w);
+		} else {
+			ImagePipeline::ClearFallback("hlx_backend");
+		}
+	}
+	if (running.empty()) {
+		ImagePipeline::ClearFallback("upscaler");
+	} else {
+		ImagePipeline::ReportFallback("upscaler", asked, running, why);
+	}
+	const bool stand_in = running == game;
+	if (stand_in) Libs::Graphics::PostFx::SetSharpenStep(Libs::Graphics::PostFx::SharpenStep(), false); // (CAS at step * 10; also after a row change)
+	if (stand_in != cas_stand_in) {
+		cas_stand_in = stand_in;
+		if (!stand_in) ApplySharpen();
+		LogJson("{\"event\":\"sharpen\",\"follows\":\"%s\"}", stand_in ? "the title's own upscaler (CAS)" : "Kyty's upscaler");
+	}
 }
 
 bool Enabled() {
@@ -4368,6 +4717,9 @@ bool                       g_consumer_out_valid = false;
 std::map<uint64_t, bool>   g_consumer_shaders; // under g_taa_mutex
 double                    g_composite_time = 0;
 uint64_t                  g_early_guides    = 0; // the TAA invocation whose depth/motion HLX's regions hold, under g_mutex
+uint64_t                  g_early_mask      = 0; // (KYTY_GTA_TEMPORAL) the TAA invocation whose mask HLX's reactive region holds, under g_mutex
+Temporal::History         g_temporal_history;    // (KYTY_GTA_TEMPORAL) the last frame handed to the upscaler, under g_mutex
+uint64_t                  g_temporal_frames = 0, g_temporal_resets = 0; // (its log line), under g_mutex
 // KYTY_HLX_EARLY_GUIDES=0: the composite copies depth and motion itself, as before (the title has reused them by then).
 bool EarlyGuidesWanted() {
 	static const bool v = [] {
@@ -4413,17 +4765,28 @@ bool CompositeKeepsTaa() {
 	const double until = g_keep_taa_until.load(std::memory_order_relaxed);
 	return until != 0 && MonoSec() < until;
 }
-// KYTY_HLX_DESPECKLE=0: the composite route copies the title's scene into HLX's colour input as it is. By default the
-// copy clamps each pixel to its 8 neighbours (despeckle4.s): the route skips the title's TAA, which would have averaged
-// away the scene's single-pixel noise (the open-world title's stochastic water reflections: black specks HLX keeps as detail).
-// KYTY_HLX_DESPECKLE=2: despeckle4g.s instead, which also caps bright pairs at the second brightest neighbour
-// (the stochastic specular glints: 1-2 pixel clumps the 8-neighbour clamp leaves).
+// Despeckle (NativeUpscaler::Despeckle; KYTY_HLX_DESPECKLE at start, the menu file's line or the env file's; the menu's
+// Despeckle row live). 0: the composite route copies the title's scene into the upscaler's colour input as it is (keeps
+// 1-pixel wires, foliage and highlights). 1 (default): the copy clamps each pixel to its 8 neighbours (despeckle4.s): the
+// route skips the title's TAA, which would have averaged away the scene's single-pixel noise (the open-world title's
+// stochastic water reflections: black specks the upscaler keeps as detail). 2: despeckle4g.s instead, which also caps
+// bright pairs at the second brightest neighbour (the stochastic specular glints: 1-2 pixel clumps the 8-neighbour clamp
+// leaves). Read per frame by the copy pass, so a change applies from the next frame.
+std::atomic<int> g_despeckle {-1}; // -1: not read from the environment yet
 int DespeckleMode() {
-	static const int v = [] {
+	int v = g_despeckle.load(std::memory_order_relaxed);
+	if (v < 0) {
 		const char* e = std::getenv("KYTY_HLX_DESPECKLE");
-		return e == nullptr ? 1 : e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1;
-	}();
+		const int   d = e == nullptr ? 1 : e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1;
+		int         expected = -1;
+		g_despeckle.compare_exchange_strong(expected, d, std::memory_order_relaxed);
+		v = g_despeckle.load(std::memory_order_relaxed);
+	}
 	return v;
+}
+void DespeckleStore(int mode) {
+	g_despeckle.store(mode, std::memory_order_relaxed);
+	LogJson("{\"event\":\"settings\",\"despeckle\":%d}", mode);
 }
 // KYTY_HLX_GLINT_RANK=1..4: the composite route's TAA stand-in clamps the jittered HDR colour, before the title's
 // bloom spreads its fireflies, between the darkest of each pixel's 8 neighbours and the RANK-th brightest
@@ -4440,7 +4803,27 @@ bool DespeckleWanted() {
 	return DespeckleMode() != 0;
 }
 bool CompositeRouteWanted() {
-	return StartupSized() && Prof().taa_composite_hash != 0 && g_level.load() > 0 && GetMode() == Mode::Hlx;
+	return StartupSized() && Prof().taa_composite_hash != 0 && g_level.load() > 0 && GetMode() == Mode::Hlx && !PssrSession();
+}
+// GTA VI's TAA-route inputs (on by default; GTA VI PPSA38500 01.002.001 only, its TAA shader be611ec637b50b49 on the
+// composite route; KYTY_GTA_TEMPORAL=0 turns them off): from dmorazasanchez's fork (68c0ce0f5, a195117ee, db9e8a254). The
+// title's R8 reactive mask at [2, 336] as the upscaler's reactive input; near/far/FOV from the title's live projection
+// matrix; creation flags 0x158 for FSR 4 on the SDR composite (perceptual colour on the display-referred scene); stricter
+// input checks (exact views, jitter and motion scale, same-frame guides, history restart on a gap). Off: the cleared
+// reactive mask and the fixed camera values as before.
+bool GtaTemporalWanted() {
+	static const bool env = [] {
+		const char* e = std::getenv("KYTY_GTA_TEMPORAL");
+		return e == nullptr || std::strcmp(e, "0") != 0;
+	}();
+	if (!env) return false;
+	static const bool title = [] {
+		std::string id, version;
+		return Loader::SystemContentParamSfoGetString("TITLE_ID", &id) && // (its other regions' IDs too: G17)
+		       std::strcmp(ImagePipeline::Catalog::CanonicalTitle(id.c_str()), "PPSA38500") == 0 &&
+		       Loader::SystemContentParamSfoGetString("APP_VER", &version) && version == "01.002.001";
+	}();
+	return title && Prof().taa_composite_table && Prof().taa_hash == 0xbe611ec637b50b49ull && !PssrSession();
 }
 template <class T>
 void SetField(Snapshot& s, unsigned o, T v) {
@@ -4554,7 +4937,7 @@ void TaaDiagLog() {
 } // namespace
 
 bool TaaWanted() {
-	return Prof().taa;
+	return Prof().taa && !PssrSession(); // (KYTY_NATIVE_PSSR=hlx-hdr: the PSSR packets are the route; no TAA work is armed)
 }
 // The translator, at a DISPATCH_INDIRECT while a TAA profile is loaded: counted only (diagnostic).
 void TaaNoteIndirect(uint64_t shader, bool compute_ring) {
@@ -4695,12 +5078,17 @@ void NoteKeepTaaShader(uint64_t shader, bool dispatch) {
 // The display-copy route: the title composites its own scene into the video-out buffer (an 8_8_8_8 surface, its
 // pixels already encoded) and blends its UI on afterwards, and HLX's composite route is not the one drawing it (then
 // TakeComposite saves the HUD-less frame itself, from HLX's output).
-bool FgHudlessDisplayWanted() {
+namespace {
+bool HudlessDisplayEnv() {
 	static const bool on = [] { // KYTY_FRAMEGEN_HUDLESS=0 (A/B runs): the display copy off, the frames as without it
 		const char* v = std::getenv("KYTY_FRAMEGEN_HUDLESS");
 		return v == nullptr || v[0] != '0';
 	}();
-	return on && Prof().taa_hl_rgba8 && !CompositeRouteWanted() && FgHudlessWanted();
+	return on;
+}
+} // namespace
+bool FgHudlessDisplayWanted() {
+	return HudlessDisplayEnv() && Prof().taa_hl_rgba8 && !CompositeRouteWanted() && FgHudlessWanted();
 }
 namespace {
 // rgba8: pack as an 8_8_8_8 display (1), as 2_10_10_10 (0), or as the profile says (-1, taa.hudless rgba8_composite).
@@ -4792,7 +5180,7 @@ bool FgHudlessReplayCopy(uint64_t display, uint32_t w, uint32_t h, uint32_t tile
 }
 
 bool FgHudlessDisplayCopy(const HudlessDisplay::DisplayTarget& target, std::vector<uint32_t>& ib) {
-	if (!FgHudlessDisplayWanted()) return false;
+	if (!FgHudlessDisplayWanted() && !FgHdrReplayWanted()) return false;
 	if (const char* why = HudlessDisplay::Refuse(target, g_fg.hl_w, g_fg.hl_h, !Prof().taa_hl_hashes_hdr.empty()); why != nullptr) {
 		static std::atomic<unsigned> refused {0};
 		if (refused.fetch_add(1) < 3) {
@@ -4849,6 +5237,16 @@ struct HdrUi {
 bool HdrUiConfigured() {
 	return !Prof().taa_hl_hashes_hdr_ui.empty() && !Prof().taa_hl_hashes_hdr.empty();
 }
+} // namespace
+
+// Not FgHudlessDisplayWanted: HLX's composite route (CompositeRouteWanted) needs the replay too. There TakeComposite
+// replaces only the scene of the HDR upscale composite (upscale_composite.hdr); the UI blend and the HDR composite run
+// after it as on the title's own path, and TakeComposite saves no HUD-less frame from HLX's scene-referred HDR output.
+bool FgHdrReplayWanted() {
+	return HudlessDisplayEnv() && Prof().taa_hl_rgba8 && FgHudlessWanted() && HdrUiConfigured() && CompositeHdr();
+}
+
+namespace {
 // (g_hdr_ui.mutex held)
 bool HdrUiBlendShader(uint64_t ps) {
 	auto it = g_hdr_ui.shaders.find(ps);
@@ -4887,7 +5285,7 @@ ShaderTextureResource HdrUiIdentity(const ShaderTextureResource& t) {
 } // namespace
 
 bool FgHdrUiSnapshot(uint64_t ps, uint64_t target, uint32_t w, uint32_t h, uint32_t format, bool dcc, std::vector<uint32_t>& ib) {
-	if (ps == 0 || target == 0 || !HdrUiConfigured() || !CompositeHdr() || !FgHudlessDisplayWanted()) return false;
+	if (ps == 0 || target == 0 || !FgHdrReplayWanted()) return false;
 	const uint64_t id = g_fg_translated.load(std::memory_order_acquire);
 	if (id == 0) return false;
 	std::lock_guard lock(g_hdr_ui.mutex);
@@ -4988,7 +5386,7 @@ bool FgHdrUiBlendReplay(const uint32_t* ud, uint32_t have, std::vector<uint32_t>
 }
 
 bool FgHdrReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib) {
-	if (ps == 0 || (have & 3u) != 3u || !HdrUiConfigured() || !CompositeHdr() || !FgHudlessDisplayWanted()) return false;
+	if (ps == 0 || (have & 3u) != 3u || !FgHdrReplayWanted()) return false;
 	const uint64_t id = g_fg_translated.load(std::memory_order_acquire);
 	if (id == 0 || g_fg.hl_last.load(std::memory_order_relaxed) == id) return false;
 	const uint64_t table = (static_cast<uint64_t>(ud[0]) | (static_cast<uint64_t>(ud[1]) << 32u)) & 0xffffffffffffull;
@@ -5288,6 +5686,7 @@ void TaaRasterCapture(uint64_t shader, const uint32_t* ud, uint32_t have, uint64
 }
 
 void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t ud_have, bool compute_ring) {
+	if (PssrSession()) return;
 	const TitleProfile& P = Prof();
 	if (P.taa && P.taa_depth_target) DepthDonorScan(shader, ud, ud_have);
 	RasterInputs raster;
@@ -5442,7 +5841,10 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 			uint32_t two[2] {};
 			if (TryRead(table + g_cal.jitter_path.offs[0], two, 8) == 8) {
 				const uint64_t block = ((static_cast<uint64_t>(two[0]) | (static_cast<uint64_t>(two[1]) << 32u)) & 0xffffffffffffull) + g_cal.jitter_path.offs[1];
-				prefetch.Add(block + jlo * 4u, (jhi - jlo + 1u) * 4u);
+				// (KYTY_GTA_TEMPORAL: the whole projection matrix the jitter sits in, dwords 16..31, for the live camera planes)
+				const bool     proj = GtaTemporalWanted() && jlo >= 16u && jhi <= 31u;
+				const uint32_t blo  = proj ? 16u : jlo, bhi = proj ? 31u : jhi;
+				prefetch.Add(block + blo * 4u, (bhi - blo + 1u) * 4u);
 			}
 		} else if (prefetched && cal && g_cal.jitter_buffer) {
 			// a buffer descriptor (V#) at the path, the floats at its base: both into the cache
@@ -5484,6 +5886,10 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 	}
 	const TitleProfile::Path*  paths[4] = {&P.taa_color, &P.taa_depth, &P.taa_motion, &OutputPath(P)};
 	const unsigned             slot[4]  = {kColor, kDepth, kMotion, kOutput};
+	// KYTY_GTA_TEMPORAL (David's 68c0ce0f5): the stricter input checks below, only on the composite route's GTA VI TAA.
+	const bool strict = P.taa_composite_table && GtaTemporalWanted() && GetMode() == Mode::Hlx && !Calibrating();
+	bool       reused_inputs = false;
+	s.source_id = taa_index;
 	for (unsigned k = 0; k < 4; k++) {
 		uint64_t at = 0;
 		auto&    r  = s.res[slot[k]];
@@ -5507,6 +5913,7 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 				g_taa_diag[5].fetch_add(1, std::memory_order_relaxed);
 				return;
 			}
+			reused_inputs = true;
 			g_taa_diag[6].fetch_add(1, std::memory_order_relaxed);
 			break;
 		}
@@ -5520,7 +5927,9 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 			return;
 		}
 	}
-	if (P.taa_composite_table && s.res[kColor].present && s.res[kDepth].present && s.res[kMotion].present && s.res[kOutput].present) {
+	// (strict: only a real read renews the reuse window, so a run of failed reads expires after 0.5 s)
+	if (P.taa_composite_table && (!strict || !reused_inputs) && s.res[kColor].present && s.res[kDepth].present && s.res[kMotion].present &&
+	    s.res[kOutput].present) {
 		std::lock_guard lock(g_mutex);
 		for (unsigned q = 0; q < 4; q++) g_taa_good[q] = s.res[slot[q]];
 		g_taa_good_valid = true;
@@ -5532,6 +5941,24 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		if (!g_consumer_out_valid) return;
 		s.res[kOutput].t      = g_consumer_out;
 		s.res[kOutput].handle = g_consumer_out_at;
+	}
+	if (strict) {
+		// (KYTY_GTA_TEMPORAL, David's 08b86013e/a195117ee) GTA VI's per-frame R8 reactive/particle mask at [2, 336] as the
+		// upscaler's reactive input, this frame's only (a previous frame's mask is never reused): the early-guide copy
+		// below moves it into HLX's reactive region. Without a valid one the region is cleared, as without the switch.
+		TitleProfile::Path path;
+		path.ud   = 2;
+		path.offs = {336};
+		auto&          mask = s.res[kReactive];
+		uint64_t       at   = 0;
+		const uint32_t mw = s.res[kColor].t.Width5() + 1u, mh = s.res[kColor].t.Height5() + 1u;
+		if (ReadPath(ud, ud_have, path, mask.t.fields, 32, &at) &&
+		    Temporal::GtaMaskView(mask.t, s.res[kColor].t, s.res[kDepth].t, s.res[kMotion].t, s.res[kOutput].t, mw, mh)) {
+			mask.handle  = at;
+			mask.present = true;
+		} else {
+			mask = {};
+		}
 	}
 	float    jitter[2] {};
 	uint64_t ja = 0;
@@ -5593,6 +6020,7 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		bool  have_j = ReadCalFloat(ud, ud_have, g_cal.jitter_buffer, g_cal.jitter_path, g_cal.jitter_dword, &j[0]) &&
 		              ReadCalFloat(ud, ud_have, g_cal.jitter_buffer, g_cal.jitter_path, g_cal.jitter_dword_y, &j[1]);
 		if (P.taa_composite_table) have_j = JitterRecordOrPredict(taa_index, have_j, j);
+		if (strict && !have_j) return; // (KYTY_GTA_TEMPORAL) the title's TAA runs; never a zero jitter phase
 		if (have_j) {
 			const float ux = g_cal.jitter_units == Cal::JitterUnits::Uv ? static_cast<float>(rw)
 			                 : g_cal.jitter_units == Cal::JitterUnits::Ndc ? 0.5f * static_cast<float>(rw) : 1.0f;
@@ -5621,6 +6049,27 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 			scale = e;
 		}
 	}
+	if (strict) {
+		// (KYTY_GTA_TEMPORAL, David's 68c0ce0f5) Exactly the four images the route expects and a usable jitter / motion scale,
+		// or the title's TAA runs this frame.
+		if (!calibrated || !Temporal::ValidOffsets(jx, jy, mvx, mvy) ||
+		    !Temporal::GtaViews(s.res[kColor].t, s.res[kDepth].t, s.res[kMotion].t, s.res[kOutput].t, rw, rh)) {
+			static std::atomic<unsigned> told {0};
+			if (told.fetch_add(1) < 3) LogJson("{\"event\":\"temporal_reject\",\"source\":%llu,\"why\":\"inputs\"}", static_cast<unsigned long long>(taa_index));
+			return;
+		}
+		// (a195117ee) The live projection the jitter is read from: near/far planes and vertical FOV, instead of the
+		// profile's placeholders. A table-held jitter in a 4x4 matrix (dwords 16..31) only.
+		if (!g_cal.jitter_buffer && g_cal.jitter_path.offs.size() == 2 && g_cal.jitter_dword >= 16u && g_cal.jitter_dword <= 31u &&
+		    g_cal.jitter_dword_y >= 16u && g_cal.jitter_dword_y <= 31u) {
+			uint64_t proj_base = 0;
+			float    proj[16] {};
+			if (ResolvePath(ud, ud_have, g_cal.jitter_path, &proj_base) && TryRead(proj_base + 16u * 4u, proj, sizeof(proj)) == sizeof(proj) &&
+			    Temporal::ExtractReversedZCamera(proj, rw, rh, &s.camera)) {
+				s.live_camera = true;
+			}
+		}
+	}
 	SetField<float>(s, 0x6e8, jx);
 	SetField<float>(s, 0x6ec, jy);
 	SetField<float>(s, 0x6f0, mvx);
@@ -5634,9 +6083,15 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 	SetField<float>(s, 0x710, dt > 0.001 && dt < 0.1 ? static_cast<float>(dt * 1e3) : 16.6667f);
 	SetField<float>(s, 0x714, 1.0f);   // pre-exposure
 	SetField<uint8_t>(s, 0x718, dt == 0 || dt > 0.5 ? 1 : 0); // a first frame or a pause: new history
-	SetField<float>(s, 0x71c, P.taa_near);
-	SetField<float>(s, 0x720, P.taa_far);
-	SetField<float>(s, 0x724, P.taa_fov);
+	float cam_near = P.taa_near, cam_far = P.taa_far, cam_fov = P.taa_fov;
+	if (s.live_camera) { // (KYTY_GTA_TEMPORAL) in the convention of the flags the helper got (or will get: the calibrated ones)
+		uint32_t cam_flags = g_layout_flags.load(std::memory_order_acquire);
+		if (cam_flags == 0) CalibratedHlxFlags(&cam_flags);
+		Temporal::ApplyCameraPlanes(s.camera, cam_flags, &cam_near, &cam_far, &cam_fov);
+	}
+	SetField<float>(s, 0x71c, cam_near);
+	SetField<float>(s, 0x720, cam_far);
+	SetField<float>(s, 0x724, cam_fov);
 	SetField<float>(s, 0x728, 1.0f);
 	SetField<float>(s, 0x72c, scale);  // (HLX output -> the title's output; copy4_scale.s)
 	std::lock_guard guard(g_mutex);
@@ -5945,6 +6400,15 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 			}
 			return false;
 		}
+		if (GtaTemporalWanted()) {
+			// (KYTY_GTA_TEMPORAL, David's 68c0ce0f5) Only with same-frame guide copies on the graphics ring, into regions whose
+			// formats are this frame's: otherwise the title's TAA runs.
+			if (compute_ring || !EarlyGuidesWanted() || !s->res[kDepth].present || !s->res[kMotion].present) return false;
+			for (unsigned i: {kColor, kDepth, kMotion}) {
+				const auto& r = g_dev.region[i];
+				if (!r.bytes || r.w < w || r.h < h || r.format != static_cast<uint32_t>(s->res[i].t.Format())) return false;
+			}
+		}
 		const uint32_t slot = static_cast<uint32_t>(s->id % kSlots);
 		const uint64_t tab = kPassthroughTables + slot * 128u;
 		static_assert(kPassthroughTables + kSlots * 128u <= kControlSize);
@@ -5958,6 +6422,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		// The open-world title has reused their memory for other targets; the composite points HLX and frame generation at these copies.
 		std::vector<uint32_t> early;
 		g_early_guides = 0;
+		g_early_mask   = 0;
 		if (EarlyGuidesWanted() && s->res[kDepth].present && s->res[kMotion].present && g_dev.region[kDepth].bytes != 0 &&
 		    g_dev.region[kMotion].bytes != 0) {
 			unsigned k = 0;
@@ -5968,6 +6433,15 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 				EmitDispatch(early, code, et, g_dev.region[i], std::min(w, g_dev.region[i].w), std::min(h, g_dev.region[i].h), compute_ring);
 			}
 			g_early_guides = s->id;
+			// (KYTY_GTA_TEMPORAL) The title's reactive mask, read and checked in TaaCapture, into HLX's reactive region now:
+			// by the composite the title has reused its memory too. Its own table per slot (kEarlyMaskTables).
+			const auto& mr = g_dev.region[kReactive];
+			if (GtaTemporalWanted() && s->res[kReactive].present && mr.bytes != 0 && mr.format == 1u && w <= mr.w && h <= mr.h) {
+				const uint64_t et = kEarlyMaskTables + slot * 64u;
+				WriteCopyTable(et, s->res[kReactive].t, g_dev.hlx[kReactive]);
+				EmitDispatch(early, kCodeCopy1, et, mr, w, h, compute_ring);
+				g_early_mask = s->id;
+			}
 			static std::atomic<unsigned> told {0};
 			if (told.fetch_add(1) < 2) {
 				LogJson("{\"event\":\"early_guides\",\"invocation\":%llu,\"render\":[%u,%u]}", static_cast<unsigned long long>(s->id), w, h);
@@ -6000,13 +6474,18 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 	}
 	// The title's own FSR3 (Mode::Off) inserts nothing unless frame generation wants this frame's guides.
 	// (a statically discovered TAA still calibrating: guide and luminance planes only; the title's TAA stays)
-	const bool calibrating = Calibrating();
-	const bool fg      = FgGuidesWanted() && RuntimeVerified() && FgReady(*s) && g_dev.control.cpu != nullptr;
+	// (KYTY_NATIVE_PSSR=hlx-hdr) A PSSR packet's boundary has no title TAA for RuntimeVerified/Decide: PssrPacket has checked
+	// the packet's contract and the helper's layout. No calibration or FSR3 pool on it; frame generation guides only for
+	// MAKO FG or fixed FSR 3 FG (PssrFrameGen), from the packet's own depth and motion.
+	const bool pssr        = s->stage == kPssrStage;
+	const bool calibrating = !pssr && Calibrating();
+	const bool fg      = (pssr ? PssrFrameGen() : RuntimeVerified()) && FgGuidesWanted() && FgReady(*s) && g_dev.control.cpu != nullptr;
 	// (and, for a resolve with two outputs, until the displayed one is known)
-	const bool upscale = calibrating || !OutputsDecided() || mode == Mode::Off ? false
+	const bool upscale = pssr ? mode == Mode::Hlx
+	                     : calibrating || !OutputsDecided() || mode == Mode::Off ? false
 	                     : mode == Mode::Hlx                                    ? Decide(*s)
 	                                                                            : (DeviceReady(*s) && ActiveWindow());
-	if (!upscale && PoolBlocksFsr3()) {
+	if (!upscale && !pssr && PoolBlocksFsr3()) {
 		// FSR3's working memory is released (or moving back): its accumulate pass must not run. Nothing is inserted
 		// but the pass's removal (and the guide copies when frame generation wants them).
 		Decide(*s);
@@ -6048,6 +6527,10 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 	auto fits = [&](unsigned i, bool ignore_extent = false) {
 		const auto& r = g_dev.region[i];
 		const auto& t = s->res[i].t;
+		if (pssr) { // the helper's fixed formats (InitDevice), any 2D view of the title's (HlxContract)
+			const uint32_t format = i == kDepth ? 22u : i == kMotion ? 29u : 71u;
+			return s->res[i].present && r.bytes != 0 && r.format == format && s->dims[i][0] <= r.w && s->dims[i][1] <= r.h;
+		}
 		return s->res[i].present && Plain2D(t) && r.bytes != 0 && (ignore_extent || (s->dims[i][0] <= r.w && s->dims[i][1] <= r.h)) &&
 		       (static_cast<uint32_t>(t.Format()) == r.format ||
 		        (Prof().taa_raster && i == kMotion && static_cast<uint32_t>(t.Format()) == 71u && r.format == 29u) ||
@@ -6072,6 +6555,14 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		if (s->fg_set < 0) {
 			return false;
 		}
+		if (pssr) {
+			// (8b5f492d9) No title pass to keep: PssrPacket drops this boundary (its guide copies too) and writes the
+			// spatial fallback. The reserved set never completes, so no flip pairs with it.
+			int expect = 1;
+			g_fg.set[s->fg_set].compare_exchange_strong(expect, 0);
+			s->fg_set = -1;
+			return false;
+		}
 		out->gate     = 0;
 		out->gate_ref = 0;
 		out->after.clear();
@@ -6091,7 +6582,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		};
 		// KYTY_UPSCALER_FIT: a region that fails on its extent alone asks for a grow (after a few such invocations).
 		auto extent_misfit = [&](unsigned i, bool output) {
-			if (FitOn() && fits(i, true)) {
+			if (!pssr && FitOn() && fits(i, true)) {
 				const auto& t = s->res[i].t;
 				FitMisfit(output, std::max(s->dims[i][0], t.Width5() + 1u), std::max(s->dims[i][1], t.Height5() + 1u), g_dev.region[i].w,
 				          g_dev.region[i].h);
@@ -6119,14 +6610,44 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		           : !fits(kOutput)) {
 			return guides_only();
 		}
+		// (KYTY_PSSR_TONEMAP_BRIDGE) Only the 1:1 unpack inverts the compression (QueuePssrHlx takes no output size).
+		const bool pssr_tm = pssr && (s->pssr_pack & PssrBridge::kPackTonemap) != 0;
+		if (pssr_tm && scaled) {
+			return guides_only();
+		}
 		g_last_render = (s->dims[kColor][0] << 16u) | (s->dims[kColor][1] & 0xffffu);
 		g_last_output = (s->dims[kOutput][0] << 16u) | (s->dims[kOutput][1] & 0xffffu);
 		for (unsigned i: {kColor, kDepth, kMotion, kReactive, kComposition}) {
 			const uint64_t t = kTables + (slot * kTablesPerSlot + table++) * 64u;
-			if ((i == kDepth || i == kMotion) && s->res[i].t.Base40() == g_dev.hlx[i].Base40()) continue; // (early guides)
+			if (!pssr && (i == kDepth || i == kMotion || (i == kReactive && GtaTemporalWanted() && s->res[i].present)) &&
+			    s->res[i].t.Base40() == g_dev.hlx[i].Base40())
+				continue; // (early guides; KYTY_GTA_TEMPORAL: and the early mask copy)
 			if (synthetic_mask(i)) { // cleared at the colour's extent
 				WriteCopyTable(t, g_dev.hlx[i], g_dev.hlx[i]);
 				EmitDispatch(out->before, kCodeClear1, t, g_dev.region[i], s->dims[kColor][0], s->dims[kColor][1], compute_ring);
+				continue;
+			}
+			if (pssr && i == kColor && s->pssr_pack != 0 && CopyCode(g_dev.region[i].format) == kCodeCopy4) {
+				// (KYTY_PSSR_CB_SIL, KYTY_PSSR_TONEMAP_BRIDGE) pssr_pack.s instead of copy4: the same copy, its mode bits
+				// in s4 (the region's pitch, which copy4 does not read). Its own 128-byte table per slot; the slot's
+				// table above stays unused.
+				const uint64_t pt = kPssrPackTables + slot * 128u;
+				WritePssrPackTable(pt, s->res[kColor].t, g_dev.hlx[kColor], s->res[kDepth].t, s->pssr_exposure);
+				Region pr = g_dev.region[i];
+				pr.pitch  = s->pssr_pack;
+				EmitDispatch(out->before, kCodePssrPack, pt, pr, s->dims[i][0], s->dims[i][1], compute_ring, 28);
+				if ((s->pssr_pack & PssrBridge::kPackTonemap) != 0) {
+					// The exposure this frame is compressed with, for OutputComplete's history reset: pack.s copies the
+					// 1x1 image's four components into the slot's 16 bytes (RGBA32F; X is the exposure).
+					const uint64_t et = kPssrTmTables + slot * kPssrTmTableBytes + 128u, ev = kPssrExposureSamples + slot * 16u;
+					*reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + ev) = 0u; // (0 is no exposure: no reset)
+					Region er {};
+					er.w = er.h = er.pitch = 1;
+					er.bpp    = 16;
+					er.format = 77;
+					WriteTableAt(et, s->pssr_exposure, er, g_dev.control.va + ev);
+					EmitDispatch(out->before, kCodePack, et, er, 1, 1, compute_ring);
+				}
 				continue;
 			}
 			WriteCopyTable(t, s->res[i].t, g_dev.hlx[i]);
@@ -6140,7 +6661,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 				             compute_ring, glint ? 44 : 40);
 				continue;
 			}
-			const uint64_t code = i == kDepth && Prof().taa_depth_linear ? kCodeCopy1Rz : CopyCode(g_dev.region[i].format);
+			const uint64_t code = !pssr && i == kDepth && Prof().taa_depth_linear ? kCodeCopy1Rz : CopyCode(g_dev.region[i].format);
 			EmitDispatch(out->before, code, t, g_dev.region[i], s->dims[i][0], s->dims[i][1], compute_ring);
 		}
 		if (s->stage == 5) {
@@ -6154,7 +6675,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 			return true;
 		}
 		const uint64_t t          = kTables + (slot * kTablesPerSlot + table) * 64u;
-		const bool     taa_scaled = !scaled && Prof().taa && (Prof().taa_raster || Prof().taa_scale.Valid() || CalibratedExposure());
+		const bool     taa_scaled = !pssr && !scaled && Prof().taa && (Prof().taa_raster || Prof().taa_scale.Valid() || CalibratedExposure());
 		table += scaled || taa_scaled ? 2 : 1;
 		std::vector<uint32_t> d;
 		if (taa_scaled) { // HLX's output x the TAA's exposure (the colour HLX saw is before it), alpha 1
@@ -6167,16 +6688,25 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		} else if (scaled) {
 			WriteScaleTable(t, g_dev.hlx[kOutput], out_r.w, out_r.h, s->res[kOutput].t, s->dims[kOutput][0], s->dims[kOutput][1]);
 			EmitDispatch(d, kCodeScale4A0, t, out_r, s->dims[kOutput][0], s->dims[kOutput][1], compute_ring, 64);
+		} else if (pssr_tm) { // the inverse of pssr_pack.s's compression, alpha 0 as copy4_a0 (its own table per slot)
+			const uint64_t ut = kPssrTmTables + slot * kPssrTmTableBytes;
+			WritePssrTmUnpackTable(ut, g_dev.hlx[kOutput], s->res[kOutput].t, s->pssr_exposure);
+			EmitDispatch(d, kCodePssrTmUnpackA0, ut, out_r, s->dims[kOutput][0], s->dims[kOutput][1], compute_ring, 16);
 		} else {
 			WriteCopyTable(t, g_dev.hlx[kOutput], s->res[kOutput].t);
 			EmitDispatch(d, kCodeCopy4A0, t, out_r, s->dims[kOutput][0], s->dims[kOutput][1], compute_ring);
 		}
+		bool history_copied = false;
 		if (s->raster_history.present && table < kTablesPerSlot) {
 			const uint64_t ht = kTables + (slot * kTablesPerSlot + table++) * 64u;
 			WriteCopyTable(ht, g_dev.hlx[kOutput], s->raster_history.t);
 			EmitDispatch(d, kCodeCopy4A1, ht, out_r, s->dims[kOutput][0], s->dims[kOutput][1], compute_ring);
+			history_copied = true;
+		}
+		if (history_copied || pssr) {
 			// If the helper fails after the draw was replaced, provide a current spatial frame. The next frame
-			// resumes the original TAA; its history was kept current by the successful HLX writes above.
+			// resumes the original TAA; its history was kept current by the successful HLX writes above. (A PSSR
+			// packet has no title pass underneath at all: a failed frame writes the current colour, never stale output.)
 			const uint64_t fallback = kPassthroughTables + slot * 128u;
 			WriteScaleTable(fallback, s->res[kColor].t, rw, rh, s->res[kOutput].t, s->dims[kOutput][0], s->dims[kOutput][1]);
 			std::vector<uint32_t> spatial;
@@ -6195,11 +6725,16 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		out->after.push_back(0u);
 		out->after.push_back(static_cast<uint32_t>(d.size()));
 		out->after.insert(out->after.end(), d.begin(), d.end());
-		out->skip_dispatch = !Prof().taa_raster && SkipWanted();
+		out->skip_dispatch = !pssr && !Prof().taa_raster && SkipWanted();
+		if (pssr) { // (its tables and the helper's output stay until the unpack has run: OutputComplete)
+			g_pssr_readers[slot] = s->id;
+			g_pssr_slot_tm[slot] = pssr_tm;
+			out->retire_id       = s->id;
+		}
 		s->compute_ring   = compute_ring;
 		g_inflight[s->id] = s;
 		StartWorker();
-		PrerecordHint(s->id);
+		if (!pssr) PrerecordHint(s->id);
 		return true;
 	}
 	for (unsigned i: kPack) {
@@ -6242,6 +6777,387 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 	return true;
 }
 
+// ---- PSSR packets on the native path (upscaler/pssrBridge.h, KYTY_NATIVE_PSSR) ------------------------------------
+// From dmorazasanchez's KytyPS5-Native-beta: 30ebf8c8f (the note, probe and linear modes) and 68c0ce0f5 (hlx-hdr). His
+// image-probe jitter sequence in the log line is not ported (it needs his live-resize guard). The base-console path
+// (KYTY_PSSR_BASE=1, loader/pssrUnlock.h) is his d1deec7bd..856cb568a route with the changes described there.
+namespace {
+PssrBridge::Mode PssrMode() {
+	// KYTY_PSSR_BASE=1 without KYTY_NATIVE_PSSR: hlx-hdr (the base-console path exists for it; probe or linear when set).
+	static const PssrBridge::Mode m = [] {
+		const char* v    = std::getenv("KYTY_NATIVE_PSSR");
+		const char* base = std::getenv("KYTY_PSSR_BASE");
+		if ((v == nullptr || *v == '\0') && base != nullptr && std::strcmp(base, "1") == 0) return PssrBridge::Mode::HlxHdr;
+		return PssrBridge::ParseMode(v);
+	}();
+	return m;
+}
+// GTA VI PPSA38500 01.002.001 with its verified TAA profile (the title HlxContract and the helper layout were checked on).
+bool PssrTitle() {
+	static const bool matches = [] {
+		std::string id, version;
+		return Prof().taa_composite_table && Prof().taa_hash == 0xbe611ec637b50b49ull &&
+		       Loader::SystemContentParamSfoGetString("TITLE_ID", &id) && // (its other regions' IDs too: G17)
+		       std::strcmp(ImagePipeline::Catalog::CanonicalTitle(id.c_str()), "PPSA38500") == 0 &&
+		       Loader::SystemContentParamSfoGetString("APP_VER", &version) && version == "01.002.001";
+	}();
+	return matches;
+}
+// KYTY_NATIVE_PSSR=hlx-hdr on GTA VI, in Pro mode or on the base-console PSSR path (KYTY_PSSR_BASE, installed by the
+// loader before guest entry): the PSSR packets are the upscaler route; the TAA and composite routes stay off for the
+// session (decided before any TAA work can be armed). This switch never turns Pro mode on (--trinity does).
+bool PssrSession() {
+	return PssrMode() == PssrBridge::Mode::HlxHdr &&
+	       (Loader::SystemContentIsTrinityMode() || Loader::PssrUnlock::Enabled()) && PssrTitle();
+}
+// MAKO FG on the PSSR route: KYTY_FRAMEGEN=mako with Kyty's own runtime (KYTY_MAKO_FG_RUNTIME=kyty), the only frame
+// generation this route takes (the loader refuses the others, pssrUnlockInstall.h). Its guides are the PSSR packet's
+// same-frame depth and motion (TakeBoundaryLocked), its HUD-less frame the display after the title's final pass (the
+// profile's composite hashes, FgHudlessShaderMatch, as on the TAA route). After David's 8b5f492d9, which does this for FSR 3 2x; MAKO needs no camera (makoFlow.comp
+// uses depth only to order surfaces), so the projection match his guides wait for is not needed here.
+bool PssrMakoFg() {
+	return IsMako(static_cast<FrameGenMode>(g_framegen.load(std::memory_order_relaxed))) &&
+	       Libs::Graphics::MakoFrameGen::LocalSelected() && PssrSession();
+}
+// FSR 3 FG on the PSSR route (KYTY_FRAMEGEN=fsr3, fsr3_dynamic, or auto once it starts): the same guides and
+// HUD-less frame as PssrMakoFg, its camera planes from the packet's depth_range (FgEmit). After David's 8b5f492d9
+// (KYTY_PSSR_FRAMEGEN on his gtaPssrInstall.h route, fixed 2x only).
+bool PssrFrameGen() {
+	const int m = g_framegen.load(std::memory_order_relaxed);
+	return PssrMakoFg() || ((m == static_cast<int>(FrameGenMode::Fsr3) || m == static_cast<int>(FrameGenMode::Fsr3Dynamic)) && PssrSession());
+}
+// (KYTY_FRAMEGEN=auto on the PSSR route) Packets handed to the upscaler: the real frames FgWhenSlow counts there (the
+// TAA self-check that starts it on the TAA route never runs on this route).
+std::atomic<int> g_pssr_frames {0};
+// KYTY_PSSR_CB_SIL=1 (default off; David's c4afec49e has it on for GTA VI): the route's colour copy repairs GTA VI's
+// 960x1080 checkerboard direct-sun shadows where a horizontal {2k, 2k+1} pair straddles a depth silhouette (pssr_pack.s
+// bit 0). Where the pair's partner lies on a much farther surface (reversed Z: under half the centre's depth), the
+// three same-surface neighbours (above, below, the other side) agree on depth within 5 % and the centre is more than
+// 30 % darker than each of them, the centre takes the mean of the pixels above and below. Every other pixel is copied
+// as copy4 does. Only on this route (PssrSession: Pro mode or KYTY_PSSR_BASE), whichever upscaler the settings choose.
+bool PssrCbSilWanted() {
+	static const bool on = PssrBridge::SwitchOn(std::getenv("KYTY_PSSR_CB_SIL"));
+	return on;
+}
+// KYTY_PSSR_TONEMAP_BRIDGE=1 (default off; David's c4afec49e has it on): with HLX DLSS (KYTY_UPSCALER=hlx_dlss_e) only,
+// the route's colour copy compresses the exposed linear HDR colour with y = sqrt(u / (1 + u)), u = colour x the
+// packet's 1x1 exposure image (pssr_pack.s bit 1), DLSS runs in SDR mode (PssrBridge::HlxFlags without kHdr), and the
+// unpack inverts it exactly (pssr_tm_unpack_a0.s). Against white speckles on thin bright edges (wires against the sky)
+// that DLSS leaves with unexposed linear HDR input. An exposure jump of more than 6x either way between two bridged
+// frames restarts the history (OutputComplete). With HLX FSR 4 or FSR 3.1 (Kyty), or a packet without a usable exposure
+// image (PssrBridge::BridgeExposure), nothing changes.
+bool PssrTonemapBridgeWanted() {
+	static const bool on = PssrBridge::SwitchOn(std::getenv("KYTY_PSSR_TONEMAP_BRIDGE"));
+	return on;
+}
+std::atomic<bool> g_pssr_reverse_depth {true}; // the last queued packet's kReverseDepth (FgDepthFlags)
+struct PssrState {
+	std::mutex          m;
+	PssrBridge::LogGate gate;
+	bool                ready = false; // the control buffer exists (PreparePssr)
+	Temporal::History   history;       // the last packet handed to the helper
+	uint32_t            context_generation = 0;
+	uint64_t            seen = 0, linear = 0, refused = 0, hlx = 0, table = 0;
+	float               projection[16] {}; // (KYTY_PSSR_FG_LIVE_FOV) the scene pass's projection, until the next packet
+	bool                projection_valid = false;
+	uint64_t            projection_matched = 0, projection_missed = 0;
+};
+PssrState g_pssr;
+// KYTY_PSSR_FG_LIVE_FOV (on by default since 2026-12-18; unset, empty or 1: on; any other value, 0 included: off, and
+// the log says so once): FSR 3 FG on the PSSR route takes its vertical FOV from the scene's live projection instead of
+// the profile's placeholder (GTA VI has none: 1.0 rad), when that projection matches the packet
+// (PssrBridge::MatchProjection: depth_range = its near/far, the packet's jitter = its offsets); a frame without a match
+// keeps the placeholder. After David's 1c53e545a / 8b5f492d9 (ObservePssrPass). Read once.
+bool PssrLiveFovWanted() {
+	static const bool v = [] {
+		const char* e = std::getenv("KYTY_PSSR_FG_LIVE_FOV");
+		const bool on = e == nullptr || *e == '\0' || std::strcmp(e, "1") == 0;
+		if (!on) {
+			LogJson("{\"event\":\"pssr_live_fov\",\"on\":0,\"why\":\"KYTY_PSSR_FG_LIVE_FOV set: off, FSR 3.1.4 FG takes the "
+			        "profile's field of view\"}");
+		}
+		return on;
+	}();
+	const int m = g_framegen.load(std::memory_order_relaxed);
+	return v && (m == static_cast<int>(FrameGenMode::Fsr3) || m == static_cast<int>(FrameGenMode::Fsr3Dynamic)) && PssrSession();
+}
+// GTA VI 01.002.001, PSSR route: the scene compute pass whose descriptor table (user data 2-3) holds at +0xd0 a pointer
+// to a constant block with this frame's projection at dwords 16..31 (David's capture, 1c53e545a).
+constexpr uint64_t kPssrSceneCsHash = 0x9de67a7435960e6aull;
+// A descriptor's shape for the log: no address (only whether it is present), nothing read from guest memory.
+std::string PssrDescribe(const uint32_t (&words)[8]) {
+	const auto t = PssrBridge::Tex(words);
+	if (t.IsNull()) return "null";
+	char b[192];
+	std::snprintf(b, sizeof(b), "{\"fmt\":%u,\"size\":[%u,%u],\"tile\":%u,\"type\":%u,\"levels\":[%u,%u],\"meta\":%u,\"dst\":%u}",
+	              static_cast<unsigned>(t.Format()), t.Width5() + 1u, t.Height5() + 1u, static_cast<unsigned>(t.TileMode()),
+	              static_cast<unsigned>(t.Type()), static_cast<unsigned>(t.BaseLevel()), static_cast<unsigned>(t.LastLevel()),
+	              t.MetaCompress() ? 1u : 0u, t.DstSelXYZW());
+	return b;
+}
+// The shader key of a PSSR boundary in g_pending (TakeBoundary looks a snapshot up by packet and shader).
+constexpr uint64_t kPssrShaderKey = ~0ull;
+// (hlx-hdr) The packet as a helper frame, queued for TakeBoundary. Called with g_pssr.m and g_mutex held. nullptr: queued;
+// else why not (the caller writes the spatial output instead).
+const char* QueuePssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::Graphics::Pssr::Request& r,
+                         const Libs::Graphics::Pssr::Extension& e, bool* reset_out, Temporal::History* next_out) {
+	if (GetMode() != Mode::Hlx || (g_framegen.load() != static_cast<int>(FrameGenMode::Off) && !PssrFrameGen()) || g_output_h.load() != 0)
+		return "settings";
+	g_pssr_reverse_depth.store((r.flags & Libs::Graphics::Pssr::kReverseDepth) != 0, std::memory_order_relaxed);
+	if (!g_hlx_healthy.load() || g_hlx_retire.load() || g_dev.state.load() < 0) return "unavailable";
+	if (g_dev.state.load() == 0) { // (the helper starts only with room for it)
+		const auto mem  = ReadMemState(true);
+		const long need = HlxNeedMiB(0) + 256;
+		if (mem.gpu < 0 || mem.gpu_limit <= 0 || mem.available < need || !GpuRoomFor(mem, need)) return "memory";
+	}
+	auto s        = std::make_shared<Snapshot>();
+	s->id         = id;
+	s->source_id  = e.dispatch_id != 0 ? e.dispatch_id : seq; // (libPsml's dispatch serial on the base-console path)
+	s->packet     = packet;
+	s->shader     = kPssrShaderKey;
+	s->stage      = kPssrStage;
+	const bool dlss    = g_upscaler.load() == static_cast<int>(UpscalerKind::HlxDlss);
+	const bool tonemap = PssrTonemapBridgeWanted() && dlss && PssrBridge::BridgeExposure(r);
+	if (PssrTonemapBridgeWanted() && !tonemap) { // (asked for but not taken: once a run, with why)
+		static std::atomic<bool> told_off {false};
+		if (!told_off.exchange(true)) {
+			LogJson("{\"event\":\"pssr_tonemap_bridge\",\"active\":0,\"reason\":\"%s\",\"exposure\":%s}", dlss ? "exposure" : "upscaler",
+			        PssrDescribe(r.exposure).c_str());
+		}
+	}
+	s->pssr_flags = PssrBridge::HlxFlags(r, false, tonemap);
+	s->pssr_pack  = PssrBridge::PackMode(PssrCbSilWanted(), tonemap);
+	if (tonemap) s->pssr_exposure = PssrBridge::Tex(r.exposure);
+	static std::atomic<int> told_pack {-1}; // (the mode in the log: at the first packet and when it changes)
+	if (told_pack.exchange(static_cast<int>(s->pssr_pack)) != static_cast<int>(s->pssr_pack)) {
+		LogJson("{\"event\":\"pssr_pack\",\"cb_sil\":%d,\"tonemap_bridge\":%d,\"flags\":%u}", (s->pssr_pack & PssrBridge::kPackCbSil) ? 1 : 0,
+		        (s->pssr_pack & PssrBridge::kPackTonemap) ? 1 : 0, s->pssr_flags);
+	}
+	s->res[kColor]  = {0, PssrBridge::Tex(r.input), true};
+	s->res[kDepth]  = {0, PssrBridge::Tex(r.depth), true};
+	s->res[kMotion] = {0, PssrBridge::Tex(r.motion), true};
+	s->res[kOutput] = {0, PssrBridge::Tex(r.output), true};
+	const Temporal::History next {seq, r.context, r.width, r.height, MonoSec()};
+	const bool reset = g_pssr.history.Reset(next, (r.flags & Libs::Graphics::Pssr::kReset) != 0 ||
+	                                                  e.context_generation != g_pssr.context_generation);
+	SetField<float>(*s, 0x6e8, r.jitter[0]);
+	SetField<float>(*s, 0x6ec, r.jitter[1]);
+	SetField<float>(*s, 0x6f0, r.motion_scale[0]);
+	SetField<float>(*s, 0x6f4, r.motion_scale[1]);
+	SetField<uint32_t>(*s, 0x6f8, r.width);
+	SetField<uint32_t>(*s, 0x6fc, r.height);
+	SetField<uint32_t>(*s, 0x700, e.context_width);
+	SetField<uint32_t>(*s, 0x704, e.context_height);
+	SetField<float>(*s, 0x710, g_pssr.history.FrameMs(next.time));
+	SetField<float>(*s, 0x714, r.pre_exposure);
+	SetField<uint8_t>(*s, 0x718, reset ? 1 : 0);
+	// The Request carries no projection planes, and depth_range is not known to be metres: the profile's values, in the
+	// reversed order of the inverted-depth flag.
+	SetField<float>(*s, 0x71c, Prof().taa_far);
+	SetField<float>(*s, 0x720, Prof().taa_near);
+	if ((e.present & Libs::Graphics::Pssr::kHasDepthRange) != 0 && (r.flags & Libs::Graphics::Pssr::kReverseDepth) != 0 &&
+	    Libs::Graphics::Pssr::Finite2(e.depth_range)) {
+		s->pssr_range[0] = e.depth_range[0]; // (frame generation only; the upscaler keeps the profile's planes)
+		s->pssr_range[1] = e.depth_range[1];
+	}
+	if (g_pssr.projection_valid && PssrLiveFovWanted()) {
+		Temporal::CameraPlanes camera;
+		const bool matched = PssrBridge::MatchProjection(r, e, g_pssr.projection, &camera);
+		if (matched) s->pssr_fov = camera.fov_y;
+		const uint64_t n = matched ? ++g_pssr.projection_matched : ++g_pssr.projection_missed;
+		if (n <= 2 || (g_pssr.projection_matched + g_pssr.projection_missed) % 1800 == 0) {
+			LogJson("{\"event\":\"pssr_live_fov\",\"matched\":%d,\"fov\":%.6g,\"near\":%.6g,\"far\":%.6g,\"matches\":%llu,\"misses\":%llu}",
+			        matched ? 1 : 0, camera.fov_y, camera.near_plane, camera.far_plane,
+			        static_cast<unsigned long long>(g_pssr.projection_matched), static_cast<unsigned long long>(g_pssr.projection_missed));
+		}
+	}
+	g_pssr.projection_valid = false; // (one packet per scene pass)
+	SetField<float>(*s, 0x724, Prof().taa_fov);
+	SetField<float>(*s, 0x728, 1.0f);
+	SetField<float>(*s, 0x72c, 1.0f);
+	if (!DeviceReady(*s)) return "starting";
+	// A helper laid out for another size or other flags goes; the next one is laid out for these packets.
+	if (g_hlx < 0 || g_layout_flags.load() != s->pssr_flags || g_dev.region[kColor].w != r.width ||
+	    g_dev.region[kColor].h != r.height || g_dev.region[kOutput].w != e.context_width || g_dev.region[kOutput].h != e.context_height) {
+		g_hlx_retire.store(true);
+		g_hlx_reset.store(true);
+		return "layout";
+	}
+	g_pending.push_back(std::move(s));
+	*reset_out = reset;
+	*next_out  = next;
+	return nullptr;
+}
+} // namespace
+
+// (KYTY_PSSR_FG_LIVE_FOV) A compute dispatch on the gfx ring: the scene pass's projection, kept for the next packet.
+// Shader hashes are cached per thread (bounded: cleared past 4096 addresses).
+void PssrObserveDispatch(uint64_t shader, uint64_t table) {
+	if (shader == 0 || table < 0x10000 || !PssrLiveFovWanted()) return;
+	thread_local std::unordered_map<uint64_t, bool> scene;
+	auto it = scene.find(shader);
+	if (it == scene.end()) {
+		const uint64_t hash = CodeHash64(shader);
+		if (hash == 0) return;
+		if (scene.size() >= 4096) scene.clear();
+		it = scene.emplace(shader, hash == kPssrSceneCsHash).first;
+	}
+	if (!it->second) return;
+	uint64_t base = 0;
+	float    projection[16] {};
+	if (TryRead(table + 0xd0, &base, 8) != 8 || base < 0x10000 || base > 0x7fffffffff80ull ||
+	    TryRead(base + 64, projection, sizeof(projection)) != sizeof(projection))
+		return;
+	std::lock_guard lock(g_pssr.m);
+	std::memcpy(g_pssr.projection, projection, sizeof(projection));
+	g_pssr.projection_valid = true;
+}
+
+void PreparePssr() {
+	// The control buffer, here and not on the translation thread (a KFD allocation there can wait behind its own GPU work).
+	const auto mode = PssrMode();
+	if (mode == PssrBridge::Mode::Linear || mode == PssrBridge::Mode::HlxHdr) {
+		std::lock_guard lock(g_pssr.m);
+		g_pssr.ready = EnsureControl();
+	}
+}
+
+bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool compute_ring, bool cond_exec, bool barrier,
+                Boundary* out) {
+	namespace Pssr = Libs::Graphics::Pssr;
+	const PssrBridge::Mode mode = PssrMode();
+	Pssr::Request          r {};
+	Pssr::Extension        e {};
+	bool                   has_ext = false;
+	const bool             parsed  = Pssr::ParsePacket(body, count, &r, &e, &has_ext);
+	const PssrBridge::Verdict v    = PssrBridge::Assess(parsed, r, has_ext ? &e : nullptr, compute_ring, cond_exec, barrier, {},
+	                                                         Loader::PssrUnlock::Enabled());
+	const bool                temporal = mode == PssrBridge::Mode::HlxHdr;
+	std::lock_guard lock(g_pssr.m);
+	const uint64_t  seq = ++g_pssr.seen;
+	if (mode == PssrBridge::Mode::Off) {
+		if (seq == 1) {
+			LogJson("{\"event\":\"pssr_packet\",\"mode\":\"off\",\"seq\":1,\"action\":\"none\",\"note\":\"output not written natively\"}");
+		}
+		return false;
+	}
+	const char* reason = v.LinearReady() ? "probe" : "unsafe";
+	bool        hlx = false, linear = false;
+	if (v.LinearReady() && (mode == PssrBridge::Mode::Linear || temporal)) {
+		uint64_t t = 0;
+		if (!g_pssr.ready) {
+			reason = "no_control";
+		} else if (temporal && PssrSession()) {
+			EnsureTaaSettings(); // (the upscaler the settings choose)
+			uint64_t          id    = 0;
+			bool              reset = false, queued = false;
+			Temporal::History next {};
+			{
+				std::lock_guard g(g_mutex);
+				const uint32_t slot = static_cast<uint32_t>((g_sequence + 1) % kSlots);
+				if (g_pssr_readers[slot] != 0 || g_pssr_spatial[slot] != 0) {
+					reason = "busy";
+				} else {
+					id     = ++g_sequence;
+					reason = PssrBridge::HlxContract(r, e, v) ? QueuePssrHlx(seq, packet, id, r, e, &reset, &next) : "contract";
+					queued = reason == nullptr;
+				}
+			}
+			if (queued) {
+				hlx = TakeBoundary(packet, kPssrShaderKey, compute_ring, out);
+				if (hlx) {
+					g_pssr.history            = next;
+					g_pssr.context_generation = e.context_generation;
+					g_pssr.hlx++;
+					if (g_pssr_frames.fetch_add(1) == 0 && g_fg_when_slow.load()) {
+						if (const int fg = g_auto_framegen.exchange(0); fg != 0) {
+							std::thread([fg] { FgWhenSlow(fg, g_pssr_frames); }).detach();
+						}
+					}
+				} else {
+					reason = "pack";
+				}
+			}
+			if (id != 0 && !hlx) { // the spatial write in this boundary's slot, held until its retire point
+				std::lock_guard g(g_mutex);
+				const uint32_t slot = static_cast<uint32_t>(id % kSlots);
+				t                   = kTables + slot * kTablesPerSlot * 64u;
+				*out                = Boundary {};
+				g_pssr_spatial[slot] = out->retire_id = id;
+			}
+		} else if (!temporal) {
+			*out   = Boundary {};
+			t      = kPssrTables + (g_pssr.table++ % kPssrTableCount) * 128u;
+			reason = "requested";
+		} else {
+			reason = "session"; // (hlx-hdr outside a GTA VI Pro-mode session: nothing is written)
+		}
+		if (t != 0) {
+			const auto     color = PssrBridge::Tex(r.input), output = PssrBridge::Tex(r.output);
+			const uint32_t ow = output.Width5() + 1u, oh = output.Height5() + 1u;
+			WriteScaleTable(t, color, r.width, r.height, output, ow, oh);
+			EmitDispatch(out->before, kCodeScale4A0, t, Region {}, ow, oh, compute_ring, 64);
+			g_pssr.linear++;
+			linear = true;
+		}
+	}
+	if (!hlx && !linear) {
+		g_pssr.refused++;
+	}
+	const uint64_t action = hlx ? 2 : linear ? 1 : 0;
+	if (g_pssr.gate.Take(PssrBridge::Kind(r, has_ext ? &e : nullptr, v) ^ (action << 62u))) {
+		LogJson("{\"event\":\"pssr_packet\",\"mode\":\"%s\",\"seq\":%llu,\"version\":%d,\"source\":%u,\"ring\":\"%s\",\"render\":[%u,%u],"
+		        "\"rect\":[%u,%u],\"flags\":%u,\"title_flags\":%u,\"present\":%u,\"issues\":%u,\"jitter\":[%.5f,%.5f],"
+		        "\"motion_scale\":[%.5g,%.5g],\"pre_exposure\":%.6g,\"depth_range\":[%.6g,%.6g],\"motion_offset\":[%.5g,%.5g],"
+		        "\"motion_gamma\":%.5g,\"sharpness\":%.5g,\"particle_bits\":%u,\"encoding\":%u,\"color_space\":%u,\"context\":[%u,%u],"
+		        "\"context_generation\":%u,\"output\":%s,\"color\":%s,\"depth\":%s,\"motion\":%s,\"exposure\":%s,\"previous_depth\":%s,"
+		        "\"particle_mask\":%s,\"linear_refusals\":%u,\"temporal_refusals\":%u,\"hlx_contract\":%d,\"action\":\"%s\",\"reason\":\"%s\","
+		        "\"counts\":{\"hlx\":%llu,\"linear\":%llu,\"refused\":%llu}}",
+		        PssrBridge::ModeName(mode), static_cast<unsigned long long>(seq), has_ext ? 2 : 1, e.source, compute_ring ? "compute" : "gfx",
+		        r.width, r.height, r.x, r.y, r.flags, e.title_flags, e.present, e.issues, r.jitter[0], r.jitter[1], r.motion_scale[0],
+		        r.motion_scale[1], r.pre_exposure, e.depth_range[0], e.depth_range[1], e.motion_offset[0], e.motion_offset[1],
+		        e.motion_gamma, e.sharpness, e.particle_bits, e.encoding, e.color_space, e.context_width, e.context_height,
+		        e.context_generation, PssrDescribe(r.output).c_str(), PssrDescribe(r.input).c_str(), PssrDescribe(r.depth).c_str(),
+		        PssrDescribe(r.motion).c_str(), PssrDescribe(r.exposure).c_str(), PssrDescribe(e.previous_depth).c_str(),
+		        PssrDescribe(e.particle_mask).c_str(), v.linear, v.temporal, has_ext && PssrBridge::HlxContract(r, e, v) ? 1 : 0,
+		        hlx ? "hlx" : linear ? "linear" : "none", hlx ? "gated" : reason, static_cast<unsigned long long>(g_pssr.hlx),
+		        static_cast<unsigned long long>(g_pssr.linear), static_cast<unsigned long long>(g_pssr.refused));
+	}
+	return hlx || linear;
+}
+
+void OutputComplete(uint64_t id, bool reached) {
+	std::lock_guard lock(g_mutex);
+	auto&           reader  = g_pssr_readers[id % kSlots];
+	auto&           spatial = g_pssr_spatial[id % kSlots];
+	if (reached && reader == id && g_pssr_slot_tm[id % kSlots] && g_dev.control.cpu != nullptr) {
+		// (KYTY_PSSR_TONEMAP_BRIDGE) The exposure this frame was compressed with (TakeBoundary's copy, uncached memory):
+		// a jump of more than 6x from the last bridged frame restarts the history at the next helper frame.
+		const uint32_t bits = *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kPssrExposureSamples + (id % kSlots) * 16u);
+		float          now  = 0.0f;
+		std::memcpy(&now, &bits, sizeof(now));
+		if (PssrBridge::ValidExposure(now)) {
+			const float prev     = g_pssr_last_exposure;
+			g_pssr_last_exposure = now;
+			if (PssrBridge::ExposureJump(prev, now)) {
+				g_hlx_reset.store(true);
+				if (++g_pssr_exposure_resets <= 16 || g_pssr_exposure_resets % 100 == 0) {
+					LogJson("{\"event\":\"pssr_tonemap_bridge_reset\",\"id\":%llu,\"exposure\":[%.6g,%.6g],\"count\":%llu}",
+					        static_cast<unsigned long long>(id), prev, now, static_cast<unsigned long long>(g_pssr_exposure_resets));
+				}
+			}
+		}
+	}
+	if (reached) {
+		if (reader == id) reader = 0;
+		if (spatial == id) spatial = 0;
+	} else {
+		// An abandoned tracker (drain, stop): the slot stays taken until the process ends (its tables may still be read),
+		// and the next helper frame starts a new history.
+		g_hlx_reset.store(true);
+	}
+}
+
 bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud_have,
                    Boundary* out, uint64_t* replacement_ud) {
 	const TitleProfile& P  = Prof();
@@ -6279,7 +7195,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	}
 	// (Matched before HLX runs: its start waits for the first one, DeviceReady, so its colour flags fit the pass.)
 	// Only while the helper is up: after a failed frame (g_hlx_healthy), a retire, or the teardown that unmaps its
-	// textures, the composite keeps the title's scene. Demon's Souls 2026-12-12 13:46 (FSR 3.1 (Kyty) failed for memory
+	// textures, the composite keeps the title's scene. Demon's Souls 2026-12-12 13:46 (FSR 3.1.4 (Kyty) failed for memory
 	// at fixed:1080): the composite kept sampling HLX's unmapped output (GPU page faults at its address), then the gfx
 	// ring timed out. (After the variant is recorded above: PPSA38500's helper start waits for it.)
 	if (!RuntimeVerified() || Calibrating() || g_dev.state.load() != 2 || !g_hlx_healthy.load() || g_hlx_retire.load() || cu + 1u >= 16u ||
@@ -6362,7 +7278,8 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	float dimensions[2] {};
 	std::memcpy(dimensions, globals, sizeof(dimensions));
 	if (std::fabs(dimensions[0] - width) > 0.1f || std::fabs(dimensions[1] - height) > 0.1f) return reject("source dimensions", dimensions[0], dimensions[1], width, height);
-	Snapshot frame {};
+	Snapshot          frame {};
+	Temporal::History temporal_next {};
 	{
 		std::lock_guard lock(g_mutex);
 		if (!g_composite_taa) return false;
@@ -6377,6 +7294,18 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 			frame.res[kDepth].handle  = 0;
 			frame.res[kMotion].t      = g_dev.hlx[kMotion];
 			frame.res[kMotion].handle = 0;
+			frame.early_guides        = true;
+		}
+		if (GtaTemporalWanted()) {
+			// (KYTY_GTA_TEMPORAL) This frame's mask copy, or none (the reactive region is cleared); and no frame whose depth
+			// and motion are not this frame's copies.
+			if (g_early_mask != 0 && g_early_mask == g_composite_taa->id && frame.res[kReactive].present) {
+				frame.res[kReactive].t      = g_dev.hlx[kReactive];
+				frame.res[kReactive].handle = 0;
+			} else {
+				frame.res[kReactive] = {};
+			}
+			if (!frame.early_guides) return false;
 		}
 		if (frame.Field<uint32_t>(0x6f8) != width || frame.Field<uint32_t>(0x6fc) != height) return false;
 		frame.id = ++g_sequence;
@@ -6398,10 +7327,45 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		const double now = MonoSec(), elapsed = g_composite_time == 0 ? 0 : now - g_composite_time;
 		SetField<float>(frame, 0x710, elapsed > 0.001 && elapsed < 0.1 ? static_cast<float>(elapsed * 1000) : 16.6667f);
 		SetField<uint8_t>(frame, 0x718, elapsed == 0 || elapsed > 0.1 ? 1 : 0);
+		if (GtaTemporalWanted()) {
+			// (KYTY_GTA_TEMPORAL, David's 68c0ce0f5) History also restarts when the TAA invocation is not the one after the last
+			// frame handed over, or the render level or size changed.
+			temporal_next = {frame.source_id, static_cast<uint64_t>(g_level.load() + 1), width, height, now};
+			const bool reset = g_temporal_history.Reset(temporal_next, elapsed == 0 || elapsed > 0.1);
+			SetField<uint8_t>(frame, 0x718, reset ? 1 : 0);
+			g_temporal_resets += reset ? 1 : 0;
+			if (CompositeLdr()) {
+				// The calibrated guides are reversed device Z. The live camera planes in the helper's flag convention, else
+				// the helper's reversed-infinite defaults instead of the profile's forward-Z placeholders. (a195117ee)
+				SetField<float>(frame, 0x714, 1.0f);
+				const uint32_t flags = g_layout_flags.load(std::memory_order_acquire);
+				if (frame.live_camera) {
+					float cam_near = 0, cam_far = 0, cam_fov = 0;
+					Temporal::ApplyCameraPlanes(frame.camera, flags, &cam_near, &cam_far, &cam_fov);
+					SetField<float>(frame, 0x71c, cam_near);
+					SetField<float>(frame, 0x720, cam_far);
+					SetField<float>(frame, 0x724, cam_fov);
+				} else if ((flags & 0x18u) == 0x18u) {
+					SetField<float>(frame, 0x71c, 1e30f);
+					SetField<float>(frame, 0x720, 0.1f);
+				}
+			}
+			if (++g_temporal_frames == 1 || g_temporal_frames % 1800 == 0) {
+				LogJson("{\"event\":\"gta_temporal\",\"frames\":%llu,\"resets\":%llu,\"mask\":%d,\"live_camera\":%d,\"near\":%.6g,\"far\":%.6g,"
+				        "\"fov\":%.6g,\"flags\":\"0x%x\"}",
+				        static_cast<unsigned long long>(g_temporal_frames), static_cast<unsigned long long>(g_temporal_resets),
+				        frame.res[kReactive].present ? 1 : 0, frame.live_camera ? 1 : 0, frame.Field<float>(0x71c), frame.Field<float>(0x720),
+				        frame.Field<float>(0x724), g_layout_flags.load());
+			}
+		}
 		g_composite_time = now;
 		g_pending.push_back(std::make_shared<Snapshot>(frame));
 	}
 	if (!TakeBoundary(packet, ps, false, out)) return false;
+	if (GtaTemporalWanted()) {
+		std::lock_guard lock(g_mutex);
+		g_temporal_history = temporal_next; // (handed over: the next frame's reset compares with this one)
+	}
 	out->reads_later = true;
 	const float output_dimensions[4] = {static_cast<float>(g_dev.region[kOutput].w), static_cast<float>(g_dev.region[kOutput].h),
 	                                    1.0f / g_dev.region[kOutput].w, 1.0f / g_dev.region[kOutput].h};
@@ -6441,7 +7405,8 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	}
 	// This composite's explicit U transform cancels the vertex shader's X
 	// reversal. Its displayed scene and guides use the native render orientation.
-	// (A display-referred scene, the open-world title's, is already encoded: the HUD-less copy takes it as it is.)
+	// (A display-referred scene, the open-world title's, is already encoded: the HUD-less copy takes it as it is. The HDR
+	// scene is scene-referred: there the HUD-less frame comes from the composite replay, FgHdrReplayWanted.)
 	if (!CompositeHdr()) EmitHudless(g_dev.hlx[kOutput], frame.id, out->after, false, CompositeLdr());
 	static std::atomic<unsigned> logged {0};
 	if (logged.fetch_add(1) < 3 || frame.id % 600 == 0) {
@@ -6467,6 +7432,7 @@ bool FgHasHudless() {
 	return Prof().taa_hl_hash != 0;
 }
 uint32_t FgDepthFlags() {
+	if (PssrFrameGen()) return g_pssr_reverse_depth.load(std::memory_order_relaxed) ? 1u : 0u; // (the packet's: finite)
 	const TitleProfile& P = Prof();
 	if (P.taa && P.taa_depth_linear) return 3u; // converted to reversed Z, infinite far (copy1_rz.s, fg_guides.s)
 	if (uint32_t f = 0; CalibratedHlxFlags(&f)) {
@@ -6478,8 +7444,17 @@ uint32_t FgDepthFlags() {
 	return 1u; // Yotei's FSR3 context flags 0x49: inverted, finite (YOTEI_FSR3_HOST_INTERFACE_FINDINGS.md)
 }
 void SetFrameGen(FrameGenMode m) {
-	if (!TitleSupported()) return;
-	if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) m = FrameGenMode::Fsr3Dynamic;
+	// FSR 3 needs the title's profile. MAKO FG: chosen at start (its own program then has its device semaphore; no
+	// profile needed), or Kyty's MAKO runtime with the title's profile, which reads its depth and motion (gaps.md G67:
+	// FSR 3 <-> MAKO during play; the presenter frees one before it builds the other).
+	namespace MF = Libs::Graphics::MakoFrameGen;
+	if (m != FrameGenMode::Off && (IsMako(m) ? !(MF::Selected() || (MF::LocalSelected() && TitleSupported())) : !TitleSupported())) return;
+	if (!(Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3)) ImagePipeline::ClearFallback("framegen_cadence"); // (runs as asked)
+	if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) {
+		m = FrameGenMode::Fsr3Dynamic;
+		ImagePipeline::ReportFallback("framegen_cadence", FrameGenName(FrameGenMode::Fsr3), FrameGenName(FrameGenMode::Fsr3Dynamic),
+		                              "this game's profile takes FSR 3.1.4 FG in the dynamic mode only"); // (G47 C9)
+	}
 	g_auto_framegen.store(0); // (the menu's choice replaces a pending automatic start)
 	g_fg_changes.fetch_add(1);
 	const MemState ms     = ReadMemState(m != FrameGenMode::Off);
@@ -6578,7 +7553,7 @@ bool FgMemoryTick() {
 	return FgWanted();
 }
 bool FrameGenActive() {
-	return TitleSupported() && FgWanted();
+	return (TitleSupported() || IsMako(FrameGen())) && FgWanted();
 }
 std::string FrameGenStatus() {
 	std::lock_guard lock(g_fg_status_mutex);
@@ -6587,8 +7562,10 @@ std::string FrameGenStatus() {
 const char* FrameGenName(FrameGenMode m) {
 	switch (m) {
 		case FrameGenMode::Off: return "Off";
-		case FrameGenMode::Fsr3: return "FSR 3 (2x)";
-		case FrameGenMode::Fsr3Dynamic: return "FSR 3 (dynamic 60)";
+		case FrameGenMode::Fsr3: return "FSR 3.1.4 FG (2x)";
+		case FrameGenMode::Fsr3Dynamic: return "FSR 3.1.4 FG (dynamic 60)";
+		case FrameGenMode::Mako: return "MAKO FG (2x)"; // (MAKO FG's terms: the setting names it)
+		case FrameGenMode::MakoDynamic: return "MAKO FG (dynamic 60)";
 		default: return "?";
 	}
 }
@@ -6707,6 +7684,30 @@ bool FgNoteDisplayWrite(uint64_t target) {
 	r->n++;
 	return true;
 }
+// (frame generation on the PSSR route, diagnostic) The first 8 distinct shaders that draw a full-screen triangle into a registered
+// video-out buffer, with the target's CB format: which final pass the HUD-less frame can come from (on GTA VI the
+// profile's own composite hashes match it, FgHudlessShaderMatch: 0x8331313a188faafa in SDR, 0x7012ebb0c0343d64 in
+// HDR). Ends after 8 lines; at most 64 shader addresses looked at.
+void FgPssrDisplayDraw(uint64_t ps, uint64_t target, uint32_t format) {
+	static std::atomic<bool> done {false};
+	if (done.load(std::memory_order_relaxed) || ps == 0 || target == 0 || !PssrFrameGen()) return;
+	bool registered = false;
+	for (unsigned i = 0; i < g_disp_addr.size() && !registered; i++) registered = g_disp_addr[i].load(std::memory_order_acquire) == target;
+	if (!registered) return;
+	static std::mutex          m;
+	static std::vector<uint64_t> seen;
+	std::lock_guard            lock(m);
+	if (std::find(seen.begin(), seen.end(), ps) != seen.end()) return;
+	if (seen.size() >= 64) {
+		done.store(true, std::memory_order_relaxed);
+		return;
+	}
+	seen.push_back(ps);
+	static unsigned logged = 0;
+	const uint64_t  hash   = CodeHash64(ps);
+	LogJson("{\"event\":\"pssr_display_draw\",\"hash\":\"0x%016llx\",\"format\":%u}", static_cast<unsigned long long>(hash), format);
+	if (++logged >= 8) done.store(true, std::memory_order_relaxed);
+}
 // The image decides: the guides of the frame that drew the flipped buffer, the newest one no later than the flip
 // itself (its GPU-order tag). Titles that flip the previous frame's buffer (the flip follows the next frame's TAA)
 // get their own frame's guides, not the next one's; the tag alone is the fallback.
@@ -6814,7 +7815,7 @@ void GpuComplete(uint64_t id, bool reached) {
 }
 
 bool EarlyStartWanted() {
-	return EarlyStartOn() && HlxPrerecordWanted();
+	return EarlyStartOn() && HlxPrerecordWanted() && !PssrSession();
 }
 
 bool BoundaryGated(uint64_t id) {
@@ -6890,6 +7891,28 @@ Settings CurrentSettings() {
 	return {};
 }
 void        ApplySettings(const Settings&) {}
+int Sharpen() {
+	return Libs::Graphics::PostFx::SharpenStep();
+}
+void SetSharpen(int step) {
+	Libs::Graphics::PostFx::SetSharpenStep(step, false);
+}
+int Despeckle() {
+	return 1;
+}
+void SetDespeckle(int) {}
+bool DespeckleApplies(UpscalerKind) {
+	return false;
+}
+bool CompositeSdrOnly() {
+	return false;
+}
+bool FullAskedMissing() {
+	return false;
+}
+bool FgDynamicOnly() {
+	return false;
+}
 const char* PresetName(Preset) {
 	return "";
 }
@@ -6898,6 +7921,9 @@ const char* UpscalerName(UpscalerKind) {
 }
 bool UpscalerAvailable(UpscalerKind u) {
 	return u != UpscalerKind::HlxFull; // (Game always is: the menu's cycle ends)
+}
+bool HlxDlssBuilt() {
+	return true;
 }
 int PresetLevel(Preset) {
 	return -1;
@@ -6914,7 +7940,13 @@ std::pair<uint32_t, uint32_t> OutputSize() {
 std::string Status() {
 	return "Not available in this build.";
 }
+void FallbackTick() {}
 void GpuComplete(uint64_t, bool) {}
+bool PssrPacket(uint64_t, const uint32_t*, uint32_t, bool, bool, bool, Boundary*) {
+	return false;
+}
+void PreparePssr() {}
+void OutputComplete(uint64_t, bool) {}
 bool EarlyStartWanted() {
 	return false;
 }
@@ -6960,12 +7992,15 @@ bool FgHudlessWanted() {
 	return false;
 }
 bool FgHudlessShaderMatch(uint64_t) { return false; }
+void FgPssrDisplayDraw(uint64_t, uint64_t, uint32_t) {}
+void PssrObserveDispatch(uint64_t, uint64_t) {}
 void NoteKeepTaaShader(uint64_t, bool) {}
 bool FgHudlessReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHudlessReplayCopy(uint64_t, uint32_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHdrUiSnapshot(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, bool, std::vector<uint32_t>&) { return false; }
 bool FgHdrReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHdrUiBlendReplay(const uint32_t*, uint32_t, std::vector<uint32_t>&, uint64_t*) { return false; }
+bool FgHdrReplayWanted() { return false; }
 bool FgHudlessDisplayWanted() {
 	return false;
 }

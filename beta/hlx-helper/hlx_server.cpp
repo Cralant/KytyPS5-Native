@@ -65,11 +65,17 @@ struct Layout {
 	WireRegion r[kRegions];
 	uint32_t   flags, pad;
 };
+// Ends with what serves the frames (Kyty's hlxWire.h WireLayoutReply, gaps.md G50; an older Kyty reads the first 56
+// bytes only).
+constexpr uint32_t kRunsMagic = 0x3152484bu, kRunsD3d12 = 1, kRunsVulkan = 2;
 struct LayoutReply {
 	uint32_t magic;
 	int32_t  status;
 	uint64_t size[kRegions]; // followed by kRegions fds (SCM_RIGHTS), in region order
+	uint32_t runs_magic, runs;
+	char     why[96];
 };
+static_assert(sizeof(LayoutReply) == 160, "Kyty's WireLayoutReply");
 struct Frame {
 	uint32_t magic, reset;
 	uint64_t id;
@@ -253,6 +259,7 @@ struct WineVk {
 };
 
 int HlxVulkanTry(int conn, const void* layout, size_t layout_size, const char* dlss_path, const char* dlss_appdata);
+extern char g_hlx_vk_why[96]; // (hlx_vulkan.cpp: why the Vulkan route asked for was not taken; "" otherwise)
 
 int main(int argc, char** argv) {
 	setvbuf(stdout, nullptr, _IONBF, 0);
@@ -389,7 +396,8 @@ int main(int argc, char** argv) {
 	// and read the output directly.
 	ID3D12Resource* tex[kRegions] {};
 	int             fds[kRegions];
-	LayoutReply     rep {kLayoutMagic, 0, {}};
+	LayoutReply     rep {kLayoutMagic, 0, {}, kRunsMagic, kRunsD3d12, {}};
+	snprintf(rep.why, sizeof(rep.why), "%s", g_hlx_vk_why);
 	WineVk          vk;
 	if (!vk.Init()) return 7;
 	for (uint32_t i = 0; i < kRegions; i++) {
@@ -543,6 +551,13 @@ int main(int argc, char** argv) {
 		d.frameTimeDelta             = f.frame_ms;
 		d.preExposure                = f.pre_exposure > 0 ? f.pre_exposure : 1.0f;
 		d.reset                      = f.reset != 0;
+		// FidelityFX reads the colour's encoding per dispatch: the create flag ENABLE_NON_LINEAR_COLORSPACE (0x100) alone
+		// leaves the dispatch at linear. Perceptual SDR colour (0x100 without HDR, Kyty's GTA VI SDR composite with
+		// KYTY_GTA_TEMPORAL) is marked sRGB here; everything else stays as before (no dispatch flag). (David's 68c0ce0f5.)
+		d.flags = (lay.flags & (FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE | FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE)) ==
+		                  FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE
+		              ? FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB
+		              : 0u;
 		// Not part of the verified contract: plausible values (HLX/FSR use them for heuristics only).
 		// The title's camera when sent and plausible (finite, positive; an FOV below pi), else neutral values. A
 		// meters factor of 0 (Yotei's) means 1, as in FidelityFX's own FSR3 (ffx_fsr3upscaler.cpp).
@@ -562,6 +577,11 @@ int main(int argc, char** argv) {
 		if (!told && (told = true))
 			printf("HLX_SERVER camera %s near=%g far=%g fov=%g meters=%g sharpen=%u sharpness=%g\n", cam ? "title" : "default", d.cameraNear,
 			       d.cameraFar, d.cameraFovAngleVertical, d.viewSpaceToMetersFactor, d.enableSharpening ? 1u : 0u, d.sharpness);
+		static uint64_t told_flags = ~0ull; // (create and dispatch flags, logged when they change)
+		if (const uint64_t fl = (uint64_t {lay.flags} << 32) | d.flags; fl != told_flags) {
+			told_flags = fl;
+			printf("HLX_SERVER FSR 4 flags create=0x%x dispatch=0x%x\n", lay.flags, d.flags);
+		}
 		st                        = dispatch(&ctx, &d.header);
 		}
 		}

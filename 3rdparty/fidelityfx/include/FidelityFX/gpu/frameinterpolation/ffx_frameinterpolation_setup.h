@@ -45,6 +45,14 @@ void setupFrameinterpolationResources(FfxInt32x2 iPxPos)
     StoreOpticalflowMotionVectorFieldY(iPxPos, 0);
 
     StoreDisocclusionMask(iPxPos, FfxFloat32x2(0.0, 0.0));
+#if defined(FFX_FRAMEINTERPOLATION_BIND_UAV_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME)
+    // Kyty: fuse ReconstructedDepthInterpolatedFrame clear into SETUP (saves 1 CLEAR_FLOAT + 2 barriers).
+#if FFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH
+    StoreReconstructedDepthInterpolatedFrame(iPxPos, 0.0f);
+#else
+    StoreReconstructedDepthInterpolatedFrame(iPxPos, 1.0f);
+#endif
+#endif
 }
 
 #endif // FFX_FRAMEINTERPOLATION_SETUP_H

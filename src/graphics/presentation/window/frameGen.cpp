@@ -1,6 +1,7 @@
 #include "graphics/presentation/window/frameGen.h"
 
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/native_gpu/imagePipeline.h"
 
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 #include "graphics/native_gpu/nativeUpscaler.h"
@@ -60,11 +61,20 @@ namespace Libs::Graphics::FrameGen {
 namespace {
 
 void Report(const char* format, ...) {
+	char         line[512];
 	std::va_list args;
 	va_start(args, format);
-	std::fputs("[frame generation] ", stderr);
-	std::vfprintf(stderr, format, args);
+	std::vsnprintf(line, sizeof(line), format, args);
 	va_end(args);
+	std::fprintf(stderr, "[frame generation] %s", line);
+	// A failure that turns FSR 3 frame generation off ("...; off"): the image pipeline's fallback (gaps.md G47: status
+	// line, notice, plan file), not a log line only.
+	std::string why(line);
+	while (!why.empty() && why.back() == '\n') why.pop_back();
+	if (why.size() > 5 && why.compare(why.size() - 5, 5, "; off") == 0) {
+		ImagePipeline::ReportFallback("framegen", NativeUpscaler::FrameGenName(NativeUpscaler::FrameGen()), "Off",
+		                              "FSR 3.1.4 FG: " + why.substr(0, why.size() - 5));
+	}
 }
 
 bool Supported(vk::Format f) {
@@ -107,9 +117,10 @@ void Barrier(vk::CommandBuffer command, vk::Image image, vk::ImageLayout from, v
 	command.pipelineBarrier2(d);
 }
 
-FfxResource ToResource(vk::Image image, const VkImageCreateInfo& info, const wchar_t* name, bool written) {
-	const auto description =
+FfxResource ToResource(vk::Image image, const VkImageCreateInfo& info, const wchar_t* name, bool written, bool static_view = false) {
+	auto description =
 	    ffxGetImageResourceDescriptionVK(static_cast<VkImage>(image), info, written ? FFX_RESOURCE_USAGE_UAV : FFX_RESOURCE_USAGE_READ_ONLY);
+	if (static_view) description.flags = static_cast<FfxResourceFlags>(description.flags | KYTY_FFX_RESOURCE_FLAG_STATIC_VIEW);
 	return ffxGetResourceVK(static_cast<VkImage>(image), description, name,
 	                        written ? FFX_RESOURCE_STATE_UNORDERED_ACCESS : FFX_RESOURCE_STATE_COMPUTE_READ);
 }
@@ -134,7 +145,12 @@ bool Enabled() {
 }
 
 bool Dynamic() {
-	return NativeUpscaler::FrameGen() == NativeUpscaler::FrameGenMode::Fsr3Dynamic;
+	const auto m = NativeUpscaler::FrameGen();
+	return m == NativeUpscaler::FrameGenMode::Fsr3Dynamic || m == NativeUpscaler::FrameGenMode::MakoDynamic;
+}
+
+bool Mako() {
+	return NativeUpscaler::IsMako(NativeUpscaler::FrameGen());
 }
 
 bool Active() {
@@ -166,6 +182,8 @@ struct Generator::Impl {
 	uint32_t                                 shared = 0;
 	FfxResourceInternal                      flow_vectors {}, scene_change {}, dilated_depth {}, dilated_motion {}, previous_depth {};
 	bool                                     created = false, failed = false;
+	int                                      told_format = -1; // (C4: the format and size last reported)
+	uint32_t                                 told_w = 0, told_h = 0;
 	vk::Extent2D                             display {}, max_render {};
 	vk::Format                               format = vk::Format::eUndefined;
 	bool                                     linear_source = false;
@@ -188,6 +206,7 @@ struct Generator::Impl {
 	vk::DeviceMemory memory       = nullptr;
 	uint64_t         buffer_gen   = 0;
 	OwnedImage       depth, motion, flow_color;
+	vk::Extent2D     flow_extent {}; // optical flow's grid (1/2 or 1/4 of the frame), with or without flow_color
 	// The frame without its UI (NativeUpscaler FgFrame::hudless; titles whose profile names their UI composite): FSR's
 	// currentBackBuffer_HUDLess, optical flow's and the vector check's source. Display format A2B10G10R10 only.
 	OwnedImage       hudless_images[2], hudless_full;
@@ -300,6 +319,7 @@ struct Generator::Impl {
 		DestroyImage(depth);
 		DestroyImage(motion);
 		DestroyImage(flow_color);
+		flow_extent = {};
 		if (all) {
 			DestroyImage(working_current);
 			DestroyImage(working_previous);
@@ -423,6 +443,26 @@ struct Generator::Impl {
 			return v != nullptr && v[0] == '1';
 		}();
 		return on;
+	}
+	// KYTY_FRAMEGEN_FLOW_DIRECT (dmorazasanchez, a49d9386c), on by default: in fixed 2x, optical flow samples its source itself (the
+	// HUD-less frame, else the real one, both SHADER_READ_ONLY by then) at its own grid with the linear sampler, instead of
+	// reading flow_color, a 1/2- or 1/4-size copy blitted from that source every frame: one blit, its barriers and the
+	// image (8 MiB at 4K) less. The same filter as the blit (bilinear at each grid texel's centre), without the copy's
+	// 10- or 8-bit rounding. Not with KYTY_FRAMEGEN_MV_CHECK_CHAIN (the vector check's copy is scaled from flow_color).
+	// The dynamic cadence keeps flow_color (its real frame is a transfer source while optical flow runs there); the image
+	// is then made at its first use. KYTY_FRAMEGEN_FLOW_DIRECT=0: flow_color as before. Read once.
+	static bool FlowDirect() {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_FRAMEGEN_FLOW_DIRECT");
+			return v == nullptr || v[0] != '0';
+		}();
+		return on && !MvcChainWanted();
+	}
+	// flow_color at flow_extent, made if it is not there (KYTY_FRAMEGEN_FLOW_DIRECT: the dynamic cadence's first frame).
+	bool FlowColor(vk::Format f) {
+		if (flow_color.image.image != nullptr) return true;
+		const auto read = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
+		return MakeImage(flow_color, f, flow_extent, MvcChainWanted() ? read | vk::ImageUsageFlagBits::eTransferSrc : read);
 	}
 	vk::ImageView MakeView(vk::Image image, vk::Format f) {
 		vk::ImageViewCreateInfo info {};
@@ -667,10 +707,10 @@ struct Generator::Impl {
 			const char* v = std::getenv("KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR");
 			return v != nullptr && std::strcmp(v, "4") == 0 ? 4u : 2u;
 		}();
+		flow_extent = {std::max(real.extent.width / flow_divisor, 1u), std::max(real.extent.height / flow_divisor, 1u)};
 		if (!MakeImage(depth, vk::Format::eR32Sfloat, cap, read) ||
 		    !MakeImage(motion, vk::Format::eR16G16Sfloat, cap, read | vk::ImageUsageFlagBits::eStorage) ||
-		    !MakeImage(flow_color, real.format, {std::max(real.extent.width / flow_divisor, 1u), std::max(real.extent.height / flow_divisor, 1u)},
-		               MvcChainWanted() ? read | vk::ImageUsageFlagBits::eTransferSrc : read)) {
+		    (!FlowDirect() && !FlowColor(real.format))) {
 			Report("image allocation failed; off\n");
 			failed = true;
 			return false;
@@ -691,7 +731,7 @@ struct Generator::Impl {
 		auto&                            b = backend;
 		FfxOpticalflowContextDescription flow {};
 		flow.backendInterface = b;
-		flow.resolution       = {flow_color.info.extent.width, flow_color.info.extent.height};
+		flow.resolution       = {flow_extent.width, flow_extent.height};
 		KYTY_FG_CHECK(ffxOpticalflowContextCreate(&optical_flow, &flow));
 		FfxFrameInterpolationContextDescription description {};
 		// The title's depth convention, from its profile (Yotei: inverted, finite; Demon's Souls: inverted, infinite).
@@ -739,12 +779,20 @@ struct Generator::Impl {
 		max_render = cap;
 		reset      = true;
 		Report("FSR 3.1 frame interpolation %ux%u, depth and motion up to %ux%u, optical flow %ux%u (FidelityFX SDK 1.1.4)\n",
-		       display.width, display.height, cap.width, cap.height, flow_color.info.extent.width, flow_color.info.extent.height);
+		       display.width, display.height, cap.width, cap.height, flow_extent.width, flow_extent.height);
 		return true;
 	}
 
 	bool Begin(vk::CommandBuffer command, const Target& real) {
-		if (failed || !Supported(real.format) || real.extent.width < 64 || real.extent.height < 64) {
+		if (failed) return false;
+		if (!Supported(real.format) || real.extent.width < 64 || real.extent.height < 64) {
+			// (inventory C4: every frame, silently) once per format and size; the frames show without generated ones
+			if (static_cast<int>(real.format) != told_format || real.extent.width != told_w || real.extent.height != told_h) {
+				told_format = static_cast<int>(real.format), told_w = real.extent.width, told_h = real.extent.height;
+				ImagePipeline::ReportFallback("framegen", NativeUpscaler::FrameGenName(NativeUpscaler::FrameGen()), "Off",
+				                              !Supported(real.format) ? "the swapchain format " + vk::to_string(real.format) + " is not one FSR 3.1.4 FG takes"
+				                                                      : "the frame is below 64 px");
+			}
 			return false;
 		}
 
@@ -766,7 +814,7 @@ struct Generator::Impl {
 		}
 		pending_set = f.set;
 		if (WorkingHeight() != 0 && f.output_h > real.extent.height) {
-			CopyInputs(command, real, f);
+			CopyInputs(command, real, f, !FlowDirect());
 			return true;
 		}
 
@@ -785,7 +833,9 @@ struct Generator::Impl {
 		dep.bufferMemoryBarrierCount = 1;
 		dep.pBufferMemoryBarriers    = &bb;
 		command.pipelineBarrier2(dep);
+		const bool flow_copy = !FlowDirect(); // (KYTY_FRAMEGEN_FLOW_DIRECT: optical flow samples the frame itself in Record)
 		for (auto* i: {&depth, &motion, &flow_color}) {
+			if (i == &flow_color && !flow_copy) continue;
 			Barrier(command, i->image.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
 			        vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eShaderRead, vk::PipelineStageFlagBits2::eTransfer,
 			        vk::AccessFlagBits2::eTransferWrite);
@@ -806,15 +856,18 @@ struct Generator::Impl {
 		// A frame without one never reuses the previous frame's (it is in another layout and shows other pixels).
 		hudless_valid = f.hudless_ok && UploadHudless(command, real.extent, f.hudless);
 		const Target source = hudless_valid ? Target {Hudless().image.image, real.format, real.extent, real.usage, real.guides, real.linear} : real;
-		// Optical flow's half-size frame (linear filter: a 2x2 box at exactly half).
-		vk::ImageBlit blit {};
-		blit.srcSubresource = vk::ImageSubresourceLayers {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
-		blit.dstSubresource = blit.srcSubresource;
-		blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(real.extent.width), static_cast<int32_t>(real.extent.height), 1};
-		blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(flow_color.info.extent.width), static_cast<int32_t>(flow_color.info.extent.height), 1};
-		command.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, flow_color.image.image, vk::ImageLayout::eTransferDstOptimal, 1,
-		                  &blit, vk::Filter::eLinear);
+		if (flow_copy) {
+			// Optical flow's half-size frame (linear filter: a 2x2 box at exactly half).
+			vk::ImageBlit blit {};
+			blit.srcSubresource = vk::ImageSubresourceLayers {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+			blit.dstSubresource = blit.srcSubresource;
+			blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(real.extent.width), static_cast<int32_t>(real.extent.height), 1};
+			blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(flow_color.info.extent.width), static_cast<int32_t>(flow_color.info.extent.height), 1};
+			command.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, flow_color.image.image, vk::ImageLayout::eTransferDstOptimal, 1,
+			                  &blit, vk::Filter::eLinear);
+		}
 		for (auto* i: {&depth, &motion, &flow_color}) {
+			if (i == &flow_color && !flow_copy) continue;
 			Barrier(command, i->image.image, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
 			        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eComputeShader,
 			        vk::AccessFlagBits2::eShaderRead);
@@ -926,7 +979,8 @@ struct Generator::Impl {
 	return true;
 	}
 
-	void CopyInputs(vk::CommandBuffer command, const Target& real, const NativeUpscaler::FgFrame& f) {
+	// flow_copy: optical flow's flow_color blitted from the frame (else optical flow samples the frame itself, FlowDirect).
+	void CopyInputs(vk::CommandBuffer command, const Target& real, const NativeUpscaler::FgFrame& f, bool flow_copy) {
 		vk::BufferMemoryBarrier2 bb {};
 		bb.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
 		bb.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
@@ -942,6 +996,7 @@ struct Generator::Impl {
 		dep.pBufferMemoryBarriers    = &bb;
 		command.pipelineBarrier2(dep);
 		for (auto* i: {&depth, &motion, &flow_color}) {
+			if (i == &flow_color && !flow_copy) continue;
 			Barrier(command, i->image.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
 			        vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eShaderRead, vk::PipelineStageFlagBits2::eTransfer,
 			        vk::AccessFlagBits2::eTransferWrite);
@@ -963,15 +1018,18 @@ struct Generator::Impl {
 		hudless_valid = false;
 		using S = vk::PipelineStageFlagBits2; using A = vk::AccessFlagBits2; using L = vk::ImageLayout;
 		if (f.hudless_ok) UploadHudless(command, real.extent, f.hudless);
-		const Target source = hudless_valid ? Target {Hudless().image.image, real.format, real.extent, Hudless().image.usage, real.guides, real.linear} : real;
-		vk::ImageBlit blit {};
-		blit.srcSubresource = vk::ImageSubresourceLayers {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
-		blit.dstSubresource = blit.srcSubresource;
-		blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(real.extent.width), static_cast<int32_t>(real.extent.height), 1};
-		blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(flow_color.info.extent.width), static_cast<int32_t>(flow_color.info.extent.height), 1};
-		command.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, flow_color.image.image, vk::ImageLayout::eTransferDstOptimal, 1,
-		                  &blit, vk::Filter::eLinear);
+		if (flow_copy) {
+			const Target source = hudless_valid ? Target {Hudless().image.image, real.format, real.extent, Hudless().image.usage, real.guides, real.linear} : real;
+			vk::ImageBlit blit {};
+			blit.srcSubresource = vk::ImageSubresourceLayers {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+			blit.dstSubresource = blit.srcSubresource;
+			blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(real.extent.width), static_cast<int32_t>(real.extent.height), 1};
+			blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(flow_color.info.extent.width), static_cast<int32_t>(flow_color.info.extent.height), 1};
+			command.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, flow_color.image.image, vk::ImageLayout::eTransferDstOptimal, 1,
+			                  &blit, vk::Filter::eLinear);
+		}
 		for (auto* i: {&depth, &motion, &flow_color}) {
+			if (i == &flow_color && !flow_copy) continue;
 			Barrier(command, i->image.image, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
 			        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eComputeShader,
 			        vk::AccessFlagBits2::eShaderRead);
@@ -995,15 +1053,15 @@ struct Generator::Impl {
 	bool Advance(vk::CommandBuffer command, const Target* prev, const Target& real, const NativeUpscaler::FgFrame& f, bool pair_reset) {
 		const vk::Extent2D render {std::max(f.capacity_w, f.depth.width), std::max(f.capacity_h, f.depth.height)};
 		if (failed || !Supported(real.format) || real.extent.width < 64 || real.extent.height < 64 || !EnsureBuffer() ||
-		    !EnsureResources(real, render) || f.depth.width != f.motion.width || f.depth.height != f.motion.height ||
-		    !std::isfinite(f.fov_y) || f.fov_y <= 0.0f || f.frame_ms <= 0.0f) {
+		    !EnsureResources(real, render) || !FlowColor(real.format) || f.depth.width != f.motion.width ||
+		    f.depth.height != f.motion.height || !std::isfinite(f.fov_y) || f.fov_y <= 0.0f || f.frame_ms <= 0.0f) {
 			NativeUpscaler::FgRelease(f.set);
 			fi_reset_pending = true;
 			return false;
 		}
 		pending_set = f.set;
 		frame       = f;
-		CopyInputs(command, real, f);
+		CopyInputs(command, real, f, true);
 		auto&      b    = backend;
 		const auto list = ffxGetCommandListVK(static_cast<VkCommandBuffer>(command));
 		const bool cont = prev != nullptr && !pair_reset && !reset;
@@ -1061,7 +1119,7 @@ struct Generator::Impl {
 		d.opticalFlowVector               = fv;
 		d.opticalFlowSceneChangeDetection = b.fpGetResource(&b, scene_change);
 		d.opticalFlowBufferSize           = {fv.description.width, fv.description.height};
-		d.opticalFlowScale                = {1.0f / static_cast<float>(flow_color.info.extent.width), 1.0f / static_cast<float>(flow_color.info.extent.height)};
+		d.opticalFlowScale                = {1.0f / static_cast<float>(flow_extent.width), 1.0f / static_cast<float>(flow_extent.height)};
 		d.opticalFlowBlockSize            = 8;
 		d.cameraNear                      = f.near_plane;
 		d.cameraFar                       = f.far_plane;
@@ -1107,8 +1165,8 @@ struct Generator::Impl {
 		prepare.cameraFar               = f.far_plane;
 		prepare.viewSpaceToMetersFactor = 1.0f;
 		prepare.cameraFovAngleVertical  = f.fov_y;
-		prepare.depth                   = ToResource(depth.image.image, depth.info, L"KytyFgDepth", false);
-		prepare.motionVectors           = ToResource(motion.image.image, motion.info, L"KytyFgMotion", false);
+		prepare.depth                   = ToResource(depth.image.image, depth.info, L"KytyFgDepth", false, true);
+		prepare.motionVectors           = ToResource(motion.image.image, motion.info, L"KytyFgMotion", false, true);
 		prepare.frameID                 = frame_id;
 		prepare.dilatedDepth            = dd;
 		prepare.dilatedMotionVectors    = dm;
@@ -1117,7 +1175,9 @@ struct Generator::Impl {
 
 		FfxOpticalflowDispatchDescription flow {};
 		flow.commandList                = list;
-		flow.color                      = ToResource(flow_color.image.image, flow_color.info, L"KytyFgFlowColor", false);
+		flow.color = !FlowDirect()   ? ToResource(flow_color.image.image, flow_color.info, L"KytyFgFlowColor", false, true)
+		             : hudless_valid ? ToResource(Hudless().image.image, Hudless().info, L"KytyFgHudless", false, true)
+		                             : color;
 		flow.opticalFlowVector          = fv;
 		flow.opticalFlowSCD             = fs;
 		flow.reset                      = reset;
@@ -1131,15 +1191,14 @@ struct Generator::Impl {
 		d.renderSize                      = {f.depth.width, f.depth.height};
 		d.currentBackBuffer               = color;
 		if (hudless_valid) { // FSR interpolates this and takes the UI from the real frame where they differ
-			d.currentBackBuffer_HUDLess = ToResource(Hudless().image.image, Hudless().info, L"KytyFgHudless", false);
+			d.currentBackBuffer_HUDLess = ToResource(Hudless().image.image, Hudless().info, L"KytyFgHudless", false, true);
 		}
 		d.output                          = out;
 		d.interpolationRect               = {0, 0, static_cast<int32_t>(display.width), static_cast<int32_t>(display.height)};
 		d.opticalFlowVector               = fv;
 		d.opticalFlowSceneChangeDetection = fs;
 		d.opticalFlowBufferSize           = {fv.description.width, fv.description.height};
-		d.opticalFlowScale                = {1.0f / static_cast<float>(flow_color.info.extent.width),
-		                                     1.0f / static_cast<float>(flow_color.info.extent.height)};
+		d.opticalFlowScale                = {1.0f / static_cast<float>(flow_extent.width), 1.0f / static_cast<float>(flow_extent.height)};
 		d.opticalFlowBlockSize            = 8;
 		d.cameraNear                      = f.near_plane;
 		d.cameraFar                       = f.far_plane;
