@@ -3120,6 +3120,13 @@ static double SteadySec();
 static bool MakoPaceLead() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_MAKO_FG_PACE_LEAD");
+		// The LSFG backend's generated frame is ready before the next flip (a synchronous pass on its own timeline), so
+		// asking the real frame early only moves the wait into it: PPSA38500 at the 30 cap measured p95 35.1 ms and
+		// 1% low 27.0 fps with this off, against p95 54-58 ms and 16-17 fps with it on. Default off for LSFG; the
+		// variable still overrides either way.
+		if ((v == nullptr || *v == '\0') && FrameGen::Lsfg()) {
+			return false;
+		}
 		const bool  b = v == nullptr || *v == '\0' || v[0] == '1';
 		if (b && MakoFrameGen::Selected()) {
 			std::fprintf(stderr, "[MAKO FG] pacing: real frame asked for early by its measured lateness (KYTY_MAKO_FG_PACE_LEAD; 0 turns it off)\n");
@@ -3132,6 +3139,11 @@ static bool MakoPaceLead() {
 static bool MakoDrawAhead() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_MAKO_FG_DRAW_AHEAD");
+		// Same for the real frame drawn ahead: with LSFG the pass has nothing to hide behind (the generated frame is
+		// already done), and holding the real image a frame early costs a slot when it misses. Off by default for LSFG.
+		if ((v == nullptr || *v == '\0') && FrameGen::Lsfg()) {
+			return false;
+		}
 		const bool  b = v == nullptr || *v == '\0' || v[0] == '1';
 		if (b && MakoFrameGen::Selected()) {
 			std::fprintf(stderr, "[MAKO FG] pacing: real frame's swapchain image drawn ahead (KYTY_MAKO_FG_DRAW_AHEAD; 0 turns it off)\n");
