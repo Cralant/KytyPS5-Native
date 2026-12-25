@@ -4,6 +4,7 @@
 #include "kernel/waitSlot.h"
 
 #include "common/assert.h"
+#include "common/dipRecorder.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -520,6 +521,7 @@ int KYTY_SYSV_ABI KernelSignalSema(KernelSema sem, int count) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	Common::DipRecorder::Signal(sem);
 	auto result = sem->Signal(count);
 
 	int ret = OK;

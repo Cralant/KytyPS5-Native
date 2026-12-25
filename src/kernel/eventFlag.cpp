@@ -6,6 +6,7 @@
 #include "common/assert.h"
 #include "common/liveFlags.h"
 #include "common/common.h"
+#include "common/dipRecorder.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -501,6 +502,7 @@ int KYTY_SYSV_ABI KernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	Common::DipRecorder::Signal(ef);
 	ef->Set(bit_pattern);
 
 	return OK;

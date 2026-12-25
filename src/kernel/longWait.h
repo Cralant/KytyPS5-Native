@@ -1,6 +1,8 @@
 #ifndef KERNEL_LONGWAIT_H_
 #define KERNEL_LONGWAIT_H_
 
+#include "common/dipRecorder.h"
+
 #include <pthread.h>
 
 #include <atomic>
@@ -186,6 +188,9 @@ public:
 		if (Threshold() > 0.0) {
 			m_t0 = Now();
 		}
+		if (Common::DipRecorder::On()) [[unlikely]] {
+			m_dip = Common::DipRecorder::Now();
+		}
 		if (WaitState::On()) {
 			m_ws      = true;
 			m_ws_t0   = m_t0 != 0.0 ? m_t0 : WaitState::NowCoarse();
@@ -208,6 +213,7 @@ public:
 	}
 	// A signal, broadcast, unlock or trigger on a traced object.
 	static void NoteSignal(const char* kind, const void* object, const void* caller, uint64_t detail = 0) {
+		Common::DipRecorder::Signal(object);
 		if (Threshold() <= 0.0) {
 			return;
 		}
@@ -231,6 +237,15 @@ public:
 		if (m_ws) {
 			(void)WaitState::Set(m_ws_prev);
 		}
+#if defined(__linux__)
+		if (m_dip != 0) [[unlikely]] {
+			if (const uint64_t end = Common::DipRecorder::Now(); end - m_dip >= 1000000) {
+				Common::DipRecorder::AddEnd(Common::DipRecorder::Kind::GuestWait, m_dip, end, Common::DipRecorder::Name(m_kind),
+				                            reinterpret_cast<uintptr_t>(m_object),
+				                            Common::DipRecorder::Recorder::Instance().Signaler(m_object, end, end - m_dip));
+			}
+		}
+#endif
 		if (m_t0 == 0.0) {
 			return;
 		}
@@ -337,6 +352,7 @@ private:
 	const void* m_caller;
 	uint64_t    m_detail;
 	double      m_t0       = 0.0;
+	uint64_t    m_dip      = 0; // KYTY_DIP_RECORDER: the wait's start
 	Describe    m_describe = nullptr;
 	const void* m_arg      = nullptr;
 	bool           m_ws    = false;

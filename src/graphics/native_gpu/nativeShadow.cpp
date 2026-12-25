@@ -1,3 +1,4 @@
+#include "common/dipRecorder.h"
 #include "common/childLauncher.h"
 #include "common/liveFlags.h"
 #include "graphics/native_gpu/nativeShadow.h"
@@ -2698,9 +2699,15 @@ public:
 				};
 			}
 		}
+		const bool     dips     = Common::DipRecorder::On();
+		const uint64_t dip0     = dips ? Common::DipRecorder::Now() : 0;
+		const uint64_t dip_cpu0 = dips ? Common::DipRecorder::CpuNow() : 0;
 		m_scan_shadow.Scan(buf, acb, agr, read, acb ? 0u : reinterpret_cast<uint64_t>(t_scan_shadow_stop),
 		                   [this](uint64_t a) { return m_gem != nullptr && m_gem->IsGpuMapped(a); }, view, hook ? &hook : nullptr,
 		                   std::move(part), watch);
+		if (dips) {
+			Common::DipRecorder::Add(Common::DipRecorder::Kind::Scan, dip0, buf.size(), acb ? 1 : 0, Common::DipRecorder::CpuNow() - dip_cpu0);
+		}
 		LedgerWritersCopies(m_scan_shadow.TakenGpuWrites(), !acb);
 		if (rec) {
 			RecordPlannedGraphics();
@@ -2710,6 +2717,7 @@ public:
 	bool ScanShadowNext(bool* more) {
 		const bool rec = m_recording[0].load(std::memory_order_acquire);
 		m_ledger_watch.fresh = true; // (KYTY_FRAME_LEDGER: another part, another stretch)
+		const Common::DipRecorder::Scope dip(Common::DipRecorder::Kind::Scan, 100, 0, 2); // b = 2: a further part
 		const bool got = m_scan_shadow.Next(
 		    more,
 		    [this, rec](uint64_t va, void* dst, size_t bytes) {
@@ -4299,6 +4307,10 @@ public:
 	void AddGpuBusy(double seconds) {
 		m_gpu_busy_s.fetch_add(seconds, std::memory_order_relaxed);
 		m_trace_gpu_busy_s.fetch_add(seconds, std::memory_order_relaxed);
+		if (Common::DipRecorder::On() && seconds > 0.0) {
+			const uint64_t end = Common::DipRecorder::Now();
+			Common::DipRecorder::AddEnd(Common::DipRecorder::Kind::GpuBusy, end - static_cast<uint64_t>(seconds * 1e9), end);
+		}
 	}
 
 	// One pipelined buffer finished: `queued` waiting for the worker, `latency` from the guest's
@@ -11736,6 +11748,10 @@ private:
 				g_rewind_waited.store(nullptr, std::memory_order_release);
 				{
 					const auto us = static_cast<uint64_t>((picked - g_rewind_stop_t0) * 1e6);
+					if (Common::DipRecorder::On()) {
+						const uint64_t end = Common::DipRecorder::Now();
+						Common::DipRecorder::AddEnd(Common::DipRecorder::Kind::Rewind, end - us * 1000, end);
+					}
 					g_rewind_stops.fetch_add(1, std::memory_order_relaxed);
 					g_rw_live_stops.fetch_add(1, std::memory_order_relaxed);
 					g_rw_live_us.fetch_add(us, std::memory_order_relaxed);
@@ -12227,6 +12243,7 @@ private:
 		}
 		if (const auto& ahead = HostCallbacks().flip_ahead; ahead && FlipAheadOn()) {
 			const bool stats = FlipAheadStatsOn();
+			const Common::DipRecorder::Scope dip(Common::DipRecorder::Kind::FlipAhead);
 			// KYTY_FLIP_AHEAD_FENCE: the host's passes wait for the job that ends in the release. A fence the host did
 			// not take (its call timed out, or it took the flip at its interrupt) is closed here or by the next flip.
 			const auto fenced = [&ahead](uint32_t ctx) {
@@ -14511,6 +14528,7 @@ static void FrameTimesRecord() {
 
 void ShadowFlipStats(double present_seconds) {
 	FrameTimesRecord();
+	Common::DipRecorder::Flip();
 	BufferRecorder::Instance().Flip();
 	static const bool on = EnvOn("KYTY_NATIVE_GPU_FLIP_STATS");
 	if (AuditOn()) {

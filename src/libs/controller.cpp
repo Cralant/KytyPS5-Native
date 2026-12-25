@@ -8,6 +8,7 @@
 #include <vector>
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/dipRecorder.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -2132,6 +2133,7 @@ int KYTY_SYSV_ABI PadIsRemoteController(int handle, bool* is_remote) {
 
 int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PRINT_NAME();
+	const Common::DipRecorder::Scope dip(Common::DipRecorder::Kind::Pad, 500, Common::DipRecorder::Name("PadReadState"));
 
 	if (const auto error = PadCheckHandle(handle); error != OK) {
 		return error;
@@ -2187,6 +2189,7 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 
 int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 	PRINT_NAME();
+	const Common::DipRecorder::Scope dip(Common::DipRecorder::Kind::Pad, 500, Common::DipRecorder::Name("PadSetVibration"));
 	Common::LockGuard lock(g_router_mutex);
 
 	if (const auto error = PadCheckHandle(handle); error != OK) {
