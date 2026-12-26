@@ -162,6 +162,13 @@ TEST_F(NetResolverTest, OfflineBlocksExternalDnsAndSockets) {
   EXPECT_EQ(*Libs::Posix::GetErrorAddr(), Libs::Posix::POSIX_ENETDOWN);
   EXPECT_EQ(Network::Net::SocketClose(udp2), 0);
 
+  // A socket without a peer keeps the host's own error: nothing would have left this PC.
+  const int unconnected = Network::Net::Socket(2, 1, 0);
+  ASSERT_GE(unconnected, 0);
+  EXPECT_EQ(Network::Net::Sendto(unconnected, "x", 1, 0, nullptr, 0), -1);
+  EXPECT_EQ(*Libs::Posix::GetErrorAddr(), Libs::Posix::POSIX_EPIPE);
+  EXPECT_EQ(Network::Net::SocketClose(unconnected), 0);
+
   // UPnP SSDP multicast 239.255.255.250:1900 sendto is blocked while offline.
   const std::array<uint8_t, 16> ssdp{16, 2, 0x07, 0x6c, 239, 255, 255, 250};
   const char probe[] = "M-SEARCH * HTTP/1.1\r\n";

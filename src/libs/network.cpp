@@ -1426,11 +1426,13 @@ static bool IsAnyHostAddr(const sockaddr_storage& addr) {
 	return false;
 }
 
-static bool IsSocketPeerLoopback(NativeSocket socket) {
+// Whether what is sent on a socket without an address would leave this PC. A socket without a peer (never connected, or
+// the other side is gone) sends nothing anywhere: the host gives its own error for that, which the title may wait for.
+static bool HasOutsidePeer(NativeSocket socket) {
 	sockaddr_storage peer {};
 	SocketLength     peer_len = sizeof(peer);
 	return ::getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0 &&
-	       IsLoopbackHostAddr(peer);
+	       !IsLoopbackHostAddr(peer);
 }
 
 static bool IsLocalhostName(const char* hostname) {
@@ -2714,7 +2716,7 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 	    std::min<uint64_t>(len, std::numeric_limits<SocketIoLength>::max()));
 	int64_t result = 0;
 	if (addr == nullptr) {
-		if (OutsideBlocked() && !IsSocketPeerLoopback(socket)) {
+		if (OutsideBlocked() && HasOutsidePeer(socket)) {
 			LOGF("\t blocked non-loopback send while offline\n");
 			return SetGuestSocketError(Posix::POSIX_ENETUNREACH);
 		}
