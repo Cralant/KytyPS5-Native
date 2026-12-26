@@ -39,6 +39,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <new>
 #include <optional>
 #include <cstdio>
 #include <cstdlib>
@@ -3054,7 +3055,26 @@ public:
 		} else {
 			frames_part.emplace();
 		}
-		Pm4TranslateResult result      = pre != nullptr ? std::move(pre->result) : tr.Translate(dcb);
+		// With `out` the translation is made where the caller wants it, not here and then moved. A buffer that does not go
+		// leaves *out as it was, but for the packet to blame (LabelPipeline::ReadRest).
+		std::optional<Pm4TranslateResult> own;
+		struct InPlace {
+			Pm4TranslateResult* out;
+			uint32_t            blame = 0;
+			~InPlace() {
+				if (out != nullptr) {
+					*out            = {};
+					out->unknown_dw = blame;
+				}
+			}
+		} in_place {out, out != nullptr ? out->unknown_dw : 0u};
+		if (out != nullptr) {
+			std::destroy_at(out);
+			::new (static_cast<void*>(out)) Pm4TranslateResult(pre != nullptr ? std::move(pre->result) : tr.Translate(dcb));
+		} else {
+			own.emplace(pre != nullptr ? std::move(pre->result) : tr.Translate(dcb));
+		}
+		Pm4TranslateResult& result = out != nullptr ? *out : *own;
 		if (acb_pt) {
 			if (result.direct_refused != DirectRefusal::None) {
 				// The translator could not lay the spans out: the buffer goes whole, as without the switch.
@@ -3425,7 +3445,7 @@ public:
 
 		if (!result.ok) {
 			if (out != nullptr) {
-				out->unknown_dw = result.unknown_dw; // where (LabelPipeline::ReadRest)
+				in_place.blame = result.unknown_dw; // where (LabelPipeline::ReadRest)
 			}
 			for (uint32_t op: result.unknown_ops) {
 				if (m_unknown_ops.insert(op).second) {
@@ -3554,7 +3574,7 @@ public:
 				ledger_part.Accept();
 				frames_part->Accept();
 			}
-			*out = std::move(result);
+			in_place.out = nullptr; // it goes
 			return true;
 		}
 
