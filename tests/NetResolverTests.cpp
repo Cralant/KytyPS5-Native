@@ -165,7 +165,7 @@ TEST_F(NetResolverTest, OfflineBlocksExternalDnsAndSockets) {
   // A socket without a peer keeps the host's own error: nothing would have left this PC.
   const int unconnected = Network::Net::Socket(2, 1, 0);
   ASSERT_GE(unconnected, 0);
-  EXPECT_EQ(Network::Net::Sendto(unconnected, "x", 1, 0, nullptr, 0), -1);
+  EXPECT_EQ(Network::Net::Sendto(unconnected, "x", 1, 0x20000, nullptr, 0), -1); // (no SIGPIPE)
   EXPECT_EQ(*Libs::Posix::GetErrorAddr(), Libs::Posix::POSIX_EPIPE);
   EXPECT_EQ(Network::Net::SocketClose(unconnected), 0);
 
