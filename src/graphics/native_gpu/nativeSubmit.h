@@ -1,6 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVESUBMIT_H_
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVESUBMIT_H_
 
+#include "common/dipRecorder.h"
+
 #include "graphics/native_gpu/gemBacking.h" // KYTY_GEM_BACKING_SUPPORTED + amdgpu uAPI headers
 #include "graphics/native_gpu/nativeKfd.h"
 #include "graphics/native_gpu/nativePm4.h"
@@ -1273,6 +1275,13 @@ public:
 			nanosleep(&nap, nullptr);
 		}
 		res.cs_seconds = NowSec() - t0;
+		if (Common::DipRecorder::On()) [[unlikely]] {
+			Common::DipRecorder::g_counters.cs_calls.fetch_add(1, std::memory_order_relaxed);
+			if (res.cs_seconds >= 0.0005) {
+				const uint64_t end = Common::DipRecorder::Now();
+				Common::DipRecorder::AddEnd(Common::DipRecorder::Kind::Cs, end - static_cast<uint64_t>(res.cs_seconds * 1e9), end, res.retries + 1);
+			}
+		}
 		if (r != 0) {
 			res.err = r;
 			return res;

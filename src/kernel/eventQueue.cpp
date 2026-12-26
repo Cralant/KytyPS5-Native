@@ -2,6 +2,7 @@
 #include "kernel/longWait.h"
 #include "graphics/native_gpu/nativeShadow.h"
 
+#include "common/dipRecorder.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/logging/log.h"
@@ -380,6 +381,7 @@ int KYTY_SYSV_ABI KernelTriggerEvent(KernelEqueue eq, uintptr_t ident, int16_t f
 		return KERNEL_ERROR_EBADF;
 	}
 
+	Common::DipRecorder::Signal(reinterpret_cast<const void*>(eq));
 	return owner->TriggerEvent(ident, filter, trigger_data);
 }
 
