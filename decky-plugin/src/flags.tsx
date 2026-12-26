@@ -37,6 +37,13 @@ function inherited(flag: Flag, flags: Flags, game: boolean): string {
   return `Default: ${flag.def}`;
 }
 
+// Whether the switch this one goes with is on: what the game starts with, in the order inherited() gives.
+function withOn(flag: Flag, flags: Flags, game: boolean): boolean {
+  if (!flag.with) return true;
+  const all = flags.global[flag.with];
+  return (game ? flags.game?.[flag.with] ?? flags.title_defaults?.[flag.with] ?? all : all) === "1";
+}
+
 // HLX FSR 4's skip list (HelixSR's HLX_FSR_skip.txt, one for every game): shown in the Upscaler tab while there is one,
 // with a wrapper that knows it. Clearing moves the file aside; the plugin refuses it while a game runs.
 function HlxSkipRows(props: { skip: NonNullable<Flags["hlx_skip"]>; reload: () => void }) {
@@ -78,7 +85,7 @@ function Row(props: { flag: Flag; flags: Flags; titleId: string; disabled: boole
         ...opts.map(([data, label]) => ({ data, label: data === td ? `${label} (this game's default)` : label })),
       ]}
       selectedOption={value}
-      disabled={props.disabled}
+      disabled={props.disabled || (!value && !withOn(flag, flags, game))}
       onChange={(o) => props.change(flag.name, o.data || null)}
     />
   );
