@@ -446,6 +446,10 @@ target_include_directories(scalar_provenance_tests PRIVATE ${inc_headers})
 
 add_executable(build_flags_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BuildFlagsTests.cpp")
 
+# KYTY_LONG_WAITS and the W watch's wait table: nothing when off, the same lines and entries when on.
+add_executable(long_wait_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LongWaitTests.cpp")
+target_include_directories(long_wait_tests PRIVATE ${inc_headers})
+
 # The physical-memory plan: the console split, the Trinity bonus and KYTY_DIRECT_MEMORY_MB.
 add_executable(memory_budget_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/MemoryBudgetTests.cpp")
@@ -791,6 +795,10 @@ add_executable(msg_dialog_tests EXCLUDE_FROM_ALL
 target_link_libraries(msg_dialog_tests common fmt::fmt)
 target_include_directories(msg_dialog_tests PRIVATE ${inc_headers})
 
+add_executable(link_tables_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/LinkTablesTests.cpp")
+target_include_directories(link_tables_tests PRIVATE ${inc_headers})
+
 add_executable(playgo_dialog_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/PlayGoDialogTests.cpp"
 	"${KYTY_SOURCE_DIR}/libs/dialog.cpp"
@@ -815,6 +823,11 @@ add_kyty_full_emulator_test(libc_environment_tests
 
 add_kyty_full_emulator_test(http2_abort_request_tests
 	"${KYTY_TESTS_DIR}/Http2AbortRequestTests.cpp")
+
+if (NOT WIN32)
+	add_kyty_full_emulator_test(web_client_tests
+		"${KYTY_TESTS_DIR}/WebClientTests.cpp")
+endif()
 
 add_executable(rtc_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/RtcTests.cpp"
@@ -864,6 +877,14 @@ if(NOT WIN32)
 	target_link_libraries(game_patch_tests common fmt::fmt nlohmann_json::nlohmann_json Zydis::Zydis)
 	target_include_directories(game_patch_tests PRIVATE ${inc_headers})
 endif()
+
+# The smallest time step a game takes (loader/timeStep.h): the shipped entries, the search and who holds the number.
+add_executable(time_step_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/TimeStepTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timeStep.cpp")
+target_link_libraries(time_step_tests nlohmann_json::nlohmann_json)
+target_include_directories(time_step_tests PRIVATE ${inc_headers})
+target_compile_definitions(time_step_tests PRIVATE KYTY_TITLE_DEFAULTS="${CMAKE_CURRENT_SOURCE_DIR}/beta/title-defaults")
 
 # What a game is told of its add-ons, and which titles' shipped data names some.
 add_executable(add_content_tests EXCLUDE_FROM_ALL
@@ -1011,6 +1032,7 @@ if(BUILD_TESTING)
 	add_test(NAME avplayer_nv12 COMMAND $<TARGET_FILE:avplayer_nv12_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
+	add_test(NAME long_wait COMMAND $<TARGET_FILE:long_wait_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
 	add_test(NAME direct_read COMMAND $<TARGET_FILE:direct_read_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
@@ -1036,6 +1058,7 @@ if(BUILD_TESTING)
 	endif()
 	add_test(NAME pass_capture_clock COMMAND $<TARGET_FILE:pass_capture_clock_tests>)
 	add_test(NAME add_content COMMAND $<TARGET_FILE:add_content_tests>)
+	add_test(NAME time_step COMMAND $<TARGET_FILE:time_step_tests>)
 	add_test(NAME kernel_file_system COMMAND $<TARGET_FILE:kernel_file_system_tests>)
 	add_test(NAME kernel_file_system_mutex_fast COMMAND $<TARGET_FILE:kernel_file_system_tests>)
 	set_tests_properties(kernel_file_system_mutex_fast PROPERTIES ENVIRONMENT "KYTY_GUEST_MUTEX_FAST=1")
@@ -1071,11 +1094,15 @@ if(BUILD_TESTING)
 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
 	add_test(NAME save_data_dialog COMMAND $<TARGET_FILE:save_data_dialog_tests>)
 	add_test(NAME msg_dialog COMMAND $<TARGET_FILE:msg_dialog_tests>)
+	add_test(NAME link_tables COMMAND $<TARGET_FILE:link_tables_tests>)
 	add_test(NAME playgo_dialog COMMAND $<TARGET_FILE:playgo_dialog_tests>)
 	add_test(NAME np_session_signaling COMMAND $<TARGET_FILE:np_session_signaling_tests>)
 	add_test(NAME http_uri_parse COMMAND $<TARGET_FILE:http_uri_parse_tests>)
 	add_test(NAME libc_environment COMMAND $<TARGET_FILE:libc_environment_tests>)
 	add_test(NAME http2_abort_request COMMAND $<TARGET_FILE:http2_abort_request_tests>)
+	if (TARGET web_client_tests)
+		add_test(NAME web_client COMMAND $<TARGET_FILE:web_client_tests>)
+	endif()
 	add_test(NAME rtc COMMAND $<TARGET_FILE:rtc_tests>)
 	add_test(NAME playgo COMMAND $<TARGET_FILE:playgo_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
@@ -1176,6 +1203,7 @@ if(BUILD_TESTING)
 		avplayer_nv12_tests
 		page_manager_tests
 		build_flags_tests
+		long_wait_tests
 		archive_file_tests
 		direct_read_tests
 		trophy_system_tests
@@ -1196,6 +1224,7 @@ if(BUILD_TESTING)
 		event_queue_lifetime_tests
 		pass_capture_clock_tests
 		add_content_tests
+		time_step_tests
 		kernel_file_system_tests
 		sync_on_address_tests
 		shader_recompiler_compute_tests
@@ -1225,6 +1254,7 @@ if(BUILD_TESTING)
 		ces_tests
 		save_data_dialog_tests
 		msg_dialog_tests
+		link_tables_tests
 		playgo_dialog_tests
 		np_session_signaling_tests
 		http_uri_parse_tests
@@ -1237,6 +1267,9 @@ if(BUILD_TESTING)
 	)
 	if(TARGET save_data_transaction_tests)
 		add_dependencies(kyty_tests save_data_transaction_tests)
+	endif()
+	if(TARGET web_client_tests)
+		add_dependencies(kyty_tests web_client_tests)
 	endif()
 	if(TARGET game_patch_tests)
 		add_dependencies(kyty_tests game_patch_tests)

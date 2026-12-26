@@ -40,6 +40,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <new>
 #include <optional>
 #include <cstdio>
 #include <cstdlib>
@@ -1958,20 +1959,9 @@ public:
 		opt.keep_ctx = &keep_none;
 		opt.keep_sh  = &keep_all;
 		opt.read     = [this](uint64_t va, void* dst, size_t bytes) { return static_cast<size_t>(ReadGuest(va, dst, bytes)); };
-		// What the buffer calls is read in place through the backing's alias, the last view kept (superkeka's GuestViewAt).
-		struct Last {
-			const uint8_t* base = nullptr;
-			uint64_t       lo = 0, hi = 0;
-		} last;
-		opt.view = [this, &last](uint64_t va, uint64_t dwords) -> const uint32_t* {
-			if (last.base == nullptr || va < last.lo || va >= last.hi) {
-				last.base = m_gem->GuestViewRange(va, &last.lo, &last.hi);
-				if (last.base == nullptr) {
-					return nullptr;
-				}
-			}
-			return 4ull * dwords <= last.hi - va ? reinterpret_cast<const uint32_t*>(last.base + (va - last.lo)) : nullptr;
-		};
+		// What the buffer calls is read in place through the backing's alias (superkeka's GuestViewAt).
+		ScanViews views;
+		opt.view = [this, &views](uint64_t va, uint64_t dwords) { return views.At(*m_gem, va, dwords); };
 		if (GpuWordsOn()) {
 			m_gpu_words_asked = true;
 			opt.gpu_elsewhere = [this](uint64_t addr, bool wide, uint32_t function, uint64_t ref, uint64_t mask) {
@@ -2019,7 +2009,7 @@ public:
 				return refuse("a REWIND the title did not set valid");
 			}
 			m_acb_pt.rewind_waits++;
-			last = {}; // the title ran meanwhile
+			views = {}; // the title ran meanwhile
 			SafeForms::ScanBuffer(reinterpret_cast<uint64_t>(guest.data()), static_cast<uint32_t>(guest.size()), opt, &scan);
 		}
 		if (rec) {
@@ -2620,6 +2610,10 @@ public:
 	}
 
 	void ScanShadowNote(std::span<const uint32_t> buf, bool acb, bool agr, std::function<bool()> part = {}) {
+		// KYTY_NATIVE_GPU_KEEP_RANGES (live; on, 0 turns it off): look-ups of guest addresses keep their last ranges until a mapping changes (GpuMappingIndex::Lookup,
+		// ScanViews), and finished GPU writes are dropped once a frame instead of at nearly every scan. 2: each kept range is compared with a fresh one.
+		static const Common::Live::Int keep_ranges("KYTY_NATIVE_GPU_KEEP_RANGES", 1);
+		GpuMappingIndex::SetKeep(keep_ranges.Get());
 		if (!ScanShadowOn()) {
 			return;
 		}
@@ -2631,21 +2625,12 @@ public:
 		}();
 		ScanShadow::ViewFn view;
 #if KYTY_GEM_BACKING_SUPPORTED
-		// A buffer taken in parts (`part`) is walked again after this call (ScanShadowNext): its last view lives here.
-		ScanViewLast  local;
-		ScanViewLast* lp = part ? &m_scan_part_last : &local;
-		*lp              = {};
+		// A buffer taken in parts (`part`) is walked again after this call (ScanShadowNext): its views live here.
+		ScanViews  local;
+		ScanViews* views = part ? &m_scan_part_views : &local;
+		*views           = {};
 		if (in_place && m_gem != nullptr) {
-			view = [this, lp](uint64_t va, uint64_t dwords) -> const uint32_t* {
-				ScanViewLast& last = *lp;
-				if (last.base == nullptr || va < last.lo || va >= last.hi) {
-					last.base = m_gem->GuestViewRange(va, &last.lo, &last.hi);
-					if (last.base == nullptr) {
-						return nullptr;
-					}
-				}
-				return 4ull * dwords <= last.hi - va ? reinterpret_cast<const uint32_t*>(last.base + (va - last.lo)) : nullptr;
-			};
+			view = [this, views](uint64_t va, uint64_t dwords) { return views->At(*m_gem, va, dwords); };
 		}
 #else
 		(void)in_place;
@@ -2785,11 +2770,67 @@ public:
 		m_pt_win.parts_rest++;
 		m_pt_win.rest_reads += reads;
 	}
-	struct ScanViewLast {
-		const uint8_t* base = nullptr;
-		uint64_t       lo = 0, hi = 0;
+	// The views a scan has met, for the scan's life or until a mapping changes: a buffer goes back and forth between a few (its tables, its labels, what it calls), and
+	// each look-up is a tree under the backing's lock.
+	class ScanViews {
+	public:
+		// `dwords` at `va` in the backing's alias; nullptr when no view holds them all.
+		const uint32_t* At(const GemBacking& gem, uint64_t va, uint64_t dwords) {
+			if (const uint64_t generation = gem.ViewsGeneration(); generation != m_generation) {
+				*this        = {};
+				m_generation = generation;
+			}
+			const View* v = &m_views[m_last];
+			if (va < v->lo || va >= v->hi) {
+				v = Find(gem, va);
+				if (v == nullptr) {
+					return nullptr;
+				}
+			} else if (GpuMappingIndex::KeepMode() == 2) {
+				Compare(gem, va, *v);
+			}
+			return 4ull * dwords <= v->hi - va ? reinterpret_cast<const uint32_t*>(v->base + (va - v->lo)) : nullptr;
+		}
+
+	private:
+		struct View {
+			const uint8_t* base = nullptr;
+			uint64_t       lo = 0, hi = 0; // empty: none
+		};
+		const View* Find(const GemBacking& gem, uint64_t va) {
+			const int keep = GpuMappingIndex::KeepMode(); // KYTY_NATIVE_GPU_KEEP_RANGES; 0: the last view only
+			for (uint32_t i = 0; keep != 0 && i < m_views.size(); i++) {
+				if (va >= m_views[i].lo && va < m_views[i].hi) {
+					if (keep == 2) {
+						Compare(gem, va, m_views[i]);
+					}
+					m_last = i;
+					return &m_views[i];
+				}
+			}
+			View found;
+			found.base = gem.GuestViewRange(va, &found.lo, &found.hi);
+			if (found.base == nullptr) {
+				return nullptr;
+			}
+			m_last          = m_next;
+			m_next          = (m_next + 1) % m_views.size();
+			m_views[m_last] = found;
+			return &m_views[m_last];
+		}
+		// A kept view beside the one the backing names now, if no mapping changed meanwhile.
+		void Compare(const GemBacking& gem, uint64_t va, const View& v) const {
+			View now;
+			now.base = gem.GuestViewRange(va, &now.lo, &now.hi);
+			if (gem.ViewsGeneration() == m_generation) {
+				GpuMappingIndex::NoteCheck("view", now.base == v.base && now.lo == v.lo && now.hi == v.hi, va);
+			}
+		}
+		std::array<View, 8> m_views {};
+		uint32_t            m_last = 0, m_next = 0;
+		uint64_t            m_generation = 0;
 	};
-	ScanViewLast m_scan_part_last; // the worker's buffer in parts (ScanShadowNote)
+	ScanViews m_scan_part_views; // the worker's buffer in parts (ScanShadowNote)
 	ScanShadow m_scan_shadow;
 	SafeForms::TargetWatch m_ledger_watch; // the worker's (KYTY_FRAME_LEDGER)
 
@@ -2910,8 +2951,8 @@ public:
 			LoadAgcStartState();
 			ActivateCpShadowLocked();
 		}
-		SetStage(Stage::Translate, frame);
 		const double       t_translate = NowSecShadow();
+		SetStage(Stage::Translate, frame, t_translate);
 		// Command buffers written in chunks (INDIRECT_BUFFER chains, REWIND) are translated as the CP
 		// fetches them. A buffer with `source` comes from TranslateChunks, which inlined it already: a second
 		// pass would only walk it to find nothing to inline.
@@ -3022,7 +3063,26 @@ public:
 		} else {
 			frames_part.emplace();
 		}
-		Pm4TranslateResult result      = pre != nullptr ? std::move(pre->result) : tr.Translate(dcb);
+		// With `out` the translation is made where the caller wants it, not here and then moved. A buffer that does not go
+		// leaves *out as it was, but for the packet to blame (LabelPipeline::ReadRest).
+		std::optional<Pm4TranslateResult> own;
+		struct InPlace {
+			Pm4TranslateResult* out;
+			uint32_t            blame = 0;
+			~InPlace() {
+				if (out != nullptr) {
+					*out            = {};
+					out->unknown_dw = blame;
+				}
+			}
+		} in_place {out, out != nullptr ? out->unknown_dw : 0u};
+		if (out != nullptr) {
+			std::destroy_at(out);
+			::new (static_cast<void*>(out)) Pm4TranslateResult(pre != nullptr ? std::move(pre->result) : tr.Translate(dcb));
+		} else {
+			own.emplace(pre != nullptr ? std::move(pre->result) : tr.Translate(dcb));
+		}
+		Pm4TranslateResult& result = out != nullptr ? *out : *own;
 		if (acb_pt) {
 			if (result.direct_refused != DirectRefusal::None) {
 				// The translator could not lay the spans out: the buffer goes whole, as without the switch.
@@ -3097,7 +3157,8 @@ public:
 			std::fflush(stderr);
 		}
 		m_phase_ms[acb ? 2 : 0] += pre != nullptr ? pre->before_ms : (t_core - t_translate) * 1e3;
-		m_phase_ms[acb ? 3 : 1] += pre != nullptr ? pre->core_ms : (NowSecShadow() - t_core) * 1e3;
+		const double t_translated = pre != nullptr ? 0.0 : NowSecShadow();
+		m_phase_ms[acb ? 3 : 1] += pre != nullptr ? pre->core_ms : (t_translated - t_core) * 1e3;
 		if (bench_snap != nullptr) {
 			auto run = [&](bool refs, bool direct_runs) {
 				double best = 1e9;
@@ -3123,7 +3184,7 @@ public:
 			             "(a copy of the translator %.2f ms, included)\n",
 			             dcb.size(), run(m_collect_refs, true), run(false, true), run(m_collect_refs, false), clone_ms);
 		}
-		const double       translate_ms = pre != nullptr ? pre->before_ms + pre->core_ms : (NowSecShadow() - t_translate) * 1e3;
+		const double       translate_ms = pre != nullptr ? pre->before_ms + pre->core_ms : (t_translated - t_translate) * 1e3;
 		for (uint32_t i = 0; i < result.stats.event_type.size(); i++) {
 			m_event_type_hist[i] += result.stats.event_type[i];
 		}
@@ -3392,7 +3453,7 @@ public:
 
 		if (!result.ok) {
 			if (out != nullptr) {
-				out->unknown_dw = result.unknown_dw; // where (LabelPipeline::ReadRest)
+				in_place.blame = result.unknown_dw; // where (LabelPipeline::ReadRest)
 			}
 			for (uint32_t op: result.unknown_ops) {
 				if (m_unknown_ops.insert(op).second) {
@@ -3442,10 +3503,11 @@ public:
 		// Guest direct memory is resident on the GPU only where needed (gemBacking.h): before the IB
 		// runs, promote what the CPU has written and what this DCB references.
 		const double t_residency = NowSecShadow();
-		SetStage(Stage::Residency, frame);
+		SetStage(Stage::Residency, frame, t_residency);
 		MakeResident(result);
-		m_residency_ms_total += (NowSecShadow() - t_residency) * 1e3;
-		SetStage(Stage::Idle, frame);
+		const double t_resident = NowSecShadow();
+		m_residency_ms_total += (t_resident - t_residency) * 1e3;
+		SetStage(Stage::Idle, frame, t_resident);
 		if (out != nullptr) {
 			// Only packet forms that have run on the board before go to the GPU; anything else and the
 			// buffer is Kyty's.
@@ -3520,7 +3582,7 @@ public:
 				ledger_part.Accept();
 				frames_part->Accept();
 			}
-			*out = std::move(result);
+			in_place.out = nullptr; // it goes
 			return true;
 		}
 
@@ -8177,6 +8239,7 @@ private:
 		ib.push_back(static_cast<uint32_t>(tramp >> 32u) & 0xffffu);
 		ib.push_back(8u | (1u << 20u) | (1u << 23u));        // 8 dwords, CHAIN, VALID
 	}
+	std::vector<uint32_t> m_stream_head_dwords; // StreamFlushLocked: what goes in front of the batch
 	static uint32_t StreamTrampOffset(uint32_t n) { return kStreamTrampOffset + 32u * (n % kStreamTramps); }
 	// The first packet of chunk `n` in a stream: the CP notes it has left trampoline `n` behind
 	// (PublishStreamLocked reuses a trampoline only once the CP is past it).
@@ -8524,46 +8587,46 @@ private:
 				break;
 		}
 		const bool end = (action == StreamContAction::EmitClosingChunk) || closing;
-		std::vector<uint32_t> ib;
-		AppendStreamDoneLocked(ib, m_stream_pending); // also in an empty chunk, or PublishStreamLocked would wait for it
-		const size_t done_dw = ib.size();
+		// The chunk is `head`, what goes in front, and the batch with its end behind it: both go straight into the submitter's slot.
+		std::vector<uint32_t>& head = m_stream_head_dwords;
+		head.clear();
+		AppendStreamDoneLocked(head, m_stream_pending); // also in an empty chunk, or PublishStreamLocked would wait for it
+		const size_t done_dw = head.size();
 		// The previous part turned shadowing off for its wait on this chunk: on again, as the part ended (outside the
 		// fallback's copy below, whose CS starts from scratch with its resume).
 		if (m_stream_wait_off) {
-			ib.insert(ib.end(), m_translator.CpShadowWaitOnNow().begin(), m_translator.CpShadowWaitOnNow().end());
+			head.insert(head.end(), m_translator.CpShadowWaitOnNow().begin(), m_translator.CpShadowWaitOnNow().end());
 		}
 		// CP shadowing: a chunk of ours without a preamble at the part's front carries on from the stream, unless
 		// what ended the previous part (another translator's piece) left shadowing off.
 		CpShadowBatch*                  cs    = CpShadowBatchLocked(0);
 		const std::span<const uint32_t> front = cs != nullptr ? cs->Front(true, m_cp_stream_on) : std::span<const uint32_t> {};
-		ib.insert(ib.end(), front.begin(), front.end());
-		const size_t content_from = ib.size();
-		ib.insert(ib.end(), batch.begin(), batch.end());
-		batch.clear();
-		const size_t content = ib.size();
+		head.insert(head.end(), front.begin(), front.end());
+		const size_t content = batch.size();
 		const bool   part_on = cs != nullptr && cs->EndOn(m_cp_stream_on);
 		uint32_t     next    = 0;
 		if (!end) {
 			next = m_stream_counter + 1;
-			AppendStreamWaitLocked(ib, next, part_on);
+			AppendStreamWaitLocked(batch, next, part_on);
 		} else {
-			EmitCpShadowOff(ib); // the head's job ends with this part
+			EmitCpShadowOff(batch); // the head's job ends with this part
 		}
-		while ((ib.size() & 7u) != 0) {
-			ib.push_back(0xffff1000u);
+		while (((head.size() + batch.size()) & 7u) != 0) {
+			batch.push_back(0xffff1000u);
 		}
+		const size_t dwords = head.size() + batch.size();
 		// The slot of chunk m_stream_pending (its first packet tells the CP's done counter so) comes back once the CP is in
 		// the next one (KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE).
 		m_submitter->SetStreamSlotRelease(StreamSlotRelease() != 0);
-		const uint64_t va = ib.empty() ? 0 : m_submitter->WriteStreamIb(ib, m_stream_head_seq, SlotTarget(0), m_stream_pending);
-		if (!ib.empty() && va == 0) {
+		const uint64_t va = m_submitter->WriteStreamIb(head, batch, m_stream_head_seq, SlotTarget(0), m_stream_pending);
+		if (va == 0) {
 			// No free slot (or too long for one): end the chain and send this part as a CS of its own,
 			// which the ring runs after the head's. CP shadowing's front for a CS is SubmitBufferLocked's.
 			PublishStreamLocked(m_stream_pending, 0, 0);
 			m_stream       = StreamState::Off;
 			m_cp_stream_on = false;
-			batch.assign(ib.begin(), ib.begin() + static_cast<std::ptrdiff_t>(done_dw));
-			batch.insert(batch.end(), ib.begin() + static_cast<std::ptrdiff_t>(content_from), ib.begin() + static_cast<std::ptrdiff_t>(content));
+			batch.resize(content);
+			batch.insert(batch.begin(), head.begin(), head.begin() + static_cast<std::ptrdiff_t>(done_dw));
 			m_stream_fallbacks++;
 			// KYTY_NATIVE_GPU_STREAM_REHEAD: as that CS's head, the DCB's next chunks stream again (otherwise the caller
 			// submits `batch` as it is).
@@ -8580,10 +8643,11 @@ private:
 			struct timespec nap = {3, 500000000};
 			nanosleep(&nap, nullptr);
 		}
-		PublishStreamLocked(m_stream_pending, va, ib.size());
+		batch.clear();
+		PublishStreamLocked(m_stream_pending, va, dwords);
 		BoundariesSubmittedLocked(0, m_stream_head_seq, SlotTarget(0), end); // the head CS's job holds this part
 		if (AuditOn()) { // the head's job goes on, and its waits are the GPU's from now on
-			Audit().StreamPart(m_audit_batch[0], NowSecShadow(), ib.size(), end);
+			Audit().StreamPart(m_audit_batch[0], NowSecShadow(), dwords, end);
 			m_audit_batch[0] = {};
 		}
 		m_stream_chunks++;
@@ -8742,10 +8806,11 @@ private:
 	// submission (which stage, for how long) or whether the game has stopped submitting DCBs at all, so an
 	// intermittent freeze shows where it sits without a debugger.
 	enum class Stage : int { Idle = 0, Translate = 1, Residency = 2, Gpu = 3 };
-	void SetStage(Stage stage, uint64_t frame) {
+	void SetStage(Stage stage, uint64_t frame) { SetStage(stage, frame, NowSecShadow()); }
+	void SetStage(Stage stage, uint64_t frame, double now) {
 		m_stage.store(static_cast<int>(stage), std::memory_order_relaxed);
 		m_stage_frame.store(frame, std::memory_order_relaxed);
-		m_stage_since.store(NowSecShadow(), std::memory_order_relaxed);
+		m_stage_since.store(now, std::memory_order_relaxed);
 	}
 	void StartWatchdog() {
 		std::thread([this] {
@@ -13455,9 +13520,11 @@ private:
 		}
 		const uint32_t     slot = SlotOf(queue);
 		const uint64_t     slot_prev = m_slot_seq[slot]; // the ring's point before this piece (KYTY_NATIVE_GPU_AUDIT)
-		std::vector<Entry> entries;
+		std::vector<Entry>& entries = m_emit_entries; // (the worker's alone; empty between two pieces)
+		entries.clear();
 		entries.reserve(p.seg.points.size() + 1);
-		std::vector<uint64_t> point_seq(p.seg.points.size(), 0); // for WaitCond::point
+		std::vector<uint64_t>& point_seq = m_emit_point_seq; // for WaitCond::point
+		point_seq.assign(p.seg.points.size(), 0);
 		uint32_t           packet  = ~0u;
 		const bool         relayed = Shadow::Instance().IrqEvent() != 0 && Shadow::Instance().IrqRelayed(slot);
 		m_relay.clear();
@@ -13596,8 +13663,11 @@ private:
 		for (auto& e: entries) {
 			m_points.Push(slot, std::move(e));
 		}
+		entries.clear();
 		m_track_cv.notify_one();
 	}
+	std::vector<Entry>    m_emit_entries;
+	std::vector<uint64_t> m_emit_point_seq;
 
 	void Track() {
 		t_pipeline_thread = true;

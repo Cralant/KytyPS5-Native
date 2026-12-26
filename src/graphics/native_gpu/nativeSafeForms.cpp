@@ -2112,7 +2112,10 @@ private:
 	}
 	// (ours) A new boundary epoch for HookHere's once-per-boundary cuts.
 	void EpochReset() {
-		HookRegs& e = m_opt.hook_regs != nullptr ? *m_opt.hook_regs : m_hook_local;
+		if (m_opt.hook_regs == nullptr && !m_hook_local) {
+			return; // (as new)
+		}
+		HookRegs& e = m_opt.hook_regs != nullptr ? *m_opt.hook_regs : HookLocal();
 		e.once_done = 0;
 		e.disp_n    = 0;
 		e.hl_n      = 0;
@@ -2167,7 +2170,7 @@ private:
 		}
 		m_hook_va        = va;
 		const uint32_t a = (*m_opt.hook_cut)(q);
-		HookRegs&      e = m_opt.hook_regs != nullptr ? *m_opt.hook_regs : m_hook_local;
+		HookRegs&      e = m_opt.hook_regs != nullptr ? *m_opt.hook_regs : HookLocal();
 		m_hook_res       = (a & kHookCut) != 0;
 		if (!dispatch && m_opt.hook_regs != nullptr) {
 			m_hook_none = a == 0;
@@ -2693,7 +2696,14 @@ private:
 	std::array<uint32_t, 8>      m_draw_at {}; // Attach: where in Plan::regs each draw state's last write is
 	uint64_t                     m_hook_va  = 0; // HookHere: the packet last asked about, and the answer
 	bool                         m_hook_res = false;
-	HookRegs                     m_hook_local; // HookHere's epoch when Options::hook_regs is unset
+	// HookHere's epoch when Options::hook_regs is unset. 8 KiB: made only for a walk that asks for it.
+	HookRegs& HookLocal() {
+		if (!m_hook_local) {
+			m_hook_local.emplace();
+		}
+		return *m_hook_local;
+	}
+	std::optional<HookRegs>      m_hook_local;
 	std::array<uint32_t, 31> m_hook_sig {}; // HookHere: the last draw's PS address and colour targets
 	bool                         m_hook_none = false; // ... and that the predicate named nothing for it
 	std::array<uint32_t, 256>    m_reg_key {}; // KeepLast: (space << 16 | reg) + 1 per slot
@@ -3123,6 +3133,7 @@ bool GpuReleasedWords::SetTable(bool on) {
 		return false;
 	}
 	m_words.clear();
+	m_last = nullptr;
 	m_table.clear();
 	m_table.shrink_to_fit();
 	m_used = 0;
@@ -3145,8 +3156,12 @@ size_t GpuReleasedWords::SetOf(uint64_t a) const {
 
 const GpuReleasedWords::Word* GpuReleasedWords::Find(uint64_t a) const {
 	if (m_table.empty()) {
-		const auto it = m_words.find(a);
-		return it == m_words.end() ? nullptr : &it->second;
+		const auto it = m_words.find(a >> 3u);
+		if (it == m_words.end()) {
+			return nullptr;
+		}
+		const Word& w = it->second.w[(a >> 2u) & 1u];
+		return w.noted ? &w : nullptr;
 	}
 	const size_t s = SetOf(a);
 	for (size_t i = s; i < s + kWays; i++) {
@@ -3159,10 +3174,22 @@ const GpuReleasedWords::Word* GpuReleasedWords::Find(uint64_t a) const {
 
 GpuReleasedWords::Word& GpuReleasedWords::Place(uint64_t a) {
 	if (m_table.empty()) {
-		if (m_words.size() >= m_max && m_words.find(a) == m_words.end()) {
-			m_words.clear();
+		const uint64_t key  = a >> 3u;
+		const size_t   half = (a >> 2u) & 1u;
+		if (m_last == nullptr || m_last_key != key) {
+			m_last     = &m_words[key];
+			m_last_key = key;
 		}
-		return m_words[a];
+		if (!m_last->w[half].noted) {
+			if (m_used >= m_max) {
+				m_words.clear();
+				m_used = 0;
+				m_last = &m_words[key];
+			}
+			m_last->w[half].noted = true;
+			m_used++;
+		}
+		return m_last->w[half];
 	}
 	const size_t s    = SetOf(a);
 	Entry*       take = nullptr;
