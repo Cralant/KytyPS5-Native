@@ -2942,8 +2942,8 @@ public:
 			LoadAgcStartState();
 			ActivateCpShadowLocked();
 		}
-		SetStage(Stage::Translate, frame);
 		const double       t_translate = NowSecShadow();
+		SetStage(Stage::Translate, frame, t_translate);
 		// Command buffers written in chunks (INDIRECT_BUFFER chains, REWIND) are translated as the CP
 		// fetches them. A buffer with `source` comes from TranslateChunks, which inlined it already: a second
 		// pass would only walk it to find nothing to inline.
@@ -3129,7 +3129,8 @@ public:
 			std::fflush(stderr);
 		}
 		m_phase_ms[acb ? 2 : 0] += pre != nullptr ? pre->before_ms : (t_core - t_translate) * 1e3;
-		m_phase_ms[acb ? 3 : 1] += pre != nullptr ? pre->core_ms : (NowSecShadow() - t_core) * 1e3;
+		const double t_translated = pre != nullptr ? 0.0 : NowSecShadow();
+		m_phase_ms[acb ? 3 : 1] += pre != nullptr ? pre->core_ms : (t_translated - t_core) * 1e3;
 		if (bench_snap != nullptr) {
 			auto run = [&](bool refs, bool direct_runs) {
 				double best = 1e9;
@@ -3155,7 +3156,7 @@ public:
 			             "(a copy of the translator %.2f ms, included)\n",
 			             dcb.size(), run(m_collect_refs, true), run(false, true), run(m_collect_refs, false), clone_ms);
 		}
-		const double       translate_ms = pre != nullptr ? pre->before_ms + pre->core_ms : (NowSecShadow() - t_translate) * 1e3;
+		const double       translate_ms = pre != nullptr ? pre->before_ms + pre->core_ms : (t_translated - t_translate) * 1e3;
 		for (uint32_t i = 0; i < result.stats.event_type.size(); i++) {
 			m_event_type_hist[i] += result.stats.event_type[i];
 		}
@@ -3474,10 +3475,11 @@ public:
 		// Guest direct memory is resident on the GPU only where needed (gemBacking.h): before the IB
 		// runs, promote what the CPU has written and what this DCB references.
 		const double t_residency = NowSecShadow();
-		SetStage(Stage::Residency, frame);
+		SetStage(Stage::Residency, frame, t_residency);
 		MakeResident(result);
-		m_residency_ms_total += (NowSecShadow() - t_residency) * 1e3;
-		SetStage(Stage::Idle, frame);
+		const double t_resident = NowSecShadow();
+		m_residency_ms_total += (t_resident - t_residency) * 1e3;
+		SetStage(Stage::Idle, frame, t_resident);
 		if (out != nullptr) {
 			// Only packet forms that have run on the board before go to the GPU; anything else and the
 			// buffer is Kyty's.
@@ -8772,10 +8774,11 @@ private:
 	// submission (which stage, for how long) or whether the game has stopped submitting DCBs at all, so an
 	// intermittent freeze shows where it sits without a debugger.
 	enum class Stage : int { Idle = 0, Translate = 1, Residency = 2, Gpu = 3 };
-	void SetStage(Stage stage, uint64_t frame) {
+	void SetStage(Stage stage, uint64_t frame) { SetStage(stage, frame, NowSecShadow()); }
+	void SetStage(Stage stage, uint64_t frame, double now) {
 		m_stage.store(static_cast<int>(stage), std::memory_order_relaxed);
 		m_stage_frame.store(frame, std::memory_order_relaxed);
-		m_stage_since.store(NowSecShadow(), std::memory_order_relaxed);
+		m_stage_since.store(now, std::memory_order_relaxed);
 	}
 	void StartWatchdog() {
 		std::thread([this] {
