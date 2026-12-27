@@ -224,12 +224,16 @@ namespace Picture::Run {
 FrameGenMode FrameGen() { return FrameGenMode::Off; }
 void         FgNoteFlip(int) {}
 void         NoteTitleHdr(bool) {}
+void         ModeSizesChanged() {}
 uint64_t     FgFlipGuides(uint64_t, int) { return 0; }
 void         FgAddDisplayBuffer(uint64_t, uint64_t) {}
 } // namespace Picture::Run
 namespace Loader {
 bool SystemContentParamSfoGetInt(const char*, int32_t*) { return false; }
 } // namespace Loader
+namespace Loader::RenderModeTable {
+bool AtOutputStatus(uint64_t) { return false; }
+} // namespace Loader::RenderModeTable
 namespace Loader::TimeStep {
 bool Active() { return true; }
 void Keep(double frame) { g->frame_told.push_back(frame); }

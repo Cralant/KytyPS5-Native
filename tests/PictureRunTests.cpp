@@ -1818,6 +1818,7 @@ PICTURE_TEST(RunSizesChangeInPlay) {
 	run.changes.SetRenderSize({Kind::Scale, 50}, true); // (its mode may be another one by now: looked for at each choice. What is found: PictureGoldenTests, fsr3_scale_in_play)
 	CHECK(run.title.Table().Finding() && lines() == 1440 && session.Running());
 	Leaves(run);
+	CHECK(Soon([&] { return session.Off(); })); // (while it runs its memory is watched: the next test counts who looks)
 }
 
 // The render sizes in the game's table of modes are written anew in play: the upscaler starts again for the one that is on. The game's own size is none of them, and
@@ -1859,6 +1860,7 @@ PICTURE_TEST(RunFollowsWhatIsWritten) {
 	}
 	g_mode_sizes.emplace();
 	Leaves(run);
+	CHECK(Soon([&] { return session.Off(); }));
 }
 
 // The player picks another upscaler while one runs, and there is no room for it: it is chosen and waits, without a dialog. The former one has gone for it; it would fit,

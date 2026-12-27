@@ -233,7 +233,7 @@ PICTURE_TEST(OptionRoomWhateverThereIs) {
 			const auto& said = Up(p, up).memory;
 			const auto  need = [&](Sizes at) { return UpscalerNeedMiB(up, at.render_h, at.output_h, b.fit); };
 			Sizes       at   = b.staged;
-			if (c.output_live || c.output_apply) at.output_h = s.output != 0 ? s.output : 2160;
+			if (c.OutputInPlay()) at.output_h = s.output != 0 ? s.output : 2160;
 			const int short_by = need(at) - b.budget_mib;
 			if (short_by <= 0 || (up == b.upscaler && need(at) <= need(b.now))) {
 				CHECK(said.empty());
@@ -251,7 +251,7 @@ PICTURE_TEST(OptionRoomWhateverThereIs) {
 			const int output = value("output"), render_h = value("render");
 			both += output != 0 && render_h != 0 ? 1 : 0;
 			const auto fits = [&](int out) { // in this start where both take effect in it, else at the sizes of the next one
-				const bool now = (out == 0 || c.output_live || c.output_apply) && (render_h == 0 || (b.render_counts && c.backend_live));
+				const bool now = (out == 0 || c.OutputInPlay()) && (render_h == 0 || (b.render_counts && c.backend_live));
 				Sizes      with = now ? at : Sizes {s.render_h, s.output != 0 ? s.output : 2160};
 				if (out != 0) with.output_h = out;
 				if (render_h != 0) with.render_h = render_h;
@@ -260,9 +260,9 @@ PICTURE_TEST(OptionRoomWhateverThereIs) {
 				return need(with) <= b.budget_mib;
 			};
 			CHECK(fits(output));
-			CHECK(output == 0 || TakesOutput(c, output, render_h != 0 ? render_h : c.output_live ? at.render_h : s.render_h));
+			CHECK(output == 0 || TakesOutput(c, output, render_h != 0 ? render_h : c.OutputInPlay() ? at.render_h : s.render_h));
 			CHECK(render_h == 0 || render_h == s.render_h || std::find(c.render_heights.begin(), c.render_heights.end(), render_h) != c.render_heights.end());
-			for (const int larger: c.outputs_kyty) CHECK(render_h != 0 || larger <= output || (s.output != 0 && larger > s.output) || !fits(larger) || !TakesOutput(c, larger, c.output_live ? at.render_h : s.render_h));
+			for (const int larger: c.outputs_kyty) CHECK(render_h != 0 || larger <= output || (s.output != 0 && larger > s.output) || !fits(larger) || !TakesOutput(c, larger, c.OutputInPlay() ? at.render_h : s.render_h));
 		}
 	}
 	CHECK(waits > 5000 && ways > 1000 && both > 50);
