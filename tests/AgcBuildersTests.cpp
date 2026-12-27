@@ -1,5 +1,6 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/onceTable.h"
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -208,6 +209,14 @@ void TestQueues() {
 	}
 }
 
+void TestOnceTable() {
+	using Table = Common::OnceTable<2>;
+	Table t;
+	Check(t.Note(0) == Table::Seen::New && t.Note(0) == Table::Seen::Before && t.Note(5) == Table::Seen::New && t.Note(5) == Table::Seen::Before,
+	      "a key is new once");
+	Check(t.Note(6) == Table::Seen::Full && t.Note(7) == Table::Seen::Before && t.Note(5) == Table::Seen::Before, "a full table says so once");
+}
+
 } // namespace
 
 int main() {
@@ -219,6 +228,7 @@ int main() {
 	TestPrimeUtcl2();
 	TestPatchAcbWait();
 	TestQueues();
+	TestOnceTable();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "AgcBuildersTests: %d failed\n", g_failures);
 		return 1;

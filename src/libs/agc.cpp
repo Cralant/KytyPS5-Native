@@ -1,6 +1,7 @@
 #include "libs/agc.h"
 #include "libs/agcDiff.h"
 #include "libs/agcWords.h"
+#include "common/onceTable.h"
 #include "graphics/native_gpu/nativePassCapture.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 
@@ -3456,6 +3457,23 @@ uint32_t* KYTY_SYSV_ABI AgcAcbEventWrite(CommandBuffer* buf, uint8_t event_type,
 	return cmd;
 }
 
+// What the titles pass to a DB action (cb_db_op bit 26), a line per distinct operation, size and kind of base. It decides what
+// KYTY_AGC_DB_ACTION changes: a call that already covers the whole address space loses nothing with the form below, one with
+// size 0 or a range of its own does.
+static void NoteDbAction(uint32_t cb_db_op, uint32_t gcr_cntl, const volatile void* base, uint64_t size_bytes) {
+	static Common::OnceTable<32> seen;
+	const uint64_t key = ((static_cast<uint64_t>(cb_db_op) << 32u) | gcr_cntl) * 0x9e3779b97f4a7c15ull ^ (size_bytes * 0xc2b2ae3d27d4eb4full) ^
+	                     (base == nullptr ? 1u : 0u);
+	switch (seen.Note(key)) {
+		case Common::OnceTable<32>::Seen::New:
+			std::fprintf(stderr, "agc: DB action: cb_db_op 0x%08x gcr_cntl 0x%08x base %p size 0x%" PRIx64 "%s\n", cb_db_op, gcr_cntl,
+			             const_cast<const void*>(base), size_bytes, size_bytes == 0 ? " (no range)" : "");
+			break;
+		case Common::OnceTable<32>::Seen::Full: std::fprintf(stderr, "agc: DB action: more forms than 32, the rest are not shown\n"); break;
+		case Common::OnceTable<32>::Seen::Before: break;
+	}
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbAcquireMem(CommandBuffer* buf, uint8_t engine, uint32_t cb_db_op,
                                          uint32_t gcr_cntl, const volatile void* base,
                                          uint64_t size_bytes, uint32_t poll_cycles) {
@@ -3490,11 +3508,14 @@ uint32_t* KYTY_SYSV_ABI AgcDcbAcquireMem(CommandBuffer* buf, uint8_t engine, uin
 	}
 	// A DB action (cb_db_op bit 26), as libSceAgc writes it: DB_DEST_BASE_ENA, the whole address range, the GL1 and
 	// GL2 actions on all of it instead of a range, and GLI_INV 2 (range) as 1 (all). Only with KYTY_AGC_DB_ACTION=1:
-	// Demon's Souls hung its first frame in load mode with this form (not without CP shadowing); not yet understood.
+	// PPSA01341 hung its first frame in load mode with this form (not without CP shadowing); not yet understood.
 	static const bool db_action = [] {
 		const char* v = std::getenv("KYTY_AGC_DB_ACTION");
 		return v != nullptr && v[0] == '1';
 	}();
+	if ((cb_db_op & (1u << 26u)) != 0) {
+		NoteDbAction(cb_db_op, gcr_cntl, base, size_bytes);
+	}
 	if ((cb_db_op & (1u << 26u)) != 0 && db_action) {
 		cmd[1] |= 0x4000u;
 		cmd[2] = 0xfffffffeu;
