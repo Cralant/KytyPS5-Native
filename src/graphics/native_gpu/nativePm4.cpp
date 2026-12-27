@@ -9657,6 +9657,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						if (NativeUpscaler::FgHudlessDisplayCopy(target, replay)) {
 							ScanShadowFeature(kScanFeatFgHudless);
 							body.insert(body.end(), replay.begin(), replay.end());
+							body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
+							body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH: the copy's reads done before the title's draw
 							emit_barrier_raw(true);
 							for (const uint32_t off: NativeUpscaler::kTouchedSh) {
 								const auto* v = sh.Find(off);
