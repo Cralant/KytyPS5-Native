@@ -560,11 +560,11 @@ int main(int /*argc*/, char **argv) {
   TestCompareRegisterWakeRace();
   TestWakeCountsBelowOne();
 #if defined(__linux__)
-  // Once more with the switch that changes the sleep.
+  // Once more with the switch that changes the sleep off.
   if (std::getenv("KYTY_WAIT_NO_TIMER") == nullptr) {
-    std::printf("SyncOnAddressTests: passed, again with KYTY_WAIT_NO_TIMER=1\n");
+    std::printf("SyncOnAddressTests: passed, again with KYTY_WAIT_NO_TIMER=0\n");
     std::fflush(stdout);
-    setenv("KYTY_WAIT_NO_TIMER", "1", 1);
+    setenv("KYTY_WAIT_NO_TIMER", "0", 1);
     execv("/proc/self/exe", argv);
     std::perror("SyncOnAddressTests: execv");
     return 1;

@@ -465,13 +465,14 @@ void CancelPendingAtSemWait() {
 struct Mode {
 	const char* name;
 	const char* env[3];
+	const char* value = "1";
 };
 const Mode kModes[] = {
     {"", {}},
-    {"_no_timer", {"KYTY_WAIT_NO_TIMER"}},
+    {"_with_timer", {"KYTY_WAIT_NO_TIMER"}, "0"},
     {"_fastpath", {"KYTY_SYNC_FASTPATH"}},
     {"_console_rules", {"KYTY_KERNEL_CONSOLE_RULES"}},
-    {"_all_three", {"KYTY_WAIT_NO_TIMER", "KYTY_SYNC_FASTPATH", "KYTY_KERNEL_CONSOLE_RULES"}},
+    {"_both", {"KYTY_SYNC_FASTPATH", "KYTY_KERNEL_CONSOLE_RULES"}},
 };
 
 struct Test {
@@ -487,7 +488,7 @@ void RunChild(const Mode& mode, const Kind& kind, const Test& test) {
 	alarm(static_cast<unsigned>(test.seconds));
 	for (const char* env: mode.env) {
 		if (env != nullptr) {
-			setenv(env, "1", 1);
+			setenv(env, mode.value, 1);
 		}
 	}
 	Common::InitializeThreads();

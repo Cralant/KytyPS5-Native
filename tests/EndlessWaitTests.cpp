@@ -1,8 +1,8 @@
-// Guest waits without a timeout, on every object that has one, with KYTY_WAIT_NO_TIMER off, on, and on with slices asked for:
+// Guest waits without a timeout, on every object that has one, as it is, with KYTY_WAIT_NO_TIMER=0, and with slices asked for:
 // - does the host's kernel get a timeout for the sleep (as /proc shows the system call)?
 // - does a guest signal run its handler on the sleeping thread, and does the wait go on after it?
 // - does the wait end when it is released, once and with OK?
-// - does a cancel end the waits it ends without the switch? (What it leaves behind: CancelWaitTests.cpp.)
+// - does a cancel end the waits it ends with the timer? (What it leaves behind: CancelWaitTests.cpp.)
 // Each case is a child process, as the switches are read once.
 //   endless_wait_tests [part of a case's name]
 #include "common/emulatorConfig.h"
@@ -206,7 +206,7 @@ struct GuestThread {
 bool ExpectTimer() {
 	const char* v     = std::getenv("KYTY_WAIT_NO_TIMER");
 	const char* slice = std::getenv("KYTY_GUEST_WAIT_SLICE_US");
-	return v == nullptr || v[0] != '1' || slice != nullptr;
+	return (v != nullptr && v[0] == '0') || slice != nullptr;
 }
 
 void SignalAndRelease() {
@@ -283,7 +283,7 @@ struct Mode {
 	const char* no_timer;
 	const char* slice;
 };
-const Mode kModes[] = {{"off", nullptr, nullptr}, {"on", "1", nullptr}, {"on_with_slices", "1", "20000"}};
+const Mode kModes[] = {{"default", nullptr, nullptr}, {"off", "0", nullptr}, {"with_slices", nullptr, "20000"}};
 
 struct Test {
 	const char* name;

@@ -83,7 +83,7 @@ bool GuestWaitWithoutTimer() {
 	static const bool on = [] {
 		const char* v     = std::getenv("KYTY_WAIT_NO_TIMER");
 		const char* slice = std::getenv("KYTY_GUEST_WAIT_SLICE_US");
-		return v != nullptr && v[0] == '1' && (slice == nullptr || slice[0] == '\0');
+		return (v == nullptr || v[0] != '0') && (slice == nullptr || slice[0] == '\0');
 	}();
 	return on;
 #endif
