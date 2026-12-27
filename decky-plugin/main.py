@@ -136,7 +136,6 @@ STATUS_SHM_MARK = b"status shm: flip intervals in "
 RR_COMPOSITE_MARK = b"the render mode table wrote no render size"
 CINEMATIC_SCALE_MARK = b"would scale it too"
 # Rows of switches newer than a Kyty may be: a log format each brings.
-PRESENT_DIRECT_DETILE_MARK = b"presenter: KYTY_PRESENT_DIRECT_DETILE: "
 VRR_ANCHOR_MARK = b"counted from their due time (KYTY_VRR_ANCHOR="
 VRR_TELL_MARK = b"KYTY_VRR_TELL_TITLE=1: the title is told"
 # What amdgpu says of each connector's variable refresh range (its debug files, which root may read).
@@ -291,7 +290,7 @@ FLAG_FORMER = {"KYTY_UPSCALER_EXACT_INPUTS": "KYTY_PPSA38500_TEMPORAL", "KYTY_FR
 # Names the wrapper sets itself and does not take from env-default.
 # (The run script's OWN set; tests/test_settings.py WrapperOwnTest checks that the two agree.)
 FLAG_WRAPPER_OWN = {"KYTY_UPSCALER", "KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT", "KYTY_UPSCALER_PROFILE", "KYTY_FRAMEGEN",
-                    "KYTY_FLIP_RATE", "KYTY_NATIVE_RT", "KYTY_MENU_SETTINGS", "KYTY_RENDER_PRESET_PATCH",
+                    "KYTY_FLIP_RATE", "KYTY_MENU_SETTINGS", "KYTY_RENDER_PRESET_PATCH",
                     "KYTY_RENDER_RESOLUTION", "KYTYPS5_TRINITY"}
 AUDIO_DIR = os.path.join(CONFIG_DIR, "audio")
 # The console language a game runs in, by its code (one of TROPHY_LOCALES, Kyty's console languages): the game's own
@@ -2534,7 +2533,6 @@ def _flags(tid):
                      "status_shm": _binary_has(_emulator(), STATUS_SHM_MARK),
                      "rr_composite": _binary_has(_emulator(), RR_COMPOSITE_MARK),
                      "cinematic_scale": _binary_has(_emulator(), CINEMATIC_SCALE_MARK),
-                     "present_direct_detile": _binary_has(_emulator(), PRESENT_DIRECT_DETILE_MARK),
                      "vrr_anchor": _binary_has(_emulator(), VRR_ANCHOR_MARK), "vrr_tell": _binary_has(_emulator(), VRR_TELL_MARK), "vblank_follow": _binary_has(_emulator(), VBLANK_FOLLOW_MARK),
                      "display_pace": _binary_has(_emulator(), DISPLAY_PACE_MARK),
                      "present_tiled_import": _binary_has(_emulator(), PRESENT_TILED_IMPORT_MARK),
@@ -2744,10 +2742,6 @@ def _launch_settings(tid, version):
         "postfx_lut": os.path.isfile(os.path.join(LUT_DIR, tid + ".cube")),
         # PPSA38500 graphics settings: offered for that title with a Kyty that has the engine.
         "graphics_supported": _canon(tid) == GFX_TITLE and _binary_has(_emulator(), GFX_SCHEMA.encode()),
-        # Native ray tracing: the wrapper passes --native-rt when the title-defaults say "nativeRt": "1"
-        # and KYTY_NATIVE_RT is not 0. The switch is offered for those games only.
-        "rt_available": str(defaults.get("nativeRt", "0")) == "1",
-        "rt": env.get("KYTY_NATIVE_RT", "1") != "0",
         "hdr": _word_read(os.path.join(HDR_DIR, tid), HDR_MODES) or "global",
         "hdr_all": not os.path.exists(SDR_FLAG),
         "hdr_per_game": _hdr_per_game(),
@@ -4068,19 +4062,6 @@ class Plugin:
                                         None if value in ("default", "") else value)
         except OSError as e:
             decky.logger.exception("menu file")
-            return {"ok": False, "log": str(e)}
-        return {"ok": True}
-
-    async def set_native_rt(self, title_id, on):
-        """Native ray tracing of a game whose defaults turn it on: off is KYTY_NATIVE_RT=0 in its env file
-        (the only line of that file this changes); on removes that line."""
-        if not _title_ok(title_id):
-            return {"ok": False, "log": "not a game"}
-        try:
-            await asyncio.to_thread(_keys_write, os.path.join(ENV_DIR, title_id), "KYTY_NATIVE_RT",
-                                    None if on else "0")
-        except OSError as e:
-            decky.logger.exception("env file")
             return {"ok": False, "log": str(e)}
         return {"ok": True}
 
