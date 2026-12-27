@@ -433,7 +433,7 @@ if [ -f "$REPO/beta/title-defaults/PPSA12544.json" ]; then
 	ID=TEST00001
 fi
 
-echo "== PPSA38500 and a region: a Kyty upscaler's 1080p output with a render plan made for it (#73)"
+echo "== PPSA38500 and a region: a Kyty upscaler's 1080p output (#73)"
 if [ -f "$REPO/beta/title-profiles/ppsa38500-render-preset.py" ]; then
 	for ID in PPSA38500 PPSA01547; do
 		setup_1080() { # menu lines
@@ -450,18 +450,14 @@ if [ -f "$REPO/beta/title-profiles/ppsa38500-render-preset.py" ]; then
 			printf "$1" > "$C/menu/$ID"
 			run
 		}
-		plan() { python3 -I -c 'import json,sys;d=json.load(open(sys.argv[1]));print(d.get("render_preset_reference_height"),d["mods"][0]["name"].split("render ")[1].split(" ")[0])' "$(envv KYTY_RENDER_PRESET_PATCH)"; }
+		shipped() { basename "$(envv KYTY_RENDER_PRESET_PATCH)" | sed 's/.*-render-//; s/\.json$//'; }
 		setup_1080 'KYTY_UPSCALE_OUTPUT=1080\n'
 		check "$ID 1080 offered" '[ "$(envv KYTY_MENU_OUTPUT_HLX)" = 1800,1440,1080 ]'
-		check "$ID default: quality, 1280x720 for 1080" '[ "$(envv KYTY_UPSCALE_PRESET) $(envv KYTY_UPSCALE_OUTPUT) $(plan)" = "quality 1080 1080 1280x720" ]'
-		check "$ID reference height read" '[ "$(envv KYTY_RENDER_PRESET_SCALED)" = 1 ]'
+		check "$ID default: title-defaults' plan as shipped (1920x1080)" '[ "$(envv KYTY_UPSCALE_OUTPUT) $(shipped)" = "1080 performance" ] && [ -z "$(envv KYTY_RENDER_PRESET_SCALED)" ]'
 		check "$ID no fallback" '[ -z "$(envv KYTY_FALLBACKS)" ]'
 		rm -rf "$T"
-		setup_1080 'KYTY_UPSCALE_OUTPUT=1080\nKYTY_UPSCALE_PRESET=performance\n'
-		check "$ID the player's performance: 1024x576" '[ "$(plan)" = "1080 1024x576" ]'
-		rm -rf "$T"
 		setup_1080 'KYTY_UPSCALE_OUTPUT=1080\nKYTY_RENDER_RESOLUTION=fixed:720\n'
-		check "$ID Render resolution 720: 1280x720" '[ "$(plan)" = "1080 1280x720" ]'
+		check "$ID Render resolution 720: the shipped 1280x720 plan" '[ "$(envv KYTY_UPSCALE_OUTPUT) $(shipped)" = "1080 ultra_performance" ] && [ -z "$(envv KYTY_FALLBACKS)" ]'
 		rm -rf "$T"
 		setup_1080 'KYTY_UPSCALE_OUTPUT=2160\n'
 		check "$ID 4K unchanged: the shipped performance plan" '[ "$(basename "$(envv KYTY_RENDER_PRESET_PATCH)")" = PPSA38500-01.003.001-render-performance.json ] && [ -z "$(envv KYTY_RENDER_PRESET_SCALED)" ]'

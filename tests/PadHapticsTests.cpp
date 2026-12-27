@@ -293,6 +293,16 @@ bool SendGamepadEffect(SDL_Gamepad* pad, const void* data, int size) {
 #include "libs/dualSenseBluetooth.cpp"
 #include "libs/dualSenseHaptics.cpp"
 #include "libs/audio.cpp"
+
+// audio.cpp asks for an output with ceiling channels (audioHeights.cpp); there is none in this test.
+namespace Libs::Audio {
+bool HeightsHost(bool /*refresh*/) {
+	return false;
+}
+std::unique_ptr<HeightsStream> OpenHeightsStream(uint32_t /*freq*/) {
+	return nullptr;
+}
+} // namespace Libs::Audio
 #undef SDL_GetTicks
 #undef SDL_InitSubSystem
 #undef SDL_QuitSubSystem
