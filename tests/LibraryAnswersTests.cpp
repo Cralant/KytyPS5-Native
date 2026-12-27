@@ -3,6 +3,7 @@
 #include "common/logging/log.h"
 #include "common/subsystems.h"
 #include "common/threads.h"
+#include "kernel/fileSystem.h"
 #include "libs/controller.h"
 #include "libs/errno.h"
 #include "loader/symbolDatabase.h"
@@ -12,6 +13,9 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
 
 // Answers of the system libraries that are known from a console or from titles' own code, asked for through the exports.
 
@@ -113,6 +117,78 @@ TEST_F(LibraryAnswers, SystemParameters) {
 	EXPECT_EQ(get_int(100, nullptr), Libs::SystemService::SYSTEM_SERVICE_ERROR_PARAMETER);
 }
 
+// KYTY_DEVLOG: emptied at start, writable, and bounded by what is written in all of its files together.
+TEST_F(LibraryAnswers, DevLogFolder) {
+	namespace FileSystem = Libs::LibKernel::FileSystem;
+	using namespace Libs::LibKernel;
+	constexpr int WRITE_CREATE = 0x0201, READ_WRITE_CREATE = 0x0202, READ = 0;
+
+	const auto root   = std::filesystem::temp_directory_path() / ("kyty_devlog_" + std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
+	const auto folder = root / "PPSA00000";
+	const auto beside = root / "keep.txt";
+	std::filesystem::remove_all(root);
+	std::filesystem::create_directories(folder / "old");
+	std::ofstream(folder / "old" / "last.log") << "last run";
+	std::ofstream(beside) << "keep";
+
+	EXPECT_EQ(FileSystem::KernelOpen("/devlog/app/a.log", WRITE_CREATE, 0777), KERNEL_ERROR_ENOENT);
+	ASSERT_TRUE(FileSystem::MountDevLog(folder, 100)); // (mounted again below with a new hundred)
+	EXPECT_TRUE(std::filesystem::is_empty(folder));
+	EXPECT_TRUE(std::filesystem::exists(beside));
+
+	const std::string text(60, 'x');
+	const int         first = FileSystem::KernelOpen("/devlog/app/a.log", WRITE_CREATE, 0777);
+	ASSERT_GE(first, 3);
+	EXPECT_EQ(FileSystem::KernelWrite(first, text.data(), 60), 60);
+	EXPECT_EQ(FileSystem::KernelWrite(first, text.data(), 41), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelPwrite(first, text.data(), 20, 0), 20); // written over, and counted
+	const int second = FileSystem::KernelOpen("/devlog/app/sub/b.log", READ_WRITE_CREATE, 0777);
+	ASSERT_GE(second, 3);
+	const FileSystem::KernelIovec parts[2] {{const_cast<char*>(text.data()), 10}, {const_cast<char*>(text.data()), 11}};
+	EXPECT_EQ(FileSystem::KernelWritev(second, parts, 2), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelWritev(second, parts, 1), 10);
+	EXPECT_EQ(FileSystem::KernelPwrite(second, text.data(), 11, 0), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelWrite(second, text.data(), 10), 10); // the last ones
+	EXPECT_EQ(FileSystem::KernelWrite(second, text.data(), 1), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelClose(first), 0);
+	EXPECT_EQ(FileSystem::KernelClose(second), 0);
+	EXPECT_EQ(std::filesystem::file_size(folder / "a.log"), 60u);
+
+	// Another mount has no bound of its own, and a full log can still be opened.
+	FileSystem::Mount(root, "/temp0");
+	const int other = FileSystem::KernelOpen("/temp0/other.dat", WRITE_CREATE, 0777);
+	ASSERT_GE(other, 3);
+	EXPECT_EQ(FileSystem::KernelWrite(other, text.data(), 60), 60);
+	EXPECT_EQ(FileSystem::KernelWrite(other, text.data(), 60), 60);
+	EXPECT_EQ(FileSystem::KernelClose(other), 0);
+	const int again = FileSystem::KernelOpen("/devlog/app/a.log", READ, 0);
+	ASSERT_GE(again, 3);
+	EXPECT_EQ(FileSystem::KernelLseek(again, 0, 2), 60);
+	EXPECT_EQ(FileSystem::KernelClose(again), 0);
+
+	// A file that grows without being written counts too: truncated longer, by descriptor or by name, or written behind its end.
+	ASSERT_TRUE(FileSystem::MountDevLog(folder, 100));
+	const int grown = FileSystem::KernelOpen("/devlog/app/c.log", READ_WRITE_CREATE, 0777);
+	ASSERT_GE(grown, 3);
+	EXPECT_EQ(FileSystem::KernelFtruncate(grown, 101), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelFtruncate(grown, 40), 0); // 60 left
+	EXPECT_EQ(FileSystem::KernelFtruncate(grown, 10), 0); // shorter: free, and nothing comes back
+	EXPECT_EQ(FileSystem::KernelTruncate("/devlog/app/c.log", 71), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelTruncate("/devlog/app/c.log", 30), 0); // 40 left
+	EXPECT_EQ(FileSystem::KernelPwrite(grown, text.data(), 10, 61), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelPwrite(grown, text.data(), 10, 50), 10); // 10 left
+	EXPECT_EQ(FileSystem::KernelLseek(grown, 65, 0), 65);
+	EXPECT_EQ(FileSystem::KernelWrite(grown, text.data(), 6), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelWrite(grown, text.data(), 5), 5);
+	EXPECT_EQ(FileSystem::KernelTruncate("/temp0/other.dat", 4096), 0); // no bound there
+	EXPECT_EQ(FileSystem::KernelClose(grown), 0);
+	EXPECT_EQ(std::filesystem::file_size(folder / "c.log"), 70u);
+
+	std::ofstream(root / "file") << "";
+	EXPECT_FALSE(FileSystem::MountDevLog(root / "file" / "below", 100));
+	std::filesystem::remove_all(root);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -124,6 +200,7 @@ int main(int argc, char** argv) {
 	Config::Load(options);
 	subsystems.Initialize<Log::Lifecycle>();
 	subsystems.Initialize<Libs::Controller::Lifecycle>();
+	subsystems.Initialize<Libs::LibKernel::FileSystem::Lifecycle>();
 	testing::InitGoogleTest(&argc, argv);
 	return RUN_ALL_TESTS();
 }
