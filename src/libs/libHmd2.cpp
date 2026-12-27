@@ -28,6 +28,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <type_traits>
 
 namespace Libs {
@@ -338,9 +339,14 @@ static int32_t KYTY_SYSV_ABI Hmd2SetVibration(int32_t handle, int32_t frequency)
 	           : OK;
 }
 
+// The picture the title works on: from sceHmd2ReprojectionBeginFrame.
+static std::atomic<int64_t> g_open_picture {0};
+
 static int32_t KYTY_SYSV_ABI Hmd2ReprojectionBeginFrame(int64_t flip_arg) {
 	PRINT_NAME();
 	LOGF("\t flip_arg = %" PRId64 "\n", flip_arg);
+	g_open_picture.store(flip_arg, std::memory_order_relaxed);
+	TraceFrame("BeginFrame", flip_arg);
 	return OK;
 }
 
@@ -356,6 +362,7 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionGetPredictedDisplayTime(int64_t   f
 	const bool  fast  = state != nullptr && state->output_mode.load() == OUTPUT_MODE_119_88HZ;
 	*timestamp        = LibKernel::KernelGetProcessTime() + (fast ? 8342 : 11122);
 	LOGF("\t flip_arg = %" PRId64 ", time = %" PRIu64 "\n", flip_arg, *timestamp);
+	TraceFrame("DisplayTime", flip_arg, *timestamp);
 	return OK;
 }
 
@@ -369,7 +376,14 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetRenderConfig(SceHmd2Reprojection
 	return option != nullptr ? ERROR_PARAMETER_INVALID : OK;
 }
 
-static FlipPictures g_flip_pictures;
+static FlipPictures     g_flip_pictures;
+static Vr::HeadReadings g_heads;
+static std::atomic_bool g_stereo_seen {false};
+
+void KeepHead(int64_t flip_arg, const Vr::HeadReading& head) {
+	g_heads.Keep(PictureOfReading(flip_arg, g_open_picture.load(std::memory_order_relaxed)), head);
+}
+
 
 static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParam(int32_t index, int64_t flip_arg,
                                                       const SceHmd2ReprojectionParam* param,
@@ -463,6 +477,14 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParamWithBuffer(int32_t index, i
 			SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", problem);
 		}
 	}
+	picture.head = g_heads.Find(flip_arg);
+	if (picture.count == 2) {
+		g_stereo_seen = true;
+		if (!picture.head) {
+			SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", "the head pose of this picture is not known: the last one is used");
+		}
+	}
+	TraceFrame("SetParam", flip_arg, picture.head ? picture.head->state : 0);
 	VideoOut::ReserveHeadsetPicture(index, picture);
 	g_flip_pictures.Set(index, flip_arg, picture); // (without textures when it cannot be shown: the flip is black)
 	return OK;
@@ -472,7 +494,20 @@ void DropFlipPictures() {
 	g_flip_pictures.Clear();
 }
 
+void TraceFrame(const char* what, int64_t flip_arg, uint64_t value) {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_VR_TRACE");
+		return e != nullptr && e[0] == '1';
+	}();
+	static std::atomic<uint32_t> lines {0};
+	if (on && g_stereo_seen && lines.fetch_add(1, std::memory_order_relaxed) < 400) {
+		std::fprintf(stderr, "vr frame [%" PRIu64 "] %s flip_arg %" PRId64 " value %" PRIu64 " thread %zx\n", LibKernel::KernelGetProcessTime(), what,
+		             flip_arg, value, std::hash<std::thread::id> {}(std::this_thread::get_id()) & 0xffffu);
+	}
+}
+
 bool TakeFlipPicture(int32_t index, int64_t flip_arg, ReprojectionPicture& out) {
+	TraceFrame("Flip", flip_arg);
 	return g_flip_pictures.Take(index, flip_arg, out);
 }
 

@@ -4,6 +4,10 @@
 #include "libs/hmd2.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
+#include <mutex>
+#include <optional>
 
 namespace Libs::Vr {
 
@@ -67,6 +71,53 @@ struct VrOptics {
 	return true;
 }
 
+// What a title draws a picture for: where the head was said to be, and through which optics.
+struct HeadReading {
+	VrPose   pose;
+	VrOptics optics;
+	uint64_t state = 0; // the link's State::sequence (headsetLink.h); 0 without
+};
+
+// The head readings of the pictures under way, by the flip argument the title asks and flips with. Bounded: the oldest
+// is overwritten; a title has at most 16 flips pending. A title that asks again for the same picture draws it for the
+// last answer.
+class HeadReadings {
+public:
+	void Keep(int64_t flip_arg, const HeadReading& reading) {
+		std::scoped_lock lock {m_mutex};
+		Entry*           to = &m_entries[0];
+		for (auto& e: m_entries) {
+			if (e.order != 0 && e.flip_arg == flip_arg) {
+				to = &e;
+				break;
+			}
+			if (e.order < to->order) {
+				to = &e;
+			}
+		}
+		*to = {++m_order, flip_arg, reading};
+	}
+	[[nodiscard]] std::optional<HeadReading> Find(int64_t flip_arg) const {
+		std::scoped_lock lock {m_mutex};
+		for (const auto& e: m_entries) {
+			if (e.order != 0 && e.flip_arg == flip_arg) {
+				return e.reading;
+			}
+		}
+		return std::nullopt;
+	}
+
+private:
+	struct Entry {
+		uint64_t    order    = 0; // 0: free
+		int64_t     flip_arg = 0;
+		HeadReading reading;
+	};
+	mutable std::mutex    m_mutex;
+	std::array<Entry, 32> m_entries;
+	uint64_t              m_order = 0;
+};
+
 // One headset controller. Sticks are -1..1 with +y up, the trigger and squeeze 0..1.
 struct VrControllerInput {
 	bool   connected = false;
@@ -82,7 +133,10 @@ struct VrControllerInput {
 };
 
 // Latest head pose; not valid, at the origin, while no headset session tracks the head.
-[[nodiscard]] VrPose OpenXrGetHeadPose();
+[[nodiscard]] HeadReading OpenXrReadHead();
+
+// GPU thread, before the headset picture is queued: the reading it was drawn for. Without one, the last reading of all.
+void OpenXrPictureHead(const std::optional<HeadReading>& head);
 
 // The tracking origin in the stage space, whose floor is at y = 0; not valid without a stage.
 [[nodiscard]] VrPose OpenXrGetOriginInStage();

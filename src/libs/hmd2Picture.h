@@ -4,12 +4,15 @@
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/shader/shaderBindings.h"
 
+#include "graphics/presentation/vrInput.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -70,6 +73,7 @@ struct ReprojectionPicture {
 	uint32_t                               height = 0;
 	uint64_t                               pixel_format = 0; // SceVideoOutPixelFormat with the textures' bits
 	std::shared_ptr<const SpreadTables>    spread;           // null: the textures are evenly spaced
+	std::optional<Vr::HeadReading>         head;             // what it was drawn for, when the title asked for this flip
 };
 
 // `textures` points to the layer's descriptors. False, with the reason, for what cannot be shown.
@@ -163,6 +167,12 @@ inline void ResampleSpreadTable(std::span<const float> table, std::span<float> o
 		}
 	}
 	return tables;
+}
+
+// The picture a head reading is for. PPSA01317 names none (0) when it asks the tracker: it asks between the
+// sceHmd2ReprojectionBeginFrame of a picture and its SetParam, while the picture before is still on its way.
+[[nodiscard]] constexpr int64_t PictureOfReading(int64_t named, int64_t open) {
+	return named != 0 ? named : open;
 }
 
 // The pictures given for flips to come, by buffer index and flip argument. Bounded: the oldest is overwritten. A title

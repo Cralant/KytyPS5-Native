@@ -141,6 +141,30 @@ void FlatFit() {
 	CHECK(FitFlatPicture(0, 2160, 3456, 1728).x1 == 0);
 }
 
+// Each picture goes out with the head it was drawn for, also when three are under way.
+void Heads() {
+	using namespace Libs::Vr;
+	HeadReadings heads;
+	const auto   at = [](float x, uint64_t state) { return HeadReading {{true, {0.0f, 0.0f, 0.0f, 1.0f}, {x, 0.0f, 0.0f}}, {}, state}; };
+	CHECK(!heads.Find(0));
+	heads.Keep(7, at(1.0f, 1));
+	heads.Keep(8, at(2.0f, 2));
+	heads.Keep(9, at(3.0f, 3));
+	CHECK(heads.Find(7)->state == 1 && heads.Find(8)->state == 2 && heads.Find(9)->pose.position[0] == 3.0f);
+	heads.Keep(8, at(2.5f, 4)); // asked again: drawn for the last answer
+	CHECK(heads.Find(8)->state == 4 && heads.Find(7)->state == 1);
+	for (int64_t i = 100; i < 132; i++) {
+		heads.Keep(i, at(0.0f, static_cast<uint64_t>(i)));
+	}
+	// The order of PPSA01317: the reading for the next picture comes before the flip of this one.
+	HeadReadings title;
+	title.Keep(PictureOfReading(0, 6524), at(1.0f, 25541));
+	title.Keep(PictureOfReading(0, 6525), at(2.0f, 25543));
+	CHECK(title.Find(6524)->state == 25541 && title.Find(6525)->state == 25543);
+	CHECK(PictureOfReading(9, 6525) == 9);
+	CHECK(!heads.Find(7) && heads.Find(100)->state == 100 && heads.Find(131)->state == 131);
+}
+
 void Optics() {
 	using namespace Libs::Vr;
 	VrOptics o;
@@ -239,6 +263,7 @@ int main() {
 	Flips();
 	FlatRect();
 	FlatFit();
+	Heads();
 	Optics();
 	Spread();
 	std::printf(g_failed == 0 ? "headset picture tests passed\n" : "headset picture tests: %d failed\n", g_failed);

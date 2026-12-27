@@ -19,8 +19,8 @@ namespace {
 VrPose head_pose;
 VrPose origin_in_stage;
 } // namespace
-VrPose OpenXrGetHeadPose() {
-	return head_pose;
+HeadReading OpenXrReadHead() {
+	return {head_pose, {}, 5};
 }
 VrPose OpenXrGetOriginInStage() {
 	return origin_in_stage;
@@ -32,6 +32,17 @@ VrControllerInput OpenXrGetController(int) {
 	return {};
 }
 } // namespace Libs::Vr
+
+// The headset library's side: the head of each picture is kept under the flip argument the title asked with.
+namespace Libs::Hmd2 {
+static int64_t         kept_flip_arg = 0;
+static Vr::HeadReading kept_head;
+void KeepHead(int64_t flip_arg, const Vr::HeadReading& head) {
+	kept_flip_arg = flip_arg;
+	kept_head     = head;
+}
+void TraceFrame(const char*, int64_t, uint64_t) {}
+} // namespace Libs::Hmd2
 
 namespace Libs::LibKernel {
 uint64_t KYTY_SYSV_ABI KernelGetProcessTime() {
@@ -141,6 +152,11 @@ TEST(VrTracker2, PosesFollowTheCoordinateSystem) {
 		               {s, 0.0f, 0.0f, s});
 	};
 	EXPECT_TRUE(local_floor_is()) << "the default is not the local floor";
+	std::array<uint64_t, 6> ask {sizeof(ask) | uint64_t {7} << 32u, 0, 0, 0, 1234, 0}; // The flip argument is at 0x20.
+	ASSERT_EQ(get_result(ask.data(), result.data()), 0);
+	EXPECT_EQ(Libs::Hmd2::kept_flip_arg, 1234);
+	EXPECT_EQ(Libs::Hmd2::kept_head.state, 5u);
+	EXPECT_EQ(Libs::Hmd2::kept_head.pose.position[2], 3.0f) << "the head kept is not in the headset's own space";
 	EXPECT_EQ(set_coordinate_system(1), 0);
 	EXPECT_TRUE(local_is());
 	EXPECT_EQ(set_coordinate_system(2), 0);

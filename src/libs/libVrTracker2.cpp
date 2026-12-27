@@ -225,10 +225,13 @@ static int32_t KYTY_SYSV_ABI GetResult(const SceVrTracker2GetResultParam* param,
 	result->motionSensorDataValidFlags = MOTION_SENSOR_DATA_VALID;
 	const auto origin                  = OriginInCoordinateSystem();
 	if (type == DEVICE_TYPE_HMD) {
-		const auto pose = Vr::Compose(origin, Vr::OpenXrGetHeadPose());
+		const auto head = Vr::OpenXrReadHead();
+		const auto pose = Vr::Compose(origin, head.pose);
+		Hmd2::KeepHead(param->flipArg, head);
+		Hmd2::TraceFrame("Head", param->flipArg, head.state);
 		auto&      hmd  = result->hmdInfo;
 		SetPose(hmd.devicePose, pose);
-		const float eye = Vr::OpenXrGetOptics().eye_offset_m;
+		const float eye = head.optics.eye_offset_m;
 		SetPose(hmd.leftEyePose, pose, -eye);
 		SetPose(hmd.rightEyePose, pose, eye);
 		hmd.headPose       = hmd.devicePose;

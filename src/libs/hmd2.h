@@ -4,6 +4,10 @@
 #include <atomic>
 #include <cstdint>
 
+namespace Libs::Vr {
+struct HeadReading;
+} // namespace Libs::Vr
+
 namespace Libs::Hmd2 {
 
 inline constexpr uint32_t PANEL_WIDTH  = 4000;
@@ -43,6 +47,10 @@ struct ReprojectionPicture; // libs/hmd2Picture.h
 [[nodiscard]] bool GetRegisteredPicture(const void* reprojection_buffer, ReprojectionPicture& out);
 // The picture sceHmd2ReprojectionSetParamWithBuffer gave for this flip, once. Its `count` is 0 when it cannot be shown.
 [[nodiscard]] bool TakeFlipPicture(int32_t index, int64_t flip_arg, ReprojectionPicture& out);
+// The head the tracker told a title for the picture of `flip_arg` (sceVrTracker2GetResult).
+void KeepHead(int64_t flip_arg, const Vr::HeadReading& head);
+// KYTY_VR_TRACE=1: one line for each call that belongs to a picture, the first 400 of a run after the first 3D one.
+void TraceFrame(const char* what, int64_t flip_arg, uint64_t value = 0);
 // The headset port was closed: the pictures of flips that never came are dropped.
 void DropFlipPictures();
 

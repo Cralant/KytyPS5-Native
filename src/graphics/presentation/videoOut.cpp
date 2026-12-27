@@ -2186,6 +2186,7 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		}
 		black            = !ComposeHeadsetPicture(index, eyes, source_info); // (waits for the GPU: not under the port's lock)
 		picture          = eyes.stereo ? Graphics::HeadsetPicture::SideBySide : Graphics::HeadsetPicture::Flat;
+		Vr::OpenXrPictureHead(eyes.head);
 		video_out_format = eyes.pixel_format;
 	}
 	if (headset && (special || black)) {

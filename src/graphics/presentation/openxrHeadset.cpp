@@ -113,13 +113,13 @@ struct State {
 	std::mutex        input_mutex;
 	VrControllerInput input[2];
 	VrPose            head;
-	VrPose            last_head_read;
+	HeadReading       last_read;
 	VrGaze            gaze;
 	VrOptics          optics;
-	VrOptics          last_optics_read;
 	VrPose            origin_in_stage;
-	uint64_t          state           = 0; // The link's State::sequence of `head`,
-	uint64_t          last_state_read = 0; // and of `last_head_read`.
+	uint64_t          state = 0; // The link's State::sequence of `head`.
+	// GPU thread: the reading the next picture was drawn for (OpenXrPictureHead).
+	std::optional<HeadReading> picture_head;
 
 	// With KYTY_VR_LINK the headset is on another machine and `thread` is LinkMain; `running` holds while an app is there.
 	std::unique_ptr<Link::Host> link;
@@ -981,16 +981,17 @@ void OpenXrShutdown() {
 	g.graphics = nullptr;
 }
 
-VrPose OpenXrGetHeadPose() {
-	if (!g.running) {
-		return {};
+HeadReading OpenXrReadHead() {
+	std::lock_guard   lock(g.input_mutex);
+	const HeadReading reading {g.running ? g.head : VrPose {}, g.optics, g.state};
+	if (reading.pose.valid) {
+		g.last_read = reading;
 	}
-	std::lock_guard lock(g.input_mutex);
-	if (g.head.valid) {
-		g.last_head_read  = g.head;
-		g.last_state_read = g.state;
-	}
-	return g.head;
+	return reading;
+}
+
+void OpenXrPictureHead(const std::optional<HeadReading>& head) {
+	g.picture_head = head;
 }
 
 // KYTY_VR_TEST_GAZE
@@ -1028,7 +1029,6 @@ VrGaze OpenXrGetGaze() {
 
 VrOptics OpenXrGetOptics() {
 	std::lock_guard lock(g.input_mutex);
-	g.last_optics_read = g.optics;
 	return g.optics;
 }
 
@@ -1063,12 +1063,16 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 	}
 	auto&      slot       = g.staging[index];
 	const auto vk_command = command.Handle();
-	VrOptics   optics;
+	HeadReading reading;
 	{
 		std::lock_guard input_lock(g.input_mutex);
-		optics      = g.last_optics_read;
-		slot.optics = optics;
+		reading = g.picture_head.value_or(g.last_read);
 	}
+	g.picture_head.reset();
+	const VrOptics optics = reading.optics;
+	slot.optics           = optics;
+	slot.head             = reading.pose;
+	slot.state            = reading.state;
 	Barrier(vk_command, slot.image.image, vk::ImageLayout::eUndefined,
 	        vk::ImageLayout::eTransferDstOptimal, 1, TRANSFER, TRANSFER_WRITE);
 	if (source == nullptr || flat) {
@@ -1125,11 +1129,6 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 	slot.tick       = scheduler.CurrentTick();
 	g.semaphore     = &scheduler.GetMasterSemaphore();
 	g.latest        = index;
-	{
-		std::lock_guard input_lock(g.input_mutex);
-		slot.head  = g.last_head_read;
-		slot.state = g.last_state_read;
-	}
 	g.queued.notify_all();
 }
 
