@@ -265,6 +265,73 @@ void SemaSignalCounts() {
 	Equal(Semaphore::KernelPollSema(sem, 1), KERNEL_ERROR_EBUSY, "and no higher");
 }
 
+// A waiter for 3, then one for 1; a signal of 1. A console serves nobody and a poll still gets the count; the next
+// signals wake the queue in order (measured on a PS5 13.59, AnyPS5 PR 21061).
+void SemaQueueHead() {
+	Semaphore::KernelSema sem {};
+	Equal(Semaphore::KernelCreateSema(&sem, "head", kFifo, 0, 10, nullptr), OK, "create");
+	std::atomic<bool> three {false}, one {false};
+	std::thread       a([&] {
+		Equal(Semaphore::KernelWaitSema(sem, 3, nullptr), OK, "wait for 3");
+		three = true;
+	});
+	Settle();
+	std::thread b([&] {
+		Equal(Semaphore::KernelWaitSema(sem, 1, nullptr), OK, "wait for 1");
+		one = true;
+	});
+	Settle();
+	Equal(Semaphore::KernelSignalSema(sem, 1), OK, "signal 1");
+	Settle();
+	Check(!three && !one, "nobody passes the head of the queue");
+	Equal(Semaphore::KernelPollSema(sem, 1), OK, "a poll takes the free count");
+	Equal(Semaphore::KernelSignalSema(sem, 3), OK, "signal 3");
+	Settle();
+	Check(three && !one, "the head is served first");
+	Equal(Semaphore::KernelSignalSema(sem, 1), OK, "signal 1 more");
+	a.join();
+	b.join();
+	Check(one.load(), "then the one behind it");
+}
+
+// The head times out: the count stays free and the waiter behind it sleeps on until the next signal.
+void SemaQueueHeadTimeout() {
+	Semaphore::KernelSema sem {};
+	Equal(Semaphore::KernelCreateSema(&sem, "head", kFifo, 0, 10, nullptr), OK, "create");
+	std::atomic<bool> one {false};
+	std::thread       a([&] {
+		uint32_t micros = 800000;
+		Equal(Semaphore::KernelWaitSema(sem, 3, &micros), KERNEL_ERROR_ETIMEDOUT, "the head times out");
+	});
+	Settle();
+	std::thread b([&] {
+		Equal(Semaphore::KernelWaitSema(sem, 1, nullptr), OK, "wait for 1");
+		one = true;
+	});
+	Settle();
+	Equal(Semaphore::KernelSignalSema(sem, 1), OK, "signal 1");
+	a.join();
+	Settle();
+	Check(!one, "a timeout hands no count on");
+	Equal(Semaphore::KernelSignalSema(sem, 1), OK, "the next signal");
+	b.join();
+	Equal(Semaphore::KernelPollSema(sem, 1), OK, "one count is left");
+}
+
+// Off: the waiter behind the head is served, as before.
+void SemaQueueHeadOff() {
+	Semaphore::KernelSema sem {};
+	Equal(Semaphore::KernelCreateSema(&sem, "head", kFifo, 0, 10, nullptr), OK, "create");
+	std::thread a([&] { Equal(Semaphore::KernelWaitSema(sem, 3, nullptr), OK, "wait for 3"); });
+	Settle();
+	std::thread b([&] { Equal(Semaphore::KernelWaitSema(sem, 1, nullptr), OK, "wait for 1"); });
+	Settle();
+	Equal(Semaphore::KernelSignalSema(sem, 1), OK, "signal 1");
+	b.join();
+	Equal(Semaphore::KernelSignalSema(sem, 3), OK, "signal 3");
+	a.join();
+}
+
 // ---- Time zone ----
 
 struct ZoneRecord {
@@ -528,6 +595,166 @@ void AdaptiveStaticUnusedDestroy() {
 	Equal(PthreadMutexDestroy(&mutex), OK, "destroy it used");
 }
 
+// ---- KYTY_KERNEL_CONSOLE_RULES ----
+
+// A destroyed lock is refused until it is initialized again (PS5 13.60: rwlock and mutex hugodearaujo, AnyPS5 PR 4080 and
+// 4158; condition orezraey, PR 10177).
+void DestroyedLocks() {
+	PthreadMutex mutex = nullptr;
+	Equal(PthreadMutexInit(&mutex, nullptr, "m"), OK, "init a mutex");
+	Equal(PthreadMutexDestroy(&mutex), OK, "destroy it");
+	Equal(PthreadMutexLock(&mutex), KERNEL_ERROR_EINVAL, "lock");
+	Equal(PthreadMutexTrylock(&mutex), KERNEL_ERROR_EINVAL, "trylock");
+	Equal(PthreadMutexUnlock(&mutex), KERNEL_ERROR_EINVAL, "unlock");
+	Equal(PthreadMutexDestroy(&mutex), KERNEL_ERROR_EINVAL, "destroy again");
+	PthreadCond cond = nullptr;
+	Equal(PthreadCondInit(&cond, nullptr, "c"), OK, "init a condition");
+	Equal(PthreadCondDestroy(&cond), OK, "destroy it");
+	Equal(PthreadCondSignal(&cond), KERNEL_ERROR_EINVAL, "signal");
+	Equal(PthreadCondBroadcast(&cond), KERNEL_ERROR_EINVAL, "broadcast");
+	PthreadRwlock lock = nullptr;
+	Equal(PthreadRwlockInit(&lock, nullptr, "r"), OK, "init a rwlock");
+	Equal(PthreadRwlockWrlock(&lock), OK, "take it");
+	Equal(PthreadRwlockDestroy(&lock), OK, "destroy it held");
+	Equal(PthreadRwlockUnlock(&lock), KERNEL_ERROR_EINVAL, "unlock");
+	Equal(PthreadRwlockRdlock(&lock), KERNEL_ERROR_EINVAL, "rdlock");
+	Equal(PthreadRwlockTrywrlock(&lock), KERNEL_ERROR_EINVAL, "trywrlock");
+	Equal(PthreadRwlockDestroy(&lock), KERNEL_ERROR_EINVAL, "destroy again");
+	Equal(PthreadMutexInit(&mutex, nullptr, "m"), OK, "a new mutex in its place");
+	Equal(PthreadMutexLock(&mutex), OK, "works");
+	Equal(PthreadCondInit(&cond, nullptr, "c"), OK, "a new condition in its place");
+	Equal(PthreadCondSignal(&cond), OK, "works");
+	Equal(PthreadRwlockInit(&lock, nullptr, "r"), OK, "a new rwlock in its place");
+	Equal(PthreadRwlockRdlock(&lock), OK, "works");
+}
+
+void DestroyedLocksOff() {
+	PthreadMutex mutex = nullptr;
+	Equal(PthreadMutexInit(&mutex, nullptr, "m"), OK, "init a mutex");
+	Equal(PthreadMutexDestroy(&mutex), OK, "destroy it");
+	Equal(PthreadMutexDestroy(&mutex), KERNEL_ERROR_EINVAL, "destroy again");
+	Equal(PthreadMutexLock(&mutex), OK, "made again by its next use, as before");
+	Equal(PthreadMutexUnlock(&mutex), OK, "unlock");
+	PthreadCond cond = nullptr;
+	Equal(PthreadCondInit(&cond, nullptr, "c"), OK, "init a condition");
+	Equal(PthreadCondDestroy(&cond), OK, "destroy it");
+	Equal(PthreadCondSignal(&cond), OK, "made again");
+	PthreadRwlock lock = nullptr;
+	Equal(PthreadRwlockInit(&lock, nullptr, "r"), OK, "init a rwlock");
+	Equal(PthreadRwlockWrlock(&lock), OK, "take it");
+	Equal(PthreadRwlockDestroy(&lock), KERNEL_ERROR_EBUSY, "a held one stays");
+	Equal(PthreadRwlockUnlock(&lock), OK, "unlock");
+	Equal(PthreadRwlockDestroy(&lock), OK, "destroy it");
+	Equal(PthreadRwlockDestroy(&lock), OK, "and again");
+	Equal(PthreadRwlockRdlock(&lock), OK, "made again");
+}
+
+// FreeBSD 11, pthread_rwlock_rdlock(3) and pthread_rwlock_wrlock(3): the try calls answer EBUSY whenever they would have to
+// wait. Does that hold when the caller itself is in the way, and does the refused try leave the lock as it was?
+void RwlockTryByHolder() {
+	for (const bool holds_write: {false, true}) {
+		for (const bool tries_write: {false, true}) {
+			PthreadRwlock lock = nullptr;
+			Equal(holds_write ? PthreadRwlockWrlock(&lock) : PthreadRwlockRdlock(&lock), OK, "hold it");
+			const bool waits = holds_write || tries_write;
+			Equal(tries_write ? PthreadRwlockTrywrlock(&lock) : PthreadRwlockTryrdlock(&lock), waits ? KERNEL_ERROR_EBUSY : OK,
+			      tries_write ? "try to write" : "try to read");
+			Equal(tries_write ? Libs::Posix::pthread_rwlock_trywrlock(&lock) : Libs::Posix::pthread_rwlock_tryrdlock(&lock), waits ? 16 : 0,
+			      "the POSIX call");
+			for (int holds = waits ? 1 : 3; holds > 0; holds--) {
+				Equal(PthreadRwlockUnlock(&lock), OK, "as many unlocks as locks");
+			}
+			Equal(PthreadRwlockTrywrlock(&lock), OK, "then it is free");
+			Equal(PthreadRwlockUnlock(&lock), OK, "unlock");
+		}
+	}
+}
+
+// The writer that asks for its own lock with a timeout (orezraey, PS5 13.60, AnyPS5 PR 11230): the time runs out, all of it,
+// and it is still the writer.
+void RwlockTimedByWriter() {
+	PthreadRwlock lock = nullptr;
+	Equal(PthreadRwlockWrlock(&lock), OK, "write");
+	for (const bool write: {false, true}) {
+		const auto start = std::chrono::steady_clock::now();
+		Equal(write ? PthreadRwlockTimedwrlock(&lock, 30000) : PthreadRwlockTimedrdlock(&lock, 30000), KERNEL_ERROR_ETIMEDOUT, "wait for itself");
+		Check(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(30), "the whole time");
+	}
+	int other = OK;
+	std::thread([&] { other = PthreadRwlockUnlock(&lock) == OK ? 1 : 0; }).join();
+	Check(other != 1, "nobody else may unlock it");
+	Equal(PthreadRwlockUnlock(&lock), OK, "the writer unlocks once");
+	Equal(PthreadRwlockRdlock(&lock), OK, "and it is free");
+}
+
+void RwlockCodesOff() {
+	PthreadRwlock lock = nullptr;
+	Equal(PthreadRwlockWrlock(&lock), OK, "write");
+	Equal(PthreadRwlockTrywrlock(&lock), KERNEL_ERROR_EDEADLK, "trywrlock, as before");
+	Equal(PthreadRwlockTimedwrlock(&lock, 1000), KERNEL_ERROR_EDEADLK, "timedwrlock, as before");
+	Equal(PthreadRwlockTryrdlock(&lock), OK, "tryrdlock, as before");
+}
+
+// A mutex tried again by its holder (obSCEne, PS5 12.40, MIT; xXPBSXx, 11.60, AnyPS5 PR 32958).
+void AdaptiveTrylock() {
+	const bool       on   = std::getenv("KYTY_KERNEL_CONSOLE_RULES") != nullptr;
+	PthreadMutexattr attr = nullptr;
+	Equal(PthreadMutexattrInit(&attr), OK, "init");
+	for (int type = 1; type <= 4; type++) {
+		if (type == 2) {
+			continue;
+		}
+		PthreadMutex mutex = nullptr;
+		Equal(PthreadMutexattrSettype(&attr, type), OK, "type");
+		Equal(PthreadMutexInit(&mutex, &attr, "m"), OK, "init");
+		Equal(PthreadMutexTrylock(&mutex), OK, "take it");
+		Equal(PthreadMutexTrylock(&mutex), type == 4 && on ? KERNEL_ERROR_EINVAL : KERNEL_ERROR_EBUSY, "try it again");
+		Equal(PthreadMutexUnlock(&mutex), OK, "unlock");
+	}
+}
+
+// A static mutex of the adaptive kind stays of that kind when it is destroyed before its first use.
+void AdaptiveStaticKept() {
+	auto mutex = reinterpret_cast<PthreadMutex>(uintptr_t {1});
+	Equal(PthreadMutexDestroy(&mutex), OK, "destroy it unused");
+	Equal(PthreadMutexLock(&mutex), OK, "use it");
+	Equal(PthreadMutexTrylock(&mutex), KERNEL_ERROR_EINVAL, "the adaptive kind's answer to its holder");
+	Equal(PthreadMutexUnlock(&mutex), OK, "unlock");
+}
+
+// User events come in the order they were triggered, one still set goes behind the others (PS5 13.59, AnyPS5's notes).
+void UserEventOrder() {
+	EventQueue::KernelEqueue queue = 0;
+	Equal(EventQueue::KernelCreateEqueue(&queue, "order"), OK, "create");
+	for (int id: {1, 2, 3}) {
+		Equal(EventQueue::KernelAddUserEvent(queue, id), OK, "add");
+	}
+	EventQueue::KernelEvent events[4] {};
+	KernelUseconds          none = 0;
+	int                     out  = 0;
+	const auto              take = [&](int num, std::vector<uintptr_t> want, const char* text) {
+		Equal(EventQueue::KernelWaitEqueue(queue, events, num, &out, &none), OK, text);
+		Check(out == static_cast<int>(want.size()), text);
+		for (int i = 0; i < out; i++) {
+			if (events[i].ident != want[static_cast<size_t>(i)]) {
+				Fail(text, static_cast<long long>(events[i].ident));
+			}
+		}
+	};
+	for (int id: {2, 1, 3}) {
+		Equal(EventQueue::KernelTriggerUserEvent(queue, id, nullptr), OK, "trigger");
+	}
+	take(4, {2, 1, 3}, "the order of the triggers");
+	take(4, {2, 1, 3}, "the same at the next wait");
+	for (int id: {1, 1, 3, 2}) {
+		Equal(EventQueue::KernelTriggerUserEvent(queue, id, nullptr), OK, "trigger what is set already");
+	}
+	take(4, {2, 1, 3}, "a second trigger moves nothing");
+	take(1, {2}, "one at a time");
+	take(1, {1}, "one at a time");
+	take(4, {3, 2, 1}, "the reported ones went behind");
+}
+
 // ---- Plain codes ----
 
 // -1 is no descriptor: EBADF (close and read: obSCEne, PS5 12.40, MIT; the others: FreeBSD 11, read(2), write(2), stat(2)). Closing 0 to 2
@@ -650,6 +877,18 @@ const Case kCases[] = {
     {"sema_signal_counts_fastpath", SemaSignalCounts, "KYTY_SYNC_FASTPATH=1"},
     {"bad_descriptors", BadDescriptors, nullptr},
     {"event_error", EventError, nullptr},
+    {"rules_off_sema_queue_head", SemaQueueHeadOff, nullptr},
+    {"rules_off_destroyed_locks", DestroyedLocksOff, nullptr},
+    {"rules_off_rwlock_codes", RwlockCodesOff, nullptr},
+    {"rules_off_adaptive_trylock", AdaptiveTrylock, nullptr},
+    {"rules_sema_queue_head", SemaQueueHead, "KYTY_KERNEL_CONSOLE_RULES=1"},
+    {"rules_sema_queue_head_timeout", SemaQueueHeadTimeout, "KYTY_KERNEL_CONSOLE_RULES=1"},
+    {"rules_destroyed_locks", DestroyedLocks, "KYTY_KERNEL_CONSOLE_RULES=1"},
+    {"rules_rwlock_try_by_holder", RwlockTryByHolder, "KYTY_KERNEL_CONSOLE_RULES=1"},
+    {"rules_rwlock_timed_by_writer", RwlockTimedByWriter, "KYTY_KERNEL_CONSOLE_RULES=1"},
+    {"rules_adaptive_static_kept", AdaptiveStaticKept, "KYTY_KERNEL_CONSOLE_RULES=1"},
+    {"rules_adaptive_trylock", AdaptiveTrylock, "KYTY_KERNEL_CONSOLE_RULES=1"},
+    {"rules_user_event_order", UserEventOrder, "KYTY_KERNEL_CONSOLE_RULES=1"},
 };
 
 int RunChild(const Case& c) {

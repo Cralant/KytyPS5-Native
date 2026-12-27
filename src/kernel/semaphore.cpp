@@ -1,4 +1,5 @@
 #include "kernel/semaphore.h"
+#include "kernel/consoleRules.h"
 #include "kernel/handleTable.h"
 #include "kernel/longWait.h"
 #include "kernel/sharedAttribute.h"
@@ -260,12 +261,22 @@ void KernelSemaObject::RemoveWaiter(WaitingThread* waiter) {
 
 // Under m_mutex: gives the waiters the counts there are, in order.
 void KernelSemaObject::WakeWaiters(WaitWakes* wakes) {
-	uint64_t state = m_state.load(std::memory_order_seq_cst);
+	uint64_t state   = m_state.load(std::memory_order_seq_cst);
+	bool     skipped = false;
 	for (auto it = m_waiting_threads.begin(); it != m_waiting_threads.end() && CountOf(state) > 0;) {
 		WaitingThread* waiter = *it;
 		if (waiter->need_count > CountOf(state)) {
+			// On a console the counts wait for the first in the queue (a Poll, or a Wait that finds enough, may still
+			// take them), and stay free when it times out.
+			if (ConsoleRulesOn()) {
+				break;
+			}
+			skipped = true;
 			++it;
 			continue;
+		}
+		if (skipped) {
+			(void)ConsoleRuleApplies(ConsoleRule::SemaphoreQueueHead);
 		}
 		const int left = CountOf(state) - waiter->need_count;
 		if (!Change(&state, left)) {

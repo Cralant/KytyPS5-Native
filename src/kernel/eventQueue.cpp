@@ -1,4 +1,5 @@
 #include "kernel/eventQueue.h"
+#include "kernel/consoleRules.h"
 #include "kernel/longWait.h"
 #include "graphics/native_gpu/nativeShadow.h"
 
@@ -51,6 +52,7 @@ public:
 	void Close();
 
 private:
+	void OrderUserEvents();
 	void TriggerExpiredTimers(uint64_t now_ns);
 	bool GetNextTimerWaitMicros(uint64_t now_ns, uint32_t* wait_micros) const;
 
@@ -59,6 +61,7 @@ private:
 	Common::CondVar              m_cond_var;
 	std::string                  m_name;
 	KernelEqueue                 m_handle = KERNEL_EQUEUE_INVALID;
+	uint64_t                     m_user_order = 0;
 	bool                         m_closed = false;
 };
 
@@ -83,6 +86,32 @@ void KernelEqueuePrivate::Close() {
 	m_cond_var.SignalAll();
 }
 
+// A console reports the user events that are set in the order they were triggered; one that stays set goes behind the
+// others once it is reported. (How they stand among events of other kinds is not measured: they go behind them.)
+void KernelEqueuePrivate::OrderUserEvents() {
+	uint64_t last     = 0;
+	bool     in_order = true;
+	for (const auto& event: m_events) {
+		if (event.triggered && event.event.filter == KERNEL_EVFILT_USER) {
+			in_order = in_order && event.user_order > last;
+			last     = event.user_order;
+		}
+	}
+	if (in_order || !ConsoleRuleApplies(ConsoleRule::UserEventOrder)) {
+		return;
+	}
+	std::vector<std::list<KernelEqueueEvent>::iterator> set;
+	for (auto it = m_events.begin(); it != m_events.end(); ++it) {
+		if (it->triggered && it->event.filter == KERNEL_EVFILT_USER) {
+			set.push_back(it);
+		}
+	}
+	std::sort(set.begin(), set.end(), [](const auto& a, const auto& b) { return a->user_order < b->user_order; });
+	for (const auto& it: set) {
+		m_events.splice(m_events.end(), m_events, it);
+	}
+}
+
 int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 	Common::LockGuard lock(m_mutex);
 
@@ -92,6 +121,7 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 	}
 
 	TriggerExpiredTimers(Common::SteadyNs());
+	OrderUserEvents();
 
 	int ret = 0;
 
@@ -115,6 +145,9 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 				event.triggered    = false;
 				event.event.fflags = 0;
 				event.event.data   = 0;
+			}
+			if (event.triggered && event.event.filter == KERNEL_EVFILT_USER) {
+				event.user_order = ++m_user_order;
 			}
 
 			if (!event.pending_events.empty()) {
@@ -260,6 +293,9 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
 	if (it != m_events.end()) {
 		auto& event = *it;
 
+		if (!event.triggered && filter == KERNEL_EVFILT_USER) {
+			event.user_order = ++m_user_order;
+		}
 		if (event.filter.trigger_func != nullptr) {
 			event.filter.trigger_func(&event, trigger_data);
 		} else {

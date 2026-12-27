@@ -1,4 +1,5 @@
 #include "kernel/pthread.h"
+#include "kernel/consoleRules.h"
 #include "kernel/longWait.h"
 
 #include "common/assert.h"
@@ -769,7 +770,8 @@ public:
 
 	KYTY_CLASS_NO_COPY(PthreadStaticObjects);
 
-	// Every lock, wait and signal of the title comes through here, and nearly always the object is there already.
+	// Every lock, wait and signal of the title comes through here, and nearly always the object is there already. nullptr:
+	// there is none and none is made, the call answers EINVAL.
 	[[gnu::always_inline]] void* CreateObject(void* addr, PthreadStaticObject::Type type) {
 		if (addr == nullptr) {
 			return addr;
@@ -2121,7 +2123,7 @@ static int NativeMutexTrylock(PthreadMutexPrivate* mutex) {
 			mutex->count++;
 			return OK;
 		}
-		return EBUSY;
+		return mutex->type == KERNEL_PTHREAD_MUTEX_ADAPTIVE && ConsoleRuleApplies(ConsoleRule::AdaptiveTrylock) ? EINVAL : EBUSY;
 	}
 
 	return NativeMutexTryTake(mutex, self) ? OK : EBUSY;
@@ -2199,12 +2201,28 @@ static bool NativeCondDeadlineFromAbs(KernelClockid clock_id, const KernelTimesp
 	return true;
 }
 
+static bool IsDestroyed(const void* value, PthreadStaticObject::Type type) {
+	const uintptr_t mark = type == PthreadStaticObject::Type::Mutex  ? MUTEX_DESTROYED
+	                       : type == PthreadStaticObject::Type::Cond ? COND_DESTROYED
+	                                                                 : RWLOCK_DESTROYED;
+	return reinterpret_cast<uintptr_t>(value) == mark;
+}
+
+static ConsoleRule DestroyedRule(PthreadStaticObject::Type type) {
+	return type == PthreadStaticObject::Type::Mutex  ? ConsoleRule::DestroyedMutex
+	       : type == PthreadStaticObject::Type::Cond ? ConsoleRule::DestroyedCond
+	                                                 : ConsoleRule::DestroyedRwlock;
+}
+
 void* PthreadStaticObjects::Create(void* addr, PthreadStaticObject::Type type) {
 	Common::LockGuard lock(m_mutex);
 
 	const void* current_value = std::atomic_ref<void*>(*static_cast<void**>(addr)).load(std::memory_order_acquire);
 	if (HasObject(current_value)) { // (another thread was quicker)
 		return addr;
+	}
+	if (IsDestroyed(current_value, type) && ConsoleRuleApplies(DestroyedRule(type))) {
+		return nullptr;
 	}
 	const bool adaptive_static_mutex =
 	    type == PthreadStaticObject::Type::Mutex && reinterpret_cast<uintptr_t>(current_value) == MUTEX_ADAPTIVE_UNUSED;
@@ -3054,14 +3072,21 @@ int KYTY_SYSV_ABI PthreadRwlockDestroy(PthreadRwlock* rwlock) {
 
 	// SCE_PTHREAD_RWLOCK_INITIALIZER has no allocated resources until first use.
 	if (!HasObject(*rwlock)) {
-		return OK;
+		return *rwlock != nullptr && ConsoleRuleApplies(ConsoleRule::DestroyedRwlock) ? KERNEL_ERROR_EINVAL : OK;
 	}
 
+	bool held = false;
 	{
 		std::lock_guard lock((*rwlock)->m);
-		if ((*rwlock)->writer != nullptr || (*rwlock)->reader_count != 0) {
+		held = (*rwlock)->writer != nullptr || (*rwlock)->reader_count != 0;
+	}
+	if (held) {
+		if (!ConsoleRuleApplies(ConsoleRule::HeldRwlockDestroy)) {
 			return KERNEL_ERROR_EBUSY;
 		}
+		// The object stays behind: other threads may be waiting in it.
+		*rwlock = reinterpret_cast<PthreadRwlock>(RWLOCK_DESTROYED);
+		return OK;
 	}
 
 	LOGF("\trwlock destroy: %s, 0\n", (*rwlock)->name.c_str());
@@ -3163,7 +3188,9 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 			};
 
 			if (write) {
-				if (rwlock->writer == self || RwlockFindReader(rwlock, self) != nullptr) {
+				// The writer waits for itself: with a timeout a console lets it run out. (A reader's: not measured.)
+				if ((rwlock->writer == self && !(has_timeout && ConsoleRuleApplies(ConsoleRule::RwlockTimedHeld))) ||
+				    RwlockFindReader(rwlock, self) != nullptr) {
 					unregister_writer_wait();
 					return KERNEL_ERROR_EDEADLK;
 				}
@@ -3181,7 +3208,7 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 				const bool already_reader = (RwlockFindReader(rwlock, self) != nullptr);
 				if ((rwlock->writer == nullptr &&
 				     (rwlock->waiting_writers == 0 || already_reader)) ||
-				    rwlock->writer == self) {
+				    (rwlock->writer == self && !(has_timeout && ConsoleRuleApplies(ConsoleRule::RwlockTimedHeld)))) {
 					RwlockAddReader(rwlock, self);
 					return OK;
 				}
@@ -3286,7 +3313,7 @@ int KYTY_SYSV_ABI PthreadRwlockTryrdlock(PthreadRwlock* rwlock) {
 		std::lock_guard lock((*rwlock)->m);
 		const bool      already_reader = (RwlockFindReader(*rwlock, self) != nullptr);
 		if (((*rwlock)->writer == nullptr && ((*rwlock)->waiting_writers == 0 || already_reader)) ||
-		    (*rwlock)->writer == self) {
+		    ((*rwlock)->writer == self && !ConsoleRuleApplies(ConsoleRule::RwlockTryHeld))) {
 			RwlockAddReader(*rwlock, self);
 			return OK;
 		}
@@ -3317,7 +3344,7 @@ int KYTY_SYSV_ABI PthreadRwlockTrywrlock(PthreadRwlock* rwlock) {
 	{
 		std::lock_guard lock((*rwlock)->m);
 		if ((*rwlock)->writer == self || RwlockFindReader(*rwlock, self) != nullptr) {
-			return KERNEL_ERROR_EDEADLK;
+			return ConsoleRuleApplies(ConsoleRule::RwlockTryHeld) ? KERNEL_ERROR_EBUSY : KERNEL_ERROR_EDEADLK;
 		}
 		if ((*rwlock)->writer == nullptr && (*rwlock)->reader_count == 0) {
 			(*rwlock)->writer       = self;

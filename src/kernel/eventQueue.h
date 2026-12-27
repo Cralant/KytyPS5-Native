@@ -56,6 +56,7 @@ struct KernelEqueueEvent {
 	KernelEvent             event;
 	KernelFilter            filter;
 	std::deque<KernelEvent> pending_events;
+	uint64_t                user_order = 0; // a user event: when it was triggered, or last reported while still set
 };
 
 [[nodiscard]] KernelEqueueRef KernelPinEqueue(KernelEqueue eq);
