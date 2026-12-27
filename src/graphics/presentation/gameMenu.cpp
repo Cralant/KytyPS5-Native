@@ -164,6 +164,7 @@ void SetState(MenuState state) {
 		std::scoped_lock lock(g_mutex);
 		was_open = g_state.page != Page::Closed;
 		g_state  = state;
+		g_cheat_message.clear(); // (what a patch row answered: gone with the next move, the row's own text is back)
 	}
 	const bool open = state.page != Page::Closed;
 	g_open.store(open, std::memory_order_release);
