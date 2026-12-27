@@ -49,6 +49,9 @@ TEST_F(Rtc, CalendarQueriesFollowTheGregorianCalendar) {
 	EXPECT_EQ(is_leap_year(2024), 1);
 	EXPECT_EQ(is_leap_year(1900), 0);
 	EXPECT_EQ(is_leap_year(2000), 1);
+	// NOT CONFIRMED on a console (G348): this pins what Kyty does after the year 9999.
+	EXPECT_EQ(is_leap_year(12000), 1);
+	EXPECT_EQ(is_leap_year(12100), 0);
 	EXPECT_EQ(days_in(2024, 2), 29);
 	EXPECT_EQ(days_in(2023, 2), 28);
 	EXPECT_EQ(days_in(2023, 4), 30);

@@ -96,11 +96,12 @@ static int KYTY_SYSV_ABI RtcCheckValid(const RtcDateTime* time) {
 static int KYTY_SYSV_ABI RtcIsLeapYear(int year) {
 	PRINT_NAME();
 
-	if (year <= 0 || year > 9999) {
+	// NOT CONFIRMED on a console (G348): that there is no upper bound here, unlike in the calls that take a whole date.
+	if (year <= 0) {
 		return RTC_ERROR_INVALID_YEAR;
 	}
 
-	return std::chrono::year {year}.is_leap() ? 1 : 0;
+	return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) ? 1 : 0;
 }
 
 static int KYTY_SYSV_ABI RtcGetDayOfWeek(int year, int month, int day) {
