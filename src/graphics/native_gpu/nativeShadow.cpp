@@ -1,6 +1,7 @@
 #include "common/dipRecorder.h"
 #include "common/childLauncher.h"
 #include "common/liveFlags.h"
+#include "common/logging/log.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "profileCounts.h"
 #include "graphics/native_gpu/frameLedgerStamp.h"
@@ -12,6 +13,7 @@
 #include "graphics/native_gpu/nativeAcbNullGate.h"
 #include "graphics/native_gpu/nativeBlackbox.h"
 #include "graphics/native_gpu/nativeJobsAhead.h"
+#include "graphics/native_gpu/nativeOnly.h"
 #include "graphics/native_gpu/nativePm4.h"
 #include "graphics/native_gpu/nativePs5Regs.h"
 #include "graphics/native_gpu/nativeRecord.h"
@@ -2920,9 +2922,7 @@ public:
 			}
 		} busy {m_busy_s, m_trace_busy_s, t_locked};
 		if (!m_initialized) {
-			Init();
-			m_initialized = true;
-			m_started.store(true, std::memory_order_release);
+			InitOnceLocked();
 		}
 		if (!m_enabled || m_disabled || (acb && m_acb_mode == AcbMode::Off)) {
 			return false;
@@ -3516,7 +3516,7 @@ public:
 			    m_validate != 0 && !(pre != nullptr ? pre->ib_ok : ValidateNativeIb(result.ib, NativeLodStats(), &bad, ib_kind))) {
 				if (m_validate_refused++ < 16) {
 					std::fprintf(stderr,
-					             "native shadow: %s %llu left to Kyty by the packet check: op 0x%02x (header 0x%08x) at dw %u\n",
+					             "native shadow: %s %llu left out by the packet check: op 0x%02x (header 0x%08x) at dw %u\n",
 					             kind, static_cast<unsigned long long>(frame), (result.ib[bad] >> 8u) & 0xffu, result.ib[bad], bad);
 				}
 				AuditShadowRefusalLocked(audit_kind, frame, RefuseWhy::Validate, (result.ib[bad] >> 8u) & 0xffu, bad,
@@ -3528,7 +3528,7 @@ public:
 			if (uint32_t bad = 0; m_validate != 0 && !result.cp_shadow_resume.empty() &&
 			                      !ValidateNativeIb(result.cp_shadow_resume, NativeLodStats(), &bad, ib_kind)) {
 				if (m_validate_refused++ < 16) {
-					std::fprintf(stderr, "native shadow: %s %llu left to Kyty by the packet check of its resume: header 0x%08x at dw %u\n", kind,
+					std::fprintf(stderr, "native shadow: %s %llu left out by the packet check of its resume: header 0x%08x at dw %u\n", kind,
 					             static_cast<unsigned long long>(frame), result.cp_shadow_resume[bad], bad);
 				}
 				AuditShadowRefusalLocked(audit_kind, frame, RefuseWhy::ValidateResume, (result.cp_shadow_resume[bad] >> 8u) & 0xffu, bad,
@@ -3703,7 +3703,7 @@ public:
 				RunHangHook();
 				OnGpuFailureLocked(r.timed_out ? "slot wait" : "submission refused after a reset", r.err);
 			} else {
-				Disable("submit error");
+				OnRefusedLocked("submit error", r.err);
 			}
 			return false;
 		}
@@ -5388,7 +5388,8 @@ public:
 		}
 	}
 
-	bool NativeAcb() const { return Active() && m_acb_mode == AcbMode::On; }
+	bool NativeAcb() const { return Active() && AcbsAreNative(); }
+	bool AcbsAreNative() const { return m_acb_mode == AcbMode::On; } // (also once the native path has ended)
 
 	bool DmabufPieces(uint64_t vaddr, uint64_t size, std::vector<NativeDmabufPiece>& out) {
 #if KYTY_GEM_BACKING_SUPPORTED
@@ -5415,9 +5416,7 @@ public:
 	bool EnableLabels(LabelOracle* oracle) {
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_initialized) {
-			Init();
-			m_initialized = true;
-			m_started.store(true, std::memory_order_release);
+			InitOnceLocked();
 		}
 #if KYTY_GEM_BACKING_SUPPORTED
 		if (!m_enabled || m_disabled || m_submitter == nullptr || !m_submitter->Async()) {
@@ -5906,7 +5905,7 @@ public:
 	void DisableNow(const char* reason) {
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_disabled) {
-			Disable(reason);
+			OnRefusedLocked(reason, 0);
 		}
 	}
 
@@ -7220,7 +7219,7 @@ public:
 	// lingering with KFD queues and the relay still running. The thread, because StopGpu wants m_mutex, which this
 	// caller holds. Once per process, shared with the watchdog: whoever comes second only stops submitting. `err`: the
 	// fence's -errno, 0 for a timeout. =disable keeps the old Disable().
-	void OnGpuFailureLocked(const char* why, int err) {
+	void OnGpuFailureLocked(const char* why, int err, bool refused = false) {
 		if (!m_on_hang_exit) {
 			if (!m_disabled) {
 				Disable(why);
@@ -7233,15 +7232,36 @@ public:
 			return;
 		}
 		DumpStreamJournal();
-		std::fprintf(stderr, "native watch: GPU failure on the submit side (%s%s%s): stopping the title's GPU work and exiting\n", why,
-		             err != 0 ? ", " : "", err != 0 ? std::strerror(-err) : "");
+		std::fprintf(stderr, "native watch: %s on the submit side (%s%s%s): stopping the title's GPU work and exiting\n",
+		             refused ? "GPU work refused" : "GPU failure", why, err != 0 ? ", " : "", err != 0 ? std::strerror(-err) : "");
 		std::fflush(stderr);
 		const std::string trigger = why;
-		const bool        reset   = err != 0;
-		std::thread([this, trigger, reset] {
+		const bool        reset   = err != 0 && !refused;
+		const std::string error   = err != 0 ? std::strerror(-err) : "";
+		std::thread([this, trigger, reset, refused, error] {
 			const double now = NowSecShadow();
+			if (refused) {
+				WriteEndNotice("The game was stopped", "Its GPU work could not be submitted (" + trigger + (error.empty() ? "" : ", " + error) + ")",
+				               "The log has the details.");
+			}
 			StopAndExit(trigger, now + 2.0, reset);
 		}).detach();
+	}
+
+	// Work the native path could not hand over while the GPU is well: a submission amdgpu refused for another reason than
+	// a hang or a reset (no memory, a bad buffer list), a segment that fails the packet check (with m_mutex held). What
+	// the lost work would have written never comes, so the title cannot go on: it ends as on a GPU failure. Where
+	// Kyty's Vulkan renderer may take over (NativeOnly) the native path turns itself off as before.
+	void OnRefusedLocked(const char* why, int err) {
+		if (m_stopping.load(std::memory_order_acquire)) {
+			// The title is being left already (exit, restart, exec): that keeps its own exit code.
+			m_disabled = true;
+			m_active.store(false, std::memory_order_release);
+		} else if (NativeOnly()) {
+			OnGpuFailureLocked(why, err, true);
+		} else {
+			Disable(why);
+		}
 	}
 
 	// L1-L3 and the exit (the watchdog's escalation and OnGpuFailureLocked's): StopGpu in Watch mode until `deadline`,
@@ -7333,6 +7353,7 @@ public:
 		VaJournal::WriteRingFile(trigger.c_str());
 		WriteGpuFault(trigger, outcome);
 		std::fprintf(stderr, "native watch: %s: title's GPU work %s, exit %d\n", trigger.c_str(), outcome, m_watch_exit_code);
+		Log::Flush(); // (_exit writes out no buffered stream)
 		std::fflush(stderr);
 		std::fflush(stdout);
 		::_exit(m_watch_exit_code);
@@ -7588,7 +7609,8 @@ public:
 	// unregistered, refused unless CP shadowing is off: the L3 and post-reset paths), stream (the worker publishes a
 	// chunk 3.5 s late: T1s), kfd-wait (the wait at the start of the next ACB, on a KFD queue: nothing stops it unless gfx
 	// waits on it), fault (one wave of Kyty's own at a DCB's start halts on a GPU page fault: T2, then L2), spin (one
-	// such wave that never ends: T1, then L2).
+	// such wave that never ends: T1, then L2), refuse (one submission is not made, as if amdgpu had no memory for it:
+	// OnRefusedLocked).
 	// Hang survival's switches, read once at Init (after the submitter's mode is known):
 	//   KYTY_NATIVE_GPU_ON_HANG           exit (default) | disable: a GPU failure on the submit side ends the title
 	//                                     (OnGpuFailureLocked) or turns the native path off as before
@@ -7674,7 +7696,7 @@ public:
 #endif
 	}
 
-	enum class InjectKind { None, Wait, WaitNoWatch, WaitBare, Stream, KfdWait, Fault, Spin };
+	enum class InjectKind { None, Wait, WaitNoWatch, WaitBare, Stream, KfdWait, Fault, Spin, Refuse };
 	const char* InjectName() const {
 		switch (m_inject) {
 			case InjectKind::Wait: return "wait";
@@ -7684,6 +7706,7 @@ public:
 			case InjectKind::KfdWait: return "kfd-wait";
 			case InjectKind::Fault: return "fault";
 			case InjectKind::Spin: return "spin";
+			case InjectKind::Refuse: return "refuse";
 			default: return "none";
 		}
 	}
@@ -7704,9 +7727,10 @@ public:
 		           : kind == "kfd-wait"     ? InjectKind::KfdWait
 		           : kind == "fault"        ? InjectKind::Fault
 		           : kind == "spin"         ? InjectKind::Spin
+		           : kind == "refuse"       ? InjectKind::Refuse
 		                                    : InjectKind::None;
 		if (m_inject == InjectKind::None) {
-			std::fprintf(stderr, "native inject: KYTY_NATIVE_GPU_INJECT_HANG=%s is not one of wait, wait-nowatch, wait-bare, stream, kfd-wait, fault, spin\n", v);
+			std::fprintf(stderr, "native inject: KYTY_NATIVE_GPU_INJECT_HANG=%s is not one of wait, wait-nowatch, wait-bare, stream, kfd-wait, fault, spin, refuse\n", v);
 			return;
 		}
 		std::fprintf(stderr, "native inject: %s from dcb %llu on (hang test)\n", InjectName(), static_cast<unsigned long long>(m_inject_dcb));
@@ -8712,7 +8736,13 @@ private:
 			}
 		}
 		const double            t_ioctl = NowSecShadow();
-		NativeSubmitter::Result r       = m_submitter->Submit(batch, handles, m_timeout_sec, target);
+		NativeSubmitter::Result r;
+		if (m_inject == InjectKind::Refuse && !m_inject_done && m_frames >= m_inject_dcb) {
+			m_inject_done = true;
+			r.err         = -ENOMEM; // KYTY_NATIVE_GPU_INJECT_HANG=refuse
+		} else {
+			r = m_submitter->Submit(batch, handles, m_timeout_sec, target);
+		}
 		if (!m_hang_dump.empty() && r.submitted && slot < kTrackerSlots) {
 			// Older submissions on the gfx ring are large and a hang there is caught early; a hung compute
 			// ring keeps receiving work behind the stuck one, so it keeps many more.
@@ -8742,14 +8772,14 @@ private:
 			             r.timed_out ? "a slot's earlier submission did not finish (timeout or reset)" : std::strerror(-r.err),
 			             handles.size(), target.ip_type, target.ring);
 			// A slot whose earlier job amdgpu reset, or a context amdgpu cancelled, is a GPU failure, not a refused
-			// submission: the title stops as on a hang (OnGpuFailure). Other errors leave the path as before.
+			// submission: the title stops as on a hang (OnGpuFailure). Other errors end it too (OnRefusedLocked).
 			if (r.timed_out || r.err == -ECANCELED || r.err == -ENODEV) {
 				// As a ring timeout seen by WaitSlot: what the rings hold goes to the hang dump first.
 				DumpHangLocked();
 				RunHangHook();
 				OnGpuFailureLocked(r.timed_out ? "slot wait" : "submission refused after a reset", r.err);
 			} else {
-				Disable("submit error");
+				OnRefusedLocked("submit error", r.err);
 			}
 			return;
 		}
@@ -9382,6 +9412,15 @@ private:
 		return s;
 	}
 
+	void InitOnceLocked() {
+		Init();
+		m_initialized = true;
+		m_started.store(true, std::memory_order_release);
+		if (!m_enabled && NativeOnly()) {
+			EndNativeStart(m_start_error);
+		}
+	}
+
 	void Init() {
 		if (!EnvOn("KYTY_NATIVE_GPU_SHADOW") && !EnvOn("KYTY_NATIVE_GPU_PRIMARY")) {
 			return;
@@ -9583,17 +9622,20 @@ private:
 			std::fprintf(stderr,
 			             "native shadow: KYTY_NATIVE_GPU_SHADOW set but KYTY_NATIVE_GPU_GEM is not; "
 			             "native path needs GEM-backed guest memory. Staying off.\n");
+			m_start_error = "KYTY_NATIVE_GPU_GEM is off";
 			return;
 		}
 #if KYTY_GEM_BACKING_SUPPORTED
 		m_gem = LibKernel::Memory::GetGemBacking();
 		if (m_gem == nullptr) {
 			std::fprintf(stderr, "native shadow: GEM backing unavailable; staying off.\n");
+			m_start_error = "the game's memory is not in GPU buffers";
 			return;
 		}
 		m_submitter = NativeSubmitter::Create(m_gem->DrmFd(), m_gem);
 		if (m_submitter == nullptr) {
 			std::fprintf(stderr, "native shadow: submitter init failed; staying off.\n");
+			m_start_error = "amdgpu gave no context or no memory for it";
 			return;
 		}
 		if (NativePathPart("KYTY_NATIVE_GPU_FLUSH_VM")) {
@@ -10270,6 +10312,7 @@ private:
 
 	std::mutex    m_mutex;
 	bool          m_initialized = false;
+	const char*   m_start_error = "this build has no native path"; // why Init left m_enabled off, for the player
 	bool          m_agc_start_loaded = false; // LoadAgcStartState ran
 	bool          m_enabled     = false;
 	bool          m_disabled    = false;
@@ -14628,6 +14671,14 @@ void ShadowSubmitAcb(const uint32_t* acb, uint32_t size_in_dwords) {
 void ShadowStopGpu(const char* why) {
 	WwatchFlush(why); // the process's exit (quick_exit, exit, EXIT) and exec: a watch still set gets its block first
 	Shadow::Instance().StopGpu(why);
+}
+
+bool NativeOwnsGraphics() {
+	return NativeOnly() || PrimaryRendering();
+}
+
+bool NativeOwnsCompute() {
+	return NativeAsyncCompute() || (NativeOnly() && Shadow::Instance().AcbsAreNative());
 }
 
 bool NativeAsyncCompute() {

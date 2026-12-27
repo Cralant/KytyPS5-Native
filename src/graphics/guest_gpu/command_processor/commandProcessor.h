@@ -141,6 +141,8 @@ public:
 	void SetFlipWatermark(uint64_t watermark) { m_flip_watermark = watermark; }
 
 	[[nodiscard]] bool IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
+	// This queue's draws, dispatches and copies are the native path's (NativeGpu::NativeOwnsGraphics, NativeOwnsCompute).
+	[[nodiscard]] bool NativeOwnsQueue() const;
 
 private:
 	void ProcessPm4(Pm4Execution& execution);

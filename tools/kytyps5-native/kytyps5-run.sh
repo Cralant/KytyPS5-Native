@@ -1382,7 +1382,26 @@ keep_flips() {
 keep_flips
 printf '%s-%s\n' "$TITLE" "$(date +%Y%m%d-%H%M%S)" > "$SHARE/data/flips.owner"
 MARKER=$SHARE/data/.exit-$TITLE
-rm -f "$MARKER" "$VIDEO_FLAG"
+# Why Kyty itself ended the game (its native GPU mode could not start or go on): Kyty writes it, end_notice shows it.
+END_NOTICE=$SHARE/data/.end-notice-$TITLE
+rm -f "$MARKER" "$VIDEO_FLAG" "$END_NOTICE"
+end_notice() {
+	[ -s "$END_NOTICE" ] || return 0
+	echo "== $(date) ended by Kyty: $(sed -n 's/^text=//p' "$END_NOTICE")" >> "$LOG"
+	if [ "$LAUNCHER" = 0 ]; then
+		touch "$VIDEO_FLAG"
+		front "$VIDEO_APPID"
+		# In the background with a wait, so a stop of this script is not held up by the screen (it closes when we end).
+		KYTY_GAMESCOPE_APPID=$VIDEO_APPID "$EMU" --progress-screen "$END_NOTICE" >> "$LOG" 2>&1 &
+		local screen=$!
+		( sleep 20; kill -KILL $screen 2>/dev/null ) &
+		local guard=$!
+		wait $screen 2>/dev/null
+		kill $guard 2>/dev/null
+		rm -f "$VIDEO_FLAG"
+	fi
+	rm -f "$END_NOTICE"
+}
 front "$GAME_APPID"
 # KYTYPS5_OOM_ADJ=<n> (the env file, or env-default for every game; unset: off): Kyty and everything it starts get
 # oom_score_adj <n> (-999 to 1000) instead of the session's 200, so that when RAM runs out the kernel's OOM killer picks
@@ -1464,12 +1483,13 @@ oom_adj() {
 			# the title defaults' flags.
 			local patch=("${PATCH_ARGS[@]}") a
 			for a in "${LAUNCHER_ARGS[@]}"; do [ "$a" = --game-patch ] && patch=(); done
-			SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" KYTY_RESTART_EXIT_CODE=$RESTART_STATUS "$EMU" \
+			SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" KYTY_RESTART_EXIT_CODE=$RESTART_STATUS \
+				KYTY_END_NOTICE="$END_NOTICE" "$EMU" \
 				"${LAUNCHER_ARGS[@]}" "${patch[@]}" "${EXTRA_ARGS[@]}"
 			return
 		fi
 		SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" KYTY_RESTART_EXIT_CODE=$RESTART_STATUS \
-			KYTY_GAMESCOPE_APPID=$GAME_APPID "$EMU" --game "$GAME" \
+			KYTY_END_NOTICE="$END_NOTICE" KYTY_GAMESCOPE_APPID=$GAME_APPID "$EMU" --game "$GAME" \
 			--screen-width "${SCREEN%x*}" --screen-height "${SCREEN#*x}" --fullscreen --no-splash --skip-notice-screen $HDR_ARGS $LANGUAGE_ARGS \
 			"${ADDCONT_ARGS[@]}" "${PATCH_ARGS[@]}" "${PRESENT_ARGS[@]}" "${VBLANK_ARGS[@]}" "${USER_ARGS[@]}" "${EXTRA_ARGS[@]}"
 	}
@@ -1513,6 +1533,7 @@ done
 wait $EMUPID
 EMU_STATUS=$?
 wait $WATCH
+end_notice
 keep_flips
 # Restart game from the Home menu (see the top): once more as started, unless 3 restarts happened in the last 60 s.
 # KYTYPS5_RESTARTS holds their times (epoch seconds, the last 60 s only). Any other status (Exit game's 0, a crash, a

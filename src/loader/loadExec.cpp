@@ -1,6 +1,7 @@
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "emulator.h"
+#include "graphics/native_gpu/nativeOnly.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "kernel/fileSystem.h"
 #include "libs/errno.h"
@@ -77,7 +78,13 @@ int LoadExec(const char* path, const char* const argv[]) {
 	if (close_range(3, ~0u, CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) == 0) {
 		execvpe(host_argv[0], host_argv.data(), environment.data());
 	}
-	LOGF("LoadExec failed: %s\n", std::strerror(errno));
+	const std::string error = std::strerror(errno);
+	LOGF("LoadExec failed: %s\n", error.c_str());
+	// The GPU work ended above and does not start again in this process.
+	if (Libs::Graphics::NativeGpu::NativeOnly()) {
+		Libs::Graphics::NativeGpu::EndWithReason(Libs::Graphics::NativeGpu::kExitExecFailed, "The game was stopped",
+		                                         "its next program could not be started: " + error, "The log has the details.");
+	}
 	return SYSTEM_SERVICE_ERROR_INTERNAL;
 }
 

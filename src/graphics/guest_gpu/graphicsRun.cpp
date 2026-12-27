@@ -435,6 +435,10 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 	}
 }
 
+bool CommandProcessor::NativeOwnsQueue() const {
+	return IsAsyncComputeQueue() ? NativeGpu::NativeOwnsCompute() : NativeGpu::NativeOwnsGraphics();
+}
+
 void CommandProcessor::GetLodStats(volatile uint32_t* dst, uint32_t size, bool reset) {
 	auto& counters = m_renderer.GetRenderExecutor().m_mip_stats;
 	// Each of up to 256 2-dword slots after the 16-dword header holds the clamped sample count
@@ -462,7 +466,7 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 		return;
 	}
 	// The BC-250 native path already performed this transfer with its DCB or ACB.
-	if (IsAsyncComputeQueue() ? NativeGpu::NativeAsyncCompute() : NativeGpu::PrimaryRendering()) {
+	if (NativeOwnsQueue()) {
 		return;
 	}
 	auto decode_gds = [](uint8_t selector, bool& is_gds) {
@@ -960,7 +964,7 @@ void CommandProcessor::CountDraw() {
 }
 
 void CommandProcessor::DrawIndex(DrawIndexArgs args) {
-	if (NativeGpu::PrimaryRendering()) { // BC-250 native GPU path already drew this DCB
+	if (NativeGpu::NativeOwnsGraphics()) { // BC-250 native GPU path already drew this DCB
 		return;
 	}
 	CountDraw();
@@ -1039,7 +1043,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	const auto draw_count = count_addr == nullptr
 	                            ? max_count_or_count
 	                            : std::min(uint32_t {*count_addr}, max_count_or_count);
-	if (draw_count == 0 || NativeGpu::PrimaryRendering()) {
+	if (draw_count == 0 || NativeGpu::NativeOwnsGraphics()) {
 		return;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::IndirectDraws, draw_count);
@@ -1095,7 +1099,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
-	if (IsAsyncComputeQueue() ? NativeGpu::NativeAsyncCompute() : NativeGpu::PrimaryRendering()) {
+	if (NativeOwnsQueue()) {
 		return; // dispatched natively with its DCB or ACB
 	}
 	m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x, thread_group_y,
@@ -1115,7 +1119,7 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 		return;
 	}
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
-	if (IsAsyncComputeQueue() ? NativeGpu::NativeAsyncCompute() : NativeGpu::PrimaryRendering()) {
+	if (NativeOwnsQueue()) {
 		return;
 	}
 	m_renderer.GetRenderExecutor().DispatchIndirect(CurrentBuffer(), args_addr, mode,
@@ -1123,7 +1127,7 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
-	if (NativeGpu::PrimaryRendering()) {
+	if (NativeGpu::NativeOwnsGraphics()) {
 		return;
 	}
 	CountDraw();
@@ -1164,7 +1168,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	}
 	// The BC-250 native path ran this buffer to completion before Kyty parsed it, and Kyty's own
 	// command buffer is empty.
-	const bool native = IsAsyncComputeQueue() ? NativeGpu::NativeAsyncCompute() : NativeGpu::PrimaryRendering();
+	const bool native = NativeOwnsQueue();
 
 	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
 	m_renderer.GetOcclusionQueries().Publish();
@@ -1286,7 +1290,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 			}
 			// The BC-250 native path ran this ZPASS_DONE on the GPU, which wrote the real counters;
 			// a synthetic result written now would replace half of each begin/end pair.
-			if (IsAsyncComputeQueue() ? NativeGpu::NativeAsyncCompute() : NativeGpu::PrimaryRendering()) {
+			if (NativeOwnsQueue()) {
 				break;
 			}
 			if (auto& queries = m_renderer.GetOcclusionQueries(); queries.Enabled()) {

@@ -282,6 +282,12 @@ void ShadowYieldGfxRing();
 // that follows takes the BC-250 down. Once; `why` goes to the log.
 void ShadowStopGpu(const char* why);
 
+// Whether a title's draws, dispatches and copies are the native path's to run and never Kyty's Vulkan renderer's: in
+// primary mode, and with NativeOnly (nativeOnly.h) also before it has started and after it has ended (exit, exec, a GPU
+// failure). Compute: the same for async compute buffers, unless KYTY_NATIVE_GPU_ACB leaves those to Kyty.
+bool NativeOwnsGraphics();
+bool NativeOwnsCompute();
+
 // True in primary mode with native async compute: Kyty then skips its own dispatches of ACBs too.
 bool NativeAsyncCompute();
 
@@ -296,7 +302,7 @@ void ShadowToggleNativeFrames();
 // Primary mode (KYTY_NATIVE_GPU_PRIMARY=1, implies shadow submission and showing native frames):
 // the native path renders and Kyty's command processor still runs every DCB for synchronization,
 // labels and flips, but skips its own Vulkan draws and DCB dispatches. Returns false whenever the
-// native path is not active, e.g. after it disabled itself, so Kyty falls back to rendering.
+// native path is not active; who then runs the title's draws says NativeOwnsGraphics.
 // KYTY_NATIVE_GPU_NULL=1 makes it true with nothing rendering at all, for CPU-side measurements.
 bool PrimaryRendering();
 // KYTY_NATIVE_GPU_LOD_STATS=1: the native path runs GET_LOD_STATS, so Kyty must not fill the buffer.
