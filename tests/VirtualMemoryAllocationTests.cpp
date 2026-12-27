@@ -1896,6 +1896,48 @@ void TestPartialFlexibleMunmapAndFindNext() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+// sceKernelMunmap, the POSIX call and the batch operation take every page the range touches and skip what is not mapped
+// (measured on a PS5 13.40).
+void TestMunmapSkipsHoles() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test     = "MunmapSkipsHoles";
+	constexpr uint64_t page     = SceKernelPageSize;
+	const auto         baseline = AvailableFlexibleMemory(test);
+	const auto         einval   = Libs::LibKernel::KERNEL_ERROR_EINVAL;
+
+	auto base = MapNamedFlexible(test, page * 5, SceKernelProtCpuRw, "holes");
+	CheckOk(test, KernelMunmap(base + page, page), "KernelMunmap(first hole)");
+	CheckOk(test, KernelMunmap(base + page * 3, page), "KernelMunmap(second hole)");
+	CheckOk(test, KernelMunmap(base, page * 5), "KernelMunmap(over the holes)");
+	Check(test, AvailableFlexibleMemory(test) == baseline, "an unmap over holes left memory mapped");
+	CheckOk(test, KernelMunmap(base, page * 5), "KernelMunmap(nothing mapped)");
+
+	base = MapNamedFlexible(test, page * 3, SceKernelProtCpuRw, "unaligned");
+	CheckOk(test, KernelMunmap(base + page + 0x10, 0x10), "KernelMunmap(inside a page)");
+	ExpectUnmapped(test, base + page);
+	Check(test, Query(test, base).is_flexible == 1 && Query(test, base + page * 2).is_flexible == 1,
+	      "an unmap inside a page took its neighbours");
+	CheckOk(test, KernelMunmap(base + page - 1, page + 2), "KernelMunmap(across two edges)");
+	Check(test, AvailableFlexibleMemory(test) == baseline, "an unaligned unmap left memory mapped");
+
+	base = MapNamedFlexible(test, page * 3, SceKernelProtCpuRw, "batch");
+	CheckOk(test, KernelMunmap(base + page, page), "KernelMunmap(hole for the batch)");
+	KernelBatchMapEntry entry {reinterpret_cast<void*>(base), 0, page * 3, 0, 0, 0, 1};
+	int                 processed = 0;
+	CheckOk(test, KernelBatchMap(&entry, 1, &processed), "KernelBatchMap(unmap over a hole)");
+	Check(test, processed == 1 && AvailableFlexibleMemory(test) == baseline, "a batch unmap over a hole left memory mapped");
+
+	base = MapNamedFlexible(test, page, SceKernelProtCpuRw, "refused");
+	Check(test, KernelMunmap(base, 0) == einval, "a length of 0 was accepted");
+	Check(test, KernelMunmap(base, UINT64_MAX) == einval, "a range that wraps was accepted");
+	Check(test, KernelMunmap(base, UINT64_MAX - base) == einval, "a range past the address space was accepted");
+	Check(test, KernelMunmap(0x10, page) == einval, "the first page was accepted");
+	Check(test, Query(test, base).is_flexible == 1, "a refused unmap unmapped");
+	CheckOk(test, KernelMunmap(base, page), "KernelMunmap(last)");
+	Check(test, AvailableFlexibleMemory(test) == baseline, "memory was left mapped");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestFlexibleRangeEditsCoalesce() {
 	using namespace Libs::LibKernel::Memory;
 	const char*        test     = "FlexibleRangeEditsCoalesce";
@@ -3103,8 +3145,6 @@ void TestMunmapRoundsToPages() {
 	constexpr uint64_t page     = SceKernelPageSize;
 	const auto         baseline = AvailableFlexibleMemory(test);
 	const auto         base     = MapNamedFlexible(test, 2 * page, SceKernelProtCpuRw, "round");
-	Check(test, KernelMunmap(base + page / 4, page) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
-	      "munmap accepted an unaligned address");
 	CheckOk(test, KernelMunmap(base, 0x100), "unmap part of the first page");
 	ExpectUnmapped(test, base + 0x100);
 	ExpectRange(test, Query(test, base + page), base + page, base + 2 * page, SceKernelProtCpuRw, 1,
@@ -4147,8 +4187,7 @@ void TestAutomaticMemoryReuseAndAliases() {
 	const auto         end      = static_cast<int64_t>(KernelGetDirectMemorySize());
 	int64_t            physical = -1;
 	CheckOk(test, UnmapAmmMemory(base, block), "AMM unmap empty range");
-	Check(test, KernelMunmap(base, block) == Libs::LibKernel::KERNEL_ERROR_EACCES,
-	      "kernel unmap unexpectedly accepted an empty range");
+	CheckOk(test, KernelMunmap(base, block), "kernel unmap empty range");
 	for (const auto [address, size] : {std::pair{base + 1, page}, {base, page - 1},
 	                                  {kExtendedMemoryBase - page, page},
 	                                  {kExtendedMemoryBase + kExtendedMemorySize - page, page * 2}})
@@ -6974,6 +7013,7 @@ int main(int argc, char** argv) {
 	if (argc == 2 && std::strcmp(argv[1], "--virtual-ranges-only") == 0) {
 		RunTest(TestFlexibleNoCoalescePreservesBoundaries);
 		RunTest(TestFlexibleRangeEditsCoalesce);
+		RunTest(TestMunmapSkipsHoles);
 		RunTest(TestPageTableStatsTrackRangeEdits);
 		RunTest(TestPartialFlexibleMunmapAndFindNext);
 		RunTest(TestReserveMapFixedAndNoOverwrite);
@@ -7083,6 +7123,7 @@ int main(int argc, char** argv) {
 	RunTest(TestAmmRemapIntoPrt);
 	RunTest(TestPartialFlexibleMunmapAndFindNext);
 	RunTest(TestFlexibleRangeEditsCoalesce);
+	RunTest(TestMunmapSkipsHoles);
 	RunTest(TestPageTableStatsTrackRangeEdits);
 	RunTest(TestReserveMapFixedAndNoOverwrite);
 	RunTest(TestFixedNoOverwriteRejectsReservedRange);

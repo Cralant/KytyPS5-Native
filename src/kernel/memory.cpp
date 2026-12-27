@@ -3346,16 +3346,24 @@ static int UnmapMemory(uint64_t vaddr, size_t len) {
 	     "\t len   = 0x%016" PRIx64 "\n",
 	     vaddr, len);
 
-	constexpr uint64_t page_size = 0x4000;
-	if (len == 0 || (vaddr & (page_size - 1)) != 0 || len > UINT64_MAX - vaddr - (page_size - 1)) {
+	// Every page the range touches goes; pages with nothing on them are skipped, also when that is all of them.
+	constexpr uint64_t PAGE_MASK   = 0x3fff;
+	constexpr uint64_t ADDRESS_END = uint64_t {1} << 47u;
+	const uint64_t     start       = vaddr & ~PAGE_MASK;
+	if (len == 0 || start == 0 || vaddr >= ADDRESS_END || len > ADDRESS_END - vaddr) {
 		return KERNEL_ERROR_EINVAL;
 	}
-	len = (len + page_size - 1) & ~(page_size - 1);
+	const uint64_t                    end = (vaddr + len + PAGE_MASK) & ~PAGE_MASK;
 	std::vector<VirtualRanges::Range> ranges;
-	if (!g_virtual_ranges->QuerySpan(vaddr, len, &ranges)) {
-		return KERNEL_ERROR_EACCES;
+	if (g_virtual_ranges->QueryFragments(start, end - start, &ranges) != end - start || start != vaddr) {
+		static std::atomic<bool> told {false};
+		if (!told.exchange(true, std::memory_order_relaxed)) {
+			Common::Live::StatOnce("munmap-hole", "[kernel] the title unmaps a range with a hole or from inside a page: done, as on a console (refused before 2026-12-27)");
+		}
 	}
-	UnmapMemoryOwners(ranges, [] {});
+	if (!ranges.empty()) {
+		UnmapMemoryOwners(ranges, [] {});
+	}
 	return OK;
 }
 
