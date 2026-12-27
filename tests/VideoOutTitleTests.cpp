@@ -787,6 +787,33 @@ void Stamps() {
 	}
 	g_stamp_due = false;
 }
+// sceVideoOutClearFlipMaster: what a console answers without a master, and that the ports are free of each other after it.
+void FlipMaster() {
+	g_case = "flip master";
+	int   asked = 0;
+	World w {.cost = Even(12), .waiting = 1};
+	w.then[30] = [&] { // (no flip is pending)
+		asked++;
+		constexpr int no_master = static_cast<int>(0x8029001Cu);
+		CHECK(VideoOutIsFlipPending(1) == 0);
+		CHECK(VideoOutClearFlipMaster(-1) == VIDEO_OUT_ERROR_INVALID_HANDLE && VideoOutClearFlipMaster(2) == VIDEO_OUT_ERROR_INVALID_HANDLE);
+		CHECK(VideoOutClearFlipMaster(1) == no_master);
+		CHECK(g_driver->State().Open(VIDEO_OUT_BUS_TYPE_OVERLAY, 0) == 2);
+		for (int again = 0; again < 2; again++) {
+			CHECK(VideoOutSetFlipMaster(2, 1) == 0 && VideoOutSetFlipMaster(2, 1) == no_master);
+			CHECK(VideoOutClearFlipMaster(1) == no_master && VideoOutClearFlipMaster(2) == 0 && VideoOutClearFlipMaster(2) == no_master);
+		}
+		// With a flip waiting on the slave it is refused.
+		CHECK(VideoOutSetFlipMaster(2, 1) == 0);
+		g_driver->State().Get(2)->flip_status.flipPendingNum = 1;
+		CHECK(VideoOutClearFlipMaster(2) == VIDEO_OUT_ERROR_RESOURCE_BUSY);
+		g_driver->State().Get(2)->flip_status.flipPendingNum = 0;
+		CHECK(VideoOutClearFlipMaster(2) == 0);
+		CHECK(Game::Port().slave_count == 0 && g_driver->State().Close(2));
+	};
+	(void)Play(w, PaceMode::Midway);
+	CHECK(asked == 1);
+}
 } // namespace
 
 int main() {
@@ -887,6 +914,7 @@ int main() {
 	VrrIsTold();
 	Answers();
 	Stamps();
+	FlipMaster();
 	std::puts("VideoOutTitleTests: ok");
 	return 0;
 }

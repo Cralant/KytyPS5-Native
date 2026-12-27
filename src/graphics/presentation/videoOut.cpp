@@ -522,6 +522,7 @@ public:
 	bool            Close(int handle);
 	VideoOutConfig* Get(int handle);
 	int             SetFlipMaster(int slave_handle, int master_handle);
+	int             ClearFlipMaster(int slave_handle);
 	// The labels are members of the fixed port array, so finding one needs no lock.
 	bool FindLabel(uint64_t addr, int& handle, int& index) const;
 
@@ -1319,6 +1320,30 @@ int VideoOutDriver::Impl::SetFlipMaster(int slave_handle, int master_handle) {
 	}
 	slave.master = &master;
 	master.slave_count++;
+	return OK;
+}
+
+// A port without a master: UNSUPPORTED_OPERATION, and INVALID_HANDLE for one that is not open (PS5 12.70, not from inside a title; AnyPS5's libSceVideoOut
+// notes). With flips of either port waiting it is refused as SetFlipMaster is, so that no flip waits for a master that is gone; what a console does then is not
+// known.
+int VideoOutDriver::Impl::ClearFlipMaster(int slave_handle) {
+	Common::LockGuard lock(m_mutex);
+	if (!IsOpenedLocked(slave_handle)) {
+		return VIDEO_OUT_ERROR_INVALID_HANDLE;
+	}
+	auto& slave = m_video_out_ctx[slave_handle];
+	// (only this class changes `master`, under m_mutex)
+	if (slave.master == nullptr) {
+		return VIDEO_OUT_ERROR_UNSUPPORTED_OPERATION;
+	}
+	auto&             master = *slave.master;
+	Common::LockGuard first_lock(std::min(&slave, &master)->mutex); // (by address, which is by handle: as SetFlipMaster takes them)
+	Common::LockGuard second_lock(std::max(&slave, &master)->mutex);
+	if (slave.flip_status.flipPendingNum != 0 || master.flip_status.flipPendingNum != 0) {
+		return VIDEO_OUT_ERROR_RESOURCE_BUSY;
+	}
+	slave.master = nullptr;
+	master.slave_count--;
 	return OK;
 }
 
@@ -3076,6 +3101,11 @@ void FlipQueue::GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out) {
 KYTY_SYSV_ABI int VideoOutSetFlipMaster(int slave_handle, int master_handle) {
 	PRINT_NAME();
 	return DriverState().SetFlipMaster(slave_handle, master_handle);
+}
+
+KYTY_SYSV_ABI int VideoOutClearFlipMaster(int slave_handle) {
+	PRINT_NAME();
+	return DriverState().ClearFlipMaster(slave_handle);
 }
 
 KYTY_SYSV_ABI void VideoOutAddBufferAttributeOption(VideoOutBufferAttribute2* attribute,
