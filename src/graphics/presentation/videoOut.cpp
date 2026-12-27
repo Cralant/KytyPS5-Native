@@ -334,6 +334,8 @@ public:
 	bool WaitForSubmitSlot(VideoOutConfig& cfg, bool on_gpu_thread,
 	                       size_t capacity = VIDEO_OUT_FLIP_QUEUE_CAPACITY, uint32_t timeout_us = 0);
 	// `vrr`: the vblank at monotonic second `now` is a VRR one (Vrr::Active), whose flips are due by time.
+	// While the headset shows a picture, every port flips at the vblank, as on the console, where each has a display of its
+	// own; else one flip (or one group of master and slaves) of all ports.
 	bool Flip(bool vrr = false, double now = 0);
 	// One refresh of the display before the next vblank, at a fixed rate: the frame of the flip that is due then is shown now if EarlyFrame wants it. The
 	// flip stays pending and is done at that vblank, by Flip, as if nothing had happened.
@@ -448,7 +450,10 @@ private:
 		}
 	}
 	// The first group Flip can show (0: none); see Flip.
-	uint64_t ShowableGroupLocked() const;
+	// (`except`: a port whose flips are passed over)
+	uint64_t ShowableGroupLocked(const VideoOutConfig* except = nullptr) const;
+	// Flip's work for the first showable group that is not of port `except`; `port` gets the port of the group it took.
+	bool FlipGroup(bool vrr, double now, const VideoOutConfig* except, const VideoOutConfig** port);
 	// Whether a pending request of the buffer holds it (IsSafeForRendering).
 	static bool HoldsBuffer(const Request& r, uint64_t before, uint64_t eop_mark);
 	// Whether a request of r's port older than r and outside r's group is still pending.
@@ -2513,9 +2518,9 @@ bool FlipQueue::OlderPendingOnPort(const Request& r) const {
 // do not wait for it.
 // A direct request is not Kyty's to present (TryDirect sent it or will), but it still holds back the
 // newer flips of its port until the display completed it (OlderPendingOnPort).
-uint64_t FlipQueue::ShowableGroupLocked() const {
+uint64_t FlipQueue::ShowableGroupLocked(const VideoOutConfig* except) const {
 	for (const auto& owner: m_requests) {
-		if (owner.group != owner.id || owner.direct) {
+		if (owner.group != owner.id || owner.direct || (except != nullptr && owner.cfg == except)) {
 			continue;
 		}
 		const uint64_t candidate = owner.id;
@@ -2586,14 +2591,27 @@ void FlipQueue::LogStamps(double vblank_late) {
 }
 
 bool FlipQueue::Flip(bool vrr, double now) {
+	const VideoOutConfig* first     = nullptr;
+	bool                  presented = FlipGroup(vrr, now, nullptr, &first);
+	// A title with a headset flips the main port and the headset's for every frame. One of them a vblank made that two
+	// vblanks a frame.
+	if (first != nullptr && g_headset_mirror.load(std::memory_order_relaxed)) {
+		const VideoOutConfig* second = nullptr;
+		presented                    = FlipGroup(vrr, now, first, &second) || presented;
+	}
+	return presented;
+}
+
+bool FlipQueue::FlipGroup(bool vrr, double now, const VideoOutConfig* except, const VideoOutConfig** port) {
 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
 
 	m_mutex.Lock();
-	const uint64_t group = ShowableGroupLocked();
+	const uint64_t group = ShowableGroupLocked(except);
 	if (group == 0) {
 		m_mutex.Unlock();
 		return false;
 	}
+	*port = std::find_if(m_requests.begin(), m_requests.end(), [group](const auto& r) { return r.id == group; })->cfg;
 	std::array<Request, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> requests {};
 	size_t count = 0;
 	for (auto& request: m_requests) {
