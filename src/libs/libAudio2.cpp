@@ -213,7 +213,7 @@ struct AudioOut2GrainPort {
 using AudioOut2Grain = std::vector<AudioOut2GrainPort>;
 
 // What KYTY_AUDIO_SPATIAL gives a context (audioout2_spatial_mode).
-enum class SpatialMode { Off, Surround71, NeuralX };
+enum class SpatialMode { Off, Surround71, NeuralX, Surround714 };
 constexpr uint32_t SPATIAL_CHANGES_LOGGED = 16;
 
 struct AudioOut2ContextState {
@@ -224,7 +224,7 @@ struct AudioOut2ContextState {
 	uint32_t               num_grains          = 512;
 	uint64_t               last_update         = 0;
 	int                    object_audio_handle = 0;
-	uint32_t               object_channels     = 2; // object mix: 2, or 8 (FL FR C LFE BL BR SL SR)
+	uint32_t               object_channels     = 2; // object mix: 2, 8 (FL FR C LFE BL BR SL SR) or 12 (+ ceiling)
 	SpatialMode            spatial             = SpatialMode::Off;
 	int                    spatial_order       = -1; // the ambisonics scene's at the last push; -1: none
 	uint32_t               spatial_changes     = 0;  // of the order, up to SPATIAL_CHANGES_LOGGED
@@ -504,7 +504,7 @@ static const std::array<float, 8>* audioout2_ambisonics_decoder(int acn) {
 // that a receiver in DTS Neural:X mode sends them to its height speakers (elsewhere they play in
 // front and back). For a host with more than two channels: the mix is 7.1, and SDL folds it for a 5.1
 // one. neuralx needs all eight: that fold puts the sides into front and back alike, which is what the
-// receiver lifts.
+// receiver lifts. With 1 on an output with four ceiling channels the mix has twelve (7.1.4).
 static SpatialMode audioout2_spatial_mode(uint32_t object_channels) {
 	const char*            env   = std::getenv("KYTY_AUDIO_SPATIAL");
 	const std::string_view asked = env != nullptr ? env : "";
@@ -517,6 +517,9 @@ static SpatialMode audioout2_spatial_mode(uint32_t object_channels) {
 	const char* reason = "";
 	if (asked != "1" && asked != "neuralx") {
 		reason = ": the value is not known (1, neuralx, 0)";
+	} else if (object_channels == 12) {
+		mode = SpatialMode::Surround714;
+		runs = "7.1.4";
 	} else if (object_channels != 8) {
 		reason = ": it needs more than two";
 	} else if (asked == "neuralx" && host >= 8) {
@@ -535,7 +538,7 @@ static SpatialMode audioout2_spatial_mode(uint32_t object_channels) {
 	return mode;
 }
 
-// Both layouts' tables, each made once per process, at the first context that needs it.
+// The layouts' tables, each made once per process, at the first context that needs it.
 static const Ambisonics::Table& audioout2_spatial_table(SpatialMode mode, int order) {
 	using Tables           = std::array<Ambisonics::Table, Ambisonics::MAX_ORDER + 1>;
 	static const auto make = [](Ambisonics::Layout layout) {
@@ -549,6 +552,10 @@ static const Ambisonics::Table& audioout2_spatial_table(SpatialMode mode, int or
 	if (mode == SpatialMode::NeuralX) {
 		static const Tables neuralx = make(Ambisonics::Layout::NeuralX);
 		return neuralx[at];
+	}
+	if (mode == SpatialMode::Surround714) {
+		static const Tables ceiling = make(Ambisonics::Layout::Surround714);
+		return ceiling[at];
 	}
 	static const Tables surround = make(Ambisonics::Layout::Surround71);
 	return surround[at];
@@ -606,21 +613,21 @@ static void audioout2_mix_object(std::vector<float>& mix, uint32_t num_grains, u
 		mix.resize(static_cast<size_t>(num_grains) * channels, 0.0f);
 	}
 
-	constexpr float      half_power = 0.70710678f;
-	std::array<float, 8> gain {};
-	int                  acn   = -1;
-	float                scale = 1.0f;
+	constexpr float       half_power = 0.70710678f;
+	std::array<float, 12> gain {};
+	int                   acn   = -1;
+	float                 scale = 1.0f;
 	if (grain.ambisonics == UINT32_MAX) {
 		gain[0] = gain[1] = half_power;
 	} else if (!audioout2_ambisonics_acn(grain.ambisonics, &acn, &scale)) {
 		return;
-	} else if (channels == 8 && spatial != SpatialMode::Off) {
+	} else if (channels >= 8 && spatial != SpatialMode::Off) {
 		if (acn >= Ambisonics::MAX_CHANNELS) {
 			return;
 		}
 		const int   order = audioout2_ambisonics_is_fuma(grain.ambisonics) ? 1 : spatial_order;
 		const auto& row   = audioout2_spatial_table(spatial, order)[static_cast<size_t>(acn)];
-		for (uint32_t c = 0; c < 8; c++) {
+		for (uint32_t c = 0; c < channels; c++) {
 			gain[c] = row[c] * scale;
 		}
 	} else if (channels == 8) {
@@ -797,12 +804,17 @@ int KYTY_SYSV_ABI AudioOut2ContextCreate(const AudioOut2ContextParam* params, vo
 	const auto num_grains = params->num_grains == 0 ? 512u : params->num_grains;
 	// A surround host gets an 8-channel object mix, so an ambisonics scene can be decoded to its
 	// speakers.
-	const uint32_t object_channels = Libs::Audio::DetectedOutputChannels() > 2 ? 8u : 2u;
+	const bool     surround        = Libs::Audio::DetectedOutputChannels() > 2;
+	const char*    asked           = std::getenv("KYTY_AUDIO_SPATIAL");
+	const bool     ceiling         = surround && params->max_object_ports != 0 && asked != nullptr &&
+	                     std::string_view(asked) == "1" && AudioInternal::HeightsAvailable();
+	const uint32_t object_channels = ceiling ? 12u : (surround ? 8u : 2u);
 	const int      object_audio_handle =
 	    params->max_object_ports == 0
 	        ? 0
 	        : AudioInternal::AudioOutOpen(AUDIO_OUT_PORT_TYPE_MAIN, num_grains, 48000,
-	                                      object_channels == 8
+	                                      ceiling ? AudioInternal::Format::Float12ChStd
+	                                      : object_channels == 8
 	                                          ? AudioInternal::Format::Float8ChStd
 	                                          : AudioInternal::Format::FloatStereo);
 	if (params->max_object_ports != 0 && object_audio_handle == 0) {

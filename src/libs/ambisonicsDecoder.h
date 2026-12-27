@@ -19,6 +19,7 @@ constexpr int MAX_CHANNELS = (MAX_ORDER + 1) * (MAX_ORDER + 1);
 
 enum class Layout {
 	Surround71, // FL FR C LFE BL BR SL SR
+	Surround714, // as Surround71, then the ceiling: TFL TFR TBL TBR
 	NeuralX, // as Surround71, for a receiver whose DTS Neural:X upmixer makes the height speakers
 };
 
@@ -26,11 +27,11 @@ enum class Layout {
 // that side, and leaves the side channels and the front and back pairs alone (measured on a Denon
 // AVR-S760H with 5.1.2 speakers: 0.45 of the front's amplitude in the back is lifted most
 // completely). Heights are panned to slots of their own and then folded so.
-constexpr int    SLOTS             = 10; // the 8 channels, height left, height right
+constexpr int    SLOTS             = 12; // the 8 channels, then the ceiling: 4, or left and right (Neural:X)
 constexpr double HEIGHT_FRONT_GAIN = 0.894427191;
 constexpr double HEIGHT_BACK_GAIN  = 0.447213595;
 
-using Table = std::array<std::array<float, 8>, MAX_CHANNELS>; // [ACN channel][speaker]
+using Table = std::array<std::array<float, SLOTS>, MAX_CHANNELS>; // [ACN channel][speaker]
 
 struct Vec {
 	double x, y, z; // front, left, up
@@ -100,7 +101,7 @@ inline double Legendre(int l, double x) {
 
 struct Speaker {
 	Vec direction;
-	int slot; // -1: imagined; 8 and 9: the heights of Layout::NeuralX
+	int slot; // -1: imagined; from 8: the heights
 };
 
 inline std::vector<Speaker> Speakers(Layout layout) {
@@ -112,6 +113,11 @@ inline std::vector<Speaker> Speakers(Layout layout) {
 	if (layout == Layout::NeuralX) {
 		s.push_back({Direction(70, 50), 8});
 		s.push_back({Direction(-70, 50), 9});
+	} else if (layout == Layout::Surround714) {
+		s.push_back({Direction(45, 45), 8});
+		s.push_back({Direction(-45, 45), 9});
+		s.push_back({Direction(135, 45), 10});
+		s.push_back({Direction(-135, 45), 11});
 	} else {
 		s.push_back({Direction(0, 90), -1});
 	}
@@ -120,16 +126,17 @@ inline std::vector<Speaker> Speakers(Layout layout) {
 
 // Speaker gains of a sound from one direction, unit power. Where four speakers share a plane both
 // ways of cutting it in two are averaged, which keeps left and right alike.
-inline std::array<double, SLOTS> Pan(const std::vector<Speaker>& speakers, const Vec& d) {
+inline std::array<double, SLOTS> Pan(const std::vector<Speaker>& speakers, const Vec& d,
+                                     Layout layout) {
 	constexpr double          EPS = 1e-7;
 	std::array<double, SLOTS> out {};
 	const size_t              n = speakers.size();
-	const bool                heights =
-	    std::any_of(speakers.begin(), speakers.end(), [](const Speaker& s) { return s.slot >= 8; });
-	// What an imagined speaker would play goes to these. With Neural:X not to the back pair: alike
+	const bool                neuralx = layout == Layout::NeuralX;
+	// What an imagined speaker would play goes to these, never to the ceiling: with one the only
+	// imagined speaker is the one below. With Neural:X not to the back pair either: alike
 	// in front and back, a sound from below would come from above.
-	const auto real = [heights](const Speaker& s) {
-		return s.slot >= 0 && !(heights && (s.slot >= 8 || s.slot == 4 || s.slot == 5));
+	const auto real = [neuralx](const Speaker& s) {
+		return s.slot >= 0 && s.slot < 8 && !(neuralx && (s.slot == 4 || s.slot == 5));
 	};
 	size_t ground = 0;
 	for (const auto& s: speakers) {
@@ -213,7 +220,8 @@ inline Table MakeTable(Layout layout, int order) {
 	const double  max_re     = std::cos(137.9 / (order + 1.51) * M_PI / 180.0);
 	const int     channels   = (order + 1) * (order + 1);
 
-	std::array<std::array<double, 8>, MAX_CHANNELS> t {};
+	const int                                           outputs = layout == Layout::Surround714 ? 12 : 8;
+	std::array<std::array<double, SLOTS>, MAX_CHANNELS> t {};
 	// An even spiral over the sphere and its left-right mirror image.
 	for (int i = 0; i < DIRECTIONS; i++) {
 		const double z = 1.0 - (2.0 * i + 1.0) / DIRECTIONS;
@@ -222,15 +230,15 @@ inline Table MakeTable(Layout layout, int order) {
 		for (const double mirror: {1.0, -1.0}) {
 			const Vec  d {r * std::cos(a), mirror * r * std::sin(a), z};
 			const auto harmonics = Harmonics(d);
-			auto       gains     = Pan(speakers, layout == Layout::NeuralX ? Flatten(d) : d);
-			for (int side = 0; side < 2; side++) {
+			auto       gains     = Pan(speakers, layout == Layout::NeuralX ? Flatten(d) : d, layout);
+			for (int side = 0; layout == Layout::NeuralX && side < 2; side++) {
 				gains[side] += HEIGHT_FRONT_GAIN * gains[8 + side];
 				gains[4 + side] += HEIGHT_BACK_GAIN * gains[8 + side];
 			}
 			for (int ch = 0; ch < channels; ch++) {
 				const int    l      = static_cast<int>(std::sqrt(static_cast<double>(ch)));
 				const double weight = (2 * l + 1) * Legendre(l, max_re) * harmonics[ch];
-				for (int s = 0; s < 8; s++) {
+				for (int s = 0; s < outputs; s++) {
 					t[ch][s] += weight * gains[s];
 				}
 			}
@@ -240,7 +248,7 @@ inline Table MakeTable(Layout layout, int order) {
 	double power = 0;
 	for (int deg = 0; deg < 360; deg++) {
 		const auto harmonics = Harmonics(Direction(deg, 0));
-		for (int s = 0; s < 8; s++) {
+		for (int s = 0; s < outputs; s++) {
 			double v = 0;
 			for (int ch = 0; ch < channels; ch++) {
 				v += t[ch][s] * harmonics[ch];
@@ -250,7 +258,7 @@ inline Table MakeTable(Layout layout, int order) {
 	}
 	Table out {};
 	for (int ch = 0; ch < channels; ch++) {
-		for (int s = 0; s < 8; s++) {
+		for (int s = 0; s < outputs; s++) {
 			out[ch][s] = static_cast<float>(t[ch][s] / std::sqrt(power));
 		}
 	}
