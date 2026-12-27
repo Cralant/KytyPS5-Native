@@ -50,7 +50,7 @@ void Changes::Apply(const Control::Change& asked) {
 // Nobody asks for memory here: an upscaler without room for it is chosen all the same, and its start waits (Upscaler::MakeRoom). The one that ran is stopped for it, and
 // does not come back though it might fit: the player has asked for another.
 void Changes::ApplyNow(const Control::Change& asked) {
-	if (!choices_.Offered()) return;
+	if (!CanChange()) return;
 	choices_.Automatic().UpscalerChosen(); // (by the player, or by the automatic start itself)
 	const auto seen = choices_.Now();
 	const auto in   = asked.Of(seen);
@@ -147,6 +147,9 @@ void Changes::SetRenderSize(const RenderResolution::Choice& row, bool now) {
 	const auto s = Control::WithRow(choices_.Now(), row, choices_.Facts());
 	LogJson("{\"event\":\"render_resolution\",\"choice\":\"%s\",\"applies\":\"now\",\"level\":%d}", key.c_str(), s.level);
 	ApplyNow({.render = {{.preset = s.preset, .level = s.level}}});
+}
+bool Changes::CanChange() {
+	return choices_.Offered() || title_.PssrSession();
 }
 void Changes::FindBestAgain() {
 	const auto now = choices_.Now();

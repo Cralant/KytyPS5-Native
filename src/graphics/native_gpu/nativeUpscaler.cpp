@@ -301,6 +301,7 @@ RenderResolutionInfo RenderResolutionState() {
 void RenderResolutionSet(int kind, int value, bool now) { g_run.changes.SetRenderSize({static_cast<RenderResolution::Kind>(kind), value}, now); }
 void RenderResolutionReprobe() { g_run.changes.FindBestAgain(); }
 int RenderSizeRestart() { return g_run.choices.RestartForSize(); }
+bool UpscalerCanChange() { return g_run.changes.CanChange(); }
 int Sharpen() { return kEmulator.sharpen_step(); }
 void SetSharpen(int step) { g_run.changes.SetSharpen(step); }
 int Despeckle() { return g_run.choices.Now().despeckle; }

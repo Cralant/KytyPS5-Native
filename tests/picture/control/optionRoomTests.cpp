@@ -204,6 +204,7 @@ PICTURE_TEST(OptionRoomWhateverThereIs) {
 		TitleCaps c      = Of(any(Backend::None, Backend::Live, Backend::Table, Backend::Step, Backend::Mode, Backend::Bounds, Backend::Tier));
 		c.preset_rows    = c.backend == Backend::None && any(true, false);
 		c.output_live = c.output_caps_render = c.backend == Backend::Bounds && any(true, false);
+		c.output_apply = !c.output_live && any(true, false);
 		c.outputs_kyty   = any(std::vector<int> {}, std::vector<int> {1440}, std::vector<int> {1800, 1440});
 		c.render_heights = any(std::vector<int> {2160, 1440, 1080}, std::vector<int> {1440}, std::vector<int> {2160, 1800, 1656, 1440, 1296, 1080, 720});
 		c.pass_output_h  = c.backend == Backend::Mode && any(true, false) ? 1440 : 0;
@@ -232,7 +233,7 @@ PICTURE_TEST(OptionRoomWhateverThereIs) {
 			const auto& said = Up(p, up).memory;
 			const auto  need = [&](Sizes at) { return UpscalerNeedMiB(up, at.render_h, at.output_h, b.fit); };
 			Sizes       at   = b.staged;
-			if (c.output_live) at.output_h = s.output != 0 ? s.output : 2160;
+			if (c.output_live || c.output_apply) at.output_h = s.output != 0 ? s.output : 2160;
 			const int short_by = need(at) - b.budget_mib;
 			if (short_by <= 0 || (up == b.upscaler && need(at) <= need(b.now))) {
 				CHECK(said.empty());
@@ -250,7 +251,7 @@ PICTURE_TEST(OptionRoomWhateverThereIs) {
 			const int output = value("output"), render_h = value("render");
 			both += output != 0 && render_h != 0 ? 1 : 0;
 			const auto fits = [&](int out) { // in this start where both take effect in it, else at the sizes of the next one
-				const bool now = (out == 0 || c.output_live) && (render_h == 0 || (b.render_counts && c.backend_live));
+				const bool now = (out == 0 || c.output_live || c.output_apply) && (render_h == 0 || (b.render_counts && c.backend_live));
 				Sizes      with = now ? at : Sizes {s.render_h, s.output != 0 ? s.output : 2160};
 				if (out != 0) with.output_h = out;
 				if (render_h != 0) with.render_h = render_h;

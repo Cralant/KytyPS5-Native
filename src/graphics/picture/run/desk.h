@@ -68,6 +68,7 @@ void                          RenderResolutionReprobe(); // Scale in effect: fin
 // one with the game's upscaler. 1: started at a preset's size, the game's upscaler is chosen now; 2: started at the
 // native size, HLX is chosen now; 0: the size matches the choice. (A restart applies it.)
 int                           RenderSizeRestart();
+bool                          UpscalerCanChange(); // Changes::CanChange
 
 // ---- The picture ----
 // The Sharpening row (PostFx::SharpenStep holds it): -1 Game, 0 Off, 1..10. A Kyty upscaler in use sharpens

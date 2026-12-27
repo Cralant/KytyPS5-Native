@@ -1677,7 +1677,8 @@ struct Menu {
 		return {.render   = [this](const RenderResolution::Choice& c) { run.changes.SetRenderSize(c, true); }, // (RrLive)
 		        .upscaler = [this](UpscalerKind u) { run.changes.Apply({.upscaler = u}); },
 		        .framegen = [this](FrameGenMode m) { run.changes.SetFrameGen(m); },
-		        .variant  = [](Control::MakoVariant::Kind) {}};
+		        .variant  = [](Control::MakoVariant::Kind) {},
+		        .output   = [this](int h) { run.changes.Apply({.output_h = h}); }};
 	}
 };
 Control::TitleCaps Caps(Control::Backend backend, const std::vector<int>& render_heights, const std::vector<int>& outputs = {}) {
