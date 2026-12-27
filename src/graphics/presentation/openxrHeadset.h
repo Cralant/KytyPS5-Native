@@ -32,9 +32,12 @@ void OpenXrStartSession(Graphics::GraphicContext& graphics);
 // Stops the headset thread and destroys the session. Call before the device is destroyed.
 void OpenXrShutdown();
 
-// Render thread, headset flips only: scales the side-by-side eye image into a staging image for the
-// headset thread. The source is in transfer-source layout.
-void OpenXrQueueEyeSource(Graphics::CommandBuffer& command, const Graphics::VulkanImage& source);
+// Render thread, headset flips only: scales the picture into a staging image for the headset thread. It holds both
+// eyes side by side, or (`flat`) one picture for both, which hangs in front of the head (headsetLayout.h). The source
+// is in transfer-source layout.
+void OpenXrQueueEyeSource(Graphics::CommandBuffer& command, const Graphics::VulkanImage& source, bool flat);
+// The same for a headset flip that shows nothing.
+void OpenXrQueueBlack(Graphics::CommandBuffer& command);
 
 } // namespace Libs::Vr
 

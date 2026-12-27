@@ -7,8 +7,11 @@
 #include "libs/agc.h"
 #include "libs/errno.h"
 #include "libs/hmd2.h"
+#include "libs/hmd2Picture.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
+
+#include <fmt/format.h>
 
 #include <algorithm>
 #include <atomic>
@@ -34,9 +37,6 @@ constexpr int32_t ERROR_REPROJECTION_IN_VR_MODE = -1972240356; // 0x8a72001c
 
 // Any non-negative value is a valid headset handle.
 constexpr int32_t  HMD_HANDLE                    = 0x0f000001;
-constexpr uint32_t REPROJECTION_LAYER_TYPE_VR3D  = 0x10;
-constexpr uint32_t REPROJECTION_LAYER_TYPE_VR2D  = 0x12;
-constexpr uint32_t REPROJECTION_MAX_SOURCE_COUNT = 5;
 constexpr int32_t  GAZE_TRACKING_STATUS_DISABLE  = -1;
 constexpr uint32_t VIBRATION_FREQ_MAX            = 25;
 
@@ -82,12 +82,6 @@ struct SceHmd2ReprojectionInitializeParam {
 	void*    pSeeThroughBuff;
 	int32_t  reprojectionTiming;
 	uint32_t reserved[5];
-};
-
-struct SceHmd2ReprojectionSource {
-	uint32_t    layerType;
-	uint32_t    data[73]; // VR3D: srcL texture, srcR texture, ...; VR2D: src texture, ...
-	const void* option;
 };
 
 struct SceHmd2ReprojectionBuffer {
@@ -166,8 +160,6 @@ static_assert(offsetof(SceHmd2ReprojectionInitializeParam, type) == 32);
 static_assert(offsetof(SceHmd2ReprojectionInitializeParam, pSeeThroughBuff) == 40);
 static_assert(offsetof(SceHmd2ReprojectionInitializeParam, reprojectionTiming) == 48);
 static_assert(offsetof(SceHmd2ReprojectionInitializeParam, reserved) == 52);
-static_assert(sizeof(SceHmd2ReprojectionSource) == 304);
-static_assert(offsetof(SceHmd2ReprojectionSource, option) == 296);
 static_assert(sizeof(SceHmd2ReprojectionBuffer) == 16);
 static_assert(sizeof(SceHmd2ReprojectionRenderConfig) == 16);
 static_assert(sizeof(SceHmd2ReprojectionParam) == 24);
@@ -381,6 +373,14 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParam(int32_t index, int64_t fli
 	return option != nullptr ? ERROR_PARAMETER_INVALID : OK;
 }
 
+// What cannot be shown is said, at most 8 times a run.
+static void SayNotShown(const char* where, const char* why) {
+	static std::atomic<uint32_t> said {0};
+	if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+		Log::WriteToConsoleAndLog(fmt::format("Hmd2: {}: not shown: {}\n", where, why));
+	}
+}
+
 // No reprojection pass runs on the host, so every status field is zero.
 static int32_t KYTY_SYSV_ABI Hmd2ReprojectionGetStatus(SceHmd2ReprojectionStatus* status) {
 	PRINT_NAME();
@@ -430,36 +430,17 @@ static int32_t KYTY_SYSV_ABI Hmd2GazeGetResultForFoveatedRendering(
 	return GazeResult(param, result);
 }
 
-bool GetReprojectionSurface(const void* reprojection_buffer, ReprojectionSurface& out) {
+bool GetRegisteredPicture(const void* reprojection_buffer, ReprojectionPicture& out) {
 	const auto* buffer = static_cast<const SceHmd2ReprojectionBuffer*>(reprojection_buffer);
 	if (buffer == nullptr || buffer->src == nullptr || buffer->srcCount == 0 ||
-	    buffer->srcCount > REPROJECTION_MAX_SOURCE_COUNT ||
-	    (buffer->src->layerType != REPROJECTION_LAYER_TYPE_VR3D &&
-	     buffer->src->layerType != REPROJECTION_LAYER_TYPE_VR2D)) {
+	    buffer->srcCount > REPROJECTION_MAX_SOURCE_COUNT) {
 		return false;
 	}
-	Graphics::ShaderTextureResource texture;
-	std::memcpy(texture.fields, buffer->src->data, sizeof(texture.fields));
-	// Eye textures are RGBA ordered render targets; flip them through the matching SDR format.
-	const auto& policies = Graphics::VIDEO_OUT_FORMAT_POLICIES;
-	const auto  policy   = std::find_if(policies.begin(), policies.end(), [&](const auto& p) {
-		return p.info.guest_format == texture.Format() &&
-		       (p.pixel_format & 0xff000000u) == 0x22000000u &&
-		       !Graphics::IsHdrVideoOutPixelFormat(p.pixel_format);
-	});
-	if (texture.IsNull() || texture.TileMode() != Graphics::Prospero::TileMode::kRenderTarget ||
-	    policy == policies.end()) {
-		LOGF("Hmd2: unsupported eye texture format=%u tile=%u\n",
-		     static_cast<uint32_t>(texture.Format()), static_cast<uint32_t>(texture.TileMode()));
+	const char* why = "";
+	if (!ReadReprojectionPicture(buffer->src->layerType, buffer->src->data, out, &why)) {
+		SayNotShown("a registered reprojection buffer", why);
 		return false;
 	}
-	if (buffer->src->layerType == REPROJECTION_LAYER_TYPE_VR3D &&
-	    std::memcmp(buffer->src->data, buffer->src->data + std::size(texture.fields),
-	                sizeof(texture.fields)) != 0) {
-		Log::WriteToConsoleAndLog(
-		    "Hmd2: separate eye textures are not supported; showing the left one\n");
-	}
-	out = {texture.Base40(), texture.Width5() + 1u, texture.Height5() + 1u, policy->pixel_format};
 	return true;
 }
 

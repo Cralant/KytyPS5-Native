@@ -7,11 +7,13 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/presentation/headsetLayout.h"
 #include "graphics/presentation/vrInput.h"
 #include "libs/hmd2.h"
 
 #define XR_USE_GRAPHICS_API_VULKAN
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -736,7 +738,8 @@ VrControllerInput OpenXrGetController(int hand) {
 	return g.input[hand];
 }
 
-void OpenXrQueueEyeSource(CommandBuffer& command, const VulkanImage& source) {
+// The next picture for the headset thread; without a source it is black.
+static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool flat) {
 	if (!g.running) {
 		return;
 	}
@@ -749,15 +752,33 @@ void OpenXrQueueEyeSource(CommandBuffer& command, const VulkanImage& source) {
 	const auto vk_command = command.Handle();
 	Barrier(vk_command, slot.image.image, vk::ImageLayout::eUndefined,
 	        vk::ImageLayout::eTransferDstOptimal, 1, TRANSFER, TRANSFER_WRITE);
-	vk::ImageBlit blit {};
-	blit.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
-	blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(source.extent.width),
-	                                    static_cast<int32_t>(source.extent.height), 1};
-	blit.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
-	blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(slot.image.extent.width),
-	                                    static_cast<int32_t>(slot.image.extent.height), 1};
-	vk_command.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, slot.image.image,
-	                     vk::ImageLayout::eTransferDstOptimal, 1, &blit, vk::Filter::eLinear);
+	if (source == nullptr || flat) {
+		vk::ClearColorValue black {};
+		black.float32[3] = 1.0f;
+		const vk::ImageSubresourceRange whole {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		vk_command.clearColorImage(slot.image.image, vk::ImageLayout::eTransferDstOptimal, &black, 1, &whole);
+		Barrier(vk_command, slot.image.image, vk::ImageLayout::eTransferDstOptimal,
+		        vk::ImageLayout::eTransferDstOptimal, 1, TRANSFER_WRITE, TRANSFER_WRITE);
+	}
+	if (source != nullptr) {
+		vk::ImageBlit blit {};
+		blit.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(source->extent.width),
+		                                    static_cast<int32_t>(source->extent.height), 1};
+		blit.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(slot.image.extent.width),
+		                                    static_cast<int32_t>(slot.image.extent.height), 1};
+		std::array<vk::ImageBlit, 2> blits {blit, blit};
+		constexpr EyeTangents        fov {Hmd2::FOV_TAN_OUT, Hmd2::FOV_TAN_IN, Hmd2::FOV_TAN_TOP, Hmd2::FOV_TAN_BOTTOM};
+		for (int eye = 0; flat && eye < 2; eye++) {
+			const auto r = FlatPictureRect(eye, source->extent.width, source->extent.height, slot.image.extent.width / 2,
+			                               slot.image.extent.height, fov, Hmd2::EYE_OFFSET_M);
+			blits[eye].dstOffsets[0] = vk::Offset3D {r.x0, r.y0, 0};
+			blits[eye].dstOffsets[1] = vk::Offset3D {r.x1, r.y1, 1};
+		}
+		vk_command.blitImage(source->image, vk::ImageLayout::eTransferSrcOptimal, slot.image.image,
+		                     vk::ImageLayout::eTransferDstOptimal, flat ? 2 : 1, blits.data(), vk::Filter::eLinear);
+	}
 	Barrier(vk_command, slot.image.image, vk::ImageLayout::eTransferDstOptimal,
 	        vk::ImageLayout::eTransferSrcOptimal, 1, TRANSFER_WRITE, TRANSFER_READ);
 	auto& scheduler = command.GetContext().GetCommandScheduler();
@@ -766,6 +787,14 @@ void OpenXrQueueEyeSource(CommandBuffer& command, const VulkanImage& source) {
 	g.latest        = index;
 	std::lock_guard input_lock(g.input_mutex);
 	slot.head = g.last_head_read;
+}
+
+void OpenXrQueueEyeSource(CommandBuffer& command, const VulkanImage& source, bool flat) {
+	QueuePicture(command, &source, flat);
+}
+
+void OpenXrQueueBlack(CommandBuffer& command) {
+	QueuePicture(command, nullptr, false);
 }
 
 } // namespace Libs::Vr

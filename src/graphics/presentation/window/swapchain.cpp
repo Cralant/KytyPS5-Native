@@ -1858,7 +1858,8 @@ Presenter::~Presenter() {
 }
 
 Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo& info,
-                                          uint64_t video_out_format, bool headset) {
+                                          uint64_t video_out_format, HeadsetPicture picture) {
+	const bool headset = picture != HeadsetPicture::None;
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(buffer.IsInvalid());
 	auto frame_format = info.pixel_format;
@@ -1996,7 +1997,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 			if (headset) {
 				// The frame holds the raw display-encoded pixels the headset needs.
 				frame->Transit(buffer.Handle(), vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
-				Vr::OpenXrQueueEyeSource(buffer, frame->image);
+				Vr::OpenXrQueueEyeSource(buffer, frame->image, picture == HeadsetPicture::Flat);
 			}
 			return *frame;
 		}
@@ -2011,6 +2012,9 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	vk::ClearColorValue black {};
 	black.float32[3] = 1.0f;
 	frame->Clear(buffer, black);
+	if (headset) {
+		Vr::OpenXrQueueBlack(buffer);
+	}
 	return *frame;
 }
 

@@ -36,17 +36,10 @@ struct SceFVector3 {
 	float z;
 };
 
-// The headset video-out port registers SceHmd2ReprojectionBuffer objects. The eye texture of their
-// first layer is the surface the game flips; both eyes sit side by side in it.
-struct ReprojectionSurface {
-	uint64_t address;
-	uint32_t width;
-	uint32_t height;
-	uint64_t pixel_format; // SceVideoOutPixelFormat
-};
+struct ReprojectionPicture; // libs/hmd2Picture.h
 
-[[nodiscard]] bool GetReprojectionSurface(const void*          reprojection_buffer,
-                                          ReprojectionSurface& out);
+// The headset video-out port registers SceHmd2ReprojectionBuffer objects: the picture of their first layer.
+[[nodiscard]] bool GetRegisteredPicture(const void* reprojection_buffer, ReprojectionPicture& out);
 
 } // namespace Libs::Hmd2
 

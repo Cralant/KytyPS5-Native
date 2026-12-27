@@ -440,6 +440,10 @@ add_executable(game_restart_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(game_restart_tests PRIVATE ${inc_headers})
 
+add_executable(headset_picture_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HeadsetPictureTests.cpp")
+target_link_libraries(headset_picture_tests common fmt::fmt Vulkan::Headers)
+target_include_directories(headset_picture_tests PRIVATE ${inc_headers})
+
 add_executable(video_out_vrr_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/VideoOutVrrTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/presentation/displayVblank.cpp"
@@ -853,6 +857,7 @@ if(BUILD_TESTING)
 	add_test(NAME gfx_movie COMMAND $<TARGET_FILE:gfx_movie_tests>)
 	add_test(NAME pad_glyphs COMMAND $<TARGET_FILE:pad_glyphs_tests>)
 	add_test(NAME game_restart COMMAND $<TARGET_FILE:game_restart_tests>)
+	add_test(NAME headset_picture COMMAND $<TARGET_FILE:headset_picture_tests>)
 	add_test(NAME video_out_vrr COMMAND $<TARGET_FILE:video_out_vrr_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
@@ -954,6 +959,7 @@ if(BUILD_TESTING)
 		gfx_movie_tests
 		pad_glyphs_tests
 		game_restart_tests
+		headset_picture_tests
 		video_out_vrr_tests
 		common_tests
 		event_queue_lifetime_tests

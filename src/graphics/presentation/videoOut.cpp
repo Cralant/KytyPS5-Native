@@ -29,6 +29,7 @@
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/vblankStamp.h"
+#include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/vrr.h"
 #include "graphics/presentation/window/frameGenSetting.h"
 #include "graphics/presentation/window/directPresent.h"
@@ -37,6 +38,7 @@
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/hmd2.h"
+#include "libs/hmd2Picture.h"
 #include "libs/libs.h"
 #include "loader/graphicsSettings.h"
 #include "loader/systemContent.h"
@@ -289,6 +291,7 @@ struct VideoOutConfig {
 	VideoOutVblankStatus                vblank_status;
 	std::array<VideoOutBuffer, VIDEO_OUT_BUFFER_NUM_MAX>                 buffers;
 	std::array<BufferAttributeGroup, VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX> groups;
+	std::array<Hmd2::ReprojectionPicture, VIDEO_OUT_BUFFER_NUM_MAX>      headset_pictures; // the headset port's buffers as registered
 	// sceVideoOutGetBufferLabelAddress: one 64-bit label per display buffer. The GPU's flip release
 	// (AgcDcbSetFlip) writes 1, and FlipQueue::Flip writes 0 once another buffer is on screen; a
 	// WaitUntilSafeForRendering waits for 0. Plain host memory the guest shares, zeroed at Open. It
@@ -1052,6 +1055,105 @@ static void AddNativeDisplayCopy(const BufferAttributeGroup& group, const VideoO
 	(void)Graphics::NativeGpu::ShadowAddDisplayCopy(s);
 }
 
+// The attributes of a headset picture's plain copy: its textures side by side.
+static VideoOutBufferAttribute2 HeadsetAttribute(const Hmd2::ReprojectionPicture& picture) {
+	VideoOutBufferAttribute2 attribute {};
+	attribute.pixel_format = picture.pixel_format;
+	attribute.width        = picture.width * picture.count;
+	attribute.height       = picture.height;
+	return attribute;
+}
+
+// The plain copies of headset pictures (ComposeHeadsetPicture), one per buffer index and kept: the presenter may still
+// read the copy of the flip before.
+struct HeadsetPlain {
+	uint64_t address = 0;
+	uint64_t size    = 0;
+};
+static std::mutex                                         g_headset_plain_mutex;
+static std::array<HeadsetPlain, VIDEO_OUT_BUFFER_NUM_MAX> g_headset_plains;
+
+// The bytes a picture's plain copy takes, 0 for a picture that cannot be shown.
+static uint64_t HeadsetPlainSize(const Hmd2::ReprojectionPicture& picture) {
+	Graphics::VideoOutPixelFormatInfo format {};
+	if (picture.count == 0 || !Graphics::DecodeVideoOutPixelFormat(picture.pixel_format, format)) {
+		return 0;
+	}
+	Graphics::TileSizeAlign size {};
+	Graphics::TileGetTextureTotalSize(format.guest_format, picture.width * picture.count, picture.height, 1, 1,
+	                                  Graphics::Prospero::TileMode::kRenderTarget, false, size);
+	return size.size;
+}
+
+// Makes room for a picture of buffer `index`. On the title's thread, at registration and when it describes a flip: an
+// allocation waits for the title's other memory calls, and one of those (an unmap) can wait for the GPU thread, which
+// makes the copies. Not under g_headset_plain_mutex for the same reason. A copy only grows, and what it had is not given
+// back (the GPU may still use it): a title's first registration is as large as its eyes, so that is not expected.
+static void ReserveHeadsetPlain(int index, const Hmd2::ReprojectionPicture& picture) {
+	constexpr uint64_t align = 65536;
+	const uint64_t     size  = HeadsetPlainSize(picture);
+	auto&              plain = g_headset_plains[static_cast<size_t>(index)];
+	{
+		std::lock_guard<std::mutex> lock(g_headset_plain_mutex);
+		if (plain.size >= size) {
+			return;
+		}
+	}
+	const uint64_t base = LibKernel::Memory::AllocateRuntimeMemory(0, size + align, Common::VirtualMemory::Mode::ReadWrite, "headset_plain");
+	std::lock_guard<std::mutex> lock(g_headset_plain_mutex);
+	if (base != 0 && plain.size < size) {
+		plain = {(base + align - 1u) & ~(align - 1u), size};
+	}
+}
+
+// The picture of a headset flip as plain pixels, both eyes in one image: `info` describes it. The title's textures stay as
+// they are, with their DCC, and are read as it describes them (NativeGpu::ShadowCopyEyes), as the console's reprojection
+// reads them. False when the picture cannot be made, with the reason in the log.
+static bool ComposeHeadsetPicture(int index, const Hmd2::ReprojectionPicture& picture, Graphics::ImageInfo& info) {
+	const char*                 why = nullptr;
+	std::lock_guard<std::mutex> lock(g_headset_plain_mutex);
+	const auto&                 plain = g_headset_plains[static_cast<size_t>(index)];
+	if (const uint64_t need = HeadsetPlainSize(picture); need == 0) {
+		why = "the title described none that can be shown";
+	} else if (plain.size < need) {
+		why = "no memory for its plain copy";
+	}
+	if (why == nullptr) {
+		const BufferAttributeGroup group {.attribute = HeadsetAttribute(picture), .occupied = true};
+		info = group.ImageInfo({.group_index = 0, .data_address = plain.address});
+		// The channels as they lie in memory: sRGB is read and written as UNORM.
+		const uint32_t format = static_cast<uint32_t>(info.guest_format == Graphics::Prospero::BufferFormat::k8_8_8_8Srgb
+		                                                  ? Graphics::Prospero::BufferFormat::k8_8_8_8UNorm
+		                                                  : info.guest_format);
+		auto textures = picture.textures;
+		for (auto& t: textures) {
+			t[1] = (t[1] & ~(0x1ffu << 20u)) | (format << 20u);
+		}
+		Graphics::NativeGpu::NativeEyePicture eyes {};
+		eyes.eyes            = std::span(textures).first(picture.count);
+		eyes.width           = picture.width;
+		eyes.plain.plain     = plain.address;
+		eyes.plain.size      = plain.size; // (all of it is made resident at the first flip, whatever that shows)
+		eyes.plain.width     = info.extent.width;
+		eyes.plain.height    = info.extent.height;
+		eyes.plain.format    = format;
+		eyes.plain.tile_mode = static_cast<uint32_t>(info.tile_mode);
+		why                  = Graphics::NativeGpu::ShadowCopyEyes(eyes);
+	}
+	// Said at each change of what is shown, at most 64 times a run.
+	static std::string told;
+	static int         tells = 0;
+	const std::string  now   = why != nullptr ? fmt::format("black: {}", why)
+	                                          : fmt::format("{} texture(s) of {}x{}, {}, format 0x{:016x}", picture.count, picture.width, picture.height,
+	                                                        picture.stereo ? "both eyes" : "flat", picture.pixel_format);
+	if (now != told && tells < 64) {
+		told = now;
+		tells++;
+		std::fprintf(stderr, "video out: headset picture: %s\n", now.c_str());
+	}
+	return why == nullptr;
+}
+
 Graphics::ImageInfo BufferAttributeGroup::ImageInfo(const VideoOutBuffer& buffer) const {
 	auto compression = Graphics::ClassifyVideoOutCompression(
 	    category == VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED, buffer.metadata_address,
@@ -1762,7 +1864,7 @@ bool VideoOutDriver::Impl::OverlayFrameReady() {
 		auto&      presenter = m_presenter;
 		const bool queued    = m_renderer.GetGpu().SubmitHostTask(
 		    [&presenter, info, video_out_format](Graphics::CommandBuffer& command) -> void* {
-			    return &presenter.PrepareFrame(command, info, video_out_format, false);
+			    return &presenter.PrepareFrame(command, info, video_out_format, Graphics::HeadsetPicture::None);
 		    },
 		    [&presenter, slot = m_overlay_copy, serial](void* frame) {
 			    Common::LockGuard lock(slot->mutex);
@@ -1969,6 +2071,7 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	uint64_t            video_out_format    = 0;
 	bool                headset             = false;
 	bool                main                = false;
+	Hmd2::ReprojectionPicture registered_picture;
 	{
 		Common::LockGuard lock(cfg->mutex);
 		current = cfg->generation == generation;
@@ -1987,6 +2090,7 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 			video_out_format    = group.attribute.pixel_format;
 			premultiplied_alpha = (group.attribute.option &
 			                       VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_ALPHA_PREMULTIPLIED) != 0;
+			registered_picture = headset ? cfg->headset_pictures[index] : Hmd2::ReprojectionPicture {};
 		}
 	}
 	const uint64_t registered = source_info.data.address; // (below it may become the plain copy's)
@@ -2000,8 +2104,21 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		}
 		return true;
 	}
-	Graphics::Presenter::Frame* frame = ahead;
-	if (special) {
+	Graphics::Presenter::Frame* frame   = ahead;
+	auto                        picture = Graphics::HeadsetPicture::None;
+	bool                        black   = false;
+	if (headset && !special) {
+		const Hmd2::ReprojectionPicture& eyes = registered_picture;
+		black            = !ComposeHeadsetPicture(index, eyes, source_info); // (waits for the GPU: not under the port's lock)
+		picture          = eyes.stereo ? Graphics::HeadsetPicture::SideBySide : Graphics::HeadsetPicture::Flat;
+		video_out_format = eyes.pixel_format;
+	}
+	if (headset && (special || black)) {
+		Vr::OpenXrQueueBlack(buffer); // (without this the headset keeps the last picture)
+	}
+	if (black) {
+		frame = &m_presenter.PrepareBlankFrame(m_width, m_height, true, &buffer);
+	} else if (special) {
 		frame = &m_presenter.PrepareBlankFrame(m_width, m_height,
 		                                       index == VIDEO_OUT_BUFFER_INDEX_BLACK, &buffer);
 	} else {
@@ -2023,7 +2140,7 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		Graphics::NativeGpu::ShadowYieldGfxRing();
 		const auto prepare_t0 = std::chrono::steady_clock::now();
 		if (ahead == nullptr) {
-			frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
+			frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, picture);
 		}
 		// Frame generation: the guides of this flip's frame, copied now or ahead (PrepareAhead). The tag
 		// FgFlipGuides reads was set at the flip's interrupt (TakeEopFlip), which comes before this either way.
@@ -2127,7 +2244,7 @@ bool FlipQueue::PrepareAhead(uint32_t ctx, Graphics::CommandBuffer& buffer) {
 		(void)Graphics::NativeGpu::ShadowDisplayPlain(label, EopFlipContext(request_id), &plain); // as Prepare takes it
 	}
 	Graphics::NativeGpu::ShadowYieldGfxRing();
-	auto* frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, false);
+	auto* frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, Graphics::HeadsetPicture::None);
 	if (Picture::LedgerStampOn() && cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN) {
 		m_presenter.ReadStamp(buffer, *frame, request_id, Picture::FrameStamp().Ways());
 	}
@@ -3398,29 +3515,32 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 	if (option != nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_OPTION;
 	}
-	// The headset port takes reprojection buffers with a zeroed attribute. Each names its eye
-	// texture, which is registered and flipped like a regular surface.
+	// The headset port takes reprojection buffers with a zeroed attribute. Each names its eye textures; the slot holds
+	// the first one's address, and a flip shows them through a plain copy
+	// (ComposeHeadsetPicture).
 	const bool headset = ctx->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
 	if (headset != (category == VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_HMD2)) {
 		return VIDEO_OUT_ERROR_INVALID_CATEGORY;
 	}
 	VideoOutBufferAttribute2                              headset_attribute {};
 	std::array<VideoOutBuffers, VIDEO_OUT_BUFFER_NUM_MAX> headset_buffers {};
+	std::array<Hmd2::ReprojectionPicture, VIDEO_OUT_BUFFER_NUM_MAX> headset_pictures {};
 	if (headset) {
 		for (int i = 0; i < buffer_num; i++) {
-			Hmd2::ReprojectionSurface surface {};
-			if (buffers[i].metadata != nullptr ||
-			    !Hmd2::GetReprojectionSurface(buffers[i].data, surface) ||
-			    (i != 0 && (surface.width != headset_attribute.width ||
-			                surface.height != headset_attribute.height ||
-			                surface.pixel_format != headset_attribute.pixel_format))) {
+			auto&       picture = headset_pictures[static_cast<size_t>(i)];
+			const auto& first   = headset_pictures[0];
+			if (buffers[i].metadata != nullptr || !Hmd2::GetRegisteredPicture(buffers[i].data, picture) ||
+			    picture.width != first.width || picture.height != first.height || picture.pixel_format != first.pixel_format) {
 				return VIDEO_OUT_ERROR_INVALID_VALUE;
 			}
-			headset_attribute.pixel_format = surface.pixel_format;
-			headset_attribute.width        = surface.width;
-			headset_attribute.height       = surface.height;
-			headset_buffers[i].data        = reinterpret_cast<const void*>(surface.address);
+			Graphics::ShaderTextureResource texture;
+			std::memcpy(texture.fields, picture.textures[0].data(), sizeof(texture.fields));
+			headset_buffers[i].data = reinterpret_cast<const void*>(texture.Base40());
+			ReserveHeadsetPlain(buffer_index_start + i, picture);
 		}
+		headset_attribute.pixel_format = headset_pictures[0].pixel_format;
+		headset_attribute.width        = headset_pictures[0].width;
+		headset_attribute.height       = headset_pictures[0].height;
 		attribute = &headset_attribute;
 		buffers   = headset_buffers.data();
 		category  = VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED;
@@ -3541,6 +3661,7 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 		ctx->groups[set_index] = group;
 		for (int i = 0; i < buffer_num; i++) {
 			ctx->buffers[buffer_index_start + i] = registrations[static_cast<size_t>(i)];
+			ctx->headset_pictures[static_cast<size_t>(buffer_index_start + i)] = headset_pictures[static_cast<size_t>(i)];
 			stale_slots[static_cast<size_t>(i)]  = ctx->direct[buffer_index_start + i];
 			ctx->direct[buffer_index_start + i]  = direct_slots[static_cast<size_t>(i)];
 			const auto& buffer                   = registrations[static_cast<size_t>(i)];
