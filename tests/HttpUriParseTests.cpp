@@ -42,6 +42,9 @@ int failures = 0;
 using HttpUriParse = int(KYTY_SYSV_ABI *)(SceHttpUriElement *, const char *,
                                           void *, size_t *, size_t);
 
+using HttpUriEscape = int(KYTY_SYSV_ABI *)(char *, size_t *, size_t,
+                                           const char *);
+
 using HttpUriBuild = int(KYTY_SYSV_ABI *)(char *, size_t *, size_t,
                                           const SceHttpUriElement *, uint32_t);
 
@@ -262,6 +265,29 @@ void TestSmallPool(HttpUriParse parse) {
   CHECK(parse(&out, url, pool.data(), &required, 25) == 0 && required == 25);
 }
 
+// NOT CONFIRMED on a console (G348): this pins what Kyty does with a buffer that
+// is too small.
+void TestEscape(HttpUriEscape escape) {
+  std::array<char, 64> out{};
+  size_t required = 0;
+  CHECK(escape(out.data(), &required, out.size(), "x y&z") == 0);
+  CHECK(required == 10 && std::strcmp(out.data(), "x%20y%26z") == 0);
+  CHECK(escape(nullptr, &required, 0, "save game") == 0 && required == 12);
+
+  const auto small = [&](size_t size, const char *expected) {
+    out.fill('x');
+    required = 0xabab;
+    CHECK(escape(out.data(), &required, size, "save game") ==
+          static_cast<int>(0x80431022u));
+    CHECK(required == 0xabab);
+    const size_t length = std::strlen(expected);
+    CHECK(std::memcmp(out.data(), expected, length) == 0 && out[length] == 'x');
+  };
+  small(3, "sav");
+  small(6, "save");
+  small(11, "save%20game");
+}
+
 // Cyberpunk 2077 (PPSA03974) creates a template with a NULL user agent.
 void TestTemplateWithoutUserAgent() {
   using namespace Libs::Network;
@@ -280,7 +306,8 @@ int main() {
   Libs::LibHttp::InitNet_1_Http(&symbols);
   const auto parse = GetHttpFunction<HttpUriParse>(symbols, "IWalAn-guFs");
   const auto build = GetHttpFunction<HttpUriBuild>(symbols, "5LZA+KPISVA");
-  if (parse == nullptr || build == nullptr) {
+  const auto escape = GetHttpFunction<HttpUriEscape>(symbols, "YuOW3dDAKYc");
+  if (parse == nullptr || build == nullptr || escape == nullptr) {
     return 1;
   }
   TestBuildHonoursOption(parse, build);
@@ -290,6 +317,7 @@ int main() {
   TestRequiredSizes(parse);
   TestParts(parse, build);
   TestSmallPool(parse);
+  TestEscape(escape);
   TestTemplateWithoutUserAgent();
   return failures == 0 ? 0 : 1;
 }

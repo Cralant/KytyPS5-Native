@@ -558,21 +558,22 @@ static int KYTY_SYSV_ABI HttpUriEscape(char* out, size_t* require, size_t prepar
 		needed += is_unreserved(*p) ? 1 : 3;
 	}
 
-	if (require != nullptr) {
+	static constexpr char HEX[] = "0123456789ABCDEF";
+	auto*                 dst   = out;
+	const bool            fits  = out == nullptr || prepare >= needed;
+	if (fits && require != nullptr) {
 		*require = needed;
 	}
-
 	if (out == nullptr) {
 		return 0;
 	}
 
-	if (prepare < needed) {
-		return HTTP_ERROR_OUT_OF_MEMORY;
-	}
-
-	static constexpr char HEX[] = "0123456789ABCDEF";
-	auto*                 dst   = out;
 	for (const auto* p = reinterpret_cast<const unsigned char*>(in); *p != 0; p++) {
+		// NOT CONFIRMED on a console (G348): that a buffer that is too small gets the characters that fit, without an end, and the size stays
+		// the caller's.
+		if (!fits && static_cast<size_t>(dst - out) + (is_unreserved(*p) ? 1 : 3) > prepare) {
+			return HTTP_ERROR_OUT_OF_MEMORY;
+		}
 		if (is_unreserved(*p)) {
 			*dst++ = static_cast<char>(*p);
 		} else {
@@ -580,6 +581,9 @@ static int KYTY_SYSV_ABI HttpUriEscape(char* out, size_t* require, size_t prepar
 			*dst++ = HEX[(*p >> 4u) & 0x0fu];
 			*dst++ = HEX[*p & 0x0fu];
 		}
+	}
+	if (!fits) { // only the end has no room
+		return HTTP_ERROR_OUT_OF_MEMORY;
 	}
 	*dst = '\0';
 
