@@ -201,8 +201,6 @@ file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/shader/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/*.cpp"
@@ -346,7 +344,6 @@ set(inc_headers
 	${KYTY_THIRD_PARTY_DIR}/xxHash
 	${KYTY_THIRD_PARTY_DIR}/renderdoc
 	${KYTY_THIRD_PARTY_DIR}/stb
-	${KYTY_THIRD_PARTY_DIR}/ffx-api
 )
 
 list(APPEND check_headers
@@ -940,12 +937,6 @@ target_compile_definitions(console_answer_tests PRIVATE KYTY_CONSOLE_ANSWERS="${
 # Small answers of the system libraries, called as a title calls them.
 add_kyty_full_emulator_test(library_answers_tests "${KYTY_TESTS_DIR}/LibraryAnswersTests.cpp")
 target_link_libraries(library_answers_tests kyty_test_gtest)
-
-add_executable(dlss_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/DlssTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlss.cpp")
-target_link_libraries(dlss_tests common Vulkan::Headers SDL3::SDL3-static kyty_test_gtest)
-target_include_directories(dlss_tests PRIVATE ${inc_headers})
 
 add_executable(psml_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/PsmlTests.cpp"

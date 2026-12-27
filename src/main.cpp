@@ -66,11 +66,6 @@ static void PrintUsage() {
 	::printf("  --vr                                 Enable the virtual VR headset.\n");
 	::printf("  --trinity                            Enable experimental PS5 Pro mode for\n"
 	         "                                       supported titles. Default: off.\n");
-	::printf("  --pssr-upscaler <value>              With --trinity, upscale PSSR with Linear,\n"
-	         "                                       DLSS, or FSR. Default: Linear.\n");
-	::printf("  --dlss-folder <folder>               DLSS model folder.\n");
-	::printf("  --dlss-preset <A-O>                  DLSS preset. Default: the model's own.\n");
-	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows).\n");
 	::printf("  --amd-cpu                            Apply AMD CPU instruction patches.\n");
 	::printf("  --guest-tsc                          Run the guest TSC at the PS5's 1.6 GHz.\n");
 	::printf("  --vblank-frequency <num>|auto        Output refresh rate. Default: auto (the display's: 120 on a display of\n"
@@ -393,21 +388,9 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid present mode: %s\n", value.c_str());
 				return false;
 			}
-		} else if (arg == "--pssr-upscaler") {
-			if (!ParseEnum(value, options.config.pssr_upscaler)) {
-				::printf("invalid PSSR upscaler: %s\n", value.c_str());
-				return false;
-			}
-		} else if (arg == "--dlss-folder") {
-			options.config.dlss_folder = Common::PathFromUtf8(value);
-		} else if (arg == "--dlss-preset") {
-			if (value.size() != 1 || value[0] < 'A' || value[0] > 'O') {
-				::printf("invalid DLSS preset: %s\n", value.c_str());
-				return false;
-			}
-			options.config.dlss_preset = static_cast<uint32_t>(value[0] - 'A' + 1);
-		} else if (arg == "--fsr-folder") {
-			options.config.fsr_folder = Common::PathFromUtf8(value);
+		} else if (arg == "--pssr-upscaler" || arg == "--dlss-folder" || arg == "--dlss-preset" || arg == "--fsr-folder") {
+			// The DLSS and FSR of the Vulkan renderer are gone. A Qt launcher of before passes these with --trinity: the game starts.
+			::printf("%s is not used any more\n", arg.c_str());
 		} else if (arg == "--gpu") {
 			if (!ParseInt32(value, options.config.gpu_index)) {
 				::printf("invalid gpu index: %s\n", value.c_str());
