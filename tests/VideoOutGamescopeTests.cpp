@@ -129,6 +129,37 @@ void TheLimit(bool by_display) {
 	}
 }
 
+// What a title is told of VRR (KYTY_VRR_TELL_TITLE, KYTY_VRR): in use on the display, whatever the title pegs; nothing without the switch.
+void WhatIsTold(const char* tell, const char* mode) {
+	Vrr::Root root;
+	CHECK(root.Connect(":0"));
+	const bool tells = tell != nullptr && tell[0] == '1';
+	CHECK(Vrr::TellsTitle() == tells);
+	for (const bool in_use: {false, true, false, true}) {
+		(void)Hz(root, {}, 120, in_use);
+		const bool timed = mode == nullptr ? in_use : mode[0] == '1';
+		for (const bool pegged: {false, true, false}) {
+			Vrr::SetPegged(pegged);
+			CHECK(Vrr::Active() == (timed && !pegged));
+			CHECK(Vrr::TitleSees() == (tells && timed));
+		}
+	}
+	CHECK((Vrr::RangeFor(true, false) == Vrr::TitleRange {48, 60, 60}) && (Vrr::RangeFor(true, true) == Vrr::TitleRange {48, 120, 120}));
+	CHECK((Vrr::RangeFor(false, true) == Vrr::TitleRange {0, 0, 0}));
+}
+int ToldInAnother(const char* tell, const char* mode) {
+	const pid_t child = fork();
+	if (child == 0) {
+		tell != nullptr ? setenv("KYTY_VRR_TELL_TITLE", tell, 1) : unsetenv("KYTY_VRR_TELL_TITLE");
+		mode != nullptr ? setenv("KYTY_VRR", mode, 1) : unsetenv("KYTY_VRR");
+		WhatIsTold(tell, mode);
+		std::fflush(stdout);
+		_exit(g_failed != 0 ? 1 : 0);
+	}
+	int status = 1;
+	return waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
 int InAnother(const char* value) { // the switch is read once a process
 	const pid_t child = fork();
 	if (child == 0) {
@@ -149,6 +180,9 @@ int InAnother(const char* value) { // the switch is read once a process
 int main() {
 	CHECK(Vrr::ByDisplayFrom(nullptr) && Vrr::ByDisplayFrom("") && Vrr::ByDisplayFrom("1") && !Vrr::ByDisplayFrom("0"));
 	for (const char* value: {static_cast<const char*>(nullptr), "", "1", "0"}) CHECK(InAnother(value) == 0);
+	for (const char* tell: {static_cast<const char*>(nullptr), "", "0", "1"}) {
+		for (const char* mode: {static_cast<const char*>(nullptr), "0", "1"}) CHECK(ToldInAnother(tell, mode) == 0);
+	}
 	if (g_failed == 0) std::puts("VideoOutGamescopeTests: ok");
 	return g_failed == 0 ? 0 : 1;
 }

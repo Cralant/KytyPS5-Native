@@ -207,6 +207,7 @@ LIB_DEFINE(InitAudio_1_AudioOut) {
 	LIB_FUNC("JfEPXVxhFqA", AudioOut::AudioOutInit);
 	LIB_FUNC("ekNvsT22rsY", ::Libs::LibKernel::OnHostStack<&AudioOut::AudioOutOpen>::Call);
 	LIB_FUNC("b+uAV89IlxE", AudioOut::AudioOutSetVolume);
+	LIB_FUNC("wVwPU50pS1c", AudioOut::AudioOutSetMixLevelPadSpk);
 	LIB_FUNC("w3PdaSTSwGE", ::Libs::LibKernel::OnHostStack<&AudioOut::AudioOutOutputs>::Call);
 	LIB_FUNC("QOQtbeDqsT4", ::Libs::LibKernel::OnHostStack<&AudioOut::AudioOutOutput>::Call);
 	LIB_FUNC("s1--uE9mBFw", AudioOut::AudioOutClose);

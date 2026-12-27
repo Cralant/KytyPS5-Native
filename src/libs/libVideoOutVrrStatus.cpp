@@ -5,15 +5,14 @@
 #include "loader/symbolDatabase.h"
 
 #include <cinttypes>
-#include <cstring>
 
 namespace Libs::LibGen5::VrrStatus {
 
 LIB_VERSION("VideoOutVrrStatus", 1, "VideoOut", 1, 1);
 
 static KYTY_SYSV_ABI int VideoOutVrrStatus_kP2L8t3j_aM() {
-	// The observed guest call passes no arguments.
-	// Return success for Kyty's fixed-refresh path.
+	// sceVideoOutAddVrrStatusFlagsPrivilege. The observed guest calls pass no arguments and want success. Whether a console leaves the VRR bits out of the
+	// status without it is not known.
 	return OK;
 }
 
@@ -25,8 +24,7 @@ static KYTY_SYSV_ABI int VideoOutVrrStatus_LibwuIonIBw(LibKernel::EventQueue::Ke
 	LOGF("\t handle = %d\n", handle);
 	LOGF("\t udata  = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(udata));
 
-	// Fixed-refresh output has no VRR status changes to signal.
-	return OK;
+	return VideoOut::VideoOutAddVrrStatusEvent(eq, handle, udata);
 }
 
 static KYTY_SYSV_ABI int VideoOutVrrStatus__q_vbO859Tw(LibKernel::EventQueue::KernelEqueue eq,
@@ -36,7 +34,7 @@ static KYTY_SYSV_ABI int VideoOutVrrStatus__q_vbO859Tw(LibKernel::EventQueue::Ke
 	LOGF("\t eq     = 0x%016" PRIx64 "\n", static_cast<uint64_t>(eq));
 	LOGF("\t handle = %d\n", handle);
 
-	return OK;
+	return VideoOut::VideoOutDeleteVrrStatusEvent(eq, handle);
 }
 
 static KYTY_SYSV_ABI int VideoOutVrrStatus_gWT7X8H0bYs(int handle, void* status) {
@@ -45,20 +43,7 @@ static KYTY_SYSV_ABI int VideoOutVrrStatus_gWT7X8H0bYs(int handle, void* status)
 	LOGF("\t handle = %d\n", handle);
 	LOGF("\t status = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(status));
 
-	if (status == nullptr) {
-		return VideoOut::VIDEO_OUT_ERROR_INVALID_ADDRESS;
-	}
-
-	const int result = VideoOut::VideoOutGetOutputStatus(
-	    handle, static_cast<VideoOut::VideoOutOutputStatus*>(status));
-	if (result != OK) {
-		return result;
-	}
-
-	// The guest's private status layout extends the 0x30-byte output status
-	// with an 8-byte VRR range. GetOutputStatus clears flags, including bit 4 (VRR off).
-	std::memset(static_cast<uint8_t*>(status) + 0x30, 0, 0x08);
-	return OK;
+	return VideoOut::VideoOutGetOutputStatusWithVrr(handle, status);
 }
 
 LIB_DEFINE(InitVideoOutVrrStatus_1) {

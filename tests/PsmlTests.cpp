@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <tuple>
 #include <vector>
 
 namespace Libs::LibPsml {
@@ -141,6 +142,7 @@ using Dispatch = int(KYTY_SYSV_ABI *)(const void *, const CommandSpace *,
                                       const void *);
 using GetBias = int(KYTY_SYSV_ABI *)(const void *, float *, uint32_t, uint32_t);
 using Predicate = int(KYTY_SYSV_ABI *)(const void *);
+using EnableFeature = int(KYTY_SYSV_ABI *)(uint32_t);
 
 Loader::SymbolDatabase g_symbols;
 
@@ -165,6 +167,32 @@ protected:
   static void SetUpTestSuite() {
     g_trinity = false;
     ASSERT_EQ(Function<Initialize>("3WVD91e12ZQ")(), ERROR_NOT_TRINITY);
+    // The 13.00 calls on a base console, after its refused start: as measured on a
+    // PS5 13.40 (frankea, AnyPS5 PR 11140). The size goes before the start.
+    {
+      constexpr int not_initialized = static_cast<int>(0x8a810001u);
+      constexpr int output_size = static_cast<int>(0x8a810013u);
+      auto create = Function<CreateContext>("kLF7WtQ1-Dg");
+      ContextParameters params;
+      void *out = &params;
+      for (const auto &[width, height, profile, expected] :
+           {std::tuple{3841, 2160, 0u, output_size},
+            {3840, 2161, 0u, output_size},
+            {7680, 4320, 0u, output_size},
+            {3840, 2160, 0u, not_initialized},
+            {1920, 1080, 0u, not_initialized},
+            {7680, 4320, 1u, not_initialized}}) {
+        params.width = static_cast<uint16_t>(width);
+        params.height = static_cast<uint16_t>(height);
+        params.profile = profile;
+        EXPECT_EQ(create(&out, &params), expected) << width << "x" << height;
+      }
+      EXPECT_EQ(out, &params);
+      EXPECT_EQ(Function<Dispatch>("DDVUyPyYHTA")(nullptr, nullptr, nullptr),
+                not_initialized);
+      EXPECT_EQ(Function<EnableFeature>("lcZD9tJraAw")(1), 0);
+      EXPECT_EQ(Function<EnableFeature>("xNZM9Y5lf-M")(1), 0);
+    }
     g_trinity = true;
     ASSERT_EQ(Function<Initialize>("3WVD91e12ZQ")(), 0);
   }
@@ -209,6 +237,21 @@ protected:
   void *context = nullptr;
   std::vector<void *> extra_contexts;
 };
+
+// In Pro mode Kyty cannot make a context of the 13.00 call: an error and no
+// handle, never "OK" without a context.
+TEST_F(PsmlTest, The1300CallsRefuseInsteadOfSucceedingWithoutAContext) {
+  void *out = shared;
+  EXPECT_LT(Function<CreateContext>("kLF7WtQ1-Dg")(&out, &context_params), 0);
+  EXPECT_EQ(out, nullptr);
+  EXPECT_EQ(Function<CreateContext>("kLF7WtQ1-Dg")(nullptr, &context_params),
+            ERROR_NULL_ARGUMENT);
+  EXPECT_LT(Function<Dispatch>("DDVUyPyYHTA")(context, nullptr, nullptr), 0);
+  EXPECT_EQ(Function<Dispatch>("DDVUyPyYHTA")(nullptr, nullptr, nullptr),
+            ERROR_INVALID_CONTEXT);
+  EXPECT_EQ(Function<EnableFeature>("lcZD9tJraAw")(1), 0);
+  EXPECT_EQ(Function<EnableFeature>("xNZM9Y5lf-M")(0), 0);
+}
 
 TEST_F(PsmlTest, HandlesPreserveAdjacentMemoryAndRejectReleasedObjects) {
   EXPECT_EQ(Function<Initialize>("3WVD91e12ZQ")(), ERROR_ALREADY_INITIALIZED);

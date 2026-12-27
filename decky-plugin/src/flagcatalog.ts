@@ -24,7 +24,10 @@ export interface Flag {
   needs?: string;
   // Does nothing unless this other switch is on (1): greyed out until it is. One that has a value can still be changed.
   with?: string;
+  // Does nothing on a screen without this (get_flags' "screen"): greyed out, with the reason. One that has a value can still be changed.
+  screen?: keyof typeof SCREEN_NEEDS;
 }
+export const SCREEN_NEEDS = { vrr: "Needs a VRR screen" };
 export interface Section {
   title: string;
   flags: Flag[];
@@ -257,6 +260,11 @@ export const FLAG_TABS: FlagTab[] = [
             ]),
             needs: "vrr_anchor",
           },
+          {
+            ...f("KYTY_VRR_TELL_TITLE", "Tell the game about VRR", "Off", "On a VRR screen the game is told that VRR is in use, as on a console, and can choose its pacing for it: some games then offer a VRR option, or a higher frame rate in their 120 Hz mode. A game may also ask for a fixed rate then. Not measured yet"),
+            needs: "vrr_tell",
+            screen: "vrr",
+          },
           f("KYTY_MENU_PAUSE", "Pause in menu", "Off", "While the Home menu is open the game is told the system's menu covers it, as on a console. A game that checks this pauses itself and goes on when the menu closes; one that does not check keeps running. Online games usually keep running by design. The Home menu has the same choice (Settings, Console), where it takes effect at once; both change the same setting for every game, and a value on a game's own page wins for that game"),
           {
             ...f("KYTY_MENU_LEGACY", "Home menu: old menu", "Off", "The old Home menu instead of the new one. The new menu is a side panel with tabs (L1 / R1) and PS5 button icons; Left / Right change values, Cross opens and runs rows; the upscaler, frame generation and a live render resolution are applied together with Square, then kept or undone after 15 s; Triangle held resets a row; Exit and Restart ask in a small card; after a change that needs a restart the menu offers one. Temporary: the old menu goes once the new one is checked"),
@@ -352,7 +360,7 @@ export const FLAG_TABS: FlagTab[] = [
       {
         title: "Audio",
         flags: [
-          f("KYTY_AUDIO2_PUSH_WAIT_SLOT", "Wait for a free audio slot", "Off", "A synchronous AudioOut2 push returns only once a queue entry is free"),
+          f("KYTY_AUDIO2_PUSH_WAIT_SLOT", "Audio queue as on the console", "Off", "The game's sound queue holds one block more, and a waiting push returns only once a block is free, as on the console. Up to 21 ms more sound delay in some games; no gain measured yet"),
           f("KYTY_ACM_ASYNC", "Audio codec on its own thread", "Off", "ACM batch jobs run on a thread of their own"),
           f("KYTY_SPEAKER_ANGLES", "Speaker directions as on the console", "On", "A game that asks where the speakers stand is told left and right, sides and backs as a console says them. Off: as Kyty said before, left and right the other way round, for a game whose sound seems mirrored"),
           f("KYTY_ACM_PANNER", "Mix the console's sound chip does", "On", "Some games hand part of their mix to the console's sound hardware: the echo of a room worked out by ray tracing, or a busy scene's effects. On: Kyty does that mix. Off: it is left out, as before, and the echo has the wrong colour or sounds are missing"),

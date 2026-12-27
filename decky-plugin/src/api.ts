@@ -368,6 +368,8 @@ export interface Flags {
   game?: Record<string, string>;
   title_defaults?: Record<string, string>;
   supports?: Record<string, boolean>;
+  // What the connected screen can do, for rows that need it; null: not known.
+  screen?: Record<string, boolean | null>;
   // The page for every game: the title IDs each title gate of "supports" acts on (main.py FLAG_TITLES), for "Applies to".
   flag_titles?: Record<string, string[]>;
   // HLX FSR 4's skip list (HelixSR's HLX_FSR_skip.txt): the shader sets ("tiers") it leaves out, those written for

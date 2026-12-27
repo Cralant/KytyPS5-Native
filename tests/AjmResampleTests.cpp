@@ -49,7 +49,7 @@ struct Fixture {
 	// Jobs run once their batch starts.
 	void Run() {
 		uint32_t id = 0;
-		Check(AjmBatchStart(1, &batch, 0, nullptr, &id) == OK, "start batch");
+		Check(AjmBatchStart(1, &batch, 60, nullptr, &id) == OK, "start batch");
 		Check(AjmBatchWait(1, id, 0xffffffffu, nullptr) == OK, "wait for batch");
 	}
 
@@ -468,6 +468,8 @@ void Mp3ParseFrame() {
 } // namespace
 
 int main(int argc, char** argv) {
+	uint32_t context = 0;
+	Check(AjmInitialize(0, &context) == OK && context == 1 && AjmModuleRegister(context, 24, 0) == OK, "register the codec");
 	Mp3ParseFrame();
 	const auto packet = Encode(1, 1);
 	SmallOutputs(packet);

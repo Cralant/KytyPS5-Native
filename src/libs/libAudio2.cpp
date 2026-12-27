@@ -7,6 +7,7 @@
 #include "kernel/pthread.h"
 #include "libs/ambisonicsDecoder.h"
 #include "libs/audio.h"
+#include "libs/audioCounts.h"
 #include "libs/audioHeadphones.h"
 #include "libs/audio_internal.h"
 #include "libs/padPorts.h"
@@ -889,6 +890,15 @@ int KYTY_SYSV_ABI AudioOut2ContextSetAttributes(AudioOut2ContextHandle    ctx,
 	return OK;
 }
 
+static bool audioout2_push_wait_slot();
+// How many grains a context's queue holds: with KYTY_AUDIO2_PUSH_WAIT_SLOT=1 one more than its depth, as on a console, else the depth.
+static uint32_t audioout2_capacity(const AudioOut2ContextState& state) {
+	return state.queue_depth + (audioout2_push_wait_slot() ? 1u : 0u);
+}
+static uint32_t audioout2_level(const AudioOut2ContextState& state) {
+	return state.queued + static_cast<uint32_t>(state.advanced.size());
+}
+
 int KYTY_SYSV_ABI AudioOut2ContextAdvance(AudioOut2ContextHandle ctx) {
 	// A title that never pushes must not grow the queue without end.
 	constexpr size_t ADVANCED_MAX = 64;
@@ -896,6 +906,12 @@ int KYTY_SYSV_ABI AudioOut2ContextAdvance(AudioOut2ContextHandle ctx) {
 	g_audioout2_state_mutex.Lock();
 	if (auto* state = audioout2_find_context_locked(ctx); state != nullptr) {
 		audioout2_update_context_locked(state);
+		// A console takes no further grain into a full queue and says so.
+		if (audioout2_push_wait_slot() && audioout2_level(*state) >= audioout2_capacity(*state)) {
+			g_audioout2_state_mutex.Unlock();
+			Counts::Add(Counts::g_advance_full);
+			return AUDIO_OUT2_ERROR_NOT_READY;
+		}
 		if (state->advanced.size() >= ADVANCED_MAX) {
 			state->advanced.pop_front();
 		}
@@ -909,8 +925,10 @@ int KYTY_SYSV_ABI AudioOut2ContextAdvance(AudioOut2ContextHandle ctx) {
 	return OK;
 }
 
-// KYTY_AUDIO2_PUSH_WAIT_SLOT=1: a synchronous push returns only once a queue entry is free
-// (upstream 75026cbe). Unset, a push behaves as before. Read once.
+// KYTY_AUDIO2_PUSH_WAIT_SLOT=1: the queue as a console was measured to keep it. It holds one grain more than its depth; a synchronous push returns only once an
+// entry is free (upstream 75026cbe); at a full queue an advance is refused with NOT_READY, and an asynchronous push answers OK. (PS5 11.60, xXPBSXx, AnyPS5 PR
+// 33133, depths 1, 2, 3 and 5; PS5 12.40, obSCEne; both not from inside a title.) One part without the other would leave a grain less in the queue after a push
+// than a console has. Unset, the queue holds its depth and a push behaves as before. Read once.
 static bool audioout2_push_wait_slot() {
 	static const bool enabled = [] {
 		const char* v = std::getenv("KYTY_AUDIO2_PUSH_WAIT_SLOT");
@@ -927,14 +945,17 @@ static int audioout2_context_push_wait_slot(AudioOut2ContextHandle ctx, uint32_t
 		return AUDIO_OUT2_ERROR_INVALID_PARAM;
 	}
 	audioout2_update_context_locked(state);
-	if (blocking == 0 && state->queued >= state->queue_depth) {
+	const auto capacity = audioout2_capacity(*state);
+	// Only pushes without an advance come here: an advanced grain has its entry already. A console answers OK and its level stays (a push without an advance
+	// adds nothing to it there at all; here it plays what the ports hold, and counts).
+	if (blocking == 0 && state->queued >= capacity) {
 		g_audioout2_state_mutex.Unlock();
-		return AUDIO_OUT2_ERROR_NOT_READY;
+		return OK;
 	}
 	// A synchronous push returns with a free queue entry. The SDL queue paces one carrying PCM to
 	// a real device, so the model counts it only if an entry stays free.
 	const bool device_paced = blocking != 0 && audioout2_context_has_queueable_device(*state);
-	if (state->queued < state->queue_depth - (device_paced ? 1u : 0u)) {
+	if (state->queued < capacity - (device_paced ? 1u : 0u)) {
 		state->queued++;
 	}
 	auto&      submission   = audioout2_submission(*state);
@@ -948,7 +969,7 @@ static int audioout2_context_push_wait_slot(AudioOut2ContextHandle ctx, uint32_t
 		g_audioout2_state_mutex.Lock();
 		state = audioout2_find_context_locked(ctx);
 		audioout2_update_context_locked(state);
-		const bool full = state != nullptr && state->queued >= state->queue_depth;
+		const bool full = state != nullptr && state->queued >= capacity;
 		g_audioout2_state_mutex.Unlock();
 		if (!full) {
 			break;
@@ -987,6 +1008,9 @@ int KYTY_SYSV_ABI AudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t bloc
 				audioout2_queue_context_audio(ctx, submission, blocking != 0);
 				return OK;
 			}
+		} else { // (destroyed, by another thread while this one waited too, or never made: no entry of it will ever be free)
+			g_audioout2_state_mutex.Unlock();
+			return AUDIO_OUT2_ERROR_INVALID_PARAM;
 		}
 		g_audioout2_state_mutex.Unlock();
 
@@ -1010,14 +1034,19 @@ int KYTY_SYSV_ABI AudioOut2ContextGetQueueLevel(AudioOut2ContextHandle ctx, uint
 	}
 	audioout2_update_context_locked(state);
 	// Grains Advance latched and Push has not played yet are in the queue too.
-	const auto level = state->queued + static_cast<uint32_t>(state->advanced.size());
+	const auto level    = audioout2_level(*state);
+	const auto capacity = audioout2_capacity(*state);
+	Counts::Add(Counts::g_level_asks);
+	if (level == 0) {
+		Counts::Add(Counts::g_level_empty);
+	}
 	if (queue_level != nullptr) {
 		*queue_level = level;
 	}
 	if (available_queues != nullptr) {
-		*available_queues = (level < state->queue_depth ? state->queue_depth - level : 0);
+		*available_queues = (level < capacity ? capacity - level : 0);
 	}
-	return level < state->queue_depth ? OK : AUDIO_OUT2_ERROR_NOT_READY;
+	return level < capacity ? OK : AUDIO_OUT2_ERROR_NOT_READY;
 }
 
 // PPSA28180 calls this with rsp off the 16-byte alignment; the host device open needs it.
