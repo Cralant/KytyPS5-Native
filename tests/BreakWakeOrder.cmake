@@ -1,0 +1,17 @@
+# syncOnAddress.cpp with the order of a wait broken: it looks at the value before it is in the queue, not after. For the target
+# sync_on_address_broken_order, which must see wakes lost. Fails when the two places are not found as they are here.
+file(READ "${IN}" source)
+set(look "\tconst bool differs = ReadValue(address) != expected\;\n")
+set(queue "\t{\n\t\tconst QueueLock lock(queue)\;\n\t\twaiter.outer = t_waiting\;\n")
+string(REPLACE "\;" ";" look "${look}")
+string(REPLACE "\;" ";" queue "${queue}")
+foreach(part IN ITEMS look queue)
+	string(FIND "${source}" "${${part}}" first)
+	string(FIND "${source}" "${${part}}" last REVERSE)
+	if(first EQUAL -1 OR NOT first EQUAL last)
+		message(FATAL_ERROR "BreakWakeOrder.cmake: ${IN} has changed, the order to break is not found (${part})")
+	endif()
+endforeach()
+string(REPLACE "${look}" "" source "${source}")
+string(REPLACE "${queue}" "${look}${queue}" source "${source}")
+file(WRITE "${OUT}" "${source}")

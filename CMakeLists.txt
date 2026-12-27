@@ -925,6 +925,20 @@ add_executable(sync_on_address_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(sync_on_address_tests common)
 target_include_directories(sync_on_address_tests PRIVATE ${inc_headers})
+# The same with a wait that looks at the value before it is in the queue: passes when it sees wakes lost. Run by hand.
+if(NOT WIN32)
+	set(kyty_broken_order "${CMAKE_CURRENT_BINARY_DIR}/syncOnAddressBrokenOrder.cpp")
+	add_custom_command(OUTPUT "${kyty_broken_order}"
+		COMMAND "${CMAKE_COMMAND}" "-DIN=${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp" "-DOUT=${kyty_broken_order}"
+			-P "${KYTY_TESTS_DIR}/BreakWakeOrder.cmake"
+		DEPENDS "${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp" "${KYTY_TESTS_DIR}/BreakWakeOrder.cmake")
+	add_executable(sync_on_address_broken_order EXCLUDE_FROM_ALL
+		"${KYTY_TESTS_DIR}/SyncOnAddressTests.cpp"
+		"${kyty_broken_order}")
+	target_compile_definitions(sync_on_address_broken_order PRIVATE KYTY_TEST_BROKEN_WAKE_ORDER)
+	target_link_libraries(sync_on_address_broken_order common)
+	target_include_directories(sync_on_address_broken_order PRIVATE ${inc_headers})
+endif()
 
 # The guest dispatch signal block that pthread.cpp holds with a thread's native_mutex (POSIX hosts only).
 if(NOT WIN32)
