@@ -5,13 +5,15 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 
 namespace Libs::LibKernel {
 
 // KYTY_KERNEL_CONSOLE_RULES=1, read once: libkernel answers as a PS5 in the cases below, where Kyty has answered
 // differently so far and a running title may have come to live with it. Unset or 0: as before, and the first time a title
-// comes to a case is said in live.log, so that the runs tell which titles the switch would touch.
+// comes to a case is said in live.log, so that the runs tell which titles the switch would touch. With the switch on the first
+// use of a rule is said there too: a clean run tells something about the rules it came to, and nothing about the others.
 enum class ConsoleRule {
 	DestroyedMutex,
 	DestroyedCond,
@@ -35,11 +37,8 @@ inline bool ConsoleRulesOn() {
 	return on;
 }
 
-// Asked where a case has come up: whether the console's answer is to be given. Says so once if not.
+// Asked where a case has come up: whether the console's answer is to be given. Says once which of the two it was.
 inline bool ConsoleRuleApplies(ConsoleRule rule) {
-	if (ConsoleRulesOn()) {
-		return true;
-	}
 	struct Text {
 		const char* key;
 		const char* line;
@@ -61,9 +60,15 @@ inline bool ConsoleRuleApplies(ConsoleRule rule) {
 	static std::atomic<bool> told[static_cast<size_t>(ConsoleRule::Count)] {};
 	const auto               index = static_cast<size_t>(rule);
 	if (!told[index].load(std::memory_order_relaxed) && !told[index].exchange(true, std::memory_order_relaxed)) {
-		Common::Live::StatOnce(TEXTS[index].key, TEXTS[index].line);
+		if (ConsoleRulesOn()) {
+			char line[128];
+			std::snprintf(line, sizeof(line), "[kernel] KYTY_KERNEL_CONSOLE_RULES: %s, answered as a console", TEXTS[index].key);
+			Common::Live::StatOnce(TEXTS[index].key, line);
+		} else {
+			Common::Live::StatOnce(TEXTS[index].key, TEXTS[index].line);
+		}
 	}
-	return false;
+	return ConsoleRulesOn();
 }
 
 } // namespace Libs::LibKernel

@@ -54,7 +54,7 @@ constexpr uint16_t KNOWN_IDS[] = {
 static_assert(std::ranges::is_sorted(REFUSED_IDS) && std::ranges::is_sorted(KNOWN_IDS));
 
 // The first few numbers that are in neither list, each once.
-static void NoteUnknownId(uint16_t id) {
+static void NoteUnknownId(uint16_t id, bool refused) {
 	static std::mutex               mutex;
 	static std::array<uint16_t, 16> noted {};
 	static size_t                   count = 0;
@@ -65,7 +65,7 @@ static void NoteUnknownId(uint16_t id) {
 		return;
 	}
 	noted[count++] = id;
-	Log::WriteToConsoleAndLog(fmt::format("sysmodule: 0x{:04x} is accepted, but a PS5 Pro 11.60 does not know it\n", id));
+	Log::WriteToConsoleAndLog(fmt::format("sysmodule: 0x{:04x} is {}: a PS5 Pro 11.60 does not know it\n", id, refused ? "refused" : "accepted"));
 }
 
 // For the calls a title makes with a number of its own; the internal calls have other numbers.
@@ -77,11 +77,8 @@ static bool IsRefusedId(uint16_t id) {
 		return false;
 	}
 	// Refused only with KYTY_KERNEL_CONSOLE_RULES=1: a base PS5 or a newer system may know more numbers than the Pro that was asked.
-	if (LibKernel::ConsoleRulesOn()) {
-		return true;
-	}
-	NoteUnknownId(id);
-	return false;
+	NoteUnknownId(id, LibKernel::ConsoleRulesOn());
+	return LibKernel::ConsoleRulesOn();
 }
 
 static constexpr struct NativeModule {
