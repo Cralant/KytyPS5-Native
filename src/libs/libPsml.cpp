@@ -12,6 +12,7 @@
 #include <string>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -406,6 +407,45 @@ int KYTY_SYSV_ABI CreateSharedContext(void** out, const ContextParameters* param
 	return CreateContext(
 	    out, params == nullptr ? nullptr : &params->memory, params == nullptr ? 0 : params->width,
 	    params == nullptr ? 0 : params->height, params == nullptr ? nullptr : params->shared, true);
+}
+
+// The calls of the 13.00 library. A base console refuses them, and its answers are measured (a PS5 13.40's module called by frankea, AnyPS5 PR 11140): for a
+// context of profile 0 above 3840x2160 "unsupported output size" goes before "not initialized", which every other call gets; the two Enable calls answer OK
+// always. In Pro mode their parameters are not known here, so no context can be made: that is said, once, and answered with an error (the code is ours). Without
+// these exports the import stub answered OK, and a title would have gone on with a context that is none.
+int NoContextOf1300(const char* what) {
+	static std::atomic_bool said {false};
+	if (!said.exchange(true)) {
+		std::printf("PSML: %s: Kyty does not know the parameters of the 13.00 calls: refused, PSSR is not available to the title through them\n", what);
+	}
+	return INVALID_PARAMETER;
+}
+
+int KYTY_SYSV_ABI CreateContext1300(void** out, const ContextParameters* params) {
+	std::lock_guard lock(g_mutex);
+	if (params != nullptr && params->memory.profile == 0 && (params->width > 3840 || params->height > 2160)) {
+		return UNSUPPORTED_OUTPUT_SIZE;
+	}
+	if (!g_initialized) {
+		return NOT_INITIALIZED;
+	}
+	if (out == nullptr || params == nullptr) {
+		return ARGUMENT_NULL;
+	}
+	*out = nullptr;
+	return NoContextOf1300("scePsmlMfsrCreateContext1300");
+}
+
+int KYTY_SYSV_ABI Dispatch1300(const void* context, const CommandSpace* /*space*/, const void* /*params*/) {
+	std::lock_guard lock(g_mutex);
+	if (const int error = CheckContext(context); error != OK) {
+		return error;
+	}
+	return NoContextOf1300("scePsmlMfsrGetDispatchMfsrPacket1300");
+}
+
+int KYTY_SYSV_ABI EnableFeature(uint32_t /*unknown*/) {
+	return OK;
 }
 
 int KYTY_SYSV_ABI ReleaseContext(void* context) {
@@ -1005,6 +1045,10 @@ LIB_DEFINE(InitPsml_1) {
 	LIB_FUNC("vUk2pWMx3KQ", CreatePrivateContext);
 	LIB_FUNC("gxv3i+MTEzU", CreateSharedContext);
 	LIB_FUNC("fccGInHrj8A", CreateSharedContext);
+	LIB_FUNC("kLF7WtQ1-Dg", CreateContext1300);  // scePsmlMfsrCreateContext1300
+	LIB_FUNC("DDVUyPyYHTA", Dispatch1300);       // scePsmlMfsrGetDispatchMfsrPacket1300
+	LIB_FUNC("lcZD9tJraAw", EnableFeature);      // scePsmlMfsrEnableQuality8K
+	LIB_FUNC("xNZM9Y5lf-M", EnableFeature);      // scePsmlMfsrEnableSpecularAA
 	LIB_FUNC("JaLBe0P3jSU", ReleaseContext);
 	LIB_FUNC("AHalTX9wFZY", GetPacketSize);
 	LIB_FUNC("RUNLFro+qok", LegacyDispatch);
