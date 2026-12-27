@@ -2760,7 +2760,7 @@ void TestBatchMappingOperationsAndPartialFailure() {
 	    {reservation, static_cast<uint64_t>(physical), page, SceKernelProtCpuRw, 0, 0, 0},
 	    {flexible, 0, page, SceKernelProtCpuRw, 0, 0, 3},
 	    {reservation, 0, page, SceKernelProtCpuRead, 0, 0, 2},
-	    {flexible, 0, page, SceKernelProtCpuRead, 2, 0, 4},
+	    {flexible, 0, page, SceKernelProtCpuRead, 0, 0, 2},
 	}};
 	int processed = -1;
 	CheckOk(test, KernelBatchMap(entries.data(), entries.size(), &processed), "KernelBatchMap");
@@ -2779,6 +2779,10 @@ void TestBatchMappingOperationsAndPartialFailure() {
 	retype.type = 21;
 	Check(test, KernelBatchMap(&retype, 1, &processed) == Libs::LibKernel::KERNEL_ERROR_EINVAL && processed == 0 &&
 	                Query(test, base).memory_type == 2, "an unknown memory type was accepted");
+	// Flexible memory has no type to change: refused, and its protection stays (a PS5 Pro 11.60, our own probe).
+	KernelBatchMapEntry typed_flexible {flexible, 0, page, SceKernelProtCpuRw, 2, 0, 4};
+	Check(test, KernelBatchMap(&typed_flexible, 1, &processed) == Libs::LibKernel::KERNEL_ERROR_EOPNOTSUPP && processed == 0 &&
+	                Query(test, base + page).protection == SceKernelProtCpuRead, "flexible memory took a type");
 	std::array<KernelBatchMapEntry, 3> partial {{
 	    {reservation, 0, page, 0, 0, 0, 1},
 	    {nullptr, static_cast<uint64_t>(physical), page, SceKernelProtCpuRw, 0, 0, 0},
