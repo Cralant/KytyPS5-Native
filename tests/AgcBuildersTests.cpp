@@ -236,6 +236,15 @@ void TestInactiveStream() {
 	(void)Gen5::AgcDriverUnregisterWorkloadStream(7);
 }
 
+// NOT CONFIRMED on a console (G348): pins what ours writes. The widths are the packet's fields (Mesa).
+void TestCondExecFields() {
+	Buffer dcb, acb;
+	(void)Gen5::AgcDcbCondExec(dcb(), DwordAt(0x5610001233ull), 0x4024u);
+	(void)Gen5::AgcAcbCondExec(acb(), DwordAt(0x5610001233ull), 0x4024u);
+	Words(dcb, {0xc0032200u, 0x10001230u, 0x56u, 0u, 0x24u}, "CondExec cuts its arguments");
+	Words(acb, {0xc0032200u, 0x10001230u, 0x56u, 0u, 0x24u}, "an ACB's CondExec too");
+}
+
 // An ACB's wait carries its marker without header bit 2, a DCB's with it (a PS5 12.40, obSCEne's 166-agc/acb-wait-reg-mem and
 // dcb-wait-reg-mem); the patch calls refused the ACB's.
 void TestPatchAcbWait() {
@@ -293,6 +302,7 @@ int main() {
 	TestClearState();
 	TestContextState();
 	TestInactiveStream();
+	TestCondExecFields();
 	TestQueues();
 	TestOnceTable();
 	if (g_failures != 0) {

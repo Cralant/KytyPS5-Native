@@ -3615,6 +3615,7 @@ uint32_t KYTY_SYSV_ABI AgcAcbAcquireMemGetSize() {
 
 // A null address is no error: the packet is written with it (a PS5 12.40, obSCEne's 166-agc/dcb-cond-exec), and the title can fill it
 // in later.
+// NOT CONFIRMED on a console (G348): an unaligned address and a count above 0x3fff are assumed to be cut to the packet's fields.
 uint32_t* KYTY_SYSV_ABI AgcDcbCondExec(CommandBuffer* buf, const volatile uint32_t* address,
                                        uint32_t num_dwords) {
 	PRINT_NAME();
@@ -3623,35 +3624,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbCondExec(CommandBuffer* buf, const volatile uint32
 	         "\t num_dwords = %" PRIu32 "\n",
 	         reinterpret_cast<uint64_t>(address), num_dwords);
 
-	if (buf == nullptr) {
-		LOGF_COLOR(Log::Color::Red, "\t invalid arguments\n");
-		return nullptr;
-	}
-	if ((reinterpret_cast<uintptr_t>(address) & 0x3u) != 0) {
-		LOGF_COLOR(Log::Color::Red, "\t condExec command address is not 4-byte aligned\n");
-		return nullptr;
-	}
-	if (num_dwords > 0x3fffu) {
-		LOGF_COLOR(Log::Color::Red, "\t condExec range is too large: %" PRIu32 "\n", num_dwords);
-		return nullptr;
-	}
-
-	auto* cmd = buf->AllocateDW(5);
-
-	if (cmd == nullptr) {
-		LOGF_COLOR(Log::Color::Red, "\t failed to allocate condExec packet\n");
-		return nullptr;
-	}
-
-	auto addr = reinterpret_cast<uint64_t>(address);
-
-	cmd[0] = KYTY_PM4(5, Pm4::IT_COND_EXEC, 0u);
-	cmd[1] = static_cast<uint32_t>(addr) & 0xfffffffcu;
-	cmd[2] = static_cast<uint32_t>(addr >> 32u);
-	cmd[3] = 0;
-	cmd[4] = num_dwords & 0x3fffu;
-
-	return cmd;
+	return AgcAcbCondExec(buf, address, num_dwords);
 }
 
 uint32_t KYTY_SYSV_ABI AgcDcbCondExecGetSize() {
