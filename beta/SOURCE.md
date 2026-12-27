@@ -13,12 +13,9 @@ This project is a downstream fork of **[Superkeka's KytyPS5-Native](https://gith
 The repository root contains the emulator source from `aa1dff5`, including the
 shared VMID and Scream recovery fixes. Its Git submodules pin third-party source.
 The release source archive also includes a snapshot of those dependencies.
-`variant-overlays/` preserves the source overlays for the previously integrated
-Astro and recovery/audio variants; `integration-records/` captures their build
-recipes, source hashes, compile configuration and final binary hashes. Those
-records retain original developer build paths and incremental link history;
-they are provenance records, not a claim that an old object-cache path exists
-on a recipient's machine. Runtime packages contain no references to those paths.
+The source overlays of the Astro and recovery/audio variants (`variant-overlays/`)
+and their build records (`integration-records/`) are no longer in this tree:
+its state of 2026-12-26 is the last one with them. This tree does not build those variants.
 
 Beta 1 packaged the retained runtime binaries byte for byte. In Beta 2,
 `packaging/relink-beta2-backends.py` reproduces the original hashes for five
