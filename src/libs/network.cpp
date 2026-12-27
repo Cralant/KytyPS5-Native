@@ -4021,6 +4021,7 @@ constexpr int NET_CTL_ERROR_INVALID_CODE  = -2143215354; /* 0x80412106 */
 constexpr int NET_CTL_ERROR_INVALID_ADDR  = -2143215353; /* 0x80412107 */
 constexpr int NET_CTL_ERROR_NOT_CONNECTED = -2143215352; /* 0x80412108 */
 constexpr int NET_CTL_ERROR_INVALID_TYPE  = -2143215345; /* 0x8041210f */
+constexpr int NET_CTL_ERROR_INVALID_SIZE  = -2143215343; /* 0x80412111 */
 
 struct NetInAddr {
 	uint32_t s_addr = 0;
@@ -4265,8 +4266,13 @@ void KYTY_SYSV_ABI NetCtlTerm() {
 int KYTY_SYSV_ABI NetCtlGetNatInfo(NetCtlNatInfo* nat_info) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(nat_info == nullptr);
-	EXIT_NOT_IMPLEMENTED(nat_info->size != sizeof(NetCtlNatInfo));
+	// A PS5 (11.60, 12.40) answers these two with an error and leaves the record as it is.
+	if (nat_info == nullptr) {
+		return NET_CTL_ERROR_INVALID_ADDR;
+	}
+	if (nat_info->size != sizeof(NetCtlNatInfo)) {
+		return NET_CTL_ERROR_INVALID_SIZE;
+	}
 
 	nat_info->stunStatus        = 0;
 	nat_info->natType           = 0;

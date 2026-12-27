@@ -17,6 +17,9 @@
 
 namespace Libs {
 void InitPad_1(Loader::SymbolDatabase* symbols);
+namespace LibNetCtl {
+void InitNet_1_NetCtl(Loader::SymbolDatabase* symbols);
+} // namespace LibNetCtl
 } // namespace Libs
 
 namespace {
@@ -49,6 +52,24 @@ TEST_F(LibraryAnswers, ExtControllerInformationIsNotForANormalController) {
 	EXPECT_EQ(ext(handle, info.data()), static_cast<int>(0x80920101u));
 	EXPECT_EQ(info, untouched);
 	EXPECT_EQ(ext(0x7fffffff, info.data()), Libs::Controller::PAD_ERROR_INVALID_HANDLE);
+}
+
+// A PS5 (11.60, 12.40): a record of another size is refused and left alone. It ended the emulator.
+TEST_F(LibraryAnswers, NatInfoOfAnotherSize) {
+	Libs::LibNetCtl::InitNet_1_NetCtl(&m_symbols);
+	const auto get_nat_info = Find<int(KYTY_SYSV_ABI*)(uint32_t*)>("JO4yuTuMoKI");
+
+	EXPECT_EQ(get_nat_info(nullptr), static_cast<int>(0x80412107u));
+	for (const uint32_t size: {0u, 4u, 12u, 20u}) {
+		std::array<uint32_t, 8> info;
+		info.fill(0xcccccccc);
+		info[0]              = size;
+		const auto untouched = info;
+		EXPECT_EQ(get_nat_info(info.data()), static_cast<int>(0x80412111u));
+		EXPECT_EQ(info, untouched);
+	}
+	std::array<uint32_t, 4> info {16};
+	EXPECT_EQ(get_nat_info(info.data()), OK);
 }
 
 } // namespace
