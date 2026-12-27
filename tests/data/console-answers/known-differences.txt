@@ -8,37 +8,15 @@
 rtc-day-of-week-0-13-1 | G336 | the console looks at the month before the year
 rtc-time-t-1969 | G336 | a date before 1970 is OK with 0 here, an error with 0 there
 rtc-filetime-1600 | G336 | a date before 1601 is OK with 0 here, an error with 0 there
-rtc-compare-less | G336 | sceRtcCompareTick is missing: every comparison says equal
-rtc-compare-greater | G336 | sceRtcCompareTick is missing: every comparison says equal
-rtc-compare-equal | G336 | sceRtcCompareTick is missing: equal only by accident
-rtc-add-month-31-january | G336 | sceRtcTickAddMonths is missing: the result is never written
-rtc-add-year-29-february | G336 | sceRtcTickAddYears is missing: the result is never written
 rtc-format-zone-1440 | G336 | a zone of a whole day is refused there
-rtc-parse-no-zone | G336 | a text without a zone is refused there
-rtc-parse-space | G345 | refused by both, with 0x80b50007 there and 0x80b50003 here
 
 # ---- User and system service ----
-user-initialize-again | G336 | a second initialize is refused there
 user-name-is-padded | G345 | the whole buffer is cleared behind the name there
 user-event-null | G345 | a null event ends the emulator
 system-no-event | G345 | the event is cleared although there is none; the console leaves it alone
-system-param-1000 | G89 | an unknown parameter is refused there
-system-param-1001 | G89 | an unknown parameter is refused there
-system-param-2147483647 | G89 | an unknown parameter is refused there
-param-refused-0 | G89 | an unknown parameter is refused there
-param-refused-6 | G89 | an unknown parameter is refused there
-param-refused-7 | G89 | an unknown parameter is refused there
-param-refused-8 | G89 | an unknown parameter is refused there
-param-101 | G89 | 0 here, the setting's default there
-param-102 | G89 | 0 here, the setting's default there
-param-103 | G89 | 0 here, the setting's default there
-param-104 | G89 | 0 here, the setting's default there
-param-107 | G89 | 0 here, the setting's default there
-param-210 | G89 | 0 here, the setting's default there
 dialog-initialize-again | G345 | a second initialize is refused there
 
-# ---- Pad ----
-ext-pad-information | G336 | refused there for a standard controller; OK with nothing written here
+# ---- Keyboard ----
 keyboard-open-again | G345 | a keyboard that is open already is refused there
 keyboard-open-bad-user | G345 | an unknown user is refused there
 
@@ -46,19 +24,17 @@ keyboard-open-bad-user | G345 | an unknown user is refused there
 netctl-check-calls-nobody | G342 | a new callback is called at the first check; there only when the state changes
 netctl-result-2 | G342 | only event 1 has a result there
 netctl-result-3 | G342 | only event 1 has a result there
-netctl-nat-bad-size | G342 | a record of the wrong size ends the emulator
 address-v4-trailing-space | G342 | a blank behind an IPv4 address is accepted there
 address-null-output | G342 | a null output is not an error there
-text-of-ipv6-loopback | G336 | our family number is given to the host's inet_ntop, which has another one for IPv6
+text-of-ipv6-loopback | G336 | zeros fill the room behind the text there
 udp-receive-short-address | G342 | a sender's address is cut to the room given there; refused here, and the datagram is lost to the title
 udp-send-address-size-8 | G342 | an address record that is too short is refused there
 
 # ---- Sound jobs ----
-ajm-register-0-again | G345 | a codec registered twice is refused there
-ajm-register-1-again | G345 | a codec registered twice is refused there
-ajm-register-2-again | G345 | a codec registered twice is refused there
-ajm-register-3 | G345 | codec 3 can be registered there
-ajm-register-3-again | G345 | codec 3 can be registered there, once
+ajm-register-3 | G345 | on purpose: Kyty has no decoder for this codec and says so; the console has one
+
+# The rows of G321, G325, G326, G329, G330 and G331, except attribute-default-stack, are fixed on branch any-kern: its merge
+# takes them out.
 
 # ---- Kernel: locks ----
 mutexattr-default-type | G343 | scePthreadMutexattrGettype is missing: the type is never written
