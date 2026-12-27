@@ -147,16 +147,18 @@ int Release(uintptr_t first, uintptr_t end, int32_t count, uint64_t last = UINT6
 // True when released, false at the deadline.
 bool SleepUntil(WaitSlot* slot, const WaitDeadline& deadline, signal_poll_func_t signal_poll) {
 	for (;;) {
-		uint32_t slice = Common::GuestWaitSliceMicros();
+		bool released = false;
 		if (deadline.finite) {
 			const auto now = Clock::now();
 			if (now >= deadline.end) {
 				return slot->Released();
 			}
 			const auto left = std::chrono::ceil<std::chrono::microseconds>(deadline.end - now).count();
-			slice           = static_cast<uint32_t>(std::min<int64_t>(left, slice));
+			released        = slot->Sleep(static_cast<uint32_t>(std::min<int64_t>(left, Common::GuestWaitSliceMicros())));
+		} else {
+			released = EndlessSleep(slot);
 		}
-		if (slot->Sleep(slice)) {
+		if (released) {
 			return true;
 		}
 		PollSignals(signal_poll);

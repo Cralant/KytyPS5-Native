@@ -17,6 +17,7 @@
 #include "common/timer.h"
 #include "kernel/memory.h"
 #include "kernel/syncOnAddress.h"
+#include "kernel/waitSlot.h"
 #include "libs/errno.h"
 #include "libs/hostZone.h"
 #include "libs/libs.h"
@@ -2104,8 +2105,12 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 			waiter.starving = true;
 			mutex->starving.fetch_add(1, std::memory_order_seq_cst);
 		}
-		waiter.cv.wait_until(lock, std::min(deadline, now +
-		    std::chrono::microseconds(SignalApcPollMicros())));
+		if (timeout_us == nullptr) {
+			EndlessSleep(waiter.cv, lock);
+		} else {
+			waiter.cv.wait_until(lock, std::min(deadline, now +
+			    std::chrono::microseconds(SignalApcPollMicros())));
+		}
 		if (mutex->owner.load(std::memory_order_relaxed) != nullptr) {
 			lock.unlock();
 			KernelPollPendingSignalsForCurrentThread();
@@ -3266,7 +3271,7 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 				                             std::chrono::microseconds(SignalApcPollMicros())));
 				rwlock->cv.wait_for(lock, poll);
 			} else {
-				rwlock->cv.wait_for(lock, std::chrono::microseconds(SignalApcPollMicros()));
+				EndlessSleep(rwlock->cv, lock);
 			}
 		}
 
@@ -3943,7 +3948,7 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
 
 	while (!ready()) {
-		thread->cond_cv.wait_for(cond_lock, std::chrono::microseconds(SignalApcPollMicros()));
+		EndlessSleep(thread->cond_cv, cond_lock);
 		if (!ready()) {
 			cond_lock.unlock();
 			KernelPollPendingSignalsForCurrentThread();

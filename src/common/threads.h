@@ -20,6 +20,11 @@ using wait_poll_func_t = void (*)();
 // slice costs a context switch for nothing, ~100 a second per idle guest thread). KYTY_GUEST_WAIT_SLICE_US=<us> sets it.
 uint32_t GuestWaitSliceMicros();
 
+// KYTY_WAIT_NO_TIMER=1, read once: a guest wait without a timeout sleeps without one in the host's kernel too. Off: it asks
+// for the slice of an hour, for which the kernel arms and cancels a timer around every sleep. False on Windows, where the
+// slices dispatch the guest signals, and when KYTY_GUEST_WAIT_SLICE_US asks for slices.
+bool GuestWaitWithoutTimer();
+
 namespace Thread {
 
 void SleepMicro(uint32_t micros);

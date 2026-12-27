@@ -910,6 +910,8 @@ add_kyty_full_emulator_test(semaphore_tests
 # libkernel's answers where a console's were measured. Each case is a child process.
 if(NOT WIN32)
 	add_kyty_full_emulator_test(kernel_console_rules_tests "${KYTY_TESTS_DIR}/KernelConsoleRulesTests.cpp")
+	# Guest waits without a timeout: what ends them, what a signal and a cancel do. Each case is a child process.
+	add_kyty_full_emulator_test(endless_wait_tests "${KYTY_TESTS_DIR}/EndlessWaitTests.cpp")
 	# The cost of the kernel objects' calls: run by hand.
 	add_kyty_full_emulator_test(kernel_sync_bench "${KYTY_TESTS_DIR}/KernelSyncBench.cpp")
 endif()
@@ -1085,6 +1087,7 @@ if(BUILD_TESTING)
 	add_test(NAME event_flag COMMAND $<TARGET_FILE:event_flag_tests>)
 	if(TARGET kernel_console_rules_tests)
 		add_test(NAME kernel_console_rules COMMAND $<TARGET_FILE:kernel_console_rules_tests>)
+		add_test(NAME endless_wait COMMAND $<TARGET_FILE:endless_wait_tests>)
 	endif()
 	add_test(NAME sync_on_address COMMAND $<TARGET_FILE:sync_on_address_tests>)
 	if(TARGET guest_signal_dispatch_block_tests)

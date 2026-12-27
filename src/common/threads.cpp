@@ -74,6 +74,19 @@ uint32_t GuestWaitSliceMicros() {
 	return slice;
 }
 
+bool GuestWaitWithoutTimer() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	return false;
+#else
+	static const bool on = [] {
+		const char* v     = std::getenv("KYTY_WAIT_NO_TIMER");
+		const char* slice = std::getenv("KYTY_GUEST_WAIT_SLICE_US");
+		return v != nullptr && v[0] == '1' && (slice == nullptr || slice[0] == '\0');
+	}();
+	return on;
+#endif
+}
+
 static wait_poll_func_t g_cond_wait_poll_callback = nullptr;
 
 static std::thread::id g_main_thread;
