@@ -5101,12 +5101,16 @@ void KYTY_SYSV_ABI pthread_yield() {
 	LibKernel::PthreadYield();
 }
 
-// The numeric bounds of the priorities, which run from 256 (highest) to 767 (lowest).
+// The numeric bounds of the priorities, which run from 256 (highest) to 767 (lowest), for the two policies there are.
 int KYTY_SYSV_ABI sched_get_priority_max(int policy) {
 	PRINT_NAME();
 
 	LOGF("\t policy = %d\n", policy);
 
+	if (!LibKernel::IsGuestPolicy(policy)) {
+		*GetErrorAddr() = POSIX_EINVAL;
+		return -1;
+	}
 	return 767;
 }
 
@@ -5115,6 +5119,10 @@ int KYTY_SYSV_ABI sched_get_priority_min(int policy) {
 
 	LOGF("\t policy = %d\n", policy);
 
+	if (!LibKernel::IsGuestPolicy(policy)) {
+		*GetErrorAddr() = POSIX_EINVAL;
+		return -1;
+	}
 	return 256;
 }
 

@@ -482,6 +482,24 @@ TEST_F(LibraryAnswers, KeyboardIsOpenedOnce) {
 	EXPECT_EQ(close(second), OK);
 }
 
+// obSCEne's log of a PS5 (12.40): policies 1 and 3 have bounds, any other is refused. The error number is FreeBSD's.
+TEST_F(LibraryAnswers, PriorityBoundsOfAPolicy) {
+	Libs::InitLibKernel_1(&m_symbols);
+	const auto highest = Find<int(KYTY_SYSV_ABI*)(int)>("CBNtXOoef-E");
+	const auto lowest  = Find<int(KYTY_SYSV_ABI*)(int)>("m0iS6jNsXds");
+
+	for (const int policy: {1, 3}) {
+		EXPECT_EQ(highest(policy), 767) << policy;
+		EXPECT_EQ(lowest(policy), 256) << policy;
+	}
+	for (const int policy: {0, 2, 4, 99, -1}) {
+		*Libs::Posix::GetErrorAddr() = 0;
+		EXPECT_EQ(highest(policy), -1) << policy;
+		EXPECT_EQ(*Libs::Posix::GetErrorAddr(), Libs::Posix::POSIX_EINVAL) << policy;
+		EXPECT_EQ(lowest(policy), -1) << policy;
+	}
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

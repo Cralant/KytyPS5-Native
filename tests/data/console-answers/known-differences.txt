@@ -46,12 +46,6 @@ event-all-in-order | G331 | events are reported in the order they were triggered
 event-one-first | G331 | events are reported in the order they were triggered there, in the order they were added here
 address-wait-changed | G325 | EAGAIN there when the value has changed already, OK here
 local-time-in-summer | G321 | today's summer time is used for every date
-priority-max-policy-0 | G345 | an unknown policy is refused there
-priority-min-policy-0 | G345 | an unknown policy is refused there
-priority-max-policy-2 | G345 | an unknown policy is refused there
-priority-min-policy-2 | G345 | an unknown policy is refused there
-priority-max-policy-99 | G345 | an unknown policy is refused there
-priority-min-policy-99 | G345 | an unknown policy is refused there
 
 # ---- System modules ----
 
