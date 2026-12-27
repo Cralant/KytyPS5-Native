@@ -5,6 +5,7 @@ arguments, and what it wrote. The test makes the same calls in our libraries.
 
 - `obscene.txt`: from the logs of obSCEne (MIT, `LICENSES/obSCEne-MIT.txt`), PS5 12.40.
 - `single-values.txt`: single answers of other consoles, typed in by hand; each names its source.
+- `with-switches.txt`: groups of these two once more, with a switch on that is off by default.
 - `known-differences.txt`: rows we answer differently today, with the gap and the reason.
 
 The test fails on a difference that is not listed, and on a listed one that is gone. **After a fix, remove the row's line from
@@ -18,6 +19,10 @@ those of the files here.
 
     group <name> [NAME=value ...]
     <id> | <NID> <function> | <arguments> | <return> | <outputs> | <source>
+
+    again <name of a group above> <name of this turn> NAME=value ...
+
+`again` runs the group's rows once more with more variables set; their ids are `<id>/<name of this turn>`.
 
 A group runs in a process of its own, with those environment variables set, for at most 10 seconds. Its rows run in order and
 can use what earlier ones left. A call that ends the emulator or does not return is that row's answer, and the group is run

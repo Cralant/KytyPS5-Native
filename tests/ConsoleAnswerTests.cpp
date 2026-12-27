@@ -165,6 +165,8 @@ public:
 		ForEachLine(file, [&](const std::string& line) {
 			if (line.starts_with("group ")) {
 				StartGroup(line);
+			} else if (line.starts_with("again ")) {
+				RepeatGroup(line);
 			} else {
 				ReadRow(line);
 			}
@@ -210,13 +212,41 @@ private:
 		const auto words = SplitWords(line);
 		Group      group;
 		group.name = words.size() > 1 ? words[1] : "";
-		for (size_t i = 2; i < words.size(); i++) {
+		if (ReadSettings(words, 2, &group)) {
+			groups.push_back(std::move(group));
+		}
+	}
+
+	bool ReadSettings(const std::vector<std::string>& words, size_t first, Group* group) {
+		for (size_t i = first; i < words.size(); i++) {
 			const auto equals = words[i].find('=');
 			if (equals == std::string::npos) {
 				Error("a group's settings are NAME=value");
-				return;
+				return false;
 			}
-			group.environment.emplace_back(words[i].substr(0, equals), words[i].substr(equals + 1));
+			group->environment.emplace_back(words[i].substr(0, equals), words[i].substr(equals + 1));
+		}
+		return true;
+	}
+
+	// The rows of a group once more, with more settings; their ids get the name behind them.
+	void RepeatGroup(const std::string& line) {
+		const auto words = SplitWords(line);
+		const auto from  = std::find_if(groups.begin(), groups.end(), [&](const Group& group) { return words.size() > 3 && group.name == words[1]; });
+		if (from == groups.end()) {
+			Error("again is followed by the name of a group above, a name for this turn and NAME=value");
+			return;
+		}
+		Group group = *from;
+		group.name += "/" + words[2];
+		if (!ReadSettings(words, 3, &group)) {
+			return;
+		}
+		for (auto& row: group.rows) {
+			row.id += "/" + words[2];
+			if (!m_ids.insert(row.id).second) {
+				Error("the id is used twice: " + row.id);
+			}
 		}
 		groups.push_back(std::move(group));
 	}
@@ -846,6 +876,7 @@ TEST(ConsoleAnswers, OursAreTheConsoles) {
 	Reader reader;
 	reader.ReadRows("obscene.txt");
 	reader.ReadRows("single-values.txt");
+	reader.ReadRows("with-switches.txt");
 	reader.ReadKnown("known-differences.txt");
 	if (const auto extra = ExtraFile("KYTY_CONSOLE_ANSWERS_EXTRA"); !extra.empty()) {
 		reader.ReadRows(extra);

@@ -13,36 +13,19 @@ netctl-check-calls-nobody | G342 | on purpose: a new callback is told the state 
 # ---- Sound jobs ----
 ajm-register-3 | G345 | on purpose: Kyty has no decoder for this codec and says so; the console has one
 
-# The rows of G321, G325, G326, G329, G330 and G331, except attribute-default-stack, are fixed on branch any-kern: its merge
-# takes them out.
-
 # ---- Kernel: locks ----
-mutex-4-trylock-by-its-holder | G331 | EINVAL there for an adaptive mutex, EBUSY here
-gone-condition-signal | G330 | a destroyed condition is made new by the next call
-gone-condition-destroy-again | G330 | a destroyed condition is made new by the next call
-gone-rwlock-tryrdlock | G330 | a destroyed lock is made new by the next call
-gone-rwlock-destroy-again | G330 | a destroyed lock is made new by the next call
-writer-timedwrlock | G331 | ETIMEDOUT after the wait there, EDEADLK at once here
-writer-timedrdlock | G331 | ETIMEDOUT after the wait there, succeeds here
-attr-mutex-destroy-never-made | G326 | ends the emulator
-attr-mutex-protocol-3 | G326 | ends the emulator
-attr-thread-detach-100 | G326 | ends the emulator
-attr-thread-inherit-1 | G326 | ends the emulator
+mutex-4-trylock-by-its-holder | G331 | EINVAL there for an adaptive mutex, EBUSY here; right with KYTY_KERNEL_CONSOLE_RULES=1
+gone-condition-signal | G330 | a destroyed condition is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+gone-condition-destroy-again | G330 | a destroyed condition is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+gone-rwlock-tryrdlock | G330 | a destroyed lock is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+gone-rwlock-destroy-again | G330 | a destroyed lock is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+writer-timedwrlock | G331 | ETIMEDOUT after the wait there, EDEADLK at once here; right with KYTY_KERNEL_CONSOLE_RULES=1
+writer-timedrdlock | G331 | ETIMEDOUT after the wait there, succeeds here; right with KYTY_KERNEL_CONSOLE_RULES=1
 attribute-default-stack | G331 | on purpose: part of our own code runs on a title's stack, 64 KiB would be too small
-signal-zero | G331 | a count of 0 is refused there
-deleted-wait | G330 | waits for ever on the freed semaphore
 
 # ---- Kernel: the rest ----
-file-close-bad | G331 | EBADF there, EPERM here
-file-read-bad | G331 | EBADF there, EPERM here
-memory-unmap-null | G329 | EINVAL there, EACCES here
-unmap-not-mapped | G329 | nothing to unmap is not an error there
-event-all-in-order | G331 | events are reported in the order they were triggered there, in the order they were added here
-event-one-first | G331 | events are reported in the order they were triggered there, in the order they were added here
-address-wait-changed | G325 | EAGAIN there when the value has changed already, OK here
-local-time-in-summer | G321 | today's summer time is used for every date
-
-# ---- System modules ----
+event-all-in-order | G331 | events are reported in the order they were triggered there, in the order they were added here; right with KYTY_KERNEL_CONSOLE_RULES=1
+event-one-first | G331 | events are reported in the order they were triggered there, in the order they were added here; right with KYTY_KERNEL_CONSOLE_RULES=1
 
 # ---- Command buffers ----
 command-write-address-record | G328 | on purpose: we keep the commands in a list of our own, the buffer only shows how full it is
