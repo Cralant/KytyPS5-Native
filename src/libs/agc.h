@@ -95,6 +95,9 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMapping(ShaderRegister* regs, const Shader
                                               const Shader* ps);
 int KYTY_SYSV_ABI AgcCreateInterpolantMapping2(ShaderRegister* regs, const Shader* gs,
                                                const Shader* ps);
+int KYTY_SYSV_ABI AgcCreateInterpolantMappingFlat(ShaderRegister* regs, const Shader* gs, const Shader* ps);
+int KYTY_SYSV_ABI AgcLinkShaders(ShaderRegister* cx_regs, ShaderRegister* uc_regs, const void* reserved, const Shader* gs,
+                                 const Shader* ps, uint32_t prim_type);
 int KYTY_SYSV_ABI AgcGetDataPacketPayloadAddress(uint32_t** addr, uint32_t* cmd, int type);
 int KYTY_SYSV_ABI AgcGetDataPacketPayloadRange(MemoryRange* range, uint32_t* cmd, int type);
 int KYTY_SYSV_ABI AgcWriteDataPatchSetAddressOrOffset(uint32_t* cmd, uint64_t address_or_offset);

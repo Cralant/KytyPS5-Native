@@ -93,6 +93,58 @@ void InitSubsystems() {
 	subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
 }
 
+ShaderSemantic SemanticOf(uint32_t word) {
+	ShaderSemantic s {};
+	static_assert(sizeof(s) >= sizeof(word));
+	s.semantic         = word & 0xffu;
+	s.hardware_mapping = (word >> 8u) & 0xffu;
+	s.is_f16           = (word >> 20u) & 0x3u;
+	s.is_flat_shaded   = (word >> 22u) & 0x1u;
+	s.is_custom        = (word >> 24u) & 0x1u;
+	return s;
+}
+
+// aKazm1's four rows and the second slot (a PS5 13.00, AnyPS5 PR 27327): the pixel input's word, the vertex output's slot and
+// SPI_PS_INPUT_CNTL_0 as the Create without a version and LinkShaders made it.
+void TestInterpolants() {
+	struct Row {
+		uint32_t input, slot, value;
+	};
+	for (const Row& row: {Row {0x00000020u, 0, 0x000u}, Row {0x00400020u, 0, 0x420u}, Row {0x00400020u, 2, 0x422u},
+	                      Row {0x01000020u, 0, 0x420u}, Row {0x01400020u, 0, 0x420u}}) {
+		ShaderSemantic in  = SemanticOf(row.input);
+		ShaderSemantic out = SemanticOf(0x20u | (row.slot << 8u));
+		ShaderSpecialRegs specials {};
+		specials.ge_cntl              = {Pm4::GE_CNTL, 0x1234u};
+		specials.vgt_shader_stages_en = {Pm4::VGT_SHADER_STAGES_EN, 0x2000u};
+		specials.vgt_gs_out_prim_type = {Pm4::VGT_GS_OUT_PRIM_TYPE, 2u};
+		specials.ge_user_vgpr_en      = {Pm4::GE_USER_VGPR_EN, 0u};
+		Shader gs {}, ps {};
+		gs.type                 = static_cast<uint8_t>(Prospero::ShaderBinaryType::kGs);
+		gs.specials             = &specials;
+		gs.output_semantics     = &out;
+		gs.num_output_semantics = 1;
+		ps.input_semantics      = &in;
+		ps.num_input_semantics  = 1;
+
+		std::array<ShaderRegister, 32> regs {};
+		Check(Gen5::AgcCreateInterpolantMappingFlat(regs.data(), &gs, &ps) == 0 && regs[0].offset == Pm4::SPI_PS_INPUT_CNTL_0 &&
+		          regs[0].value == row.value && regs[31].offset == Pm4::SPI_PS_INPUT_CNTL_0 + 31u && regs[31].value == 31u,
+		      "CreateInterpolantMapping: the measured value, the rest identity");
+		std::array<ShaderRegister, 34> cx {};
+		std::array<ShaderRegister, 3>  uc {};
+		Check(Gen5::AgcLinkShaders(cx.data(), uc.data(), nullptr, &gs, &ps, 4u) == 0 && cx[0].offset == Pm4::SPI_PS_INPUT_CNTL_0 &&
+		          cx[0].value == row.value && cx[31].value == 31u && cx[32].offset == Pm4::VGT_SHADER_STAGES_EN && cx[32].value == 0x2000u &&
+		          cx[33].offset == Pm4::VGT_GS_OUT_PRIM_TYPE,
+		      "LinkShaders: 32 interpolants, then the stages and the output primitive");
+		std::array<ShaderRegister, 2> prim_cx {};
+		std::array<ShaderRegister, 3> prim_uc {};
+		Check(Gen5::AgcCreatePrimState(prim_cx.data(), prim_uc.data(), nullptr, &gs, 4u) == 0 &&
+		          std::memcmp(prim_cx.data(), &cx[32], sizeof(prim_cx)) == 0 && std::memcmp(prim_uc.data(), uc.data(), sizeof(uc)) == 0,
+		      "LinkShaders: the primitive state is CreatePrimState's");
+	}
+}
+
 void TestQueues() {
 	for (uint32_t queue = 0; queue < 0x200u; queue++) {
 		const auto want = queue == 0u ? GuestQueueKind::Graphics : queue >= 0x20u && queue <= 0x58u ? GuestQueueKind::Compute : GuestQueueKind::Unknown;
@@ -121,6 +173,7 @@ void TestQueues() {
 int main() {
 	unsetenv("KYTY_AGC_WORDS");
 	InitSubsystems();
+	TestInterpolants();
 	TestQueues();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "AgcBuildersTests: %d failed\n", g_failures);

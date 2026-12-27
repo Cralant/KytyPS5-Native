@@ -30,6 +30,12 @@ namespace Gen5 = Graphics::Gen5;
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define AGC_WORDS_FUNC(n, f) LIB_FUNC(n, f)
 
+// Exports libs/agcWords.cpp has no copy of: libs/agc.cpp's in either mode.
+static void InitAgcShared(Loader::SymbolDatabase* s) {
+	AGC_FUNC("pdEV7bI6COI", Gen5::AgcCreateInterpolantMappingFlat); // sceAgcCreateInterpolantMapping
+	AGC_FUNC("MqAdbRMdNz4", Gen5::AgcLinkShaders);
+}
+
 static void InitAgcWords(Loader::SymbolDatabase* s) {
 	namespace GenW = Graphics::AgcWords::Gen5;
 	if (Gen5::AgcDiff::Requested()) {
@@ -41,6 +47,7 @@ static void InitAgcWords(Loader::SymbolDatabase* s) {
 LIB_DEFINE(InitAgcDriver_1) {
 	PRINT_NAME_ENABLE(true);
 
+	InitAgcShared(s);
 	if (Graphics::AgcWords::On()) {
 		InitAgcWords(s);
 		return;

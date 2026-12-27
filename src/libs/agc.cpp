@@ -1453,29 +1453,21 @@ static void set_identity_interpolant_registers(ShaderRegister* regs, uint32_t fi
 	}
 }
 
-int KYTY_SYSV_ABI AgcCreateInterpolantMapping(ShaderRegister* regs, const Shader* gs,
-                                              const Shader* ps) {
-	PRINT_NAME();
-
-	AgcTrace("\t regs = 0x%016" PRIx64 "\n"
-	         "\t gs   = 0x%016" PRIx64 "\n"
-	         "\t ps   = 0x%016" PRIx64 "\n",
-	         reinterpret_cast<uint64_t>(regs), reinterpret_cast<uint64_t>(gs),
-	         reinterpret_cast<uint64_t>(ps));
-
+// The registers of a pixel shader's inputs, one each, and with `identity_tail` the unused ones up to 32 as well (Create; an
+// Update leaves them alone). `flat_passthrough`: a flat 32-bit input is read past the interpolator (OFFSET bit 5), so the
+// shader finds the three vertices' values in P0, P10 and P20; without it P10 and P20 read 0.
+static int interpolant_mapping(ShaderRegister* regs, const Shader* gs, const Shader* ps, bool flat_passthrough, bool identity_tail) {
 	EXIT_NOT_IMPLEMENTED(regs == nullptr);
 	EXIT_NOT_IMPLEMENTED(ps != nullptr && ps->num_input_semantics != 0 &&
 	                     ps->input_semantics == nullptr);
 
-	if (ps == nullptr || ps->num_input_semantics == 0) {
-		set_identity_interpolant_registers(regs, 0);
-		return OK;
+	const uint32_t inputs = ps != nullptr ? ps->num_input_semantics : 0u;
+	if (inputs != 0) {
+		EXIT_NOT_IMPLEMENTED(gs == nullptr);
+		EXIT_NOT_IMPLEMENTED(gs->num_output_semantics != 0 && gs->output_semantics == nullptr);
 	}
 
-	EXIT_NOT_IMPLEMENTED(gs == nullptr);
-	EXIT_NOT_IMPLEMENTED(gs->num_output_semantics != 0 && gs->output_semantics == nullptr);
-
-	for (uint32_t ps_index = 0; ps_index < ps->num_input_semantics; ps_index++) {
+	for (uint32_t ps_index = 0; ps_index < inputs; ps_index++) {
 		const auto& ps_semantic = ps->input_semantics[ps_index];
 		const auto* gs_semantic = find_interpolant_output_semantic(gs, ps_semantic.semantic);
 		const auto  ps_word     = shader_semantic_word(ps_semantic);
@@ -1486,13 +1478,59 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMapping(ShaderRegister* regs, const Shader
 		value = (gs_semantic == nullptr ? create_interpolant_default_value(value, ps_word)
 		                                : create_interpolant_mapping_value(
 		                                      value, ps_word, shader_semantic_word(*gs_semantic)));
+		if (flat_passthrough && gs_semantic != nullptr && (ps_word & 0x00700000u) == 0x00400000u) {
+			value |= 0x20u;
+		}
 
 		set_interpolant_register(regs, ps_index, value);
 	}
 
-	set_identity_interpolant_registers(regs, ps->num_input_semantics);
+	if (identity_tail) {
+		set_identity_interpolant_registers(regs, inputs);
+	}
 
 	return OK;
+}
+
+int KYTY_SYSV_ABI AgcCreateInterpolantMapping(ShaderRegister* regs, const Shader* gs,
+                                              const Shader* ps) {
+	PRINT_NAME();
+
+	AgcTrace("\t regs = 0x%016" PRIx64 "\n"
+	         "\t gs   = 0x%016" PRIx64 "\n"
+	         "\t ps   = 0x%016" PRIx64 "\n",
+	         reinterpret_cast<uint64_t>(regs), reinterpret_cast<uint64_t>(gs),
+	         reinterpret_cast<uint64_t>(ps));
+
+	return interpolant_mapping(regs, gs, ps, false, true);
+}
+
+// The Create without a version, which sceAgcLinkShaders shares. A PS5 (13.00, a homebrew program; aKazm1, AnyPS5 PR 27327)
+// gave both times, for an input linked to slot 0: smooth 0x000, flat 0x420, custom 0x420, flat and custom 0x420; flat linked
+// to slot 2: 0x422. Flat 16-bit inputs were not measured: they stay as the versioned exports have them.
+int KYTY_SYSV_ABI AgcCreateInterpolantMappingFlat(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
+	PRINT_NAME();
+
+	return interpolant_mapping(regs, gs, ps, true, true);
+}
+
+// sceAgcLinkShaders: the whole link state of a vertex and a pixel shader. Context registers: the 32 of the interpolants,
+// then VGT_SHADER_STAGES_EN and VGT_GS_OUT_PRIM_TYPE (order and interpolant values from the same measurement). Those two and
+// the UCONFIG registers are the ones AgcCreatePrimState makes, which the measurement did not list. Homebrew passes no
+// third argument; what a title would pass there is not known.
+int KYTY_SYSV_ABI AgcLinkShaders(ShaderRegister* cx_regs, ShaderRegister* uc_regs, const void* reserved, const Shader* gs,
+                                 const Shader* ps, uint32_t prim_type) {
+	PRINT_NAME();
+
+	EXIT_NOT_IMPLEMENTED(reserved != nullptr);
+
+	if (cx_regs != nullptr) {
+		const int result = interpolant_mapping(cx_regs, gs, ps, true, true);
+		if (result != OK) {
+			return result;
+		}
+	}
+	return AgcCreatePrimState(cx_regs != nullptr ? cx_regs + 32 : nullptr, uc_regs, nullptr, gs, prim_type);
 }
 
 static uint32_t apply_interpolant_two_bit_field(uint32_t value, uint32_t field,
