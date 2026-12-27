@@ -32,6 +32,7 @@ public:
 	void SetFrameGen(Control::FrameGenMode mode);
 	void SetRenderSize(const RenderResolution::Choice& row, bool now); // the Render resolution row, on a mapped table; `now` false: only logged
 	[[nodiscard]] bool CanChange(); // the title takes upscalers of Kyty's: by its profile, or on its PSSR path without one
+	void FollowModeSizes(); // the loader has written other render sizes into the game's table of modes
 	void FindBestAgain(); // that row is a share of the mode's best size: it is looked for once more
 	void SetSharpen(int step);
 	void SetDespeckle(int mode);

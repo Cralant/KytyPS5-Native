@@ -83,10 +83,24 @@ bool Choices::LibraryMissing(UpscalerKind upscaler) const {
 	return library_missing_[static_cast<size_t>(upscaler)].Get([&] { return Upscale::LibraryMissing(title_.Switches().helper.paths, upscaler); });
 }
 
+bool Choices::TakeWritten() {
+	const std::scoped_lock lock(written_);
+	if (!title_.ReadWritten()) return false;
+	const int written = title_.Written().Now(), to = written > 0 ? written : Titles::kNoLevel;
+	if (to == Now().level) return false;
+	RenderAt(to);
+	return true;
+}
+bool Choices::FollowWritten(int seen) {
+	const std::scoped_lock lock(written_);
+	if (!title_.Written().Follow(seen)) return false;
+	RenderAt(seen);
+	return true;
+}
 void Choices::RenderAt(int level) {
 	Change([&](Control::Choices& c) {
 		c.level  = level;
-		c.preset = Titles::PresetOfLevel(level, Control::LevelTarget(c), title_.Sizing());
+		c.preset = level >= 0 ? Titles::PresetOfLevel(level, Control::LevelTarget(c), title_.Sizing()) : Titles::Preset::Dynamic;
 	});
 }
 void Choices::PassSharpenOn() {

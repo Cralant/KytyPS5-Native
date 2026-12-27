@@ -148,6 +148,13 @@ void Changes::SetRenderSize(const RenderResolution::Choice& row, bool now) {
 	LogJson("{\"event\":\"render_resolution\",\"choice\":\"%s\",\"applies\":\"now\",\"level\":%d}", key.c_str(), s.level);
 	ApplyNow({.render = {{.preset = s.preset, .level = s.level}}});
 }
+// The upscaler starts again for the new size; until it is there the game's TAA stays (Frames::LastPassCanTake).
+void Changes::FollowModeSizes() {
+	std::lock_guard lock(mutex_);
+	if (!choices_.TakeWritten()) return;
+	upscaler_.BeginHistory();
+	if (Upscale::StopNeeded(upscaler_.Session().Now(), choices_.Now().upscaler != UpscalerKind::Game)) upscaler_.AskStop();
+}
 bool Changes::CanChange() {
 	return choices_.Offered() || title_.PssrSession();
 }

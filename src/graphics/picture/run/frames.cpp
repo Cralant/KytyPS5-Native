@@ -296,15 +296,15 @@ void Frames::FollowRenderSize(Size render, bool whole) {
 	int                from  = 0;
 	if (auto& written = title_.Written(); written.TwoModes()) {
 		from = written.Now();
-		if (written.Follow(seen)) to = seen;
+		if (choices_.FollowWritten(seen)) to = seen;
 	} else if (title_.FollowsSize() && title_.Verified()) {
 		const auto now = choices_.Now();
 		event          = "composite_follow_live";
 		from           = now.level;
 		to             = render_size_.Live(seen, from, whole);
+		if (to) choices_.RenderAt(*to);
 	}
 	if (!to) return;
-	choices_.RenderAt(*to);
 	if (upscaler_.Session().Running()) upscaler_.AskStop();
 	LogJson("{\"event\":\"%s\",\"from\":%d,\"to\":%d,\"render\":[%u,%u]}", event, from, *to, render.w, render.h);
 }

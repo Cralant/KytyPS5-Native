@@ -1774,6 +1774,93 @@ PICTURE_TEST(RunMenuFollowsTheMemory) {
 	CHECK(Soon([&] { return !Upscale::IsUp(run.upscaler.Session().Now()); }));
 }
 
+// Another render size or another output while an upscaler of Kyty's runs: it stops, and starts again laid out for it. What is chosen already stops nothing.
+PICTURE_TEST(RunSizesChangeInPlay) {
+	using Kind    = RenderResolution::Kind;
+	auto&      run     = NewRun(MappedTable(""), "PPSA26344");
+	auto&      session = run.upscaler.Session();
+	const Menu menu {.run = run, .caps = Caps(Control::Backend::Table, {2160, 1440, 1080}, {1440, 1080})};
+	run.title.RunsCode(Run::Title::Code::Profiled);
+	FakeBoard::g_server.there = true;
+	run.frames.StartWorker();
+	const auto starts = [&] {
+		menu.MemoryIs(4000);
+		CHECK(run.upscaler.Ask(FullFrame(), {.chosen = true, .checked = true, .run = session.Now()}) == Adapters::Admission::Starts);
+		CHECK(Soon([&] { return session.Running(); }));
+	};
+	const auto lines = [&] { return static_cast<int>(Titles::LevelSize(run.choices.Now().level).h); };
+	Control::Apply({.up = true, .rr = true, .upscaler = UpscalerKind::Fsr3, .render = {Kind::Fixed, 1440}}, menu.Sets());
+	starts();
+	CHECK(lines() == 1440);
+	Control::Apply({.rr = true, .render = {Kind::Fixed, 1080}}, menu.Sets());
+	CHECK(lines() == 1080 && Soon([&] { return session.Off(); }));
+	starts();
+	Control::Apply({.out = true, .output = 1440}, menu.Sets());
+	CHECK(run.choices.Now().output_h == 1440 && lines() == 1080 && Soon([&] { return session.Off(); }));
+	starts();
+	CHECK(run.upscaler.Images().region[Adapters::kOutput].h == 1440);
+	Control::Apply({.rr = true, .out = true, .render = {Kind::Fixed, 1080}, .output = 1440}, menu.Sets());
+	CHECK(!Upscale::StopAhead(session.Now()) && session.Running());
+
+	// A share of the mode's best size. While that is not known it is looked for, and all else stays; then it is a size like another.
+	run.changes.SetRenderSize({Kind::Scale, 50}, true);
+	CHECK(run.title.Table().Finding() && lines() == 1080 && session.Running());
+	std::array<uint32_t, 32> sizes {};
+	int32_t                  held = -1, entry = 0;
+	uint32_t                 now[2] {3840, 2160};
+	for (int i = 0; i < 50 && run.title.Table().Finding(); i++) {
+		run.title.Table().Frame({.sizes = sizes.data(), .held = &held, .now = now, .entry = &entry}, run.choices.Now().level, Titles::kFullOutput, [&](const auto&) { return run.choices.Now().level; });
+	}
+	CHECK(run.title.Table().BestLevel() == 0);
+	run.changes.SetRenderSize({Kind::Fixed, 1440}, true);
+	CHECK(Soon([&] { return session.Off(); }));
+	starts();
+	run.changes.SetRenderSize({Kind::Scale, 50}, true); // (its mode may be another one by now: looked for at each choice. What is found: PictureGoldenTests, fsr3_scale_in_play)
+	CHECK(run.title.Table().Finding() && lines() == 1440 && session.Running());
+	Leaves(run);
+}
+
+// The render sizes in the game's table of modes are written anew in play: the upscaler starts again for the one that is on. The game's own size is none of them, and
+// neither is a size without a level: then it works in the TAA's place.
+PICTURE_TEST(RunFollowsWhatIsWritten) {
+	const Env env = {{"KYTY_UPSCALER_PROFILE", std::string(KYTY_TITLE_PROFILES) + "/PPSA01341-01.007.000-d499226cdc4b.json"}, {"KYTY_RENDER_PRESET_PATCH", ""},
+	                 {"KYTY_UPSCALE_PRESET", ""}, {"KYTY_UPSCALER_RR_COMPOSITE", "1"}};
+	const auto written = [](int first, int second) {
+		g_mode_sizes = Run::Emulator::ModeSizes {.levels = {.first = first, .second = second}, .live = true};
+	};
+	written(15, -1);
+	auto&      run     = NewRun(env, "PPSA01341");
+	auto&      session = run.upscaler.Session();
+	const auto level   = [&] { return run.choices.Now().level; };
+	run.changes.FollowModeSizes(); // (nobody has asked for the sizes yet: the first look finds them)
+	Proves(run);
+	Starts(run);
+	CHECK(Soon([&] { return session.Running(); }) && level() == 15 && run.choices.RowSizesUpscaler() && run.choices.UpscalesAtLastPass());
+	run.changes.FollowModeSizes();
+	CHECK(session.Running() && !Upscale::StopAhead(session.Now())); // (the same)
+	written(20, -1);
+	run.changes.FollowModeSizes();
+	CHECK(level() == 20 && Soon([&] { return session.Off(); }));
+	written(-1, -1);
+	run.changes.FollowModeSizes();
+	CHECK(level() == Titles::kNoLevel && run.choices.Now().preset == Preset::Dynamic && !run.choices.UpscalesAtLastPass());
+	written(15, 10);
+	run.changes.FollowModeSizes();
+	CHECK(level() == 15 && run.choices.UpscalesAtLastPass() && !run.choices.FollowWritten(15) && !run.choices.FollowWritten(20));
+	CHECK(run.choices.FollowWritten(10) && level() == 10 && !run.choices.FollowWritten(10));
+
+	// A frame of one mode comes while sizes are written: whichever is first, the level in use is the one that is followed from.
+	for (int i = 0; i < 2000; i++) {
+		written(i % 2 != 0 ? 15 : 20, 10);
+		std::thread frame([&] { (void)run.choices.FollowWritten(10); });
+		run.changes.FollowModeSizes();
+		frame.join();
+		CHECK(level() == run.title.Written().Now());
+	}
+	g_mode_sizes.emplace();
+	Leaves(run);
+}
+
 // The player picks another upscaler while one runs, and there is no room for it: it is chosen and waits, without a dialog. The former one has gone for it; it would fit,
 // and is not started again, unless he goes back to it. Once there is room the one he has picked starts by itself.
 PICTURE_TEST(RunPickedWithoutRoomWaits) {

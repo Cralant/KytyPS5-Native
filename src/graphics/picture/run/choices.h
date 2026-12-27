@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 #include "graphics/picture/base/base.h"
 #include "graphics/picture/control/automaticStart.h"
@@ -47,6 +48,9 @@ public:
 	// ---- Changes ----
 	template <class F>
 	void Change(F change) { choices_.Change(change); } // PlayerChoices::Change
+	// The sizes in the game's table of modes (Title::Written), with the level that follows from them. One step: the frames and the menu's changes both take it.
+	bool TakeWritten();             // others were written in play. True: the level is another one now
+	bool FollowWritten(int seen);   // a frame came at that level. True: it is the other mode's, and in use now
 	void RenderAt(int level); // the title was seen rendering at this level: the size Kyty counts on, until the player asks for another
 	// The Sharpening row to whoever sharpens: a Kyty upscaler does it itself (`sharpness`, in its frame message), else CAS after the game's.
 	void        PassSharpenOn();
@@ -61,7 +65,7 @@ public:
 	// ... and with the one it would be laid out to take: a size that is fixed, else the largest there is, for the game may go to it.
 	[[nodiscard]] Control::Sizes       SizesWith(const Control::Settings& s) const;
 	// Whether a height of the Render resolution row, applied now, is that size: the table is mapped, or the upscaler follows the game to it (Frames::FollowRenderSize).
-	[[nodiscard]] bool                 RowSizesUpscaler() const { return title_.Profile().render_sizes || title_.FollowsSize(); }
+	[[nodiscard]] bool                 RowSizesUpscaler() const { return title_.Profile().render_sizes || title_.FollowsSize() || title_.WritesInPlay(); }
 	// The height that the game's own upscaling pass writes, where Kyty's takes that pass's place and "Upscale to" therefore changes nothing: the pass writes less than 4K.
 	// 0: another way, or no frame has shown it yet.
 	[[nodiscard]] int                  PassLines() const;
@@ -83,6 +87,7 @@ private:
 	[[nodiscard]] bool           AtLastPassWith(const Control::Settings& s) const;
 
 	Title&                   title_;
+	std::mutex               written_; // TakeWritten, FollowWritten
 	const Emulator&          emulator_;
 	Control::PlayerChoices   choices_;
 	Control::AutomaticStart  automatic_;

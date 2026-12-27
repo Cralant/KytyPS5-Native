@@ -476,7 +476,7 @@ bool TableAt4k() {
 }
 
 bool RrLive(RrBackend b) {
-	return (b == RrBackend::Live && Loader::LiveRenderScale::Changes()) || b == RrBackend::Step || b == RrBackend::Bounds ||
+	return (b == RrBackend::Live && Loader::LiveRenderScale::Changes()) || (b == RrBackend::Mode && Loader::RenderModeTable::State().live) || b == RrBackend::Step || b == RrBackend::Bounds ||
 	       (b == RrBackend::Tier && Loader::RenderFixedTier::State().plan_h == 0) ||
 	       (b == RrBackend::Table && TableAt4k());
 }
@@ -735,7 +735,7 @@ void RrApply(const RrView& v, const RR::Choice& c) {
 	} else if (v.backend == RrBackend::Step) {
 		Loader::RenderStepTable::Request(static_cast<int>(c.kind), c.value);
 	} else if (v.backend == RrBackend::Mode) {
-		Loader::RenderModeTable::Request(static_cast<int>(c.kind), c.value); // (the next start's)
+		Loader::RenderModeTable::Request(static_cast<int>(c.kind), c.value); // (not live: the next start's)
 	} else if (v.backend == RrBackend::Bounds) {
 		Loader::RenderDrsBounds::Request(static_cast<int>(c.kind), c.value, c.floor);
 	} else if (v.backend == RrBackend::Tier) {
@@ -1121,11 +1121,12 @@ std::string UpscalingNote(UpscalingItem item) {
 			       (gt7 ? "01.710.000." : "01.007.000.");
 		}
 		if (gt7) {
-			return n + "From the next start: the game sizes its render targets when it starts. Its own size is 3840x2160 "
+			return n + (v.live ? "Changes now." : "From the next start: the game sizes its render targets when it starts, or it is in VR.") + " Its own size is 3840x2160 "
 			           "(checkerboard); smaller sizes only, the output stays 4K. Photo mode and Scapes keep their own sizes.";
 		}
 		if (v.backend == RrBackend::Mode) {
-			return n + "From the next start: the game sizes its render targets when it starts. Scale: a share of the Performance "
+			return n + (v.live ? "Changes now: the game builds its render targets again (a short pause)." : "From the next start: the game sizes its render targets when it starts.") +
+			           " Scale: a share of the Performance "
 			           "mode's 1440p (the Cinematic mode keeps native 4K). Fixed: that height in the Performance and the Cinematic "
 			           "mode. The output stays 4K; the game's own TAA scales up.";
 		}
