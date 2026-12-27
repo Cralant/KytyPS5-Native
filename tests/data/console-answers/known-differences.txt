@@ -1,0 +1,118 @@
+# Rows we answer differently from the console today, each with its gap and the reason. When a fix makes a row right, the
+# test fails until its line here is gone. A row that must stay different says "on purpose".
+# G328 is the gap of this test itself.
+#
+# row | gap | reason
+
+# ---- libSceRtc ----
+rtc-day-of-week-0-13-1 | G336 | the console looks at the month before the year
+rtc-time-t-1969 | G336 | a date before 1970 is OK with 0 here, an error with 0 there
+rtc-filetime-1600 | G336 | a date before 1601 is OK with 0 here, an error with 0 there
+rtc-compare-less | G336 | sceRtcCompareTick is missing: every comparison says equal
+rtc-compare-greater | G336 | sceRtcCompareTick is missing: every comparison says equal
+rtc-compare-equal | G336 | sceRtcCompareTick is missing: equal only by accident
+rtc-add-month-31-january | G336 | sceRtcTickAddMonths is missing: the result is never written
+rtc-add-year-29-february | G336 | sceRtcTickAddYears is missing: the result is never written
+rtc-format-zone-1440 | G336 | a zone of a whole day is refused there
+rtc-parse-no-zone | G336 | a text without a zone is refused there
+rtc-parse-space | G345 | refused by both, with 0x80b50007 there and 0x80b50003 here
+
+# ---- User and system service ----
+user-initialize-again | G336 | a second initialize is refused there
+user-name-is-padded | G345 | the whole buffer is cleared behind the name there
+user-event-null | G345 | a null event ends the emulator
+system-no-event | G345 | the event is cleared although there is none; the console leaves it alone
+system-param-1000 | G89 | an unknown parameter is refused there
+system-param-1001 | G89 | an unknown parameter is refused there
+system-param-2147483647 | G89 | an unknown parameter is refused there
+param-refused-0 | G89 | an unknown parameter is refused there
+param-refused-6 | G89 | an unknown parameter is refused there
+param-refused-7 | G89 | an unknown parameter is refused there
+param-refused-8 | G89 | an unknown parameter is refused there
+param-101 | G89 | 0 here, the setting's default there
+param-102 | G89 | 0 here, the setting's default there
+param-103 | G89 | 0 here, the setting's default there
+param-104 | G89 | 0 here, the setting's default there
+param-107 | G89 | 0 here, the setting's default there
+param-210 | G89 | 0 here, the setting's default there
+dialog-initialize-again | G345 | a second initialize is refused there
+
+# ---- Pad ----
+ext-pad-information | G336 | refused there for a standard controller; OK with nothing written here
+keyboard-open-again | G345 | a keyboard that is open already is refused there
+keyboard-open-bad-user | G345 | an unknown user is refused there
+
+# ---- Network ----
+netctl-check-calls-nobody | G342 | a new callback is called at the first check; there only when the state changes
+netctl-result-2 | G342 | only event 1 has a result there
+netctl-result-3 | G342 | only event 1 has a result there
+netctl-nat-bad-size | G342 | a record of the wrong size ends the emulator
+address-v4-trailing-space | G342 | a blank behind an IPv4 address is accepted there
+address-null-output | G342 | a null output is not an error there
+text-of-ipv6-loopback | G336 | our family number is given to the host's inet_ntop, which has another one for IPv6
+udp-receive-short-address | G342 | a sender's address is cut to the room given there; refused here, and the datagram is lost to the title
+udp-send-address-size-8 | G342 | an address record that is too short is refused there
+
+# ---- Sound jobs ----
+ajm-register-0-again | G345 | a codec registered twice is refused there
+ajm-register-1-again | G345 | a codec registered twice is refused there
+ajm-register-2-again | G345 | a codec registered twice is refused there
+ajm-register-3 | G345 | codec 3 can be registered there
+ajm-register-3-again | G345 | codec 3 can be registered there, once
+
+# ---- Kernel: locks ----
+mutexattr-default-type | G343 | scePthreadMutexattrGettype is missing: the type is never written
+mutexattr-type-1 | G343 | scePthreadMutexattrGettype is missing: the type is never written
+mutexattr-type-2 | G343 | scePthreadMutexattrGettype is missing: the type is never written
+mutexattr-type-3 | G343 | scePthreadMutexattrGettype is missing: the type is never written
+mutexattr-type-4 | G343 | scePthreadMutexattrGettype is missing: the type is never written
+mutex-4-trylock-by-its-holder | G331 | EINVAL there for an adaptive mutex, EBUSY here
+barrier-init | G343 | thread barriers are missing
+gone-condition-signal | G330 | a destroyed condition is made new by the next call
+gone-condition-destroy-again | G330 | a destroyed condition is made new by the next call
+gone-rwlock-tryrdlock | G330 | a destroyed lock is made new by the next call
+gone-rwlock-destroy-again | G330 | a destroyed lock is made new by the next call
+writer-timedwrlock | G331 | ETIMEDOUT after the wait there, EDEADLK at once here
+writer-timedrdlock | G331 | ETIMEDOUT after the wait there, succeeds here
+attr-mutex-destroy-never-made | G326 | ends the emulator
+attr-mutex-protocol-3 | G326 | ends the emulator
+attr-thread-detach-100 | G326 | ends the emulator
+attr-thread-inherit-1 | G326 | ends the emulator
+attribute-default-stack | G331 | on purpose: part of our own code runs on a title's stack, 64 KiB would be too small
+signal-zero | G331 | a count of 0 is refused there
+deleted-wait | G330 | waits for ever on the freed semaphore
+
+# ---- Kernel: the rest ----
+file-close-bad | G331 | EBADF there, EPERM here
+file-read-bad | G331 | EBADF there, EPERM here
+file-open-null | G345 | EFAULT there, EINVAL here
+memory-unmap-null | G329 | EINVAL there, EACCES here
+unmap-not-mapped | G329 | nothing to unmap is not an error there
+memory-query-past-the-end | G345 | a buffer larger than the record is accepted there
+event-all-in-order | G331 | events are reported in the order they were triggered there, in the order they were added here
+event-one-first | G331 | events are reported in the order they were triggered there, in the order they were added here
+address-wait-changed | G325 | EAGAIN there when the value has changed already, OK here
+local-time-in-summer | G321 | today's summer time is used for every date
+priority-max-policy-0 | G345 | an unknown policy is refused there
+priority-min-policy-0 | G345 | an unknown policy is refused there
+priority-max-policy-2 | G345 | an unknown policy is refused there
+priority-min-policy-2 | G345 | an unknown policy is refused there
+priority-max-policy-99 | G345 | an unknown policy is refused there
+priority-min-policy-99 | G345 | an unknown policy is refused there
+
+# ---- System modules ----
+module-0008 | G344 | the console does not know this module; every number is accepted here
+module-0033 | G344 | the console does not know this module; every number is accepted here
+module-0097 | G344 | the console does not know this module; every number is accepted here
+module-003b | G344 | the console does not know this module; every number is accepted here
+module-011b | G344 | the console does not know this module; every number is accepted here
+module-loaded-0 | G344 | the console does not know this module; every number is accepted here
+module-loaded-7fff | G344 | the console does not know this module; every number is accepted here
+module-0080-1-isloaded-before | G344 | the console does not know this module; every number is accepted here
+module-0080-2-load | G344 | the console does not know this module; every number is accepted here
+module-0080-3-isloaded-after-load | G344 | the console does not know this module; every number is accepted here
+module-0080-4-unload | G344 | the console does not know this module; every number is accepted here
+module-0080-5-isloaded-after-unload | G344 | the console does not know this module; every number is accepted here
+
+# ---- Command buffers ----
+command-write-address-record | G328 | on purpose: we keep the commands in a list of our own, the buffer only shows how full it is

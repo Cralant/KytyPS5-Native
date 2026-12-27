@@ -1,0 +1,115 @@
+# Single answers of other consoles, typed in by hand as test values. The last field of a row names its source:
+#
+# frankea-13.40     PS5 13.40, called inside a retail title (AnyPS5 PR 10077, ids 0 to 2048 asked twice). The best kind there is.
+# hugodearaujo-13.60  PS5 13.60, a program of its own (hugodearaujo, AnyPS5 PRs 4080, 4153 and 4158).
+# orezraey-13.60    PS5 13.60, a program of its own (orezraey, AnyPS5 PRs 9058, 10177, 11195 and 11230, with logs).
+# nodex0-13.40      PS5 13.40, a program of its own (nodex0, AnyPS5 PR 24743, with logs).
+# ionut27001-12.70  PS5 12.70, a program of its own (ionut27001, AnyPS5 PR 7539, with logs).
+# payload-13.59     PS5 13.59, three runs of a homebrew title with two controllers of the standard kind (AnyPS5's notes on libScePad).
+# kali113-13.590    PS5 13.590.001, a program of its own (kali113, AnyPS5 PR on the order of triggered events).
+# xxpbsxx-11.60     PS5 11.60, a program of its own (xXPBSXx, AnyPS5's notes on libkernel and PR 33151).
+# spluton-12.00     PS5 12.000.043, a system process and a retail title, the same in both (spluton, AnyPS5 issue 15725).
+#
+# id | NID name | arguments | return | outputs | source          (the format is described in README.md)
+
+# Values that follow a user's setting were at their defaults on that console.
+group system-parameters
+param-refused-0 | fZo48un7LK4 sceSystemServiceParamGetInt | 0 out:16*a5 | 0x80a10003 | 1=kept | frankea-13.40
+param-refused-6 | fZo48un7LK4 sceSystemServiceParamGetInt | 6 out:16*a5 | 0x80a10003 | 1=kept | frankea-13.40
+param-refused-7 | fZo48un7LK4 sceSystemServiceParamGetInt | 7 out:16*a5 | 0x80a10003 | 1=kept | frankea-13.40
+param-refused-8 | fZo48un7LK4 sceSystemServiceParamGetInt | 8 out:16*a5 | 0x80a10003 | 1=kept | frankea-13.40
+param-100 | fZo48un7LK4 sceSystemServiceParamGetInt | 100 out:16*a5 | 0 | 1=00000000 | frankea-13.40
+param-101 | fZo48un7LK4 sceSystemServiceParamGetInt | 101 out:16*a5 | 0 | 1=01000000 | frankea-13.40
+param-102 | fZo48un7LK4 sceSystemServiceParamGetInt | 102 out:16*a5 | 0 | 1=02000000 | frankea-13.40
+param-103 | fZo48un7LK4 sceSystemServiceParamGetInt | 103 out:16*a5 | 0 | 1=64000000 | frankea-13.40
+param-104 | fZo48un7LK4 sceSystemServiceParamGetInt | 104 out:16*a5 | 0 | 1=02020200 | frankea-13.40
+param-107 | fZo48un7LK4 sceSystemServiceParamGetInt | 107 out:16*a5 | 0 | 1=64000000 | frankea-13.40
+param-208 | fZo48un7LK4 sceSystemServiceParamGetInt | 208 out:16*a5 | 0 | 1=00000000 | frankea-13.40
+param-210 | fZo48un7LK4 sceSystemServiceParamGetInt | 210 out:16*a5 | 0 | 1=47000000 | frankea-13.40
+
+# A destroyed object is marked: every later call gives EINVAL until it is made again.
+group destroyed-mutex
+gone-mutex-init | cmo1RIYva9o scePthreadMutexInit | &mutex null "test" | 0 | | hugodearaujo-13.60
+gone-mutex-destroy | 2Of0f+3mhhE scePthreadMutexDestroy | &mutex | 0 | | hugodearaujo-13.60
+gone-mutex-destroy-again | 2Of0f+3mhhE scePthreadMutexDestroy | &mutex | 0x80020016 | | hugodearaujo-13.60
+
+group destroyed-condition
+gone-condition-init | 2Tb92quprl0 scePthreadCondInit | &cond null "test" | 0 | | orezraey-13.60
+gone-condition-destroy | g+PZd2hiacg scePthreadCondDestroy | &cond | 0 | | orezraey-13.60
+gone-condition-signal | kDh-NfxgMtE scePthreadCondSignal | &cond | 0x80020016 | | orezraey-13.60
+gone-condition-destroy-again | g+PZd2hiacg scePthreadCondDestroy | &cond | 0x80020016 | | orezraey-13.60
+
+group destroyed-rwlock
+gone-rwlock-init | 6ULAa0fq4jA scePthreadRwlockInit | &lock null "test" | 0 | | hugodearaujo-13.60
+gone-rwlock-destroy | BB+kb08Tl9A scePthreadRwlockDestroy | &lock | 0 | | hugodearaujo-13.60
+gone-rwlock-tryrdlock | XD3mDeybCnk scePthreadRwlockTryrdlock | &lock | 0x80020016 | | hugodearaujo-13.60
+gone-rwlock-destroy-again | BB+kb08Tl9A scePthreadRwlockDestroy | &lock | 0x80020016 | | hugodearaujo-13.60
+
+group static-rwlock
+static-rwlock-first-rdlock | Ox9i0c7L5w0 scePthreadRwlockRdlock | &never_made | 0 | | hugodearaujo-13.60
+static-rwlock-unlock | +L98PIbGttk scePthreadRwlockUnlock | &never_made | 0 | | hugodearaujo-13.60
+
+# The wait is 100 ms; the console took that long too.
+group rwlock-held-for-writing
+writer-init | 6ULAa0fq4jA scePthreadRwlockInit | &lock null "test" | 0 | | orezraey-13.60
+writer-lock | mqdNorrB+gI scePthreadRwlockWrlock | &lock | 0 | | orezraey-13.60
+writer-timedwrlock | adh--6nIqTk scePthreadRwlockTimedwrlock | &lock 100000 | 0x8002003c | | orezraey-13.60
+writer-timedrdlock | iPtZRWICjrM scePthreadRwlockTimedrdlock | &lock 100000 | 0x8002003c | | orezraey-13.60
+
+group attributes
+attr-mutex-destroy-never-made | smWEktiyyG0 scePthreadMutexattrDestroy | &zeros | 0x80020016 | | hugodearaujo-13.60
+attr-mutex-init | F8bUHwAG284 scePthreadMutexattrInit | &mutexattr | 0 | | hugodearaujo-13.60
+attr-mutex-protocol-3 | 1FGvU0i9saQ scePthreadMutexattrSetprotocol | &mutexattr 3 | 0x80020016 | | hugodearaujo-13.60
+attr-thread-init | nsYoNRywwNg scePthreadAttrInit | &attr | 0 | | hugodearaujo-13.60
+attr-thread-detach-100 | -Wreprtu0Qs scePthreadAttrSetdetachstate | &attr 100 | 0x80020016 | | hugodearaujo-13.60
+attr-thread-inherit-1 | eXbUSpEaTsA scePthreadAttrSetinheritsched | &attr 1 | 0x8002002d | | hugodearaujo-13.60
+
+group semaphore-signal
+signal-create | 188x57JYp0g sceKernelCreateSema | &sema "test" 0 1 8 null | 0 | | orezraey-13.60
+signal-zero | 4czppHBiriw sceKernelSignalSema | $sema 0 | 0x80020016 | | orezraey-13.60
+
+# A group of its own: today the call reads freed memory, and what comes after it in the same process means nothing.
+group deleted-semaphore
+deleted-create | 188x57JYp0g sceKernelCreateSema | &sema "test" 1 1 10 null | 0 | | xxpbsxx-11.60
+deleted-delete | R1Jvn8bSCW8 sceKernelDeleteSema | $sema | 0 | | xxpbsxx-11.60
+deleted-wait | Zxa0VhQVTsk sceKernelWaitSema | $sema 1 inout:e8030000 | 0x80020003 | 2=kept | xxpbsxx-11.60
+
+# Triggered 2, 1, 3: that is the order they are reported in, and one that was reported goes behind the others.
+group event-order
+event-create | D0OdFMjp46I sceKernelCreateEqueue | &queue "test" | 0 | | kali113-13.590
+event-add-1 | 4R6-OvI2cEA sceKernelAddUserEvent | $queue 1 | 0 | | kali113-13.590
+event-add-2 | 4R6-OvI2cEA sceKernelAddUserEvent | $queue 2 | 0 | | kali113-13.590
+event-add-3 | 4R6-OvI2cEA sceKernelAddUserEvent | $queue 3 | 0 | | kali113-13.590
+event-trigger-2 | F6e0kwo4cnk sceKernelTriggerUserEvent | $queue 2 0 | 0 | | kali113-13.590
+event-trigger-1 | F6e0kwo4cnk sceKernelTriggerUserEvent | $queue 1 0 | 0 | | kali113-13.590
+event-trigger-3 | F6e0kwo4cnk sceKernelTriggerUserEvent | $queue 3 0 | 0 | | kali113-13.590
+event-all-in-order | fzyMKs9kim0 sceKernelWaitEqueue | $queue out:96 3 out:4 in:00000000 | 0 | 1=0200000000000000................................................0100000000000000................................................0300000000000000................................................ 3=03000000 | kali113-13.590
+event-one-first | fzyMKs9kim0 sceKernelWaitEqueue | $queue out:32 1 out:4 in:00000000 | 0 | 1=0200000000000000................................................ 3=01000000 | kali113-13.590
+event-one-second | fzyMKs9kim0 sceKernelWaitEqueue | $queue out:32 1 out:4 in:00000000 | 0 | 1=0100000000000000................................................ 3=01000000 | kali113-13.590
+
+group wait-on-address
+address-wait-changed | Hc4CaR6JBL0 sceKernelSyncOnAddressWait | in:0100000000000000 2 in:e8030000 | 0x80020023 | | xxpbsxx-11.60
+
+group kernel-odds
+unmap-not-mapped | cQke9UuBQOk sceKernelMunmap | 0x4000 0x4000 | 0 | | nodex0-13.40
+clock-id-3 | QBi7HCK03hw sceKernelClockGettime | 3 out:16 | 0x80020016 | 1=kept | spluton-12.00
+clock-id-6 | QBi7HCK03hw sceKernelClockGettime | 6 out:16 | 0x80020016 | 1=kept | spluton-12.00
+clock-id-22 | QBi7HCK03hw sceKernelClockGettime | 22 out:16 | 0x80020016 | 1=kept | spluton-12.00
+
+# Central European time in January: the standard offset and no summer time, whatever today's date is.
+group kernel-local-time-winter TZ=CET-1CEST,M3.5.0,M10.5.0/3
+local-time-in-winter | -o5uEDpN+oY sceKernelConvertUtcToLocaltime | 1767225600 out:8 out:64 out:64 | 0 | 1=10c7556900000000 2=................100e000000000000 3=any | xxpbsxx-11.60
+
+# The text is followed by zeros up to the size given.
+group address-text-ipv6
+text-of-ipv6-loopback | 5jRCs2axtr4 inet_ntop | 28 in:00000000000000000000000000000001 out:1024*5a 1024 | arg2 | 2=3a3a3100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 | ionut27001-12.70
+
+# The size counts the path as it was before "." and ".." were taken out.
+group uri
+uri-size | IWalAn-guFs sceHttpUriParse | null "https://user:secret@example.com:8443/a/./b/../c?x=1&y=2#top" null inout:cdab000000000000 0 | 0 | 3=3800000000000000 | orezraey-13.60
+uri-open-bracket | IWalAn-guFs sceHttpUriParse | null "http://[::1/" null inout:cdab000000000000 0 | 0x80433060 | 3=kept | orezraey-13.60
+
+group pad-extended
+ext-pad-init | hv1luiJrqQM scePadInit | | 0 | | payload-13.59
+ext-pad-open | xk0AcarP3V4 scePadOpen | user 0 0 null | any -> pad | | payload-13.59
+ext-pad-information | hGbf2QTBmqc scePadGetExtControllerInformation | $pad out:64 | 0x80920101 | 1=any | payload-13.59

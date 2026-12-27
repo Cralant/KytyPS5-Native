@@ -969,6 +969,13 @@ target_link_libraries(net_resolver_tests kyty_test_gtest)
 add_kyty_full_emulator_test(user_service_tests "${KYTY_TESTS_DIR}/UserServiceTests.cpp")
 target_link_libraries(user_service_tests kyty_test_gtest)
 
+# Our libraries' answers beside a real console's; forks a child per group of calls.
+if (NOT WIN32)
+	add_kyty_full_emulator_test(console_answer_tests "${KYTY_TESTS_DIR}/ConsoleAnswerTests.cpp")
+	target_link_libraries(console_answer_tests kyty_test_gtest)
+	target_compile_definitions(console_answer_tests PRIVATE KYTY_CONSOLE_ANSWERS="${KYTY_TESTS_DIR}/data/console-answers")
+endif()
+
 add_executable(dlss_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DlssTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlss.cpp")
@@ -1110,6 +1117,9 @@ if(BUILD_TESTING)
 	add_test(NAME rtc COMMAND $<TARGET_FILE:rtc_tests>)
 	add_test(NAME playgo COMMAND $<TARGET_FILE:playgo_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
+	if (TARGET console_answer_tests)
+		add_test(NAME console_answers COMMAND $<TARGET_FILE:console_answer_tests>)
+	endif()
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	add_test(NAME shader_recompiler_tessellation
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --tessellation-only)
@@ -1274,6 +1284,9 @@ if(BUILD_TESTING)
 	endif()
 	if(TARGET web_client_tests)
 		add_dependencies(kyty_tests web_client_tests)
+	endif()
+	if(TARGET console_answer_tests)
+		add_dependencies(kyty_tests console_answer_tests)
 	endif()
 	if(TARGET game_patch_tests)
 		add_dependencies(kyty_tests game_patch_tests)
