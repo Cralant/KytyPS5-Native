@@ -28,15 +28,16 @@ struct Fixture {
 	uint32_t                  instance = 0;
 	uint32_t                  channels;
 	uint32_t                  mapping_family = 0;
+	uint32_t                  codec          = 24;
 	std::array<uint8_t, 4096> batch_data {};
 	AjmBatchInfo              batch {};
 
 	explicit Fixture(uint32_t channels = 1, AjmSampleEncoding encoding = AjmSampleEncoding::S16,
-	                 uint64_t flags = 0x1000, uint32_t mapping_family = 0)
-	    : channels(channels), mapping_family(mapping_family) {
-		Check(AjmInstanceCreate(1, 24, flags | channels | (uint64_t(encoding) << 7), &instance) ==
+	                 uint64_t flags = 0x1000, uint32_t mapping_family = 0, uint32_t codec = 24)
+	    : channels(channels), mapping_family(mapping_family), codec(codec) {
+		Check(AjmInstanceCreate(1, codec, flags | channels | (uint64_t(encoding) << 7), &instance) ==
 		          OK,
-		      "create Opus instance");
+		      "create an instance");
 		Initialize();
 	}
 	~Fixture() { AjmInstanceDestroy(1, instance); }
@@ -55,10 +56,11 @@ struct Fixture {
 
 	void Initialize(int32_t expected = OK) {
 		AjmDecOpusInitializeParameters params {channels, 48000, mapping_family};
+		if (codec == 23) params = {0, channels, 44100}; // (three words as well: format, channels, rate)
 		AjmSidebandResult              result {};
 		AjmBatchJobInitialize(Batch(), instance, &params, sizeof(params), &result);
 		Run();
-		Check(result.result == expected, "initialize Opus instance");
+		Check(result.result == expected, "initialize an instance");
 	}
 
 	void Parameters(float ratio, uint32_t flags, float change = 0, bool extended = false) {
@@ -447,6 +449,214 @@ void SurroundFamily(uint32_t channels) {
 	}
 }
 
+// Codec 23. A sample of the input, and what the output has to have at frame `at` of it, both in 16-bit units.
+int16_t PcmIn(size_t frame, uint32_t channel) {
+	return static_cast<int16_t>(9000 * std::sin(static_cast<double>(frame) * 0.031 * (1 + channel * 0.2) + channel));
+}
+
+void CheckPcm(const uint8_t* out, size_t frame, uint32_t channels, AjmSampleEncoding encoding, double at, size_t frames) {
+	for (uint32_t c = 0; c < channels; ++c) {
+		const auto* src = out + (frame * channels + c) * AjmBytesPerSample(encoding);
+		double      got = 0;
+		if (encoding == AjmSampleEncoding::S16) {
+			int16_t v;
+			std::memcpy(&v, src, sizeof(v));
+			got = v;
+		} else if (encoding == AjmSampleEncoding::S32) {
+			int32_t v;
+			std::memcpy(&v, src, sizeof(v));
+			got = v / 65536.0;
+		} else {
+			float v;
+			std::memcpy(&v, src, sizeof(v));
+			got = v * 32768.0;
+		}
+		const auto   first = static_cast<size_t>(at);
+		const double a     = PcmIn(first, c), b = PcmIn(std::min(first + 1, frames - 1), c);
+		Check(std::abs(got - (a + (b - a) * (at - static_cast<double>(first)))) <= 1.01, "a PCM sample is not where the ratio puts it");
+	}
+}
+
+// Rates up and down, whole and in pieces that end inside a frame, with an output of less than what they give: the same sound, once. A job gives all that lies
+// inside its input, so past the last frame of a piece it repeats that frame.
+void PcmRates(uint32_t channels, AjmSampleEncoding encoding) {
+	constexpr size_t     frames       = 6500; // (more than the resampler takes of a decoder at once)
+	const size_t         sample_bytes = channels * AjmBytesPerSample(encoding);
+	std::vector<int16_t> in(frames * channels);
+	for (size_t i = 0; i < in.size(); ++i) in[i] = PcmIn(i / channels, static_cast<uint32_t>(i % channels));
+	const auto*  bytes = reinterpret_cast<const uint8_t*>(in.data());
+	const size_t size  = in.size() * 2;
+	for (const float ratio: {0.91875f, 1.0f, 1.0884354f, 0.5f, 2.0f}) {
+		const auto           expected = static_cast<size_t>(std::ceil(frames / static_cast<double>(ratio)));
+		std::vector<uint8_t> out((expected + 10) * sample_bytes);
+		Fixture              whole(channels, encoding, 0x1000, 0, 23);
+		whole.Parameters(ratio, 3);
+		const auto all = whole.Decode(bytes, size, out.data(), out.size());
+		Check(all.result.result == OK && all.stream.size_consumed == static_cast<int>(size) && all.stream.size_produced == static_cast<int>(expected * sample_bytes) &&
+		          all.stream.total_decoded_samples == frames && all.frames.num_frames == 1,
+		      "a whole PCM stream");
+		for (size_t i = 0; i < expected; ++i) CheckPcm(out.data(), i, channels, encoding, static_cast<double>(i) * static_cast<double>(ratio), frames);
+
+		Fixture f(channels, encoding, 0x1000, 0, 23);
+		f.Parameters(ratio, 1);
+		std::vector<uint8_t> piece(100 * sample_bytes + 1);
+		size_t               offset = 0, given = 0;
+		for (bool ended = false;;) {
+			if (offset == size && !ended) {
+				f.Parameters(0, 2 | 8);
+				ended = true;
+			}
+			const auto r = f.Decode(offset < size ? bytes + offset : nullptr, std::min<size_t>(size - offset, 333), piece.data(), piece.size());
+			Check(r.stream.size_consumed % static_cast<int>(channels * 2) == 0, "part of a PCM frame was taken");
+			Check(f.Info().num_samples <= static_cast<int>(AjmPcmDecoder::BLOCK_FRAMES) + 1, "the resampler holds more than a block");
+			offset += static_cast<size_t>(r.stream.size_consumed);
+			for (size_t i = 0; i < static_cast<size_t>(r.stream.size_produced) / sample_bytes; ++i, ++given) {
+				CheckPcm(piece.data(), i, channels, encoding, static_cast<double>(given) * static_cast<double>(ratio), offset / (channels * 2));
+			}
+			if (ended && r.stream.size_produced == 0) break;
+			Check(r.stream.size_consumed != 0 || r.stream.size_produced != 0, "a PCM job did nothing");
+		}
+		Check(given == expected && offset == size, "PCM in pieces is as long as whole");
+	}
+	// The input runs out inside a frame, with room left.
+	Fixture              f(channels, encoding, 0x1000, 0, 23);
+	std::vector<uint8_t> out(64 * sample_bytes);
+	f.Parameters(1, 1);
+	const auto r = f.Decode(bytes, 10 * channels * 2 + 1, out.data(), out.size());
+	Check(r.result.result == AJM_RESULT_PARTIAL_INPUT && r.stream.size_consumed == static_cast<int>(10 * channels * 2) && r.stream.size_produced == static_cast<int>(10 * sample_bytes),
+	      "resampled PCM that ends inside a frame");
+}
+
+// As PPSA21480 has its sound resampled: one batch with an initialize, the ratio and 235 frames for `room` frames of output.
+constexpr float PCM_BLOCK_RATIO = 0.91875f;
+
+DecodeResult PcmBlock(Fixture& f, const std::array<int16_t, 235 * 2>& in, void* out, size_t room, uint32_t flags) {
+	const uint32_t    words[3] {0, 2, 44100};
+	AjmSidebandResult started {}, set {};
+	DecodeResult      result {};
+	auto*             batch = f.Batch();
+	AjmBatchJobInitialize(batch, f.instance, words, sizeof(words), &started);
+	AjmBatchJobSetResampleParameters(batch, f.instance, PCM_BLOCK_RATIO, flags, &set);
+	AjmBatchJobDecode(batch, f.instance, in.data(), sizeof(in), out, room * 4, &result);
+	f.Run();
+	Check(started.result == OK && set.result == OK, "a block's initialize and ratio");
+	return result;
+}
+
+std::array<int16_t, 235 * 2> PcmBlockIn(size_t from) {
+	std::array<int16_t, 235 * 2> in;
+	for (size_t i = 0; i < in.size(); ++i) in[i] = PcmIn(from + i / 2, static_cast<uint32_t>(i % 2));
+	return in;
+}
+
+void CheckPcmBlock(const std::array<int16_t, 256 * 2>& out, size_t from, size_t count) {
+	for (size_t i = 0; i < count; ++i) {
+		CheckPcm(reinterpret_cast<const uint8_t*>(out.data()), i, 2, AjmSampleEncoding::S16, static_cast<double>(from) + static_cast<double>(i) * static_cast<double>(PCM_BLOCK_RATIO), from + 235);
+	}
+}
+
+// Block after block of one sound: each fills its 256 frames, with both values of the flags that the title's code can give.
+void PcmBlocks() {
+	for (const uint32_t flags: {0u, 2u}) {
+		Fixture                      f(2, AjmSampleEncoding::S16, 0x1000, 0, 23);
+		std::array<int16_t, 256 * 2> out;
+		for (size_t block = 0; block < 200; ++block) {
+			const auto r = PcmBlock(f, PcmBlockIn(block * 235), out.data(), 256, flags);
+			Check(r.stream.size_produced == 256 * 4, "a block of 235 frames does not fill 256");
+			Check(r.result.result == OK && r.stream.size_consumed == 235 * 4 && r.stream.total_decoded_samples == 235, "a block's result");
+			CheckPcmBlock(out, block * 235, 256);
+		}
+		// Another channel count does not read samples held as its own.
+		(void)PcmBlock(f, PcmBlockIn(0), out.data(), 100, flags);
+		f.channels = 1;
+		f.Initialize();
+		const std::array<int16_t, 4> mono {5, 6, 7, 8};
+		f.Parameters(1, flags);
+		Check(f.Decode(mono.data(), sizeof(mono), out.data(), sizeof(out)).stream.size_produced == sizeof(mono) && std::equal(mono.begin(), mono.end(), out.begin()), "PCM with another channel count");
+	}
+}
+
+// After a block that came short the title asks for the bytes that are missing in a second batch: an initialize again, and the same input (AnyPS5 PR 6841). That is no
+// new sound: it begins with the input's first frame, and the block after it is whole.
+void PcmRetry() {
+	for (const uint32_t flags: {0u, 2u}) {
+		Fixture                      f(2, AjmSampleEncoding::S16, 0x1000, 0, 23);
+		std::array<int16_t, 256 * 2> out;
+		for (size_t block = 0; block < 50; ++block) {
+			const auto in = PcmBlockIn(block * 235);
+			auto       r  = PcmBlock(f, in, out.data(), 254, flags);
+			Check(r.result.result == AJM_RESULT_NOT_ENOUGH_ROOM && r.stream.size_produced == 254 * 4, "a block with room for 254 frames");
+			CheckPcmBlock(out, block * 235, 254);
+			r = PcmBlock(f, in, out.data(), 2, flags);
+			Check(r.stream.size_produced == 2 * 4, "the retry gives what it has room for");
+			CheckPcmBlock(out, block * 235, 2);
+		}
+		const auto r = PcmBlock(f, PcmBlockIn(777), out.data(), 256, flags);
+		Check(r.stream.size_consumed == 235 * 4 && r.stream.size_produced == 256 * 4, "the block after a retry is not whole");
+		CheckPcmBlock(out, 777, 256);
+	}
+}
+
+// Behind the last sample of a trimmed stream the input is taken without sound: a title that gives it until none is left comes to an end.
+void PcmTrimmed() {
+	std::vector<int16_t> in(300 * 2);
+	for (size_t i = 0; i < in.size(); ++i) in[i] = PcmIn(i / 2, static_cast<uint32_t>(i % 2));
+	const auto*  bytes = reinterpret_cast<const uint8_t*>(in.data());
+	const size_t size  = in.size() * 2;
+	for (const float ratio: {1.0f, 0.5f, 2.0f}) {
+		for (const size_t room: {7u, 1000u}) {
+			Fixture f(2, AjmSampleEncoding::S16, 0x1000, 0, 23);
+			f.Gapless(100, 10);
+			f.Parameters(ratio, 1);
+			std::vector<int16_t> out(room * 2);
+			size_t               offset = 0, given = 0;
+			for (int job = 0; job < 1000 && (offset < size || job < 60); ++job) {
+				const auto r = f.Decode(offset < size ? bytes + offset : nullptr, size - offset, out.data(), out.size() * 2);
+				for (size_t i = 0; i < static_cast<size_t>(r.stream.size_produced) / 4; ++i, ++given) {
+					CheckPcm(reinterpret_cast<const uint8_t*>(out.data()), i, 2, AjmSampleEncoding::S16, 10 + static_cast<double>(given) * static_cast<double>(ratio), 110);
+				}
+				Check(offset == size || r.stream.size_consumed != 0 || r.stream.size_produced != 0, "a job of a trimmed stream took nothing and gave nothing");
+				offset += static_cast<size_t>(r.stream.size_consumed);
+			}
+			Check(offset == size && given == static_cast<size_t>(100 / ratio), "a trimmed stream is not taken whole or has another length");
+			const auto after = f.Decode(bytes, size, out.data(), out.size() * 2);
+			Check(after.stream.size_consumed == static_cast<int>(size) && after.stream.size_produced == 0, "input behind the end of a trimmed stream is not taken");
+		}
+	}
+}
+
+// A reset job forgets what the resampler held and that the end was said.
+void PcmReset() {
+	Fixture                      f(2, AjmSampleEncoding::S16, 0x1000, 0, 23);
+	std::array<int16_t, 256 * 2> out;
+	f.Parameters(1, 2);
+	(void)f.Decode(PcmBlockIn(0).data(), 235 * 4, out.data(), 10 * 4);
+	Check(f.Info().num_samples > 0, "nothing is held");
+	AjmSidebandResult result {};
+	AjmBatchJobClearContext(f.Batch(), f.instance, &result);
+	f.Run();
+	Check(result.result == OK && f.Info().num_samples == 0, "a reset leaves samples or the end");
+	const auto r = f.Decode(PcmBlockIn(1000).data(), 235 * 4, out.data(), sizeof(out));
+	Check(r.result.result == AJM_RESULT_PARTIAL_INPUT && r.stream.size_consumed == 235 * 4 && r.stream.size_produced == 235 * 4 && r.stream.total_decoded_samples == 235, "PCM after a reset");
+	for (size_t i = 0; i < 235; ++i) CheckPcm(reinterpret_cast<const uint8_t*>(out.data()), i, 2, AjmSampleEncoding::S16, static_cast<double>(1000 + i), 1235);
+}
+
+// A frame that lies in two input buffers, with the resampler and without.
+void PcmSplit() {
+	for (const uint64_t flags: {0x1000u, 0u}) {
+		Fixture                      f(2, AjmSampleEncoding::S16, flags, 0, 23);
+		auto                         in = PcmBlockIn(0);
+		std::array<int16_t, 256 * 2> out;
+		auto*                        bytes = reinterpret_cast<uint8_t*>(in.data());
+		AjmBuffer                    input[] {{bytes, 10}, {bytes + 10, sizeof(in) - 10}};
+		AjmBuffer                    output[] {{out.data(), sizeof(out)}};
+		DecodeResult                 result {};
+		AjmBatchJobDecodeSplit(f.Batch(), f.instance, input, 2, output, 1, &result);
+		f.Run();
+		Check(result.stream.size_consumed == sizeof(in) && result.stream.size_produced == sizeof(in) && std::equal(in.begin(), in.end(), out.begin()), "a PCM frame in two buffers");
+	}
+}
+
 void Mp3ParseFrame() {
 	// MPEG-1 Layer III, 128 kbps, 44.1 kHz, joint stereo, no CRC.
 	std::array<uint8_t, 4>  frame = {0xff, 0xfb, 0x90, 0x64};
@@ -469,7 +679,7 @@ void Mp3ParseFrame() {
 
 int main(int argc, char** argv) {
 	uint32_t context = 0;
-	Check(AjmInitialize(0, &context) == OK && context == 1 && AjmModuleRegister(context, 24, 0) == OK, "register the codec");
+	Check(AjmInitialize(0, &context) == OK && context == 1 && AjmModuleRegister(context, 24, 0) == OK && AjmModuleRegister(context, 23, 0) == OK, "register the codecs");
 	Mp3ParseFrame();
 	const auto packet = Encode(1, 1);
 	SmallOutputs(packet);
@@ -480,6 +690,17 @@ int main(int argc, char** argv) {
 			UnityMatchesWholeDecode(channels, encoding);
 		}
 	}
+	for (uint32_t channels: {1u, 2u, 8u}) {
+		for (auto encoding:
+		     {AjmSampleEncoding::S16, AjmSampleEncoding::S32, AjmSampleEncoding::Float}) {
+			PcmRates(channels, encoding);
+		}
+	}
+	PcmBlocks();
+	PcmRetry();
+	PcmTrimmed();
+	PcmReset();
+	PcmSplit();
 	RatesAndControls(packet);
 	UnbufferedAndSplit(packet);
 	ChunkedRates(Encode(1, 6), 5328, 312);
