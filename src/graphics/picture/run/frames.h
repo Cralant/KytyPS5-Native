@@ -283,7 +283,7 @@ private:
 	uint32_t               logged_jobs_ = 0; // under mutex_: KYTY_NATIVE_UPSCALER_FSR3_RESOURCES, a bit a pass
 
 	struct Told { // log lines that could come with every frame
-		FirstFew              filter {1}, render_size {3}, early_copies {2}, glints {1}, variant {2}, last_pass {3}, no_stand_in {1}, taken_back {8}, effects {2}, effects_refused {4};
+		FirstFew              filter {1}, render_size {3}, early_copies {2}, glints {1}, variant {2}, last_pass {3}, last_pass_missing {3}, no_stand_in {1}, taken_back {8}, effects {2}, effects_refused {4};
 		std::atomic<uint64_t> stand_ins {0};
 		std::atomic<unsigned> replaced_draws {0}, guides_alone {0}, effects_missed {0};
 	};

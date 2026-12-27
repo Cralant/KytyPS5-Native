@@ -464,6 +464,20 @@ PICTURE_TEST(OtherLastPassLasts) {
 	for (int i = 0; i < 10; i++) CHECK(frame(i % 2 == 0 ? "ox" : "xo") == (i == 0 ? 1 : 0));
 }
 
+PICTURE_TEST(LastPassGoesMissing) {
+	OtherPass  p;
+	const auto frame = [&p](bool seen) { // what its TAA is answered
+		p.NextFrame();
+		const bool missing = p.Missing();
+		if (seen) p.Seen();
+		return missing;
+	};
+	CHECK(!frame(true) && !frame(true) && !frame(false) && !frame(false) && !frame(false) && frame(false) && frame(false)); // the 3rd TAA in a row after which none came
+	CHECK(frame(true) && !frame(true) && !frame(false) && !frame(true));
+	p.Forget();
+	CHECK(!frame(false) && !frame(false));
+}
+
 PICTURE_TEST(HandoverCamera) {
 	Way w;
 	w.pass.display_scene  = true;

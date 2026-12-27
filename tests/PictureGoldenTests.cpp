@@ -1183,6 +1183,21 @@ void CompositeNotDrawnYet() {
 	g.Play(62, "the first last pass");
 	g.Play(63, "the helper is asked for");
 }
+void CompositePassGoesMissing() { // (a menu without it, or the game now draws one that the profile does not know)
+	CompositeGame g;
+	g.Start();
+	g.Play(61, "upscaled");
+	for (uint64_t n = 62; n < 64; n++) {
+		NextFrame();
+		Unrecorded([&] { g.taa.Dispatch(n); });
+	}
+	NextFrame();
+	Step(FrameName(64, "TAA, the third in a row without a last pass"), [&] { g.taa.Dispatch(64); });
+	NextFrame();
+	Step(FrameName(65, "TAA, the game keeps it now"), [&] { g.taa.Dispatch(65); });
+	g.Play(66, "the last pass is back");
+	g.Play(67, "upscaled again");
+}
 void CompositeComputeRing() {
 	CompositeGame g;
 	g.Start();
@@ -2134,6 +2149,7 @@ const std::vector<Case>& Cases() {
 		    {"composite_turns", "turns with the game's own upscaler", table, With(planned, With(fsr3, With(guides, {"KYTY_NATIVE_UPSCALER_AB=0.02"}))),
 		     CompositeTurns},
 		    {"composite_not_drawn_yet", "the start waits for the first last pass", table, With(planned, fsr3), CompositeNotDrawnYet},
+		    {"composite_pass_missing", "the last pass is not drawn any more for a while", table, With(planned, fsr3), CompositePassGoesMissing},
 		    {"composite_calibrating", "a TAA whose measurement ends while the game runs", table, With(planned, With(fsr3, guides)), CompositeCalibrating, false, true},
 		    {"composite_compute_ring", "a TAA on a compute ring", table, With(planned, fsr3), CompositeComputeRing},
 		    {"composite_hdr_guides", "HDR with frame generation", table, With(planned, With(fsr3, guides)), CompositeHdrGuides},

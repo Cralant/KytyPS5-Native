@@ -71,8 +71,8 @@ AdmissionFacts Frames::AdmissionNow() const {
 	f.chosen  = choices_.Upscales();
 	f.checked = title_.Verified();
 	f.run     = upscaler_.Session().Now();
-	// (which of a title's two last passes it draws decides how the upscaler is told about colours)
-	f.starts_later = title_.Profile().LastPassHasHdr() && choices_.UpscalesAtLastPass() && !title_.LastPassSeen();
+	// (without its last pass nothing would be upscaled; and which of two a title draws decides how the upscaler is told about colours)
+	f.starts_later = choices_.UpscalesAtLastPass() && !title_.LastPassSeen();
 	return f;
 }
 AdmissionFacts Frames::Unchecked() const {
@@ -322,6 +322,10 @@ bool Frames::OtherLastPass() {
 // Whether the last pass will be able to give this frame to the upscaler: a TAA that is dropped for nothing shows a jittering scene.
 bool Frames::LastPassCanTake(const Frame& s) {
 	if (OtherLastPass()) return false;
+	if (other_pass_.Missing()) { // (a menu without it, or a pass that the profile does not know: the game's TAA stays until one is drawn again)
+		if (told_.last_pass_missing()) LogJson("{\"event\":\"last_pass_missing\",\"invocation\":%llu}", Ull(s.id));
+		return false;
+	}
 	const auto& output = s.res[kOutput].t;
 	const Size  render = s.n.render;
 	const bool  whole  = render == Gpu::SizeOf(output); // (the TAA scales nothing itself)

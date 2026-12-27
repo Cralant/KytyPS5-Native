@@ -56,6 +56,7 @@ bool Frames::TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uin
 	// the upscaler, which asks under the lock what is owed before it lets the images go.
 	const QuietLock      lock(mutex_);
 	const LastPassChange change(*this, written);
+	other_pass_.Seen();
 	const bool           taken = TakeLastPass({.packet = packet, .shader = ps, .ud = ud, .have = have}, pass, out, replacement_ud, written);
 	// What this frame's TAA has handed over ends with this pass, taken or not: the next frame may have no TAA of its own.
 	handover_.PassEnds();
