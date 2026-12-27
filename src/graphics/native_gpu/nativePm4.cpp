@@ -7005,11 +7005,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		const uint32_t        body_count = size - 1u;
 		const uint32_t        op         = (pk[0] >> 8u) & 0xffu;
 		const uint32_t* const bptr       = pk.data() + 1;
-		// Shadow mode drops guest waits: native IBs run one at a time and to completion before
-		// Kyty records the same DCB, and Kyty's Vulkan path does the real synchronization. Passing
-		// a wait through would hang the gfx ring on a label that Kyty only writes later. The
-		// condition is still evaluated against guest memory now, so the stats show which waits a
-		// primary (non-shadow) native path will have to honour.
+		// Without native labels (SetFenceAddress and the wait switches off, as in the translator's tests) a wait is left out
+		// and only counted, with its condition as guest memory has it now.
 		const bool     wide = op == IT_WAIT_REG_MEM_64;
 		const uint32_t need = wide ? 8u : 6u;
 		// WaitUntilSafeForRendering: the PS5's GPU waits here until the display buffer's label is 0 (off

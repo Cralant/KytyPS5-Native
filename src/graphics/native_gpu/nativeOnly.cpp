@@ -3,6 +3,7 @@
 #include "common/logging/log.h"
 #include "graphics/native_gpu/renderNode.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -13,7 +14,8 @@ namespace Libs::Graphics::NativeGpu {
 
 void WriteEndNotice(const std::string& title, const std::string& text, const std::string& note) {
 	const char* path = std::getenv("KYTY_END_NOTICE");
-	if (path == nullptr || path[0] == '\0') {
+	static std::atomic_flag written = ATOMIC_FLAG_INIT; // the first reason stands
+	if (path == nullptr || path[0] == '\0' || written.test_and_set()) {
 		return;
 	}
 	if (std::FILE* f = std::fopen(path, "we"); f != nullptr) {

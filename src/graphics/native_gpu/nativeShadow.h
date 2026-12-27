@@ -54,7 +54,8 @@ void ShadowEnqueue(const uint32_t* buffer, uint32_t size_in_dwords, uint32_t que
 // back Kyty writing them): the GPU writes the guest's labels, EOP interrupts come from a tracker that
 // watches the GPU pass points in the IB, and `then` gets only the packets Kyty's command processor
 // still has to run (flips, waits for a flip), or nothing at all, instead of the whole guest buffer,
-// which Kyty then never reads again. Buffers the native path refuses still go to Kyty whole.
+// which Kyty then never reads again. A buffer the native path refuses is walked whole for its labels
+// and flips, and its GPU work is lost (counted in the log, "LEFT OUT").
 bool ShadowNativeLabels();
 // What native labels signal on the host: a queue's EOP interrupt (event id: 0 for the graphics queues,
 // else the guest compute queue) and the reference clock written for timestamp labels.

@@ -571,6 +571,10 @@ bool GuestGpu::Process(Submission& submission) {
 
 	cp.BufferInit();
 	bool complete = true;
+	// What waits to be freed behind the GPU is looked at with every flip and frame end, so also in a film or a long load.
+	if (submission.type != SubmissionType::Commands) {
+		m_renderer.GetCommandScheduler().PopPendingOperations();
+	}
 
 	switch (submission.type) {
 		case SubmissionType::Commands:
@@ -608,8 +612,6 @@ bool GuestGpu::Process(Submission& submission) {
 			break;
 		}
 		case SubmissionType::SuspendPoint:
-			// What waits to be freed behind the GPU is looked at once a frame.
-			m_renderer.GetCommandScheduler().PopPendingOperations();
 			// The native pipeline handed this point over only after the frame's GPU work had completed, and Kyty's own
 			// queue holds nothing to wait for.
 			m_suspend_point_ready->release();

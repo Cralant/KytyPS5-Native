@@ -480,7 +480,20 @@ std::atomic<uint64_t> g_audit_flip {0};
 // A buffer translated a second time is not counted again: LabelPipeline::Translate submits it whole after
 // TranslateChunks already did (one chunk, or its first chunk refused).
 thread_local bool t_audit_retry = false;
-// Buffers Kyty's command processor runs whole [DCB, ACB, AGR][refused, nothing to run], and DCBs a refused chunk after
+// Command buffers the native path refused while it ran: their draws, dispatches and copies are LOST, though Kyty's
+// command processor still writes their labels and raises their interrupts, so the title goes on as if they had run
+// (G374). Counted always, by queue (graphics, compute, AGR); the refusing place logs the reason.
+std::atomic<uint64_t> g_left_out[3] {};
+void                  NoteLeftOut(uint32_t kind) {
+	static constexpr const char* kNames[] = {"graphics", "compute", "AGR"};
+	const uint64_t               n        = g_left_out[kind].fetch_add(1, std::memory_order_relaxed) + 1;
+	if (n <= 8 || (n & (n - 1)) == 0) {
+		std::fprintf(stderr, "native shadow: LEFT OUT: a %s command buffer the native path refuses, its GPU work is lost (%llu so far)\n",
+		             kNames[kind], static_cast<unsigned long long>(n));
+	}
+}
+
+// KYTY_NATIVE_GPU_AUDIT: buffers with no native work, walked whole [DCB, ACB, AGR][refused, nothing to run], and DCBs a refused chunk after
 // the first cut short (the rest of each dropped), with the dwords dropped.
 std::atomic<uint64_t> g_audit_to_kyty[3][2] {};
 std::atomic<uint64_t> g_audit_chunk_dropped {0};
@@ -2161,6 +2174,7 @@ public:
 	// `later`: a part after a buffer's first (PassthroughParts). The parts before it run already, so "the buffer goes
 	// whole" is no longer an answer: a part with no span (only packets of the stream) is taken as it is.
 	const char* PassthroughTakeWhy() const { return m_pt_take_why; }
+	// (Not the buffers that are lost: NoteLeftOut counts those.)
 	// A buffer the native path was asked to run goes to the whole-buffer translator instead (the translator as fallback):
 	// counted, and its first 16 reasons logged, so a run shows what the native path alone would not have run.
 	// KYTY_NATIVE_GPU_WHOLE_FALLBACK=0 (default: the fallback is on): no fallback; the title's GPU work is stopped and the
@@ -3381,11 +3395,11 @@ public:
 			InspectDraw(frame, snap);
 		}
 		// A shader that uses GDS runs natively when every job has the GDS partition, as on the PS5. Without one
-		// (KYTY_NATIVE_GPU_GDS=0, or amdgpu gave none) its DCB stays on Kyty, as with KYTY_NATIVE_GPU_GDS_SHADERS=0. The
+		// (KYTY_NATIVE_GPU_GDS=0, or amdgpu gave none) its DCB is left out, as with KYTY_NATIVE_GPU_GDS_SHADERS=0. The
 		// ASTRO BOT hang once blamed on such a shader (24.10) came from the same bisection as the FMASK/CMASK one, which
 		// 1.11 traced to Kyty's HLE; primary mode has run them natively since.
 		// Skip mode learns GDS shaders as they appear: the DCB that introduces one was translated
-		// before the scan, so it goes to Kyty whole and the translator drops that shader's draws from
+		// before the scan, so it is left out whole and the translator drops that shader's draws from
 		// the next DCB on.
 		if (result.ok && !acb && m_skip_gds_shaders && m_gds_shaders.size() != m_skipped_shader_count) {
 			m_skipped_shader_count = m_gds_shaders.size();
@@ -3403,7 +3417,7 @@ public:
 			for (uint64_t va: result.shader_addrs) {
 				if (m_gds_shaders.count(va) != 0) {
 					if (m_gds_refused++ < 4) {
-						std::fprintf(stderr, "native shadow: frame %llu left to Kyty: shader 0x%llx uses GDS\n",
+						std::fprintf(stderr, "native shadow: frame %llu refused: shader 0x%llx uses GDS, and there is no GDS partition\n",
 						             static_cast<unsigned long long>(frame), static_cast<unsigned long long>(va));
 					}
 					const uint32_t shader[2] = {static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32u)};
@@ -3506,7 +3520,7 @@ public:
 		SetStage(Stage::Idle, frame, t_resident);
 		if (out != nullptr) {
 			// Only packet forms that have run on the board before go to the GPU; anything else and the
-			// buffer is Kyty's.
+			// buffer is left out.
 			const NativeIbKind ib_kind = acb && m_acb_rings ? NativeIbKind::Compute : NativeIbKind::Gfx;
 			if (uint32_t bad = pre != nullptr ? pre->bad_dw : 0;
 			    m_validate != 0 && !(pre != nullptr ? pre->ib_ok : ValidateNativeIb(result.ib, NativeLodStats(), &bad, ib_kind))) {
@@ -5847,7 +5861,7 @@ public:
 	bool AcbThreadOn() const { return m_acb_oracle != nullptr; }
 
 	// On the ACB thread, without m_mutex: Submit's part up to the end of the translation; FinishAcb goes on from it. False:
-	// not translated (the native path is off), Kyty runs the buffer.
+	// not translated (the native path is off).
 	bool TranslateAcb(std::span<const uint32_t> acb, AcbTranslation* out) {
 #if KYTY_GEM_BACKING_SUPPORTED
 		if (!m_active.load(std::memory_order_acquire)) {
@@ -7143,6 +7157,9 @@ public:
 		                                                .c_str(),
 		             stream_ended ? ", stream chain ended" : "", unfinished, released, idle ? "idle" : "STILL BUSY",
 		             (NowSecShadow() - t0) * 1e3);
+		std::fprintf(stderr, "native shadow: command buffers left out (refused, their GPU work lost): graphics %llu, compute %llu, AGR %llu\n",
+		             static_cast<unsigned long long>(g_left_out[0].load()), static_cast<unsigned long long>(g_left_out[1].load()),
+		             static_cast<unsigned long long>(g_left_out[2].load()));
 		VaJournal::PrintSummary("native shadow stop");
 		if (gl2_flush != 0) {
 			std::fprintf(stderr, "native shadow: stop: GL2 invalidated %u times for the releases\n", gl2_flush);
@@ -7337,6 +7354,9 @@ public:
 			}
 		}
 		VaJournal::WriteRingFile(trigger.c_str());
+		if (idle) { // (the reason's screen needs the GPU: not after a ring that did not come free)
+			WriteEndNotice("The game was stopped", "The GPU stopped working on the game (" + trigger + ")", "The log and gpu-fault.txt have the details.");
+		}
 		WriteGpuFault(trigger, outcome);
 		std::fprintf(stderr, "native watch: %s: title's GPU work %s, exit %d\n", trigger.c_str(), outcome, m_watch_exit_code);
 		Log::Flush(); // (_exit writes out no buffered stream)
@@ -9492,7 +9512,7 @@ private:
 			std::fprintf(stderr, "native shadow: refusing buffers with %zu packet type(s) (test): %s\n", refuse.size(), ops);
 		}
 		// libSceAgc's packets the board's probes have run (2.11: copydata on gfx and MEC, atomicops, condexec2), as the
-		// PS5 runs them, each with a switch to refuse it again (0: the buffer goes to Kyty's command processor):
+		// PS5 runs them, each with a switch to refuse it again (0, for tests: the buffer is left out, NoteLeftOut):
 		// KYTY_NATIVE_GPU_COPY_DATA (COPY_DATA on the gfx ring), KYTY_NATIVE_GPU_MEC_COPY_DATA (on MEC),
 		// KYTY_NATIVE_GPU_ATOMIC_OPS (every no-return ATOMIC_MEM op) and KYTY_NATIVE_GPU_COND_EXEC (any COND_EXEC, its
 		// count recomputed). KYTY_NATIVE_GPU_MEM_SEMAPHORE: the stock ME took the whole board down on the first 0x39 (probe
@@ -10006,7 +10026,7 @@ private:
 		}
 		auto to_kyty = [](int k, int r) { return static_cast<unsigned long long>(g_audit_to_kyty[k][r].load(std::memory_order_relaxed)); };
 		std::fprintf(stderr,
-		             "native audit: buffers Kyty's command processor runs whole: dcb %llu refused / %llu with nothing to run, acb %llu / %llu, "
+		             "native audit: buffers with no native work: dcb %llu refused / %llu with nothing to run, acb %llu / %llu, "
 		             "agr %llu / %llu; DCBs cut short by a refused chunk %llu (%llu dwords dropped)\n",
 		             to_kyty(0, 0), to_kyty(0, 1), to_kyty(1, 0), to_kyty(1, 1), to_kyty(2, 0), to_kyty(2, 1),
 		             static_cast<unsigned long long>(g_audit_chunk_dropped.load(std::memory_order_relaxed)),
@@ -11480,7 +11500,7 @@ private:
 		Then                  then;
 		const uint32_t*       buffer  = nullptr;
 		uint32_t              size_dw = 0;
-		bool                  whole   = false; // Kyty runs the guest buffer itself (refused, Kyty's own submissions)
+		bool                  whole   = false; // the command processor walks the guest buffer itself (refused: NoteLeftOut; Kyty's own submissions)
 		std::vector<uint32_t> tail;            // otherwise the packets it still needs
 		double                enqueued = 0.0;
 		double                picked   = 0.0;
@@ -12069,7 +12089,10 @@ private:
 				g_audit_to_kyty[compute ? 1 : job.queue == kGuestAgrQueue ? 2 : 0][submitted ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 			}
 			if (Picture::LedgerOn() && job.buffer != nullptr && job.queue == 0) {
-				Picture::TheFlipLedger().Lost(); // the buffer runs on this ring, in its place, and nothing records what it does
+				Picture::TheFlipLedger().Lost(); // nothing records what the buffer would have done
+			}
+			if (translatable && !submitted && Shadow::Instance().Active()) { // (not one that comes after the path has ended)
+				NoteLeftOut(compute ? 1 : job.queue == kGuestAgrQueue ? 2 : 0);
 			}
 			done->whole = true;
 			queue.push_back(Piece {{}, {}, std::move(done)});
@@ -12218,6 +12241,9 @@ private:
 			if (!submitted || r.segments.empty()) {
 				if (AuditOn()) {
 					g_audit_to_kyty[1][submitted ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+				}
+				if (!submitted && Shadow::Instance().Active()) {
+					NoteLeftOut(1);
 				}
 				a.done->whole = true;
 				queue.push_back(Piece {{}, {}, std::move(a.done)});

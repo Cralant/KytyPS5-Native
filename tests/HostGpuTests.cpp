@@ -5509,6 +5509,10 @@ int main(int argc, char **argv) {
   using namespace Libs::Graphics;
 
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  // The window checks need a video device: SDL's own off-screen one where there is no display.
+  if (std::getenv("DISPLAY") == nullptr && std::getenv("WAYLAND_DISPLAY") == nullptr) {
+    setenv("SDL_VIDEO_DRIVER", "offscreen", 0);
+  }
   EnsureConfigInitialized();
 
   const auto layout_checks = [] {

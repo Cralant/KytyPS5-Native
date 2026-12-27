@@ -1699,8 +1699,8 @@ public:
 	// so the safety net (the buffer handed to Kyty's command processor) can be exercised without a broken title.
 	void SetForcedRefusals(std::set<uint32_t> ops) { m_force_refuse = std::move(ops); }
 
-	// libSceAgc's packets the translator once refused, each behind a switch (off: refused, the buffer goes to Kyty's
-	// command processor). The backend turns on what the board's probes have run, MEM_SEMAPHORE in its translated form
+	// libSceAgc's packets the translator once refused, each behind a switch (off, for tests: refused, the buffer is
+	// left out). The backend turns on what the board's probes have run, MEM_SEMAPHORE in its translated form
 	// only (as written it took the board down); a bare Pm4Translator has them off. Native labels only.
 	// COPY_DATA (KYTY_NATIVE_GPU_COPY_DATA, KYTY_NATIVE_GPU_MEC_COPY_DATA): memory, immediate or GPU clock to memory, as
 	// written where the GPU may write the destination.
