@@ -118,37 +118,10 @@ TEST_F(NetResolverTest, BooleanSocketOptions) {
   check(28, 41, 27);     // IPV6_V6ONLY
 }
 
-// KYTY_NET_OFFLINE_ISOLATE is read once per process: run this binary once without it and once with
-// KYTY_NET_OFFLINE_ISOLATE=1; each run checks its own case and skips the other.
-bool OfflineIsolateEnv() {
-  const char *v = std::getenv("KYTY_NET_OFFLINE_ISOLATE");
-  return v != nullptr && v[0] == '1';
-}
-
-TEST_F(NetResolverTest, OfflineIsolationOffByDefault) {
-  if (OfflineIsolateEnv()) {
-    GTEST_SKIP() << "KYTY_NET_OFFLINE_ISOLATE=1 is set";
-  }
-  ASSERT_FALSE(Config::IsNetworkConnected());
-
-  // Unset: a wildcard bind stays a wildcard bind while offline, as before the isolation.
-  const int udp = Network::Net::Socket(2, 2, 0);
-  ASSERT_GE(udp, 0);
-  std::array<uint8_t, 16> any_addr{16, 2, 0, 0, 0, 0, 0, 0};
-  EXPECT_EQ(Network::Net::Bind(udp, any_addr.data(), any_addr.size()), 0);
-  std::array<uint8_t, 16> bound_addr{};
-  uint32_t bound_len = bound_addr.size();
-  EXPECT_EQ(Network::Net::Getsockname(udp, bound_addr.data(), &bound_len), 0);
-  EXPECT_EQ(bound_addr[4], 0);
-  EXPECT_EQ(bound_addr[5], 0);
-  EXPECT_EQ(bound_addr[6], 0);
-  EXPECT_EQ(bound_addr[7], 0);
-  EXPECT_EQ(Network::Net::SocketClose(udp), 0);
-}
-
 TEST_F(NetResolverTest, OfflineBlocksExternalDnsAndSockets) {
-  if (!OfflineIsolateEnv()) {
-    GTEST_SKIP() << "needs KYTY_NET_OFFLINE_ISOLATE=1";
+  const char *connected = std::getenv("KYTY_NET_CONNECTED");
+  if (connected != nullptr && connected[0] == '1') {
+    GTEST_SKIP() << "KYTY_NET_CONNECTED=1 is set";
   }
   ASSERT_FALSE(Config::IsNetworkConnected());
 
@@ -189,6 +162,13 @@ TEST_F(NetResolverTest, OfflineBlocksExternalDnsAndSockets) {
   EXPECT_EQ(*Libs::Posix::GetErrorAddr(), Libs::Posix::POSIX_ENETDOWN);
   EXPECT_EQ(Network::Net::SocketClose(udp2), 0);
 
+  // A socket without a peer keeps the host's own error: nothing would have left this PC.
+  const int unconnected = Network::Net::Socket(2, 1, 0);
+  ASSERT_GE(unconnected, 0);
+  EXPECT_EQ(Network::Net::Sendto(unconnected, "x", 1, 0x20000, nullptr, 0), -1); // (no SIGPIPE)
+  EXPECT_EQ(*Libs::Posix::GetErrorAddr(), Libs::Posix::POSIX_EPIPE);
+  EXPECT_EQ(Network::Net::SocketClose(unconnected), 0);
+
   // UPnP SSDP multicast 239.255.255.250:1900 sendto is blocked while offline.
   const std::array<uint8_t, 16> ssdp{16, 2, 0x07, 0x6c, 239, 255, 255, 250};
   const char probe[] = "M-SEARCH * HTTP/1.1\r\n";
@@ -215,7 +195,7 @@ TEST_F(NetResolverTest, SslMemoryPoolStatsReportInitPoolSize) {
   EXPECT_EQ(stats.pool_size, 0u);
 }
 
-// KYTY_NET_CONNECTED is read once per process too: run this binary once more with KYTY_NET_CONNECTED=1.
+// KYTY_NET_CONNECTED is read once per process: run this binary once more with KYTY_NET_CONNECTED=1.
 TEST_F(NetResolverTest, ClosedNetworkLooksConnectedAndBlocksEverything) {
   const char *v = std::getenv("KYTY_NET_CONNECTED");
   if (v == nullptr || v[0] != '1') {
@@ -227,6 +207,13 @@ TEST_F(NetResolverTest, ClosedNetworkLooksConnectedAndBlocksEverything) {
   uint32_t address = 0;
   EXPECT_EQ(ntoa(rid, "example.com", &address, 0, 0, 0), Network::NET_ERROR_RESOLVER_ETIMEDOUT);
   EXPECT_EQ(ntoa(rid, "localhost", &address, 0, 0, 0), 0);
+
+  const int tcp = Network::Net::Socket(2, 1, 6);
+  ASSERT_GE(tcp, 0);
+  const std::array<uint8_t, 16> remote_https{16, 2, 0x01, 0xbb, 198, 51, 100, 1};
+  EXPECT_EQ(Network::Net::Connect(tcp, remote_https.data(), remote_https.size()), -1);
+  EXPECT_EQ(*Libs::Posix::GetErrorAddr(), Libs::Posix::POSIX_ENETUNREACH);
+  EXPECT_EQ(Network::Net::SocketClose(tcp), 0);
 }
 
 } // namespace

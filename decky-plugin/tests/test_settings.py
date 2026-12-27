@@ -2122,6 +2122,8 @@ class Controllers(unittest.TestCase):
                           {"vibration": "30"}))
         self.assertTrue(asyncio.run(p.set_game_mapping("PPSA07631", "steam", "LeftPaddle1", "Disabled"))["ok"])
         self.assertTrue(asyncio.run(p.set_game_mapping("PPSA07631", "steam", "RightTrigger", "R2@64"))["ok"])
+        self.assertTrue(asyncio.run(p.set_game_mapping("PPSA07631", "steam", "Misc1", "GyroToggle"))["ok"])
+        self.assertTrue(asyncio.run(p.set_game_mapping("PPSA07631", "steam", "Misc1", None))["ok"])
         for bad in (("PPSA07631", "steam", "Bogus", "L2"), ("PPSA07631", "steam", "South", "L2@256"),
                     ("PPSA07631", "steam", "South", "rm -rf"), ("../x", "steam", "South", "L2"),
                     ("PPSA07631", "steam", None, "L2")):

@@ -3145,6 +3145,7 @@ bool GpuReleasedWords::SetTable(bool on) {
 		return false;
 	}
 	m_words.clear();
+	m_last = nullptr;
 	m_table.clear();
 	m_table.shrink_to_fit();
 	m_used = 0;
@@ -3167,8 +3168,12 @@ size_t GpuReleasedWords::SetOf(uint64_t a) const {
 
 const GpuReleasedWords::Word* GpuReleasedWords::Find(uint64_t a) const {
 	if (m_table.empty()) {
-		const auto it = m_words.find(a);
-		return it == m_words.end() ? nullptr : &it->second;
+		const auto it = m_words.find(a >> 3u);
+		if (it == m_words.end()) {
+			return nullptr;
+		}
+		const Word& w = it->second.w[(a >> 2u) & 1u];
+		return w.noted ? &w : nullptr;
 	}
 	const size_t s = SetOf(a);
 	for (size_t i = s; i < s + kWays; i++) {
@@ -3181,10 +3186,22 @@ const GpuReleasedWords::Word* GpuReleasedWords::Find(uint64_t a) const {
 
 GpuReleasedWords::Word& GpuReleasedWords::Place(uint64_t a) {
 	if (m_table.empty()) {
-		if (m_words.size() >= m_max && m_words.find(a) == m_words.end()) {
-			m_words.clear();
+		const uint64_t key  = a >> 3u;
+		const size_t   half = (a >> 2u) & 1u;
+		if (m_last == nullptr || m_last_key != key) {
+			m_last     = &m_words[key];
+			m_last_key = key;
 		}
-		return m_words[a];
+		if (!m_last->w[half].noted) {
+			if (m_used >= m_max) {
+				m_words.clear();
+				m_used = 0;
+				m_last = &m_words[key];
+			}
+			m_last->w[half].noted = true;
+			m_used++;
+		}
+		return m_last->w[half];
 	}
 	const size_t s    = SetOf(a);
 	Entry*       take = nullptr;

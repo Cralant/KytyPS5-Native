@@ -153,8 +153,8 @@ bool     GuestTscEnabled();
 // - KYTY_NET_CONNECTED: the title is told that the console is on a network. Alone, with addresses made up here, and
 //   nothing it sends leaves this PC: for a title that does not go on without a connection though it needs no server.
 // - KYTY_NET_INTERNET: what it sends goes out over this PC's network, and its web requests are really sent. Only together
-//   with the first; without it the title is told there is no network, and no web request is sent.
-// Without either, a title that opens a connection anyway gets it, unless KYTY_NET_OFFLINE_ISOLATE=1.
+//   with the first; alone it does nothing.
+// Without either, the title is told there is no network, and a connection it opens anyway is refused.
 // --network-connected is as before: this PC's network for sockets, no web requests.
 
 // The PC's own network is used.

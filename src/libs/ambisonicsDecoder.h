@@ -193,7 +193,9 @@ inline std::array<double, SLOTS> Pan(const std::vector<Speaker>& speakers, const
 
 // A scene is blurred over some tens of degrees, and even a little of a sound beside the listener in
 // front and back alike is lifted. So what is less than HEIGHT_FROM above the horizon is panned as
-// if it were on it.
+// if it were on it. Below the third order the scene is too blurred for that: a sound beside the
+// listener is then alike in front and back almost as much as one above (front times back of its
+// power: 0.28 at order 1 and 0.23 at order 2, against 0.13 at order 3 and 0.30 or more above).
 constexpr double HEIGHT_FROM = 30.0; // degrees
 
 inline Vec Flatten(const Vec& d) {

@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_NATIVE_GPU_GEMBACKING_H_
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_GEMBACKING_H_
 
+#include "common/dipRecorder.h"
 #include "common/liveFlags.h"
 #include <sys/syscall.h>
 #include <sys/resource.h>
@@ -169,7 +170,7 @@ public:
 	static bool On() {
 		static const bool on = [] {
 			const char* v = std::getenv("KYTY_GEM_LOCK_STATS");
-			return v != nullptr && v[0] == '1';
+			return (v != nullptr && v[0] == '1') || Common::DipRecorder::On(); // (the recorder needs its times)
 		}();
 		return on;
 	}
@@ -178,9 +179,17 @@ public:
 			m_.lock();
 			return;
 		}
-		const uint64_t t0 = Now();
+		const uint64_t    t0     = Now();
+		const char* const holder = __atomic_load_n(&m_site, __ATOMIC_RELAXED); // now, or the last one
 		m_.lock();
 		Acquired(t0);
+		if (Common::DipRecorder::On()) [[unlikely]] {
+			Common::DipRecorder::g_counters.gem_locks.fetch_add(1, std::memory_order_relaxed);
+			if (m_at - t0 >= 500000) {
+				Common::DipRecorder::AddEnd(Common::DipRecorder::Kind::GemWait, t0, m_at, Common::DipRecorder::Name(m_site),
+				                            Common::DipRecorder::Name(holder));
+			}
+		}
 	}
 	bool try_lock() {
 		if (!On()) {
@@ -202,6 +211,9 @@ public:
 		const char*    site = m_site;
 		const uint64_t held = now - m_at;
 		m_.unlock();
+		if (held >= 1000000 && Common::DipRecorder::On()) [[unlikely]] {
+			Common::DipRecorder::AddEnd(Common::DipRecorder::Kind::GemHold, now - held, now, Common::DipRecorder::Name(site));
+		}
 		Stat& st = Site(site);
 		st.hold_ns.fetch_add(held, std::memory_order_relaxed);
 		Max(st.max_hold_ns, held);
@@ -239,7 +251,7 @@ private:
 	void Acquired(uint64_t t0) {
 		const uint64_t now = Now();
 		m_at   = now;
-		m_site = t_site;
+		__atomic_store_n(&m_site, t_site, __ATOMIC_RELAXED);
 		Stat& st = Site(m_site);
 		st.n.fetch_add(1, std::memory_order_relaxed);
 		st.wait_ns.fetch_add(now - t0, std::memory_order_relaxed);
@@ -3036,6 +3048,7 @@ public:
 		return r == 0;
 	}
 	int LiveVmFlush(uint32_t timeout_ms, bool kfd = false, uint64_t* out = nullptr) const {
+		const Common::DipRecorder::Scope dip(Common::DipRecorder::Kind::Flush, 200);
 		if (out != nullptr) {
 			*out = 0;
 		}
@@ -5639,6 +5652,8 @@ private:
 	// ordinary buffer with a dma-buf even when blocks are otherwise always valid.
 	bool PromoteBlockUnlocked(uint64_t index, bool exportable = false) {
 		VaJournal::Scope va_journal_scope(VaJournal::tPromote);
+		const bool     dips = Common::DipRecorder::On();
+		const uint64_t dip0 = dips ? Common::DipRecorder::Now() : 0;
 		Block&         block = m_blocks[index];
 		const uint64_t start = index * BlockSize();
 		if (block.resident) { // a window maps only resident blocks: a promotion from the memfd moves no window piece
@@ -5649,6 +5664,7 @@ private:
 		if (!(exportable ? CreateBo(block.size, &bo) : CreateBlockBo(block.size, &bo, wc))) {
 			return false;
 		}
+		const uint64_t dip_made = dips ? Common::DipRecorder::Now() : 0;
 		if (wc) {
 			const uint64_t n = m_garlic_blocks.fetch_add(1, std::memory_order_relaxed) + 1;
 			if ((n & (n - 1)) == 0) { // 1, 2, 4, ...: a few lines, not one per block
@@ -5724,8 +5740,10 @@ private:
 			block.code = true;
 			return false;
 		}
+		const uint64_t dip_move = dips ? Common::DipRecorder::Now() : 0;
 		RunOnMover(job.get());
-		const bool moved = job->moved;
+		const uint64_t dip_moved = dips ? Common::DipRecorder::Now() : 0;
+		const bool     moved     = job->moved;
 		if (!moved) {
 			std::fprintf(stderr, "GemBacking: remapping block %llu failed: %s\n",
 			             static_cast<unsigned long long>(index), std::strerror(errno));
@@ -5761,6 +5779,9 @@ private:
 		}
 		m_resident_bytes += block.size;
 		m_touched_bytes += touched;
+		if (dips) {
+			Common::DipRecorder::Add(Common::DipRecorder::Kind::Block, dip0, index, dip_made - dip0, dip_moved - dip_move);
+		}
 		std::fprintf(stderr, "GemBacking: block %llu resident (%llu KiB written by the CPU), %llu MiB of guest memory in GTT\n",
 		             static_cast<unsigned long long>(index), static_cast<unsigned long long>(touched >> 10u),
 		             static_cast<unsigned long long>(m_resident_bytes / (1024 * 1024)));

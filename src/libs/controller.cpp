@@ -8,6 +8,7 @@
 #include <vector>
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/dipRecorder.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -127,6 +128,11 @@ struct ControllerState {
 	std::array<float, 4> orientation {0.0f, 0.0f, 0.0f, 1.0f};
 };
 
+// The light bar's color for players 1 to 4, as the PS4 gives them and as SDL shows them on a pad no title has set one on
+// (SDL_hidapi_ps5.c, SetLedsForPlayerIndex). That a PS5's reset goes back to them is taken over, not measured.
+constexpr std::array<std::array<uint8_t, 3>, 4> PLAYER_LIGHT_BARS = {{{0x00, 0x00, 0x40}, {0x40, 0x00, 0x00}, {0x00, 0x40, 0x00}, {0x20, 0x00, 0x20}}};
+static_assert(PLAYER_LIGHT_BARS.size() == Config::MAX_PLAYERS);
+
 class GameController {
 public:
 	GameController(int player, int type): m_player(player), m_type(type) {}
@@ -161,6 +167,7 @@ public:
 	void SetVibration(uint8_t large_motor, uint8_t small_motor);
 	int  GetActiveControllerId();
 	void SetLightBar(uint8_t r, uint8_t g, uint8_t b);
+	// Back to the player's own colour.
 	void ResetLightBar();
 	bool SetTriggerEffect(const PadTriggerEffectParam& param);
 	void  GetTriggerEffectState(PadTriggerEffectStateInformation* info);
@@ -184,6 +191,7 @@ private:
 	void UpdateEmulatedTilt();
 	// Apply cached output without changing its game-requested lifetime; caller holds m_mutex.
 	void ApplyVibration();
+	void ApplyLightBar(std::array<uint8_t, 3> rgb, const char* record);
 	bool SendTriggerEffect(const PadTriggerEffectParam& param);
 	void UpdateTriggerEffectState();
 
@@ -227,7 +235,8 @@ static std::array<std::unique_ptr<GameController>, Config::MAX_PLAYERS> g_specia
 // goes to the file as a line "<process time, us> <player> B <button> <down> | A <axis> <value> | R <x> <y> |
 // T <finger> <down> <x> <y>", and what the title sends back: "V <large> <small>" for a vibration request, "E <trigger,
 // 0 left> <mode> <data 0..9>" for a trigger effect request as the game sent it (positions and strengths in its 0-9
-// zones) and "S <left> <right>" when a trigger effect state changes (replay skips these). KYTY_PAD_REPLAY=<file> feeds
+// zones), "L <r> <g> <b>" and "L reset <r> <g> <b>" when it changes the light bar (the color shown) and
+// "S <left> <right>" when a trigger effect state changes (replay skips these). KYTY_PAD_REPLAY=<file> feeds
 // such a file back from PadInit on, each event at its
 // process time plus KYTY_PAD_REPLAY_SHIFT_MS, as host input next to the real pads: a run driven as it was recorded.
 // While KYTY_PAD_REPLAY plays, only its events reach the players: a connected pad's own events (an idle stick
@@ -1203,29 +1212,31 @@ int GameController::GetActiveControllerId() {
 
 void GameController::SetLightBar(uint8_t r, uint8_t g, uint8_t b) {
 	Common::LockGuard lock(m_mutex);
+	ApplyLightBar({r, g, b}, "L");
+}
+
+void GameController::ResetLightBar() {
+	Common::LockGuard lock(m_mutex);
+	ApplyLightBar(PLAYER_LIGHT_BARS[static_cast<size_t>(m_player)], "L reset");
+}
+
+// Caller holds m_mutex. A color set in the settings wins over the title's. The state is the player's: kept without a pad,
+// for the one it gets, while the player takes part (PadsJoin); with KYTY_PAD_PLAYERS=all a change of pad drops it
+// (SetDevices without carry_output).
+void GameController::ApplyLightBar(std::array<uint8_t, 3> rgb, const char* record) {
 	if (const auto& color = Config::GetControllerColor()) {
-		r = (*color)[0];
-		g = (*color)[1];
-		b = (*color)[2];
+		rgb = *color;
 	}
-	const std::array<uint8_t, 3> rgb {r, g, b};
 	if (m_lightbar_valid && m_last_lightbar == rgb) {
 		return;
 	}
+	PadRecord(m_player, "%s %d %d %d", record, rgb[0], rgb[1], rgb[2]);
+	m_last_lightbar  = rgb;
+	m_lightbar_valid = true;
 	if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(m_active_id));
 	    pad != nullptr) {
-		SetHostPadLED(pad, r, g, b);
-		m_last_lightbar  = rgb;
-		m_lightbar_valid = true;
+		SetHostPadLED(pad, rgb[0], rgb[1], rgb[2]);
 	}
-}
-
-// The player's own color, as the pad had it before the title set one: SDL gives a DualSense these by player number
-// (blue, red, green, pink). SetLightBar still puts the user's fixed color first.
-void GameController::ResetLightBar() {
-	static constexpr std::array<std::array<uint8_t, 3>, 4> DEFAULT_COLORS {{{0, 0, 64}, {64, 0, 0}, {0, 64, 0}, {32, 0, 32}}};
-	const auto& color = DEFAULT_COLORS[static_cast<size_t>(m_player) % DEFAULT_COLORS.size()];
-	SetLightBar(color[0], color[1], color[2]);
 }
 
 bool GameController::SetTriggerEffect(const PadTriggerEffectParam& param) {
@@ -2162,6 +2173,7 @@ int KYTY_SYSV_ABI PadIsRemoteController(int handle, bool* is_remote) {
 
 int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PRINT_NAME();
+	const Common::DipRecorder::Scope dip(Common::DipRecorder::Kind::Pad, 500, Common::DipRecorder::Name("PadReadState"));
 
 	if (const auto error = PadCheckHandle(handle); error != OK) {
 		return error;
@@ -2217,6 +2229,7 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 
 int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 	PRINT_NAME();
+	const Common::DipRecorder::Scope dip(Common::DipRecorder::Kind::Pad, 500, Common::DipRecorder::Name("PadSetVibration"));
 	Common::LockGuard lock(g_router_mutex);
 
 	if (const auto error = PadCheckHandle(handle); error != OK) {
@@ -2243,6 +2256,9 @@ int KYTY_SYSV_ABI PadResetLightBar(int handle) {
 		return error;
 	}
 
+	if (PadVrHand(handle) >= 0) {
+		return OK; // no light bar on the host, and player 1's gamepad (PlayerForHandle) must not change for it
+	}
 	PlayerForHandle(handle)->ResetLightBar();
 
 	return OK;

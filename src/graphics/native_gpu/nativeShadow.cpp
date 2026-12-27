@@ -1,3 +1,4 @@
+#include "common/dipRecorder.h"
 #include "common/childLauncher.h"
 #include "common/liveFlags.h"
 #include "graphics/native_gpu/nativeShadow.h"
@@ -40,6 +41,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <new>
 #include <optional>
 #include <cstdio>
 #include <cstdlib>
@@ -2684,9 +2686,15 @@ public:
 				};
 			}
 		}
+		const bool     dips     = Common::DipRecorder::On();
+		const uint64_t dip0     = dips ? Common::DipRecorder::Now() : 0;
+		const uint64_t dip_cpu0 = dips ? Common::DipRecorder::CpuNow() : 0;
 		m_scan_shadow.Scan(buf, acb, agr, read, acb ? 0u : reinterpret_cast<uint64_t>(t_scan_shadow_stop),
 		                   [this](uint64_t a) { return m_gem != nullptr && m_gem->IsGpuMapped(a); }, view, hook ? &hook : nullptr,
 		                   std::move(part), std::move(gate_runs), watch);
+		if (dips) {
+			Common::DipRecorder::Add(Common::DipRecorder::Kind::Scan, dip0, buf.size(), acb ? 1 : 0, Common::DipRecorder::CpuNow() - dip_cpu0);
+		}
 		LedgerWritersCopies(m_scan_shadow.TakenGpuWrites(), !acb);
 		if (rec) {
 			RecordPlannedGraphics();
@@ -2696,6 +2704,7 @@ public:
 	bool ScanShadowNext(bool* more) {
 		const bool rec = m_recording[0].load(std::memory_order_acquire);
 		m_ledger_watch.fresh = true; // (KYTY_FRAME_LEDGER: another part, another stretch)
+		const Common::DipRecorder::Scope dip(Common::DipRecorder::Kind::Scan, 100, 0, 2); // b = 2: a further part
 		const bool got = m_scan_shadow.Next(
 		    more,
 		    [this, rec](uint64_t va, void* dst, size_t bytes) {
@@ -2944,8 +2953,8 @@ public:
 			LoadAgcStartState();
 			ActivateCpShadowLocked();
 		}
-		SetStage(Stage::Translate, frame);
 		const double       t_translate = NowSecShadow();
+		SetStage(Stage::Translate, frame, t_translate);
 		// Command buffers written in chunks (INDIRECT_BUFFER chains, REWIND) are translated as the CP
 		// fetches them. A buffer with `source` comes from TranslateChunks, which inlined it already: a second
 		// pass would only walk it to find nothing to inline.
@@ -3056,7 +3065,26 @@ public:
 		} else {
 			frames_part.emplace();
 		}
-		Pm4TranslateResult result      = pre != nullptr ? std::move(pre->result) : tr.Translate(dcb);
+		// With `out` the translation is made where the caller wants it, not here and then moved. A buffer that does not go
+		// leaves *out as it was, but for the packet to blame (LabelPipeline::ReadRest).
+		std::optional<Pm4TranslateResult> own;
+		struct InPlace {
+			Pm4TranslateResult* out;
+			uint32_t            blame = 0;
+			~InPlace() {
+				if (out != nullptr) {
+					*out            = {};
+					out->unknown_dw = blame;
+				}
+			}
+		} in_place {out, out != nullptr ? out->unknown_dw : 0u};
+		if (out != nullptr) {
+			std::destroy_at(out);
+			::new (static_cast<void*>(out)) Pm4TranslateResult(pre != nullptr ? std::move(pre->result) : tr.Translate(dcb));
+		} else {
+			own.emplace(pre != nullptr ? std::move(pre->result) : tr.Translate(dcb));
+		}
+		Pm4TranslateResult& result = out != nullptr ? *out : *own;
 		if (acb_pt) {
 			if (result.direct_refused != DirectRefusal::None) {
 				// The translator could not lay the spans out: the buffer goes whole, as without the switch.
@@ -3131,7 +3159,8 @@ public:
 			std::fflush(stderr);
 		}
 		m_phase_ms[acb ? 2 : 0] += pre != nullptr ? pre->before_ms : (t_core - t_translate) * 1e3;
-		m_phase_ms[acb ? 3 : 1] += pre != nullptr ? pre->core_ms : (NowSecShadow() - t_core) * 1e3;
+		const double t_translated = pre != nullptr ? 0.0 : NowSecShadow();
+		m_phase_ms[acb ? 3 : 1] += pre != nullptr ? pre->core_ms : (t_translated - t_core) * 1e3;
 		if (bench_snap != nullptr) {
 			auto run = [&](bool refs, bool direct_runs) {
 				double best = 1e9;
@@ -3157,7 +3186,7 @@ public:
 			             "(a copy of the translator %.2f ms, included)\n",
 			             dcb.size(), run(m_collect_refs, true), run(false, true), run(m_collect_refs, false), clone_ms);
 		}
-		const double       translate_ms = pre != nullptr ? pre->before_ms + pre->core_ms : (NowSecShadow() - t_translate) * 1e3;
+		const double       translate_ms = pre != nullptr ? pre->before_ms + pre->core_ms : (t_translated - t_translate) * 1e3;
 		for (uint32_t i = 0; i < result.stats.event_type.size(); i++) {
 			m_event_type_hist[i] += result.stats.event_type[i];
 		}
@@ -3426,7 +3455,7 @@ public:
 
 		if (!result.ok) {
 			if (out != nullptr) {
-				out->unknown_dw = result.unknown_dw; // where (LabelPipeline::ReadRest)
+				in_place.blame = result.unknown_dw; // where (LabelPipeline::ReadRest)
 			}
 			for (uint32_t op: result.unknown_ops) {
 				if (m_unknown_ops.insert(op).second) {
@@ -3476,10 +3505,11 @@ public:
 		// Guest direct memory is resident on the GPU only where needed (gemBacking.h): before the IB
 		// runs, promote what the CPU has written and what this DCB references.
 		const double t_residency = NowSecShadow();
-		SetStage(Stage::Residency, frame);
+		SetStage(Stage::Residency, frame, t_residency);
 		MakeResident(result);
-		m_residency_ms_total += (NowSecShadow() - t_residency) * 1e3;
-		SetStage(Stage::Idle, frame);
+		const double t_resident = NowSecShadow();
+		m_residency_ms_total += (t_resident - t_residency) * 1e3;
+		SetStage(Stage::Idle, frame, t_resident);
 		if (out != nullptr) {
 			// Only packet forms that have run on the board before go to the GPU; anything else and the
 			// buffer is Kyty's.
@@ -3554,7 +3584,7 @@ public:
 				ledger_part.Accept();
 				frames_part->Accept();
 			}
-			*out = std::move(result);
+			in_place.out = nullptr; // it goes
 			return true;
 		}
 
@@ -4341,6 +4371,10 @@ public:
 	void AddGpuBusy(double seconds) {
 		m_gpu_busy_s.fetch_add(seconds, std::memory_order_relaxed);
 		m_trace_gpu_busy_s.fetch_add(seconds, std::memory_order_relaxed);
+		if (Common::DipRecorder::On() && seconds > 0.0) {
+			const uint64_t end = Common::DipRecorder::Now();
+			Common::DipRecorder::AddEnd(Common::DipRecorder::Kind::GpuBusy, end - static_cast<uint64_t>(seconds * 1e9), end);
+		}
 	}
 
 	// One pipelined buffer finished: `queued` waiting for the worker, `latency` from the guest's
@@ -8784,10 +8818,11 @@ private:
 	// submission (which stage, for how long) or whether the game has stopped submitting DCBs at all, so an
 	// intermittent freeze shows where it sits without a debugger.
 	enum class Stage : int { Idle = 0, Translate = 1, Residency = 2, Gpu = 3 };
-	void SetStage(Stage stage, uint64_t frame) {
+	void SetStage(Stage stage, uint64_t frame) { SetStage(stage, frame, NowSecShadow()); }
+	void SetStage(Stage stage, uint64_t frame, double now) {
 		m_stage.store(static_cast<int>(stage), std::memory_order_relaxed);
 		m_stage_frame.store(frame, std::memory_order_relaxed);
-		m_stage_since.store(NowSecShadow(), std::memory_order_relaxed);
+		m_stage_since.store(now, std::memory_order_relaxed);
 	}
 	void StartWatchdog() {
 		std::thread([this] {
@@ -11790,6 +11825,10 @@ private:
 				g_rewind_waited.store(nullptr, std::memory_order_release);
 				{
 					const auto us = static_cast<uint64_t>((picked - g_rewind_stop_t0) * 1e6);
+					if (Common::DipRecorder::On()) {
+						const uint64_t end = Common::DipRecorder::Now();
+						Common::DipRecorder::AddEnd(Common::DipRecorder::Kind::Rewind, end - us * 1000, end);
+					}
 					g_rewind_stops.fetch_add(1, std::memory_order_relaxed);
 					g_rw_live_stops.fetch_add(1, std::memory_order_relaxed);
 					g_rw_live_us.fetch_add(us, std::memory_order_relaxed);
@@ -12292,6 +12331,7 @@ private:
 		}
 		if (const auto& ahead = HostCallbacks().flip_ahead; ahead && FlipAheadOn()) {
 			const bool stats = FlipAheadStatsOn();
+			const Common::DipRecorder::Scope dip(Common::DipRecorder::Kind::FlipAhead);
 			// KYTY_FLIP_AHEAD_FENCE: the host's passes wait for the job that ends in the release. A fence the host did
 			// not take (its call timed out, or it took the flip at its interrupt) is closed here or by the next flip.
 			const auto fenced = [&ahead](uint32_t ctx) {
@@ -14677,6 +14717,7 @@ static void FrameTimesRecord() {
 
 void ShadowFlipStats(double present_seconds) {
 	FrameTimesRecord();
+	Common::DipRecorder::Flip();
 	BufferRecorder::Instance().Flip();
 	static const bool on = EnvOn("KYTY_NATIVE_GPU_FLIP_STATS");
 	if (AuditOn()) {

@@ -58,10 +58,12 @@ const TARGETS: [string, string][] = [
   ["Down", "D-pad down"],
   ["Left", "D-pad left"],
   ["Right", "D-pad right"],
+  ["GyroToggle", "Tilt with right stick"],
 ];
 const targetName = (t: string) => TARGETS.find(([v]) => v === t)?.[1] ?? t;
 
-// What a control gives without a line in the layer shown, named as the Home menu names it.
+// What a control gives without a line in the layer shown, worded as in the Home menu. Default stays unnamed here: this
+// page edits a kind of controller, and what the default does depends on the one connected.
 function under(p: GamePad, source: string, title: boolean): string {
   if (title && p.shipped[source]) return `Game default: ${targetName(p.shipped[source])}`;
   if (title && p.every[source]) return `All games: ${targetName(p.every[source])}`;
@@ -203,7 +205,7 @@ export function ControllersTab({ game }: { game: GameInfo }) {
         )}
         <Field
           label="L2 / R2 at a percentage"
-          description="A button gives that pull, a trigger is scaled to it. Default: the input settings' mapping. Applies from the next game start"
+          description="A button gives that pull, a trigger is scaled to it. Default: the input settings' mapping, where Share / View is the touchpad click on a controller without a touchpad. Tilt with right stick is for a controller without a gyro. Applies from the next game start"
         />
       </DialogControlsSection>
     </>

@@ -752,6 +752,8 @@ std::string Describe(const Finding& f);
 class GpuReleasedWords {
 public:
 	explicit GpuReleasedWords(size_t max = 1u << 18u): m_max(max) {}
+	GpuReleasedWords(const GpuReleasedWords&)            = delete; // m_last points into m_words
+	GpuReleasedWords& operator=(const GpuReleasedWords&) = delete;
 	// (ours, #47) KYTY_NATIVE_GPU_WORDS_TABLE: the words live in a fixed table of m_max entries (sets of four, by address)
 	// instead of the map. A new word takes the place of the one in its set not written for longest, so no Note ever costs
 	// more than one set. That bounds how many words are kept, not how old one gets. The map forgets all its words at once when full: a quarter of a million nodes freed in one Note,
@@ -761,15 +763,21 @@ public:
 	void Note(uint64_t addr, bool known, uint32_t value);
 	void Demote(uint64_t addr, bool wide);
 	[[nodiscard]] bool   Releases(uint64_t addr, bool wide, uint32_t function, uint64_t ref, uint64_t mask) const;
-	[[nodiscard]] size_t Size() const { return m_table.empty() ? m_words.size() : m_used; }
+	[[nodiscard]] size_t Size() const { return m_used; }
 	[[nodiscard]] size_t Demoted() const { return m_demoted.size(); }
 
 	static constexpr size_t kDemotedMax = 4096;
 
 private:
 	struct Word {
-		uint32_t v[2] = {};
-		uint8_t  n    = 0;
+		uint32_t v[2]  = {};
+		uint8_t  n     = 0;
+		bool     noted = false; // the map: this half of its Pair has been noted (with a value known or not)
+	};
+	// The map's entry: the two dwords of eight aligned bytes. A 64-bit label is noted as two dwords, one after the other;
+	// both are in one entry, and the second Note finds it in m_last without a search.
+	struct Pair {
+		Word w[2];
 	};
 	// SetTable: a word and its address (0: a free entry), and when it was noted last.
 	struct Entry {
@@ -784,9 +792,11 @@ private:
 
 	size_t                                 m_max;
 	std::vector<Entry>                     m_table; // empty: the map is in use
-	size_t                                 m_used = 0;
+	size_t                                 m_used = 0; // the words noted, in either form
 	uint32_t                               m_tick = 0; // Notes so far (wraps: ages are differences)
-	std::unordered_map<uint64_t, Word>     m_words;
+	std::unordered_map<uint64_t, Pair>     m_words;            // by address / 8
+	Pair*                                  m_last     = nullptr; // Place's last entry (entries stay in place until a clear)
+	uint64_t                               m_last_key = 0;
 	std::unordered_set<uint64_t>           m_demoted;
 };
 

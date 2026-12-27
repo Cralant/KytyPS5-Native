@@ -2152,6 +2152,37 @@ void TestGpuReleasedWords(bool table) {
 		Check(many.Size() <= 4096 && wrong == 0, "bounded, and no answer from another word's value");
 		Check(!table || hot_lost == 0, "table: words written again and again are never forgotten");
 	}
+	{
+		// Both dwords of eight aligned bytes are words of their own, whatever order they are noted in: the same answers as a
+		// list of the last two values of each dword.
+		SF::GpuReleasedWords                            both;
+		std::map<uint64_t, std::vector<uint32_t>>       plain; // newest first
+		uint32_t                                        seed  = 1;
+		uint32_t                                        wrong = 0;
+		const auto                                      next  = [&seed](uint32_t n) { return (seed = seed * 1664525u + 1013904223u, (seed >> 8u) % n); };
+		both.SetTable(table);
+		for (uint32_t i = 0; i < 200000; i++) {
+			const uint64_t at = 0x100000000ull + 4ull * next(64);
+			for (uint64_t half = 0; half <= next(2); half++) {
+				const uint32_t value = next(3);
+				both.Note(at + 4u * half, true, value);
+				auto& values = plain[at + 4u * half];
+				std::erase(values, value);
+				values.insert(values.begin(), value);
+				values.resize(std::min<size_t>(values.size(), 2));
+			}
+			const uint64_t ask  = 0x100000000ull + 4ull * next(64);
+			const uint32_t low  = next(3);
+			const uint32_t high = next(3);
+			const auto     has  = [&plain](uint64_t a, uint32_t v) {
+                const auto it = plain.find(a);
+                return it != plain.end() && std::find(it->second.begin(), it->second.end(), v) != it->second.end();
+			};
+			wrong += both.Releases(ask, false, 3, low, ~0ull) != has(ask, low) ? 1u : 0u;
+			wrong += both.Releases(ask, true, 3, low | static_cast<uint64_t>(high) << 32u, ~0ull) != (has(ask, low) && has(ask + 4u, high)) ? 1u : 0u;
+		}
+		Check(wrong == 0 && both.Size() == plain.size(), "each dword answers for itself, alone and as half of a 64-bit wait");
+	}
 	if (table) {
 		// Half as many words as the table holds, at the strides labels lie at: nearly all are kept (sets of four and an even
 		// spread lose about 4 %; the product hash this had first lost over half at 4 to 16 bytes).

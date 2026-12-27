@@ -837,7 +837,31 @@ std::size_t KeymapPadControl(const InputMap& map, int id, std::size_t source) {
 	return control;
 }
 
+// KeymapPadControl's answer as a name. The gyro emulation is nothing on a pad with a gyro of its own, which reports itself
+// (Controller::ToggleGyroEmulation).
+std::string PadDefaultName(const InputMap& map, int id, std::string_view source_name) {
+	auto*      pad    = id == Controller::HOST_INPUT_CONTROLLER_ID ? nullptr : SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
+	const auto source = InputMap::SourceFromName(source_name);
+	if (pad == nullptr || source >= PAD_SOURCES.size()) {
+		return {};
+	}
+	const auto control = KeymapPadControl(map, id, source);
+	if (control == INVALID_CONTROL || (CONTROL_INFO[control].gyro && HostInputPadHasGyro(id))) {
+		return "Disabled";
+	}
+	return std::string(CONTROL_INFO[control].name);
+}
+
 } // namespace
+
+bool HostInputPadHasGyro(int id) {
+	auto* pad = id == Controller::HOST_INPUT_CONTROLLER_ID ? nullptr : SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
+	return pad != nullptr && SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO);
+}
+
+std::string HostInputPadDefault(int id, std::string_view source) {
+	return PadDefaultName(GetInputMap(), id, source);
+}
 
 void HostInputPadButton(int id, int button, bool down) {
 	const auto source = InputMap::SourceFromButton(button);

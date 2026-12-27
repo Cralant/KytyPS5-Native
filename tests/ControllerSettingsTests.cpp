@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <unistd.h>
@@ -1259,6 +1260,43 @@ void TestLightBarStaysThePlayers() {
 	Check(PadJoin(1, 1) && pad_colors[1] != want, "player 2 joined with player 1's light bar");
 }
 
+// The game's reset gives the player's own color back, also to the pad that comes while the player has none.
+void TestLightBarReset() {
+	Controller controller;
+	const PadLightBarParam     red {255, 0, 0, 0};
+	const std::array<Uint8, 3> first {0x00, 0x00, 0x40};
+	const std::array<Uint8, 3> second {0x40, 0x00, 0x00};
+	Check(PadSetLightBar(1, &red) == OK && PadResetLightBar(1) == OK && pad_colors[1] == first,
+	      "a reset did not give player 1's color back");
+	Connect(2);
+	Check(PadJoin(2, 1), "player 2 did not join");
+	const PadLightBarParam green {0, 255, 0, 0};
+	const int              handle = OpenPort2();
+	Check(handle > 0 && PadSetLightBar(handle, &green) == OK && PadResetLightBar(handle) == OK && pad_colors[2] == second && pad_colors[1] == first,
+	      "a reset did not give player 2's color back, or changed player 1's");
+	Check(PadSetLightBar(1, &red) == OK, "light bar request failed");
+	Disconnect(1);
+	Check(PadResetLightBar(1) == OK, "a reset without a pad failed");
+	Connect(3);
+	Check(GetActiveControllerId() == 3 && pad_colors[3] == first, "a reset while player 1 had no pad was lost");
+	Check(PadSetLightBar(1, &red) == OK && PadResetLightBar(3) != OK && PadResetLightBar(77) != OK && pad_colors[3] == std::array<Uint8, 3> {255, 0, 0},
+	      "a reset took a port that is not open, or a handle of none");
+}
+
+// A color fixed in the settings stays, whatever the title sets or resets.
+void TestLightBarResetKeepsFixedColor() {
+	Config::ConfigOptions options;
+	options.controller_color = Config::ControllerColor {30, 40, 50};
+	Config::Load(options);
+	{
+		Controller             controller;
+		const PadLightBarParam red {255, 0, 0, 0};
+		Check(PadSetLightBar(1, &red) == OK && PadResetLightBar(1) == OK && pad_colors[1] == *options.controller_color,
+		      "a reset replaced the color fixed in the settings");
+	}
+	Config::Load({});
+}
+
 // A pad of its own that was there all along takes the place of a player whose pad is off, before a new player joins.
 void TestPlaceOfAPadThatIsOff() {
 	Controller controller;
@@ -1362,6 +1400,22 @@ static void TestTriggerEffectRecorded(const char* path) {
 	Check(found, "a trigger effect request was not recorded as an E line");
 }
 
+// The light bar as the title changes it, one line a change, and which of them was a reset.
+static void TestLightBarRecorded(const char* path) {
+	Controller             controller;
+	const PadLightBarParam red {255, 0, 0, 0};
+	Check(PadSetLightBar(1, &red) == OK && PadSetLightBar(1, &red) == OK && PadResetLightBar(1) == OK, "light bar request failed");
+	int                sets = 0;
+	int                resets = 0;
+	std::ifstream      in(path);
+	for (std::string line; std::getline(in, line);) {
+		sets += line.ends_with(" 0 L 255 0 0") ? 1 : 0;
+		resets += line.ends_with(" 0 L reset 0 0 64") ? 1 : 0;
+	}
+	// (TestLightBarReset set red three times and reset it twice before)
+	Check(sets == 4 && resets == 3, "a light bar change was not recorded once, as an L line");
+}
+
 int main() {
 	const std::string record = "/tmp/pad_players_tests_record." + std::to_string(getpid());
 	unsetenv("KYTY_PAD_PLAYERS");
@@ -1375,6 +1429,8 @@ int main() {
 	TestFirstPadUsedIsPlayerOne();
 	TestSteamOrder();
 	TestLightBarStaysThePlayers();
+	TestLightBarReset();
+	TestLightBarResetKeepsFixedColor();
 	TestPlaceOfAPadThatIsOff();
 	TestKeyboardGivesPlacesBack();
 	TestPadListAndPin();
@@ -1382,6 +1438,7 @@ int main() {
 	TestKeyboardPlayer();
 	TestSingleTrackpad();
 	TestTriggerEffectRecorded(record.c_str());
+	TestLightBarRecorded(record.c_str());
 	Config::Shutdown();
 	std::remove(record.c_str());
 	return 0;

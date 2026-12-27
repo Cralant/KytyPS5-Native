@@ -50,6 +50,7 @@ const TargetInfo kTargets[] = {
     {"R2", "R2"},             {"R2@191", "R2 at 75%"},  {"R2@128", "R2 at 50%"},  {"R2@64", "R2 at 25%"},
     {"L3", "L3"},             {"R3", "R3"},             {"Options", "Options"},   {"TouchPad", "Touchpad click"},
     {"Up", "D-pad up"},       {"Down", "D-pad down"},   {"Left", "D-pad left"},   {"Right", "D-pad right"},
+    {"GyroToggle", "Tilt with right stick"}, // on / off; for a pad without a gyro
 };
 const int kTargetCount = static_cast<int>(std::size(kTargets));
 

@@ -1365,22 +1365,36 @@ static int ConvertGuestSockaddr(const void* addr, uint32_t addrlen, sockaddr_sto
 	return 0;
 }
 
-bool ClosedNetwork();
-
-// KYTY_NET_OFFLINE_ISOLATE=1 (read once at the first check; unset or anything else: off): while the configuration says
-// the network is not connected, DNS lookups other than localhost fail with ENETDOWN, a wildcard bind is narrowed to
-// 127.0.0.1, other non-loopback binds fail with ENETDOWN, non-loopback connect / send / sendto fail with ENETUNREACH,
-// and the host's network information is reported empty (Teo, KytyPS5-Native 7fac0a29). Unset: none of this, as before.
-static bool OfflineIsolated() {
-	static const bool isolate = [] {
-		const char* v = std::getenv("KYTY_NET_OFFLINE_ISOLATE");
-		return v != nullptr && v[0] == '1';
-	}();
-	return (isolate && !Config::IsNetworkConnected()) || ClosedNetwork();
+// Nothing the title sends leaves this PC, unless the configuration connects it to this PC's network
+// (Config::IsNetworkConnected: KYTY_NET_CONNECTED=1 with KYTY_NET_INTERNET=1, or --network-connected): DNS lookups other
+// than localhost fail, a wildcard bind is narrowed to 127.0.0.1, other non-loopback binds fail with ENETDOWN,
+// non-loopback connect / send / sendto fail with ENETUNREACH, and this PC's network information is not given
+// (Teo, KytyPS5-Native 7fac0a29).
+static bool OutsideBlocked() {
+	return !Config::IsNetworkConnected();
 }
 
-// The title is told of a network that is not there (Config::NetworkLooksConnected): everything OfflineIsolated blocks is blocked, a name lookup times out,
-// and NetCtl gives an address of a network that is not there.
+// Says in the log what was refused, so that a title that does not get on without it can be told from its log. The first
+// few only: a title may try again all the time.
+static void LogBlocked(const char* what, const std::string& where) {
+	static std::atomic_uint32_t logged {0};
+	if (logged.fetch_add(1) < 16) {
+		Log::WriteToConsoleAndLog(fmt::format("network: {} {} refused (no internet access for the game)\n", what, where));
+	}
+}
+
+static std::string HostAddrText(const sockaddr_storage& addr) {
+	if (addr.ss_family != AF_INET) {
+		return "?";
+	}
+	const auto* in                    = reinterpret_cast<const sockaddr_in*>(&addr);
+	char        text[INET_ADDRSTRLEN] = {};
+	inet_ntop(AF_INET, &in->sin_addr, text, sizeof(text));
+	return fmt::format("{}:{}", text, ntohs(in->sin_port));
+}
+
+// The title is told of a network that is not there (Config::NetworkLooksConnected): what OutsideBlocked blocks is blocked,
+// a name lookup times out, and NetCtl gives an address of a network that is not there.
 bool ClosedNetwork() {
 	static const bool closed = [] {
 		const bool on = Config::NetworkLooksConnected();
@@ -1412,11 +1426,13 @@ static bool IsAnyHostAddr(const sockaddr_storage& addr) {
 	return false;
 }
 
-static bool IsSocketPeerLoopback(NativeSocket socket) {
+// Whether what is sent on a socket without an address would leave this PC. A socket without a peer (never connected, or
+// the other side is gone) sends nothing anywhere: the host gives its own error for that, which the title may wait for.
+static bool HasOutsidePeer(NativeSocket socket) {
 	sockaddr_storage peer {};
 	SocketLength     peer_len = sizeof(peer);
 	return ::getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0 &&
-	       IsLoopbackHostAddr(peer);
+	       !IsLoopbackHostAddr(peer);
 }
 
 static bool IsLocalhostName(const char* hostname) {
@@ -1740,7 +1756,7 @@ int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostn
 		return OK;
 	}
 
-	if (OfflineIsolated()) {
+	if (OutsideBlocked()) {
 		if (IsLocalhostName(hostname)) {
 			const uint32_t loopback = htonl(INADDR_LOOPBACK);
 			std::memcpy(&info->addrs[0].addr, &loopback, sizeof(info->addrs[0].addr));
@@ -1749,7 +1765,7 @@ int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostn
 			info->dns4records = 1;
 			return OK;
 		}
-		LOGF("\t blocked DNS lookup for '%s' while offline\n", hostname);
+		LogBlocked("the lookup of", hostname);
 		return ClosedNetwork() ? NET_ERROR_RESOLVER_ETIMEDOUT : NET_ERROR_ENETDOWN;
 	}
 
@@ -2214,13 +2230,13 @@ int KYTY_SYSV_ABI Bind(int s, const void* addr, uint32_t addrlen) {
 		return -1;
 	}
 
-	if (OfflineIsolated() && !IsLoopbackHostAddr(host_addr)) {
+	if (OutsideBlocked() && !IsLoopbackHostAddr(host_addr)) {
 		if (IsAnyHostAddr(host_addr)) {
 			auto* in            = reinterpret_cast<sockaddr_in*>(&host_addr);
 			in->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 			LOGF("\t constrained wildcard bind to loopback while offline\n");
 		} else {
-			LOGF("\t blocked non-loopback bind while offline\n");
+			LogBlocked("listening on", HostAddrText(host_addr));
 			return SetGuestSocketError(Posix::POSIX_ENETDOWN);
 		}
 	}
@@ -2315,8 +2331,8 @@ int KYTY_SYSV_ABI Connect(int s, const void* addr, uint32_t addrlen) {
 		return -1;
 	}
 
-	if (OfflineIsolated() && !IsLoopbackHostAddr(host_addr)) {
-		LOGF("\t blocked non-loopback connect while offline\n");
+	if (OutsideBlocked() && !IsLoopbackHostAddr(host_addr)) {
+		LogBlocked("a connection to", HostAddrText(host_addr));
 		return SetGuestSocketError(Posix::POSIX_ENETUNREACH);
 	}
 
@@ -2700,7 +2716,7 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 	    std::min<uint64_t>(len, std::numeric_limits<SocketIoLength>::max()));
 	int64_t result = 0;
 	if (addr == nullptr) {
-		if (OfflineIsolated() && !IsSocketPeerLoopback(socket)) {
+		if (OutsideBlocked() && HasOutsidePeer(socket)) {
 			LOGF("\t blocked non-loopback send while offline\n");
 			return SetGuestSocketError(Posix::POSIX_ENETUNREACH);
 		}
@@ -2711,8 +2727,8 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 		if (ConvertGuestSockaddr(addr, addrlen, &host_addr, &host_addrlen) != 0) {
 			return -1;
 		}
-		if (OfflineIsolated() && !IsLoopbackHostAddr(host_addr)) {
-			LOGF("\t blocked non-loopback sendto while offline\n");
+		if (OutsideBlocked() && !IsLoopbackHostAddr(host_addr)) {
+			LogBlocked("a datagram to", HostAddrText(host_addr));
 			return SetGuestSocketError(Posix::POSIX_ENETUNREACH);
 		}
 		result = ::sendto(socket, static_cast<const char*>(buf), host_len, host_flags,
@@ -4098,7 +4114,7 @@ static HostNetworkInfo QueryHostNetworkInfo() {
 		std::snprintf(info.primary_dns, sizeof(info.primary_dns), "192.0.2.1");
 		return info;
 	}
-	if (Net::OfflineIsolated()) {
+	if (Net::OutsideBlocked()) {
 		return info;
 	}
 #if defined(_WIN32)

@@ -11,6 +11,8 @@
 // state: the uapi, the windows of one DRM file, their op queues, the CPU piece table and the counters. GemBacking
 // (KYTY_AMM_WINMAP) decides what goes through a window and when a queue is submitted.
 
+#include "common/dipRecorder.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -564,6 +566,14 @@ public:
 			clock_gettime(CLOCK_MONOTONIC, &t1);
 			const int64_t ns = (t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec);
 			stats.ioctl_ns.fetch_add(static_cast<uint64_t>(ns > 0 ? ns : 0), std::memory_order_relaxed);
+			if (Common::DipRecorder::On()) [[unlikely]] {
+				Common::DipRecorder::g_counters.winmap_ops.fetch_add(n - *done, std::memory_order_relaxed);
+				Common::DipRecorder::g_counters.winmap_ns.fetch_add(static_cast<uint64_t>(ns > 0 ? ns : 0), std::memory_order_relaxed);
+				if (ns >= 500000) {
+					const uint64_t end = Common::DipRecorder::Now();
+					Common::DipRecorder::AddEnd(Common::DipRecorder::Kind::Winmap, end - static_cast<uint64_t>(ns), end, n - *done);
+				}
+			}
 			(gpu ? stats.gpu_batches : stats.cpu_batches).fetch_add(1, std::memory_order_relaxed);
 			stats.cpu_pages_mapped.fetch_add(a.u.batch.cpu_pages_mapped, std::memory_order_relaxed);
 			stats.cpu_pages_unmapped.fetch_add(a.u.batch.cpu_pages_unmapped, std::memory_order_relaxed);

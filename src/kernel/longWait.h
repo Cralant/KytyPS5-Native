@@ -1,6 +1,8 @@
 #ifndef KERNEL_LONGWAIT_H_
 #define KERNEL_LONGWAIT_H_
 
+#include "common/dipRecorder.h"
+
 #include <pthread.h>
 
 #include <atomic>
@@ -182,7 +184,7 @@ class LongWait {
 public:
 	using Describe = int (*)(const void* arg, char* text, size_t size);
 
-	// Every lock and wait of the title comes through here. With both switches off that is one load and one compare: the
+	// Every lock and wait of the title comes through here. With all three switches off that is one load and one compare: the
 	// fields stay unset, and nothing reads them.
 	[[gnu::always_inline]] LongWait(const char* kind, const void* object, const void* caller, uint64_t detail = 0) {
 		if (Off()) [[likely]] {
@@ -221,10 +223,10 @@ public:
 
 private:
 	enum : uint8_t { kUnread, kOff, kOn };
-	static inline constinit std::atomic<uint8_t> s_state {kUnread}; // whether KYTY_LONG_WAITS or the W watch is on, read at the first wait
+	static inline constinit std::atomic<uint8_t> s_state {kUnread}; // whether KYTY_LONG_WAITS, the W watch or KYTY_DIP_RECORDER is on, read at the first wait
 	static bool Off() { return s_state.load(std::memory_order_relaxed) == kOff; }
 	static bool Read() {
-		const bool on = Threshold() > 0.0 || WaitState::On();
+		const bool on = Threshold() > 0.0 || WaitState::On() || Common::DipRecorder::On();
 		s_state.store(on ? kOn : kOff, std::memory_order_relaxed);
 		return on;
 	}
@@ -238,6 +240,7 @@ private:
 		m_caller   = caller;
 		m_detail   = detail;
 		m_t0       = Threshold() > 0.0 ? Now() : 0.0;
+		m_dip      = Common::DipRecorder::On() ? Common::DipRecorder::Now() : 0;
 		m_describe = nullptr;
 		m_arg      = nullptr;
 		m_ws       = WaitState::On();
@@ -247,6 +250,7 @@ private:
 		}
 	}
 	[[gnu::noinline, gnu::cold]] static void Note(const char* kind, const void* object, const void* caller, uint64_t detail) {
+		Common::DipRecorder::Signal(object);
 		if (Threshold() <= 0.0) {
 			return;
 		}
@@ -270,6 +274,15 @@ private:
 		if (m_ws) {
 			(void)WaitState::Set(m_ws_prev);
 		}
+#if defined(__linux__)
+		if (m_dip != 0) {
+			if (const uint64_t end = Common::DipRecorder::Now(); end - m_dip >= 1000000) {
+				Common::DipRecorder::AddEnd(Common::DipRecorder::Kind::GuestWait, m_dip, end, Common::DipRecorder::Name(m_kind),
+				                            reinterpret_cast<uintptr_t>(m_object),
+				                            Common::DipRecorder::Recorder::Instance().Signaler(m_object, end, end - m_dip));
+			}
+		}
+#endif
 		if (m_t0 == 0.0) {
 			return;
 		}
@@ -377,6 +390,7 @@ private:
 	const void* m_caller;
 	uint64_t    m_detail;
 	double      m_t0;
+	uint64_t    m_dip; // KYTY_DIP_RECORDER: the wait's start, 0 while off
 	Describe    m_describe;
 	const void* m_arg;
 	double      m_ws_t0;

@@ -224,7 +224,7 @@ TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
 PAD_SOURCES = ("South", "East", "West", "North", "LeftShoulder", "RightShoulder", "LeftTrigger", "RightTrigger",
                "LeftStick", "RightStick", "LeftPaddle1", "RightPaddle1", "LeftPaddle2", "RightPaddle2", "DpadUp",
                "DpadDown", "DpadLeft", "DpadRight", "Back", "Start", "Touchpad", "Misc1")
-PAD_TARGET = re.compile(r"Disabled|Cross|Circle|Square|Triangle|L1|R1|L3|R3|Options|TouchPad|Up|Down|Left|Right|"
+PAD_TARGET = re.compile(r"Disabled|Cross|Circle|Square|Triangle|L1|R1|L3|R3|Options|TouchPad|GyroToggle|Up|Down|Left|Right|"
                         r"[LR]2(?:@(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]))?")
 
 

@@ -22,6 +22,8 @@ export interface Flag {
   // Shown only when get_flags' "supports" has this key true (the installed Kyty or its helper has the switch, and for
   // a title gate, FLAG_TITLES in main.py, the game is one it acts on).
   needs?: string;
+  // Does nothing unless this other switch is on (1): greyed out until it is. One that has a value can still be changed.
+  with?: string;
 }
 export interface Section {
   title: string;
@@ -355,9 +357,9 @@ export const FLAG_TABS: FlagTab[] = [
           f("KYTY_ACM_ASYNC", "Audio codec on its own thread", "Off", "ACM batch jobs run on a thread of their own"),
           f("KYTY_SPEAKER_ANGLES", "Speaker directions as on the console", "On", "A game that asks where the speakers stand is told left and right, sides and backs as a console says them. Off: as Kyty said before, left and right the other way round, for a game whose sound seems mirrored"),
           f("KYTY_ACM_PANNER", "Mix the console's sound chip does", "On", "Some games hand part of their mix to the console's sound hardware: the echo of a room worked out by ray tracing, or a busy scene's effects. On: Kyty does that mix. Off: it is left out, as before, and the echo has the wrong colour or sounds are missing"),
-          f("KYTY_AUDIO_SPATIAL", "Full 3D sound scene", "Off", "For 7.1 output and games that send their sound as a 3D scene: all of it is used, so directions are sharper. The Neural:X choice also mixes the sounds from above so that a receiver set to DTS Neural:X plays them on its height speakers; with any other receiver setting they play in front and back. Not Dolby Atmos", [
-            ["1", "7.1"],
-            ["neuralx", "7.1 for a receiver in Neural:X mode"],
+          f("KYTY_AUDIO_SPATIAL", "Full 3D sound scene", "Off", "For surround output (more than two speakers) and games that send their sound as a 3D scene. On: all of the scene is used, so directions are sharper. Off: only its coarse part. The Neural:X choice needs 7.1 output: sounds from above are also mixed so that a receiver set to DTS Neural:X plays them on its height speakers (checked on one receiver, a Denon AVR-S760H); with any other receiver setting they play in front and back. Not Dolby Atmos", [
+            ["1", "On"],
+            ["neuralx", "On, for a receiver in Neural:X mode"],
             ["0", "Off"],
           ]),
           f("KYTY_AUDIO_HEADPHONES", "Headphones", "Off", "Diagnostic: the game is told its sound plays on headphones, as on a console with a headset on the controller. A game with a headphone mix may switch to it; the sound still goes to the same output. For hearing whether a game's mix changes. The Home menu has the same choice (Settings, Console), where it takes effect at once in a game that keeps checking; both change the same setting for every game, and a value on a game's own page wins for that game"),
@@ -442,9 +444,8 @@ export const FLAG_TABS: FlagTab[] = [
         flags: [
           f("KYTY_DATA_MOUNT", "Writable /data for the game", "Off", "Gives the game a writable /data folder of its own (_Data/<title id>, also as /SYSTEM_ROOT/data), for a game or patch that keeps data there; without it such a store shows a loading error"),
           f("KYTY_APP0_OVERLAY", "Replacement files beside the game", "On", "Files in a folder named <title id>.overlay beside the game's folder or archive are used in place of the game's own files of the same path, and files only there are added; the game itself stays unchanged. The log lists every file used. Off: the folder is ignored"),
-          f("KYTY_NET_OFFLINE_ISOLATE", "Isolate offline games", "Off", "While the network is set as not connected, the game cannot reach outside the PC"),
-          f("KYTY_NET_CONNECTED", "Network connected", "Off", "The game is told the console is on a network. Nothing it sends leaves the PC unless Internet access is on too. For a game that stops when it finds no connection"),
-          f("KYTY_NET_INTERNET", "Internet access", "Off", "What the game sends goes out: its connections and web requests reach its real servers, which can include usage data. Only together with Network connected. Online play does not work even so"),
+          f("KYTY_NET_CONNECTED", "Network connected", "Off", "The game is told the console is on a network. Nothing it sends leaves the PC unless Internet access is on too. For a game that stops when it finds no connection. Off: it is told there is no network, and a connection it tries anyway is refused"),
+          { ...f("KYTY_NET_INTERNET", "Internet access", "Off", "What the game sends goes out: its connections and web requests reach its real servers, which can include usage data. Needs Network connected. Online play does not work even so"), with: "KYTY_NET_CONNECTED" },
           f("KYTY_PSN", "PSN sign-in", "Off", "Simulated: the game is told a made-up account is signed in. It is not a connection to PSN: no account of yours is used, and servers do not accept it", [
             ["1", "Simulated"],
             ["0", "Off"],

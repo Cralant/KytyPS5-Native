@@ -1,3 +1,4 @@
+#include "common/dipRecorder.h"
 #include "common/liveFlags.h"
 #include <cstdarg>
 #include "common/abi.h"
@@ -374,6 +375,7 @@ static void SetSubmissionComplete(uint32_t submission_id) {
 }
 
 static bool CompleteSubmission(uint32_t submission_id) {
+	const Common::DipRecorder::Scope dip(Common::DipRecorder::Kind::ReadWait, 200, submission_id);
 	std::unique_lock lock(g_mutex);
 	if (!g_submissions.contains(submission_id)) {
 		return false;
@@ -2001,6 +2003,9 @@ public:
 	// for) wakes when that engine moves instead of at its next 100 us poll: every wake bumps m_events, which a waiting
 	// worker's sleep watches. Lock-free (atomics and notify only), so either engine may poke the other under its own lock.
 	void Wake() {
+		if (!Mapper()) {
+			Common::DipRecorder::Count(Common::DipRecorder::g_counters.reader_wakes); // calls: each wakes every sleeping reader
+		}
 		m_events.fetch_add(1, std::memory_order_release);
 		m_cv.notify_all();
 		m_poll_cv.notify_all();
@@ -2226,6 +2231,12 @@ private:
                     submission.diag_wait_cmp, (unsigned long long)submission.diag_wait_value, (unsigned)result);
             }
         }
+		if (Common::DipRecorder::On() && submission.submitted != 0) [[unlikely]] {
+			const uint64_t end = Common::DipRecorder::Now();
+			const double   dur = std::max(0.0, NowSeconds() - submission.submitted);
+			Common::DipRecorder::AddEnd(Common::DipRecorder::Kind::Submission, end - static_cast<uint64_t>(dur * 1e9), end, Mapper() ? 1 : 0,
+			                            submission.commands.size(), submission.priority);
+		}
 		AprShared::WriteResult(submission.result, result, error_offset);
 		AprShared::SetSubmissionComplete(submission.id);
 		if (LogStreamingTiming()) {
@@ -2291,7 +2302,7 @@ private:
 				s.cursor++;
 				continue;
 			}
-			const double queued = !LogStreamingTiming() ? 0.0 : NowSeconds();
+			const double queued = !LogStreamingTiming() && !Common::DipRecorder::On() ? 0.0 : NowSeconds();
 			for (uint64_t at = 0; at < r.size;) {
 				const uint64_t next = std::min(r.size, (r.file_offset + at) / kPiece * kPiece + kPiece - r.file_offset);
 				pieces.push_back({&s, s.cursor, at, next - at, queued, g_maps_made.load(std::memory_order_acquire)});
@@ -2484,7 +2495,7 @@ private:
 				LogCommand(s.commands[i], OK, s.priority);
 				continue;
 			}
-			const double queued = !LogStreamingTiming() ? 0.0 : NowSeconds();
+			const double queued = !LogStreamingTiming() && !Common::DipRecorder::On() ? 0.0 : NowSeconds();
 			for (uint64_t at = 0; at < r.size;) {
 				const uint64_t next = std::min(r.size, (r.file_offset + at) / kPiece * kPiece + kPiece - r.file_offset);
 				pieces.push_back({&s, i, at, next - at, queued, g_maps_made.load(std::memory_order_acquire)});
@@ -2853,6 +2864,9 @@ private:
 			}
 			auto queue = std::find_if(m_pieces.begin(), m_pieces.end(), [](const auto& pieces) { return !pieces.empty(); });
 			if (queue == m_pieces.end()) {
+				if (!Mapper()) {
+					Common::DipRecorder::Count(Common::DipRecorder::g_counters.reader_empty); // woke (or came back) to nothing to read
+				}
 				const auto moved = [&] { return stop.stop_requested() || m_events.load(std::memory_order_acquire) != seen; };
 				// One waiting worker polls (100 us) for a wait to be met (superkeka #68, txjc); the other waiting workers sleep
 				// until an event, or until the poller leaves for work or stops waiting and hands the polling on (HandPoll).
@@ -2893,13 +2907,22 @@ private:
 			if (piece.maps != 0) {
 				WaitMapsLanded(piece.maps); // KYTY_AMM_WAIT_AT_EVENTS: the maps made before the read was issued
 			}
-			const double started = profile_read ? NowSeconds() : 0.0;
+			const bool     dips    = Common::DipRecorder::On();
+			const double   started = profile_read || dips ? NowSeconds() : 0.0;
+			const uint64_t dip0    = dips ? Common::DipRecorder::Now() : 0;
+			const uint64_t dip_cpu = dips ? Common::DipRecorder::CpuNow() : 0;
 			uint64_t  bytes_read = 0;
 			const int result     = host_file != nullptr
 			                           ? ReadHostFileToGuest(r.file_id, host_file->path, r.file_offset + piece.offset,
 			                                                 r.destination + piece.offset, piece.size, &bytes_read)
 			                           : LibKernel::KERNEL_ERROR_ENOENT;
 			const double ended = profile_read ? NowSeconds() : 0.0;
+			if (dips) [[unlikely]] {
+				Common::DipRecorder::Add(Common::DipRecorder::Kind::Piece, dip0, bytes_read,
+				                         piece.queued != 0 ? static_cast<uint64_t>(std::max(0.0, started - piece.queued) * 1e6) : 0,
+				                         Common::DipRecorder::CpuNow() - dip_cpu);
+				Common::DipRecorder::g_counters.piece_bytes.fetch_add(bytes_read, std::memory_order_relaxed);
+			}
 			lock.lock();
 			if (profile_read) {
 				auto& timing = m_timing[piece.s->priority];
@@ -3050,7 +3073,7 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	submission.commands  = std::move(state.commands);
 	submission.result    = result;
 	submission.id        = id;
-	submission.submitted = LogAmm() || LogStreamingTiming() ? NowSeconds() : 0.0;
+	submission.submitted = LogAmm() || LogStreamingTiming() || Common::DipRecorder::On() ? NowSeconds() : 0.0;
 	(amm ? amm_engine : apr_engine).Submit(priority, std::move(submission));
 	return OK;
 }

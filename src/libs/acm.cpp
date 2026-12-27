@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/deviceThread.h"
+#include "common/dipRecorder.h"
 #include "common/liveFlags.h"
 #include "common/soundStats.h"
 #include "common/threads.h"
@@ -1147,6 +1148,7 @@ static void acm_cache_clear() {
 }
 
 static void acm_conv_run(const AcmConvJob& job) {
+	const Common::DipRecorder::Scope dip(Common::DipRecorder::Kind::Sound, 1000);
 	const uint32_t count = job.count;
 	const uint32_t b = job.b, blocks = job.blocks, channels = job.channels;
 	if (b == 0) {
