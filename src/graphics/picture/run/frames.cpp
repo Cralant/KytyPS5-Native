@@ -379,15 +379,24 @@ std::optional<bool> Frames::HandOver(const std::shared_ptr<const Frame>& taa, bo
 	const bool     asked_for  = KeepTaa().NextFrame() || s.keep_taa;
 	// (the filter needs a copy of the scene, and that is made in the TAA's place)
 	const bool     effects    = rank == 0 && !compute_ring && title_.Switches().taa.steady_effects && title_.Profile().last_pass->effects.shader != 0;
-	const bool     raw_fits   = effects && Composite::RawSceneFits(s);
+	const auto     raw        = effects ? Composite::RawSceneOf(s, upscaler_.Images().region) : Composite::RawScene::None;
 	f.game_resolves           = f.fits && (asked_for || effects);
 	const WriterChoice choice = ChooseWriter(f);
 	hud_.LastPassShows(choice.writer == Writer::LaterPass);
 	if (choice.writer != Writer::LaterPass) return std::nullopt;
 	const FrameTables at {page_.Page(), static_cast<uint32_t>(s.id % kSlots), compute_ring};
 	handover_.Arm(taa, EarlyCopies(s, at, out), !choice.drop_pass);
-	if (effects && !raw_fits && told_.effects_refused()) LogJson("{\"event\":\"effects_pass_refused\",\"why\":\"the raw scene has another size, format or exposure\"}");
-	if (raw_fits && !asked_for) handover_.OfferRawScene();
+	if (effects && raw == Composite::RawScene::None && told_.effects_refused()) LogJson("{\"event\":\"effects_pass_refused\",\"why\":\"the raw scene has another size, format or exposure\"}");
+	if (raw == Composite::RawScene::AsItIs && !asked_for) handover_.OfferRawScene(s.res[kColor].t);
+	if (raw == Composite::RawScene::Exposed && !asked_for) {
+		const auto images = upscaler_.ImagesForCommands();
+		EmitExposedScene(out->before, at, s, images);
+		out->early_copies = s.id; // (as for depth and motion)
+		upscaler_.UsesImages(Upscale::ImageWork::EarlyCopies, s.id);
+		upscaler_.Session().NoteUse();
+		handover_.OfferRawScene(images.image[kColor]);
+		return true; // (the TAA runs: no copy in its place)
+	}
 	Gpu::Words copy;
 	EmitSceneCopy(copy, at, s, rank); // (its table is written in any case: without the dispatch nothing reads it)
 	if (!choice.drop_pass) return !out->before.empty();

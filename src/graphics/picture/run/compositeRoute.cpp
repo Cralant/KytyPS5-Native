@@ -82,10 +82,10 @@ bool Frames::TakeEffectsPass(uint64_t ps, const uint32_t* ud, uint32_t have, uin
 		}
 		return false;
 	}
-	*table = Composite::WriteEffectsTable(page_.Page(), static_cast<uint32_t>(taa->id % Gpu::kSlots), *read, last->effects, taa->res[kColor].t);
+	*table = Composite::WriteEffectsTable(page_.Page(), static_cast<uint32_t>(taa->id % Gpu::kSlots), *read, last->effects, handover_.RawImage());
 	if (told_.effects()) {
 		LogJson("{\"event\":\"effects_from_taa\",\"invocation\":%llu,\"raw\":\"0x%llx\",\"taa_output\":\"0x%llx\"}", Ull(taa->id),
-		        Ull(taa->res[kColor].t.Base40()), Ull(made.Base40()));
+		        Ull(handover_.RawImage().Base40()), Ull(made.Base40()));
 	}
 	handover_.RawSceneTaken();
 	return true;

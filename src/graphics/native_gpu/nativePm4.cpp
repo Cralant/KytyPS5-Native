@@ -9592,7 +9592,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				// The pass that puts the scene and the effects made from the title's TAA together: it reads the raw scene (adapters/composite/effectsPass.h).
 				uint32_t effects_user = 0;
 				bool     effects      = false;
-				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaWanted()) {
+				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && (bptr[0] == 3 || bptr[0] == 4) && NativeUpscaler::TaaWanted()) {
 					uint32_t ud[16] {}, have = 0;
 					for (uint32_t i = 0; i < 16; ++i) {
 						if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { ud[i] = *v; have |= 1u << i; }

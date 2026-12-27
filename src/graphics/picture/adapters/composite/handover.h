@@ -37,9 +37,10 @@ public:
 	void Arm(std::shared_ptr<const CapturedFrame> taa, Copies copies, bool kept);
 
 	// After Arm of a TAA that runs: the pass that puts scene and effects together may read its input, the raw scene, instead of its result.
-	void OfferRawScene() { s_.raw_offered = true, turn_++; }
+	void OfferRawScene(const Gpu::Texture& scene) { s_.raw_offered = true, s_.raw = scene, turn_++; }
 	// The frame whose raw scene that pass may read; null: none, or it has got it. RawSceneTaken: it reads it, so the last pass's scene has the jitter.
 	[[nodiscard]] const CapturedFrame* RawScene() const { return s_.raw_offered ? s_.taa.get() : nullptr; }
+	[[nodiscard]] const Gpu::Texture&  RawImage() const { return s_.raw; } // that scene: the TAA's input itself, or Kyty's copy of it
 	void                               RawSceneTaken();
 
 	// The last pass's scene is what the game's TAA wrote: every pixel is where it would be without jitter.
@@ -78,6 +79,7 @@ public:
 		uint64_t                             copies_of = 0; // the frame they were made in
 		bool                                 resolved  = false; // as SceneResolved
 		bool                                 raw_offered = false; // as RawScene, for the frame in `taa`
+		Gpu::Texture                         raw {};              // as RawImage
 		double                               time      = 0; // of the last frame taken
 		History                              last, next;
 		BelievedGap                          gaps; // (without the strict rules: with them it is known how often the TAA runs)
