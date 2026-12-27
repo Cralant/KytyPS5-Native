@@ -92,6 +92,27 @@ TEST_F(LibraryAnswers, PlayerDialogParameter) {
 	initialize(nullptr);
 }
 
+// A PS5 (13.40 inside a retail title: frankea, AnyPS5 PR 10077; 12.40 agrees on 1000 and 1001: obSCEne's log): an unknown id is an error and writes nothing.
+TEST_F(LibraryAnswers, SystemParameters) {
+	Libs::InitSystemService_1(&m_symbols);
+	const auto get_int = Find<int(KYTY_SYSV_ABI*)(int, int*)>("fZo48un7LK4");
+
+	for (const int id: {1, 2, 3, 4, 5, 100, 208, 300, 400}) {
+		int value = 0x5a5a5a5a;
+		EXPECT_EQ(get_int(id, &value), OK) << id;
+		EXPECT_NE(value, 0x5a5a5a5a) << id;
+	}
+	int value = 0;
+	EXPECT_EQ(get_int(210, &value), OK);
+	EXPECT_EQ(value, 71);
+	value = 0x5a5a5a5a;
+	for (const int id: {0, 6, 7, 8, 112, 199, 214, 401, 999, 1000, 1001, 2048}) {
+		EXPECT_EQ(get_int(id, &value), Libs::SystemService::SYSTEM_SERVICE_ERROR_PARAMETER) << id;
+	}
+	EXPECT_EQ(value, 0x5a5a5a5a);
+	EXPECT_EQ(get_int(100, nullptr), Libs::SystemService::SYSTEM_SERVICE_ERROR_PARAMETER);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

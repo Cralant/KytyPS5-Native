@@ -46,11 +46,7 @@ namespace SystemService {
 [[maybe_unused]] constexpr int PARAM_ID_TIME_ZONE           = 4;
 [[maybe_unused]] constexpr int PARAM_ID_SUMMERTIME          = 5;
 [[maybe_unused]] constexpr int PARAM_ID_SYSTEM_NAME         = 6;
-[[maybe_unused]] constexpr int PARAM_ID_GAME_PARENTAL_LEVEL = 7;
-[[maybe_unused]] constexpr int PARAM_ID_CC_ENABLE           = 100;
-[[maybe_unused]] constexpr int PARAM_ID_SCREEN_READER       = 208;
 constexpr int                  PARAM_ID_LANG_PS5            = 400; // PPSA01325
-[[maybe_unused]] constexpr int PARAM_ID_ENTER_BUTTON_ASSIGN = 1000;
 
 [[maybe_unused]] constexpr int PARAM_DATE_FORMAT_YYYYMMDD = 0;
 [[maybe_unused]] constexpr int PARAM_DATE_FORMAT_DDMMYYYY = 1;
@@ -59,26 +55,7 @@ constexpr int                  PARAM_ID_LANG_PS5            = 400; // PPSA01325
 [[maybe_unused]] constexpr int PARAM_TIME_FORMAT_12HOUR = 0;
 [[maybe_unused]] constexpr int PARAM_TIME_FORMAT_24HOUR = 1;
 
-[[maybe_unused]] constexpr int PARAM_CC_DISABLED = 0;
-[[maybe_unused]] constexpr int PARAM_CC_ENABLED  = 1;
-
 [[maybe_unused]] constexpr int MAX_SYSTEM_NAME_LENGTH = 65;
-
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_OFF     = 0;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL01 = 1;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL02 = 2;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL03 = 3;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL04 = 4;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL05 = 5;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL06 = 6;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL07 = 7;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL08 = 8;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL09 = 9;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL10 = 10;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL11 = 11;
-
-[[maybe_unused]] constexpr int PARAM_ENTER_BUTTON_ASSIGN_CIRCLE = 0;
-[[maybe_unused]] constexpr int PARAM_ENTER_BUTTON_ASSIGN_CROSS  = 1;
 
 struct SystemServiceStatus {
 	int32_t event_num                  = 0;
@@ -225,17 +202,19 @@ static int KYTY_SYSV_ABI SystemServiceParamGetInt(int param_id, int* value) {
 		case PARAM_ID_TIME_FORMAT: v = host.time_format; break;
 		case PARAM_ID_TIME_ZONE: v = host.on ? HostZoneNow().minutes : +180; break;
 		case PARAM_ID_SUMMERTIME: v = host.on ? HostZoneNow().summertime : 0; break;
-		case PARAM_ID_GAME_PARENTAL_LEVEL: v = PARAM_GAME_PARENTAL_OFF; break;
-		case PARAM_ID_CC_ENABLE: v = PARAM_CC_DISABLED; break;
-		case PARAM_ID_SCREEN_READER: v = 0; break;
-		case PARAM_ID_ENTER_BUTTON_ASSIGN: v = PARAM_ENTER_BUTTON_ASSIGN_CROSS; break;
 		default: {
-			LOGF_COLOR(Log::Color::Yellow, " unsupported param_id %d, using 0\n", param_id);
-			char key[32], line[96];
-			std::snprintf(key, sizeof(key), "sysparam:%d", param_id);
-			std::snprintf(line, sizeof(line), "[sysparam] unsupported param_id %d (0x%x): answered 0", param_id,
-			              static_cast<unsigned>(param_id));
-			Common::Live::StatOnce(key, line);
+			const auto answer = ConsoleParams::ValueOf(param_id);
+			if (!answer.has_value()) {
+				// A PS5 refuses every other id and writes nothing, the PS4's parental level (7) and enter button (1000) among them.
+				LOGF_COLOR(Log::Color::Yellow, " unknown param_id %d\n", param_id);
+				char key[32], line[96];
+				std::snprintf(key, sizeof(key), "sysparam:%d", param_id);
+				std::snprintf(line, sizeof(line), "[sysparam] param_id %d (0x%x) is unknown to a PS5: error returned", param_id,
+				              static_cast<unsigned>(param_id));
+				Common::Live::StatOnce(key, line);
+				return SYSTEM_SERVICE_ERROR_PARAMETER;
+			}
+			v = *answer;
 			break;
 		}
 	}

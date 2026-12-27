@@ -175,4 +175,32 @@ inline std::string_view TimeLocaleOf(std::string_view lc_all, std::string_view l
 
 } // namespace Libs::SystemService::HostParams
 
+namespace Libs::SystemService::ConsoleParams {
+
+// The settings a console answers besides language, date and time: what a PS5 gave for each (13.40, inside a retail title, ids 0 to 2048 asked
+// twice: frankea, AnyPS5 PR 10077). No list names them. Titles' code shows that 100 is closed captions on or off and 208 the screen reader,
+// with 210 its speed or volume in percent; 101 to 111 look like the captions' style and 209 like the reader's other slider. Kyty has no page
+// for any of them, so every title gets that console's values, captions and screen reader off among them.
+// Nothing for an id the console refuses.
+constexpr std::optional<int> ValueOf(int id) {
+	switch (id) {
+		case 101: return 1;
+		case 102: return 2;
+		case 103:
+		case 107:
+		case 109: return 100;
+		case 104:
+		case 110: return 0x20202;
+		case 209: return 1;
+		case 210: return 71;
+		default:
+			if ((id >= 100 && id <= 111) || (id >= 200 && id <= 213) || id == 300) {
+				return 0;
+			}
+			return std::nullopt;
+	}
+}
+
+} // namespace Libs::SystemService::ConsoleParams
+
 #endif
