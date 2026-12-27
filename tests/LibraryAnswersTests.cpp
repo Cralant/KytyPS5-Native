@@ -25,6 +25,9 @@
 // Answers of the system libraries that are known from a console or from titles' own code, asked for through the exports.
 
 namespace Libs {
+namespace LibKeyboard {
+void InitKeyboard_1(Loader::SymbolDatabase* symbols);
+} // namespace LibKeyboard
 void InitSysmodule_1(Loader::SymbolDatabase* symbols);
 void InitLibKernel_1(Loader::SymbolDatabase* symbols);
 void InitPad_1(Loader::SymbolDatabase* symbols);
@@ -452,6 +455,31 @@ TEST_F(LibraryAnswers, OpenWithoutAPath) {
 	const auto open = Find<int(KYTY_SYSV_ABI*)(const char*, int, int)>("1G3lF1Gg1k8");
 
 	EXPECT_EQ(open(nullptr, 0, 0), Libs::LibKernel::KERNEL_ERROR_EFAULT);
+}
+
+// obSCEne's log of a PS5 (12.40): a keyboard is opened once until it is closed, and only for a user there is.
+TEST_F(LibraryAnswers, KeyboardIsOpenedOnce) {
+	Libs::LibKeyboard::InitKeyboard_1(&m_symbols);
+	const auto open  = Find<int(KYTY_SYSV_ABI*)(int, int32_t, int32_t, const void*)>("HJ+KnEHcaxI");
+	const auto close = Find<int(KYTY_SYSV_ABI*)(int32_t)>("0LWei+c7RNc");
+	const auto state = Find<int(KYTY_SYSV_ABI*)(int32_t, void*)>("6HpE68bzX6M");
+
+	std::array<uint8_t, 256> data {};
+	EXPECT_EQ(open(-1, 0, 0, nullptr), static_cast<int>(0x809b0001u));
+	const int handle = open(Config::GetUserId(), 0, 0, nullptr);
+	ASSERT_GT(handle, 0);
+	EXPECT_EQ(open(Config::GetUserId(), 0, 0, nullptr), static_cast<int>(0x80da0004u));
+	const int second = open(Config::GetUserId(), 0, 1, nullptr);
+	EXPECT_GT(second, 0);
+	EXPECT_NE(second, handle);
+	EXPECT_EQ(state(handle, data.data()), OK);
+	EXPECT_EQ(state(-1, data.data()), static_cast<int>(0x80da0003u));
+	EXPECT_EQ(close(-1), static_cast<int>(0x80da0003u));
+	EXPECT_EQ(close(handle), OK);
+	EXPECT_EQ(close(handle), static_cast<int>(0x80da0003u));
+	EXPECT_EQ(open(Config::GetUserId(), 0, 0, nullptr), handle);
+	EXPECT_EQ(close(handle), OK);
+	EXPECT_EQ(close(second), OK);
 }
 
 } // namespace

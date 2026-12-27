@@ -14,10 +14,6 @@ rtc-format-zone-1440 | G336 | a zone of a whole day is refused there
 user-name-is-padded | G345 | the whole buffer is cleared behind the name there
 dialog-initialize-again | G345 | a second initialize is refused there
 
-# ---- Keyboard ----
-keyboard-open-again | G345 | a keyboard that is open already is refused there
-keyboard-open-bad-user | G345 | an unknown user is refused there
-
 # ---- Network ----
 netctl-check-calls-nobody | G342 | on purpose: a new callback is told the state at the first check; a title may learn it only there
 address-v4-trailing-space | G342 | a blank behind an IPv4 address is accepted there

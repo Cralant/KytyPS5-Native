@@ -1,5 +1,6 @@
 #include "common/liveFlags.h"
 #include "common/abi.h"
+#include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "kernel/pthread.h"
 #include "libs/controller.h"
@@ -8,6 +9,8 @@
 #include "libs/padData.h"
 #include "loader/symbolDatabase.h"
 
+#include <array>
+#include <atomic>
 #include <cstring>
 
 namespace Libs {
@@ -286,6 +289,9 @@ namespace Keyboard {
 
 constexpr int KEYBOARD_ERROR_INVALID_ARG    = -2133196799; /* 0x80da0001 */
 constexpr int KEYBOARD_ERROR_INVALID_HANDLE = -2133196797; /* 0x80da0003 */
+constexpr int KEYBOARD_ERROR_ALREADY_OPENED = -2133196796; /* 0x80da0004 */
+constexpr int KEYBOARD_ERROR_NO_SUCH_USER   = -2137325567; /* 0x809b0001 */
+constexpr int KEYBOARD_PER_USER             = 2;
 constexpr int KEYBOARD_MAX_KEYCODES         = 16;
 constexpr int KEYBOARD_MAX_DATA_NUM         = 16;
 constexpr int KEYBOARD_MAPPING_101          = 0;
@@ -310,6 +316,14 @@ struct KeyboardCharData {
 	uint8_t  reserve[8];
 };
 
+// The keyboards that are open, by player and index. A handle is the place here, counted from 1.
+static std::array<std::atomic<bool>, static_cast<size_t>(Config::MAX_PLAYERS* KEYBOARD_PER_USER)> g_open {};
+
+// NOT CONFIRMED on a console (G348): that a handle that was closed is refused as -1 is.
+static bool IsOpen(int32_t handle) {
+	return handle > 0 && handle <= static_cast<int32_t>(g_open.size()) && g_open[static_cast<size_t>(handle - 1)].load();
+}
+
 static int KYTY_SYSV_ABI KeyboardInit() {
 	PRINT_NAME();
 
@@ -325,11 +339,16 @@ static int KYTY_SYSV_ABI KeyboardOpen(int user_id, int32_t type, int32_t index, 
 	     "\t param   = 0x%016" PRIx64 "\n",
 	     user_id, type, index, reinterpret_cast<uint64_t>(param));
 
-	if (type != 0 || index < 0 || index >= 2) {
+	if (type != 0 || index < 0 || index >= KEYBOARD_PER_USER) {
 		return KEYBOARD_ERROR_INVALID_ARG;
 	}
-
-	return 1;
+	// A PS5 (12.40) refuses an unknown user, and a keyboard that is open already.
+	const int player = Config::GetPlayerFromUserId(user_id);
+	if (player < 0) {
+		return KEYBOARD_ERROR_NO_SUCH_USER;
+	}
+	const int place = player * KEYBOARD_PER_USER + index;
+	return g_open[static_cast<size_t>(place)].exchange(true) ? KEYBOARD_ERROR_ALREADY_OPENED : place + 1;
 }
 
 static int KYTY_SYSV_ABI KeyboardClose(int32_t handle) {
@@ -337,9 +356,10 @@ static int KYTY_SYSV_ABI KeyboardClose(int32_t handle) {
 
 	LOGF("\t handle = %" PRId32 "\n", handle);
 
-	if (handle <= 0) {
+	if (!IsOpen(handle)) {
 		return KEYBOARD_ERROR_INVALID_HANDLE;
 	}
+	g_open[static_cast<size_t>(handle - 1)] = false;
 
 	return OK;
 }
@@ -352,7 +372,7 @@ static int KYTY_SYSV_ABI KeyboardRead(int32_t handle, KeyboardData* data, int32_
 	     "\t num    = %" PRId32 "\n",
 	     handle, reinterpret_cast<uint64_t>(data), num);
 
-	if (handle <= 0) {
+	if (!IsOpen(handle)) {
 		return KEYBOARD_ERROR_INVALID_HANDLE;
 	}
 	if (data == nullptr || num <= 0 || num > KEYBOARD_MAX_DATA_NUM) {
@@ -371,7 +391,7 @@ static int KYTY_SYSV_ABI KeyboardReadState(int32_t handle, KeyboardData* data) {
 	     "\t data   = 0x%016" PRIx64 "\n",
 	     handle, reinterpret_cast<uint64_t>(data));
 
-	if (handle <= 0) {
+	if (!IsOpen(handle)) {
 		return KEYBOARD_ERROR_INVALID_HANDLE;
 	}
 	if (data == nullptr) {
@@ -396,7 +416,7 @@ static int KYTY_SYSV_ABI KeyboardGetKey2Char(int32_t handle, int32_t arrange, ui
 	     "\t char_data    = 0x%016" PRIx64 "\n",
 	     handle, arrange, led, modifier_key, key_code, reinterpret_cast<uint64_t>(char_data));
 
-	if (handle <= 0) {
+	if (!IsOpen(handle)) {
 		return KEYBOARD_ERROR_INVALID_HANDLE;
 	}
 	if (char_data == nullptr ||
