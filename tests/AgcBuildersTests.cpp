@@ -196,6 +196,15 @@ void TestPrimeUtcl2() {
 	Words(acb, {0xc0035d00u, 0x0000000du, 0x12344000u, 0x56u, 0x20u}, "an ACB's PrimeUtcl2 names no engine");
 }
 
+// NOT CONFIRMED on a console (G348): pins what ours writes. CLEAR_STATE's command is 4 bits wide (Mesa).
+void TestClearState() {
+	for (const auto& [mode, word]: {std::pair {1u, 1u}, std::pair {0x25u, 5u}}) {
+		Buffer b;
+		Check(Gen5::AgcDcbClearState(b(), mode) == b.mem.data(), "ClearState returns its packet");
+		Words(b, {0xc0001200u, word}, "ClearState");
+	}
+}
+
 // An ACB's wait carries its marker without header bit 2, a DCB's with it (a PS5 12.40, obSCEne's 166-agc/acb-wait-reg-mem and
 // dcb-wait-reg-mem); the patch calls refused the ACB's.
 void TestPatchAcbWait() {
@@ -250,6 +259,7 @@ int main() {
 	TestCondExecNull();
 	TestPrimeUtcl2();
 	TestPatchAcbWait();
+	TestClearState();
 	TestQueues();
 	TestOnceTable();
 	if (g_failures != 0) {

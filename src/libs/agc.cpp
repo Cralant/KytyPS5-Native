@@ -1955,6 +1955,19 @@ uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operat
 	return first;
 }
 
+// NOT CONFIRMED on a console (G348): assumed to write the packet with the mode cut to 4 bits.
+uint32_t* KYTY_SYSV_ABI AgcDcbClearState(CommandBuffer* buf, uint32_t mode) {
+	PRINT_NAME();
+
+	auto* cmd = buf != nullptr ? buf->AllocateDW(2) : nullptr;
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	cmd[0] = KYTY_PM4(2, Pm4::IT_CLEAR_STATE, 0u);
+	cmd[1] = mode & 0xfu;
+	return cmd;
+}
+
 uint64_t KYTY_SYSV_ABI AgcDcbContextStateOpGetSize(uint32_t operation) {
 	PRINT_NAME();
 	return static_cast<uint64_t>(context_state_op_size_dw(operation)) * sizeof(uint32_t);
