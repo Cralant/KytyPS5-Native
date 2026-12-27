@@ -208,15 +208,6 @@ target_compile_definitions(imgui PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
 target_link_libraries(imgui PUBLIC Vulkan::Headers)
 target_compile_options(imgui PRIVATE -w)
 
-set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
-set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
-set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
-set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
-set(SPIRV-Headers_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/SPIRV-Headers" CACHE PATH "" FORCE)
-add_subdirectory(SPIRV-Tools)
-
-add_library(spirv-tools ALIAS SPIRV-Tools-static)
-
 add_subdirectory(xxHash/build/cmake)
 
 set(FMT_DOC OFF CACHE BOOL "" FORCE)

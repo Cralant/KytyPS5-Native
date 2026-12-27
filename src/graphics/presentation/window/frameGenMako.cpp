@@ -1,6 +1,6 @@
 // MAKO FG by Eugenio Segala (picture/framegen/mako: its own program, or Kyty's runtime for its model) as the presenter drives it.
 #include "graphics/host_gpu/renderer/commandScheduler.h"
-#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/picture/control/makoSwitches.h"
 #include "graphics/picture/framegen/mako/generator.h"

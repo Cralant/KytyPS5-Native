@@ -258,11 +258,10 @@ void RenderDocOnGuestFlip(RenderContext&) {}
 void ImageInfo::UpdateSize() {
 	data.size               = 8u << 20u;
 	tiling.block.block_size = 65536;
+	pitch                   = extent.width;
 }
-void ImageOps::Validate(const ImageInfo&) {}
 void GuestGpu::Wake() {}
 GuestGpu& RenderContext::GetGpu() const { return *reinterpret_cast<GuestGpu*>(g_nothing); }
-bool      RenderContext::InvalidateMemory(uint64_t, uint64_t, bool) { return false; }
 namespace FrameGen {
 bool Enabled() { return g->framegen; }
 } // namespace FrameGen
@@ -275,7 +274,7 @@ void ShadowYieldGfxRing() {}
 bool ShadowShowsNativeFrames() { return false; }
 bool ShadowDisplayWithoutDcc(uint64_t, uint64_t) { return false; }
 void ShadowNoteFlipContext(uint32_t, uint64_t) {}
-void ShadowOnFlip(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const std::function<uint32_t(uint64_t, uint64_t)>&) {}
+void ShadowOnFlip(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
 } // namespace NativeGpu
 
 struct Presenter::Frame {

@@ -182,9 +182,6 @@ export interface GameInfo {
   // KYTY_UPSCALER / KYTY_FLIP_RATE set in the game's env file, which wins over the menu file.
   env_sets: Record<string, string>;
   env_starts?: Record<string, string>;
-  // The game's title-defaults turn native ray tracing on; rt: not switched off (KYTY_NATIVE_RT=0, env file).
-  rt_available: boolean;
-  rt: boolean;
   // This game's HDR: "global" (the switch for all games, hdr_all), "on" or "off" (hdr/<title id>).
   hdr: string;
   hdr_all: boolean;
@@ -353,7 +350,6 @@ export const setUpscalePreset = callable<[titleId: string, preset: string], Resu
 // (the Lowest row); refused while a game runs.
 export const setRenderResolution = callable<[titleId: string, value: string], Result>("set_render_resolution");
 export const setShortcutGames = callable<[shortcuts: { path: string; appid: number }[]], Result>("set_shortcut_games");
-export const setNativeRt = callable<[titleId: string, on: boolean], Result>("set_native_rt");
 export const setGameHdr = callable<[titleId: string, mode: string], Result>("set_game_hdr");
 export const setVblankDefault = callable<[rate: string], Result>("set_vblank_default");
 export const setAudio = callable<[titleId: string, mode: string], Result>("set_audio");

@@ -11,8 +11,10 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/native_gpu/gemBacking.h"
+#include "graphics/native_gpu/nativeOnly.h"
 #include "libs/dialog.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -1207,19 +1209,6 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
-bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
-	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
-		if (!Graphics::GuestGpu::IsGpuThread()) {
-			return false;
-		}
-		auto& buffers = GetGpuResources().GetBufferCache();
-		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
-			buffers.ReadMemory(vaddr, size);
-		}
-	}
-	return TryReadBacking(vaddr, data, size);
-}
-
 uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size) {
 	// Backed pages lie in committed ranges, so a fully backed buffer needs no range walk. Up to
 	// 16 MiB (1024 pages) the page walk costs about as much as the locked range walk.
@@ -1246,13 +1235,6 @@ void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 	}
 }
 
-void InvalidateMemory(uint64_t vaddr, uint64_t size) {
-	if (size == 0) {
-		return;
-	}
-	(void)GetGpuResources().InvalidateMemory(vaddr, size);
-}
-
 void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
 	EXIT_IF(resources != nullptr && g_gpu_resources != nullptr);
 	g_gpu_resources = resources;
@@ -1271,7 +1253,36 @@ bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noex
 		return true;
 	}
 #endif
-	return g_gpu_resources != nullptr && g_gpu_resources->HandleFault(access, fault_vaddr);
+	// A page mapped for the GPU is open to the title but for moments: a block being moved, a window or mapping being
+	// replaced by another thread. The access is retried; one that keeps faulting is a real error and gets the report.
+	if (g_gpu_resources == nullptr || !g_gpu_resources->IsMapped(fault_vaddr, 1)) {
+		return false;
+	}
+	using Clock = std::chrono::steady_clock;
+	constexpr uint32_t             kMaxRetries = 16;
+	constexpr auto                 kInARow     = std::chrono::milliseconds(100); // later ones are a new case
+	thread_local uint64_t          last_page   = 0;
+	thread_local uint32_t          retries     = 0;
+	thread_local Clock::time_point last_fault {};
+	const uint64_t                 page = fault_vaddr & ~uint64_t {0x3fff};
+	const auto                     now  = Clock::now();
+	retries    = page == last_page && now - last_fault < kInARow ? retries + 1 : 1;
+	last_page  = page;
+	last_fault = now;
+	if (retries > kMaxRetries) {
+		std::printf("Memory: a guest access to 0x%016" PRIx64 ", mapped for the GPU, faulted %u times in a row\n", fault_vaddr, retries);
+		std::fflush(stdout);
+		return false;
+	}
+	static std::atomic<uint32_t> logged {0};
+	if (retries == 1 && logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+		std::printf("Memory: a guest access to 0x%016" PRIx64 ", mapped for the GPU, faulted: retried\n", fault_vaddr);
+		std::fflush(stdout);
+	}
+	if (retries > 4) {
+		std::this_thread::sleep_for(std::chrono::microseconds(200)); // (what holds the page may need the CPU)
+	}
+	return true;
 }
 
 Libs::Graphics::NativeGpu::GemBacking* GetGemBacking() {

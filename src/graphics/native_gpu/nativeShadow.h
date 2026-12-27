@@ -9,25 +9,17 @@
 #include <span>
 #include <vector>
 
-// Shadow-mode native GPU submission for the BC-250. Called from Kyty's DCB submit path, it reads
-// the guest draw command buffer, translates it to a native amdgpu IB and submits it to the gfx
-// ring alongside Kyty's normal Vulkan path, purely to measure whether native frames complete.
-//
-// It is a no-op unless BOTH env switches are set:
-//   KYTY_NATIVE_GPU_GEM=1    guest memory is backed by amdgpu GEM buffers and bound into the GPU VM
-//   KYTY_NATIVE_GPU_SHADOW=1 translate and submit each DCB natively
+// The title's GPU work on the PS5's APU: every command buffer it submits is read, translated where amdgpu needs other
+// packets, and submitted to the gfx and compute rings. ("Shadow" is from the time when it ran beside a Vulkan renderer.)
 //
 // Diagnostics: KYTY_NATIVE_GPU_STATS=1 logs pipeline statistics (vertices, primitives, pixel shader
 // invocations) of the first frames with draws; KYTY_NATIVE_GPU_DUMP_REGS=<frame> writes the
 // shadowed register state of that frame to KYTY_NATIVE_GPU_DUMP_DIR.
-//
-// It never changes what the Vulkan path does, so default behaviour (either switch unset) is
-// byte-for-byte upstream.
 
 namespace Libs::Graphics::NativeGpu {
 
-// On the PS5's APU (BC-250, PS5 under Linux) turns native mode on unless the switches are set by hand
-// or KYTY_NATIVE_GPU=0 (nativeDefaults.cpp). Called first in main.
+// Before a title's memory is set up: the settings of the PS5's APU (BC-250, PS5 under Linux), or, without one, the reason
+// and the end of the process (nativeDefaults.cpp).
 void ApplyNativeDefaults();
 
 // Translates and natively submits one guest DCB in shadow mode. Does nothing unless enabled. On a
@@ -62,7 +54,8 @@ void ShadowEnqueue(const uint32_t* buffer, uint32_t size_in_dwords, uint32_t que
 // back Kyty writing them): the GPU writes the guest's labels, EOP interrupts come from a tracker that
 // watches the GPU pass points in the IB, and `then` gets only the packets Kyty's command processor
 // still has to run (flips, waits for a flip), or nothing at all, instead of the whole guest buffer,
-// which Kyty then never reads again. Buffers the native path refuses still go to Kyty whole.
+// which Kyty then never reads again. A buffer the native path refuses is walked whole for its labels
+// and flips, and its GPU work is lost (counted in the log, "LEFT OUT").
 bool ShadowNativeLabels();
 // What native labels signal on the host: a queue's EOP interrupt (event id: 0 for the graphics queues,
 // else the guest compute queue) and the reference clock written for timestamp labels.
@@ -209,7 +202,7 @@ void ShadowDisplayNoImport(uint64_t addr, const char* why);
 // kReleaseAfter flips; an import that fails later brings it back (zeros) before the copy pass comes back.
 bool DccImportFreesPlain();
 // KYTY_PRESENT_DCC_IMPORT=3: the inodes of the exported buffers a plain copy given back lay in, since the last call.
-// The presenter drops its imports of them (TextureCache::ForgetDmabufs): an import keeps the buffer alive.
+// The presenter drops its imports of them (DisplaySource::Forget): an import keeps the buffer alive.
 void ShadowTakeReleasedDmabufs(std::vector<uint64_t>& out);
 // GEM backing's block size (16 MiB unless KYTY_NATIVE_GPU_BLOCK_MIB).
 uint64_t ShadowGemBlockSize();
@@ -282,21 +275,12 @@ void ShadowYieldGfxRing();
 // that follows takes the BC-250 down. Once; `why` goes to the log.
 void ShadowStopGpu(const char* why);
 
-// True in primary mode with native async compute: Kyty then skips its own dispatches of ACBs too.
-bool NativeAsyncCompute();
-
-// While shadow submission is active, each guest DCB has already run natively before Kyty records
-// it, so at a flip the guest's display surface in guest memory holds the native result. When this
-// returns true the presenter re-reads that surface from guest memory instead of showing Kyty's own
-// Vulkan copy, i.e. the screen shows the native frame. F9 toggles it; KYTY_NATIVE_GPU_SHOW=1 starts
-// with it on. Always false when shadow submission is off or has disabled itself.
+// Whether the native path runs, so that a flip's display surface in guest memory is its GPU work's result. False before the
+// first command buffer and after the path has ended (exit, exec, a GPU failure).
 bool ShadowShowsNativeFrames();
-void ShadowToggleNativeFrames();
 
-// Primary mode (KYTY_NATIVE_GPU_PRIMARY=1, implies shadow submission and showing native frames):
-// the native path renders and Kyty's command processor still runs every DCB for synchronization,
-// labels and flips, but skips its own Vulkan draws and DCB dispatches. Returns false whenever the
-// native path is not active, e.g. after it disabled itself, so Kyty falls back to rendering.
+// Whether the native path runs the title's command buffers at this moment (KYTY_NATIVE_GPU_PRIMARY, always set for a title).
+// Kyty's command processor walks every buffer as well, for its waits, labels and flips.
 // KYTY_NATIVE_GPU_NULL=1 makes it true with nothing rendering at all, for CPU-side measurements.
 bool PrimaryRendering();
 // KYTY_NATIVE_GPU_LOD_STATS=1: the native path runs GET_LOD_STATS, so Kyty must not fill the buffer.
@@ -341,19 +325,13 @@ void CmdTrapHleRecord(uint32_t ps, uint32_t kind, uint64_t table, const uint32_t
 // listed in KYTY_NATIVE_GPU_DUMP_FLIPS ("300,600" or a range "300-2000/10"), writes to
 // KYTY_NATIVE_GPU_DUMP_DIR (default "."):
 //   flip_<n>.native.raw  the guest bytes as the native path rendered them,
-//   flip_<n>.vulkan.raw  the same surface after `download_region` wrote Kyty's Vulkan copy back
-//                        (shadow mode only; skipped in primary mode, where Kyty draws nothing),
 //   flip_<n>.txt         the layout, the flip's interrupt context and the frame it shows (flips reserved before it),
 //   flip_<n>.draws.txt   the draws and dispatches of that frame (KYTY_NATIVE_GPU_CTL), whenever it is shown,
-//   flip_<n>.rts.txt     every color target bound since the previous flip, native vs Vulkan
-//                        (differing bytes), with flip_<n>.rt_<addr>.{native,vulkan}.raw for those
-//                        that differ (shadow mode only).
-// tools/bc250-frame-diff compares the pairs. `download_region(addr, size)` writes Kyty's Vulkan copy
-// of guest range [addr, addr + size) back into guest memory and returns how many images it wrote.
+//   flip_<n>.rts.txt     every color target bound since the previous flip, with flip_<n>.rt_<addr>.native.raw for each
+//                        (KYTY_NATIVE_GPU_DUMP_RTS).
 // `flip_ctx`: the interrupt context a command buffer raises the flip with (its draws are that frame's).
 void ShadowOnFlip(uint64_t address, uint64_t size, uint32_t width, uint32_t height,
-                  uint32_t bytes_per_pixel, uint32_t pixel_format, uint32_t tile_mode, uint32_t flip_ctx,
-                  const std::function<uint32_t(uint64_t, uint64_t)>& download_region);
+                  uint32_t bytes_per_pixel, uint32_t pixel_format, uint32_t tile_mode, uint32_t flip_ctx);
 
 } // namespace Libs::Graphics::NativeGpu
 

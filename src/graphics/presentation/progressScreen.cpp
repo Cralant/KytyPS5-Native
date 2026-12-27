@@ -76,6 +76,7 @@ void Text(SDL_Renderer* r, float x, float y, float scale, const std::string& tex
 // A full-screen window that shows a one-time setup's progress before a game, so nobody looks at a black screen: the
 // launch wrapper writes the status file (title=, text=, note=, percent=, state=running|done|failed). It closes on
 // done, a few seconds after failed (the game starts either way), when the file goes away, or when the wrapper ends.
+// state=ended is Kyty's own reason for ending a title (NativeGpu::WriteEndNotice): no bar, 12 seconds to read it.
 // No input is needed.
 int ShowProgressScreen(const char* status_path) {
 	if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -99,7 +100,7 @@ int ShowProgressScreen(const char* status_path) {
 	SDL_SetRenderVSync(renderer, 1);
 
 	const pid_t parent     = getppid();
-	uint64_t    missing_ns = 0, failed_ns = 0;
+	uint64_t    missing_ns = 0, failed_ns = 0, ended_ns = 0;
 	bool        quit       = false;
 	Status      status;
 	uint64_t    last_read = 0;
@@ -130,6 +131,12 @@ int ShowProgressScreen(const char* status_path) {
 					break;
 				}
 			}
+			if (status.state == "ended") {
+				ended_ns = ended_ns == 0 ? now : ended_ns;
+				if (now - ended_ns > 12'000'000'000) {
+					break;
+				}
+			}
 		}
 
 		int w = 0, h = 0;
@@ -148,8 +155,11 @@ int ShowProgressScreen(const char* status_path) {
 		const float bar_w = fw * 0.5f, bar_h = unit * 10, bar_x = (fw - bar_w) / 2, bar_y = fh * 0.50f;
 		SDL_SetRenderDrawColor(renderer, 50, 58, 70, 255);
 		const SDL_FRect back {bar_x, bar_y, bar_w, bar_h};
-		SDL_RenderFillRect(renderer, &back);
-		if (status.state == "failed") {
+		if (status.state != "ended") {
+			SDL_RenderFillRect(renderer, &back);
+		}
+		if (status.state == "ended") {
+		} else if (status.state == "failed") {
 			SDL_SetRenderDrawColor(renderer, 200, 80, 70, 255);
 			SDL_RenderFillRect(renderer, &back);
 		} else if (status.percent >= 0) {

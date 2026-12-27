@@ -3,9 +3,9 @@
 #include "common/common.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
-#include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/picture/framegen/spareFrames.h"
 #include "graphics/presentation/presenter.h"
+#include "graphics/presentation/window/displaySource.h"
 
 #include <cstdint>
 #include <memory>
@@ -32,9 +32,10 @@ struct Presenter::Frame {
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void EnsureView(GraphicContext& graphics);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
-	void CopyFrom(CommandBuffer& command, Image& source);
-	// KYTY_PRESENT_DIRECT_DETILE: the frame's pixels from a linear buffer (TextureCache::DetileVideoOut).
-	void UploadFrom(CommandBuffer& command, const TextureCache::VideoOutUpload& upload);
+	// The frame's pixels from a linear buffer (DisplaySource::Detile).
+	void UploadFrom(CommandBuffer& command, const DisplayUpload& upload);
+	// The same picture in this frame's format, by a blit (the red and blue of a 10-bit format change places).
+	void ConvertFrom(CommandBuffer& command, Frame& source);
 	// KYTY_PRESENT_TILED_IMPORT: the frame's pixels copied from the display buffer imported as a tiled image.
 	void CopyFromTiled(CommandBuffer& command, vk::Image source, vk::Extent2D extent, bool fresh);
 	// KYTY_PRESENT_DCC_IMPORT: the frame's pixels copied from the display buffer imported with its DCC.

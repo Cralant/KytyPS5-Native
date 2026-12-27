@@ -3,9 +3,8 @@
 
 #include "common/common.h"
 #include "common/uniqueFunction.h"
-#include "graphics/host_gpu/renderer/dynamicState.h"
+#include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
-#include "graphics/host_gpu/renderer/render.h"
 
 #include <condition_variable>
 #include <mutex>
@@ -21,8 +20,7 @@ public:
 	~CommandScheduler();
 	KYTY_CLASS_NO_COPY(CommandScheduler);
 
-	void           Begin(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders);
-	void           EndRendering() { m_command.EndRendering(); }
+	void           Begin();
 	void           Flush();
 	void           Flush(SubmitInfo& submit);
 	void           Finish();
@@ -44,13 +42,12 @@ public:
 	[[nodiscard]] bool        HasPendingPriorityOperations();
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
-	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
+	[[nodiscard]] bool Active() const noexcept { return m_active; }
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
 	[[nodiscard]] bool             IsFree(uint64_t tick);
 	[[nodiscard]] MasterSemaphore& GetMasterSemaphore() noexcept { return m_master; }
-	[[nodiscard]] DynamicState&    GetDynamicState() noexcept { return m_dynamic_state; }
 	[[nodiscard]] RenderContext&   Context() const noexcept { return m_context; }
 	[[nodiscard]] GraphicContext&  Graphics() const noexcept { return m_graphics; }
 
@@ -93,7 +90,7 @@ private:
 	GraphicContext&              m_graphics;
 	CommandPool                  m_command_pool;
 	CommandBuffer                m_command;
-	DynamicState                 m_dynamic_state;
+	bool                         m_active = false; // Begin has been called
 	std::queue<PendingOperation> m_pending_operations;
 	std::queue<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;

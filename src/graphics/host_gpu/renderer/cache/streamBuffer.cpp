@@ -166,7 +166,6 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 	    destination_offset < source_offset + size) {
 		EXIT("Buffer: overlapping self-copy\n");
 	}
-	command.EndRendering();
 	const vk::BufferMemoryBarrier before[] = {
 	    source.Barrier(source_offset, size, vk::AccessFlagBits::eMemoryWrite,
 	                   vk::AccessFlagBits::eTransferRead),
@@ -192,7 +191,6 @@ void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
 		EXIT("Buffer: fill range must be dword aligned\n");
 	}
 	auto& command = Scheduler().Current();
-	command.EndRendering();
 	const auto before = Barrier(offset, size, MEMORY_ACCESS, vk::AccessFlagBits::eTransferWrite);
 	const auto native = command.Handle();
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,

@@ -1,7 +1,7 @@
 #include "graphics/presentation/window/frameGenDynamic.h"
 
 #include "graphics/host_gpu/renderer/commandScheduler.h"
-#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/picture/base/base.h"
 #include "graphics/picture/control/cadenceSwitches.h"

@@ -21,6 +21,7 @@
 #include "graphics/native_gpu/gemWinMap.h"
 #include "graphics/native_gpu/gpuMappingIndex.h"
 #include "graphics/native_gpu/nativePs5Regs.h"
+#include "graphics/native_gpu/renderNode.h"
 #include "graphics/native_gpu/vmCompletionTracker.h"
 #include "graphics/native_gpu/vaJournal.h"
 
@@ -61,7 +62,7 @@
 namespace Libs::Graphics::NativeGpu {
 
 // Backs guest direct memory so every guest direct-memory mapping is also mapped into the GPU VM
-// at the same virtual address, on /dev/dri/renderD128, while only the memory the GPU actually
+// at the same virtual address, on the APU's render node (renderNode.h), while only the memory the GPU actually
 // needs is held in GPU buffers.
 //
 // The CPU side is a memfd, like the upstream backing: the guest views and the contiguous alias all
@@ -690,7 +691,7 @@ public:
 
 	// Creates the backing for `size` bytes: opens the device, creates the memfd, its contiguous
 	// alias and the dummy GPU buffer. Returns nullptr on failure. No block is resident yet.
-	static GemBacking* Create(uint64_t size, const char* device = "/dev/dri/renderD128") {
+	static GemBacking* Create(uint64_t size, const char* device = RenderNode().c_str()) {
 		if (size == 0) {
 			return nullptr;
 		}

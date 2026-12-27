@@ -14,53 +14,26 @@ namespace Libs::Graphics {
 
 class CommandScheduler;
 class Buffer;
-class Image;
 class StreamBuffer;
 struct GraphicContext;
 struct TileManagerTestAccess;
 
 class TileManager final {
 public:
-	enum class D16Direction { Promote, Demote };
-
 	struct Result {
 		vk::Buffer buffer = nullptr;
 		uint64_t   offset = 0;
 		uint64_t   size   = 0;
 	};
-	struct D16Layout {
-		uint32_t width               = 0;
-		uint32_t height              = 0;
-		uint32_t layers              = 0;
-		uint64_t source_row_stride   = 0;
-		uint64_t target_row_stride   = 0;
-		uint64_t source_slice_stride = 0;
-		uint64_t target_slice_stride = 0;
-	};
-
 	TileManager(GraphicContext& graphics, CommandScheduler& scheduler, StreamBuffer& stream_buffer);
 	~TileManager();
 	KYTY_CLASS_NO_COPY(TileManager);
 
 	// Consume scratch results before the next acquisition, or pass their buffer as input.
 	[[nodiscard]] Result Detile(vk::Buffer tiled, uint64_t tiled_offset, const ImageInfo& info);
-	void Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linear_capacity, vk::Buffer tiled,
-	          uint64_t tiled_offset, uint64_t tiled_capacity, const ImageInfo& info,
-	          uint32_t levels = 0);
-	void TileImage(Image& image, std::span<const vk::BufferImageCopy> regions, vk::Buffer tiled,
-	               uint64_t tiled_offset, uint64_t tiled_capacity, uint32_t levels = 0);
 	[[nodiscard]] Result GetScratchBuffer(uint64_t size, vk::Buffer input = nullptr);
-	void                 ConvertD16(Result source, Result target, D16Direction direction, bool d32,
-	                                const D16Layout& layout);
 	[[nodiscard]] Result TransformColor(Result input, ColorTransform transform, bool to_host);
 	void TransformColor(Result input, Result output, ColorTransform transform, bool to_host);
-	// Color-clear keys are multiples of 0x20, so key >> 5 selects one of these slots.
-	static constexpr uint32_t ColorClearSlots = 8;
-	// metadata spans `slices` equal runs `stride` bytes apart. Returns the buffer whose dword
-	// slice * ColorClearSlots + (key >> 5) is set when every byte of that run equals a key whose
-	// bit `keys` selects; a hit expands to 0xff when `expand` is set.
-	[[nodiscard]] vk::Buffer CheckColorClear(Result metadata, uint64_t stride, uint32_t slices,
-	                                         uint32_t keys, bool expand);
 
 private:
 	friend struct TileManagerTestAccess;
@@ -112,10 +85,6 @@ private:
 	};
 
 	[[nodiscard]] StorageBinding  BindStorage(Result buffer, uint64_t size) const;
-	[[nodiscard]] static uint32_t ConversionRows(uint64_t offset, uint64_t row_stride,
-	                                             uint64_t active, uint32_t remaining,
-	                                             uint64_t alignment, uint64_t max_range,
-	                                             uint32_t max_groups) noexcept;
 	[[nodiscard]] Tiling Prepare(bool tile, uint64_t tiled_capacity, uint64_t linear_capacity,
 	                             const ImageInfo& info, uint32_t levels, uint64_t source_offset,
 	                             uint64_t target_offset);
@@ -133,13 +102,7 @@ private:
 	vk::DescriptorSetLayout                 m_descriptor_layout = nullptr;
 	vk::PipelineLayout                      m_pipeline_layout   = nullptr;
 	std::array<vk::Pipeline, PipelineCount> m_pipelines {};
-	vk::Pipeline                            m_d16_to_d24      = nullptr;
-	vk::Pipeline                            m_d16_to_d32      = nullptr;
-	vk::Pipeline                            m_d24_to_d16      = nullptr;
-	vk::Pipeline                            m_d32_to_d16      = nullptr;
 	vk::Pipeline                            m_color_transform = nullptr;
-	vk::Pipeline                            m_color_clear     = nullptr;
-	std::unique_ptr<Buffer>                 m_clear_predicates;
 };
 
 } // namespace Libs::Graphics

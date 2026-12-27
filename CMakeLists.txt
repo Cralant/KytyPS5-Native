@@ -199,27 +199,8 @@ file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/shader/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/cfg/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/cfg/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/translate/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/translate/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/backend/spirv/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/backend/spirv/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/opcodes/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/opcodes/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/opcodes/*.inc"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/presentation/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/presentation/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/presentation/window/*.cpp"
@@ -250,10 +231,7 @@ set(gpu_tiler_shader_names
 	prt_3d
 	render_target
 	depth
-	promote_d16
-	demote_d16
 	color_transform
-	color_clear
 )
 file(GLOB gpu_tiler_shader_includes CONFIGURE_DEPENDS "${gpu_tiler_shader_dir}/gpu_tiler_*.inc")
 foreach(shader_name IN LISTS gpu_tiler_shader_names)
@@ -274,21 +252,6 @@ foreach(shader_name IN LISTS gpu_tiler_shader_names)
 	list(APPEND gpu_tiler_shader_headers "${shader_header}")
 endforeach()
 
-set(fault_buffer_shader_source "${gpu_tiler_shader_dir}/fault_buffer_process.comp")
-set(fault_buffer_shader_spv "${gpu_tiler_generated_dir}/fault_buffer_process.spv")
-set(fault_buffer_shader_header "${gpu_tiler_generated_dir}/fault_buffer_process_spv.h")
-add_custom_command(
-	OUTPUT "${fault_buffer_shader_header}"
-	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
-	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
-	        -DCACHING_PAGEBITS=14 -DMAX_PAGE_FAULTS=1024
-	        -o "${fault_buffer_shader_spv}" "${fault_buffer_shader_source}"
-	COMMAND ${CMAKE_COMMAND} -DINPUT=${fault_buffer_shader_spv} -DOUTPUT=${fault_buffer_shader_header}
-	        -DSYMBOL=FAULT_BUFFER_PROCESS_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
-	DEPENDS "${fault_buffer_shader_source}"
-	VERBATIM
-)
-list(APPEND kyty_emulator_src "${fault_buffer_shader_header}")
 list(APPEND kyty_emulator_src ${gpu_tiler_shader_headers})
 
 set(gpu_blit_generated_dir "${PROJECT_BINARY_DIR}/gpu_blit_shaders")
@@ -310,15 +273,10 @@ function(add_gpu_blit_shader shader_name shader_file)
 	set(gpu_blit_shader_headers ${gpu_blit_shader_headers} "${shader_header}" PARENT_SCOPE)
 endfunction()
 add_gpu_blit_shader(gpu_blit_fs_triangle gpu_blit_fs_triangle.vert)
-add_gpu_blit_shader(gpu_blit_color_to_ms_depth gpu_blit_color_to_ms_depth.frag)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_postfx gpu_postfx.frag) # post-processing of the final frame (presentation/postFx.h)
-add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
-add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
-add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
-add_gpu_blit_shader(gpu_mesh_indirect gpu_mesh_indirect.task --target-env spirv1.5)
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
 
 list(APPEND kyty_emulator_src
@@ -327,7 +285,7 @@ list(APPEND kyty_emulator_src
 )
 list(REMOVE_DUPLICATES kyty_emulator_src)
 
-set(kyty_emulator_link_libraries common Vulkan::Headers spirv-tools SDL3::SDL3-static imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus OpenXR::openxr_loader libzstd_static)
+set(kyty_emulator_link_libraries common Vulkan::Headers SDL3::SDL3-static imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus OpenXR::openxr_loader libzstd_static)
 
 # Linux system libraries.
 if(LINUX)
@@ -338,8 +296,6 @@ endif()
 set(inc_headers
 	${KYTY_SOURCE_DIR}
 	${KYTY_THIRD_PARTY_DIR}/VulkanMemoryAllocator/include
-	${KYTY_THIRD_PARTY_DIR}/SPIRV-Tools/include
-	${KYTY_THIRD_PARTY_DIR}/SPIRV-Headers/include
 	${KYTY_THIRD_PARTY_DIR}/fmt/include
 	${KYTY_THIRD_PARTY_DIR}/xxHash
 	${KYTY_THIRD_PARTY_DIR}/renderdoc
@@ -370,18 +326,6 @@ function(add_kyty_full_emulator_test target source)
 	target_include_directories(${target} PRIVATE ${inc_headers})
 endfunction()
 
-add_kyty_full_emulator_test(shader_cfg_tests "${KYTY_TESTS_DIR}/shaderCfgTests.cpp")
-
-add_executable(scalar_provenance_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/ScalarProvenanceTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ReadLaneElimination.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
-)
-target_link_libraries(scalar_provenance_tests fmt::fmt xbyak::xbyak)
-target_include_directories(scalar_provenance_tests PRIVATE ${inc_headers})
-
 add_executable(build_flags_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BuildFlagsTests.cpp")
 
 # KYTY_LONG_WAITS and the W watch's wait table: nothing when off, the same lines and entries when on.
@@ -408,13 +352,6 @@ target_include_directories(child_launcher_tests PRIVATE ${inc_headers})
 add_executable(malloc_tuning_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MallocTuningTests.cpp")
 target_link_libraries(malloc_tuning_tests kyty_test_gtest)
 target_include_directories(malloc_tuning_tests PRIVATE ${inc_headers})
-
-add_executable(page_manager_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/PageManagerTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
-)
-target_link_libraries(page_manager_tests common)
-target_include_directories(page_manager_tests PRIVATE ${inc_headers})
 
 add_executable(archive_file_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ArchiveFileTests.cpp"
@@ -468,11 +405,6 @@ add_executable(bit_array_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(bit_array_tests PRIVATE ${inc_headers})
 
-add_executable(lru_cache_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/LruCacheTests.cpp"
-)
-target_include_directories(lru_cache_tests PRIVATE ${inc_headers})
-
 add_executable(rpf9_archive_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/Rpf9ArchiveTests.cpp"
 	"${KYTY_SOURCE_DIR}/loader/rpf9Archive.cpp"
@@ -514,11 +446,6 @@ add_executable(video_out_vrr_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(video_out_vrr_tests PRIVATE ${inc_headers})
 
-add_executable(slot_vector_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/SlotVectorTests.cpp"
-)
-target_include_directories(slot_vector_tests PRIVATE ${inc_headers})
-
 add_executable(common_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CommonTests.cpp")
 target_link_libraries(common_tests common kyty_test_gtest)
 
@@ -528,41 +455,6 @@ add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/libs/imeDialog.cpp"
 )
 target_include_directories(ime_dialog_tests PRIVATE ${inc_headers})
-
-add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/MemoryTrackerTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/memoryTracker.cpp"
-)
-target_link_libraries(memory_tracker_tests fmt::fmt common)
-target_include_directories(memory_tracker_tests PRIVATE ${inc_headers})
-
-add_executable(shader_vertex_metadata_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/ShaderVertexMetadataTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/shaderVertexMetadata.cpp"
-)
-target_include_directories(shader_vertex_metadata_tests PRIVATE ${inc_headers})
-
-add_executable(resource_materialization_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/ResourceMaterializationTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
-)
-target_link_libraries(resource_materialization_tests fmt::fmt xbyak::xbyak)
-target_include_directories(resource_materialization_tests PRIVATE ${inc_headers})
-
-add_executable(resource_tracking_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/ResourceTrackingTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/shaderPixelParameter.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp"
-)
-target_link_libraries(resource_tracking_tests fmt::fmt xbyak::xbyak)
-target_include_directories(resource_tracking_tests PRIVATE ${inc_headers})
 
 add_executable(audio_out2_port_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/AudioOut2PortTests.cpp"
@@ -707,11 +599,6 @@ target_include_directories(jpeg_dec_tests PRIVATE ${inc_headers})
 add_executable(jpeg_enc_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/JpegEncTests.cpp")
 target_link_libraries(jpeg_enc_tests common fmt::fmt)
 target_include_directories(jpeg_enc_tests PRIVATE ${inc_headers})
-
-add_executable(occlusion_queries_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/OcclusionQueriesTests.cpp")
-target_link_libraries(occlusion_queries_tests common fmt::fmt Vulkan::Headers)
-target_include_directories(occlusion_queries_tests PRIVATE ${inc_headers})
 
 add_executable(ces_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CesTests.cpp")
 target_link_libraries(ces_tests common fmt::fmt SDL3::SDL3-static)
@@ -883,34 +770,8 @@ add_executable(guest_signal_dispatch_block_tests EXCLUDE_FROM_ALL
 target_link_libraries(guest_signal_dispatch_block_tests common)
 target_include_directories(guest_signal_dispatch_block_tests PRIVATE ${inc_headers})
 
-add_executable(image_page_table_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/ImagePageTableTests.cpp"
-)
-target_link_libraries(image_page_table_tests common fmt::fmt)
-target_include_directories(image_page_table_tests PRIVATE ${inc_headers})
-
-add_kyty_full_emulator_test(shader_recompiler_compute_tests "${KYTY_TESTS_DIR}/ShaderRecompilerComputeTests.cpp")
-
-set(gpu_test_generated_dir "${PROJECT_BINARY_DIR}/gpu_test_shaders")
-foreach(test_shader gpu_test_ms_depth gpu_test_ray_query)
-	set(test_shader_spv "${gpu_test_generated_dir}/${test_shader}.spv")
-	set(test_shader_header "${gpu_test_generated_dir}/${test_shader}_spv.h")
-	string(TOUPPER "${test_shader}_SPV" test_shader_symbol)
-	add_custom_command(
-		OUTPUT "${test_shader_header}"
-		COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_test_generated_dir}"
-		COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
-		        -o "${test_shader_spv}" "${gpu_tiler_shader_dir}/${test_shader}.comp"
-		COMMAND ${CMAKE_COMMAND} -DINPUT=${test_shader_spv}
-		        -DOUTPUT=${test_shader_header} -DSYMBOL=${test_shader_symbol}
-		        -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
-		DEPENDS "${gpu_tiler_shader_dir}/${test_shader}.comp"
-		VERBATIM
-	)
-	target_sources(shader_recompiler_compute_tests PRIVATE "${test_shader_header}")
-endforeach()
-
-add_kyty_full_emulator_test(agc_reset_table_cp_tests "${KYTY_TESTS_DIR}/AgcResetTableCpTests.cpp")
+# The scheduler, the stream buffer, the detiler, the command processor's waits and flips, on a harness of their own (any Vulkan device will do).
+add_kyty_full_emulator_test(host_gpu_tests "${KYTY_TESTS_DIR}/HostGpuTests.cpp")
 # superkeka 77c6e3d54: the words of the KYTY_AGC_WORDS=1 builders (libs/agcWords.cpp).
 add_kyty_full_emulator_test(agc_hle_words_tests "${KYTY_TESTS_DIR}/AgcHleWordsTests.cpp")
 # libs/agc.cpp's builders against words a PS5 wrote, and the queue numbers of the submit calls.
@@ -948,15 +809,8 @@ target_include_directories(psml_tests PRIVATE ${inc_headers})
 target_compile_definitions(virtual_memory_allocation_tests PRIVATE
 	KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS=1)
 
-add_executable(gpu_blit_shader_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/GpuBlitShaderTests.cpp"
-	"${gpu_blit_generated_dir}/gpu_mesh_indirect_spv.h")
-target_link_libraries(gpu_blit_shader_tests kyty_test_gtest Vulkan::Headers)
-target_include_directories(gpu_blit_shader_tests PRIVATE ${inc_headers})
-
 # These tests use exceptions.
-foreach(kyty_exception_test scalar_provenance_tests resource_tracking_tests
-		virtual_memory_allocation_tests)
+foreach(kyty_exception_test virtual_memory_allocation_tests)
 	target_compile_options(${kyty_exception_test} PRIVATE -fexceptions)
 endforeach()
 
@@ -972,17 +826,11 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --present-mode Invalid)
 	set_tests_properties(emulator_present_mode_invalid PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME ime_dialog COMMAND $<TARGET_FILE:ime_dialog_tests>)
-	add_test(NAME gpu_blit_shader COMMAND $<TARGET_FILE:gpu_blit_shader_tests>)
-	add_test(NAME shader_cfg COMMAND $<TARGET_FILE:shader_cfg_tests>)
-	add_test(NAME scalar_provenance COMMAND $<TARGET_FILE:scalar_provenance_tests>)
-	add_test(NAME image_page_table COMMAND $<TARGET_FILE:image_page_table_tests>)
-	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME memory_budget COMMAND $<TARGET_FILE:memory_budget_tests>)
 	add_test(NAME malloc_tuning COMMAND $<TARGET_FILE:malloc_tuning_tests>)
 	add_test(NAME child_launcher COMMAND $<TARGET_FILE:child_launcher_tests>)
 	add_test(NAME system_params COMMAND $<TARGET_FILE:system_params_tests>)
 	add_test(NAME avplayer_nv12 COMMAND $<TARGET_FILE:avplayer_nv12_tests>)
-	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME long_wait COMMAND $<TARGET_FILE:long_wait_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
@@ -991,7 +839,6 @@ if(BUILD_TESTING)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
 	add_test(NAME vdecsw COMMAND $<TARGET_FILE:vdecsw_tests>)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
-	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
 	add_test(NAME rpf9_archive COMMAND $<TARGET_FILE:rpf9_archive_tests>)
 	add_test(NAME gfx_abc COMMAND $<TARGET_FILE:gfx_abc_tests>)
 	add_test(NAME gfx_movie COMMAND $<TARGET_FILE:gfx_movie_tests>)
@@ -999,9 +846,6 @@ if(BUILD_TESTING)
 	add_test(NAME game_restart COMMAND $<TARGET_FILE:game_restart_tests>)
 	add_test(NAME video_out_vrr COMMAND $<TARGET_FILE:video_out_vrr_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
-	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
-	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
-	add_test(NAME resource_tracking COMMAND $<TARGET_FILE:resource_tracking_tests>)
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
 	add_test(NAME event_queue_lifetime_wake_all COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
 	set_tests_properties(event_queue_lifetime_wake_all PROPERTIES ENVIRONMENT "KYTY_EQUEUE_WAKE_ALL=1")
@@ -1051,7 +895,6 @@ if(BUILD_TESTING)
 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
 	add_test(NAME jpeg_dec COMMAND $<TARGET_FILE:jpeg_dec_tests>)
 	add_test(NAME jpeg_enc COMMAND $<TARGET_FILE:jpeg_enc_tests>)
-	add_test(NAME occlusion_queries COMMAND $<TARGET_FILE:occlusion_queries_tests>)
 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
 	add_test(NAME save_data_dialog COMMAND $<TARGET_FILE:save_data_dialog_tests>)
 	add_test(NAME msg_dialog COMMAND $<TARGET_FILE:msg_dialog_tests>)
@@ -1071,103 +914,23 @@ if(BUILD_TESTING)
 		add_test(NAME console_answers COMMAND $<TARGET_FILE:console_answer_tests>)
 	endif()
 	add_test(NAME library_answers COMMAND $<TARGET_FILE:library_answers_tests>)
-	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
-	add_test(NAME shader_recompiler_tessellation
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --tessellation-only)
-	add_test(NAME shader_recompiler_float_min_max
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --float-min-max-only)
-	add_test(NAME shader_recompiler_relaxed_float
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --relaxed-float-only)
-	add_test(NAME shader_recompiler_vop3_conversions
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --vop3-conversions-only)
-	add_test(NAME shader_recompiler_quadmask
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --quadmask-only)
-	add_test(NAME shader_recompiler_integer16_ternary
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --integer16-ternary-only)
-	add_test(NAME shader_recompiler_mad_u16
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --mad-u16-only)
-	add_test(NAME shader_recompiler_mul_hi24
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --mul-hi24-only)
-	add_test(NAME shader_recompiler_alignbyte
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --alignbyte-only)
-	add_test(NAME graphics_pipeline_rasterization
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --polygon-mode-only)
-	add_test(NAME graphics_draw_offsets
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-offset-only)
 	add_test(NAME virtual_memory_allocation
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
-	add_test(NAME agc_reset_table_cp COMMAND $<TARGET_FILE:agc_reset_table_cp_tests>)
+	add_test(NAME host_gpu COMMAND $<TARGET_FILE:host_gpu_tests>)
 	add_test(NAME agc_builders COMMAND $<TARGET_FILE:agc_builders_tests>)
 	add_test(NAME trinity_mode
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --trinity-only)
 	add_test(NAME psml COMMAND $<TARGET_FILE:psml_tests>)
-	add_test(NAME pssr COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --pssr-only)
 	add_test(NAME guest_red_zone_patcher
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --red-zone-patcher-only)
-	add_test(NAME command_scheduler_timeline
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --scheduler-only)
-	add_test(NAME stream_buffer_ring
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --stream-buffer-only)
-	add_test(NAME gpu_command_lane
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-command-lane-only)
-	add_test(NAME pm4_flip
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --flip-only)
-	add_test(NAME video_out_flip_rate
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --flip-rate-only)
-	add_test(NAME video_out_hdr10_to_sdr
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --video-out-only)
-	add_test(NAME depth_bits
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-bits-only)
-	add_test(NAME srgb_texture
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --srgb-texture-only)
-	add_test(NAME device_creation
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --device-creation-only)
-	add_test(NAME msaa_storage
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --msaa-storage-only)
-	add_test(NAME pm4_context_state
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --context-state-only)
-	add_test(NAME gpu_tiler
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-tiler-only)
-	add_test(NAME image_transfer_layout
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-layout-only)
-
-	add_test(NAME texture_cache_layered_image
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --layered-image-only)
-	add_test(NAME host_image_allocation
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --host-image-allocation-only)
-	add_test(NAME texture_cache_image_views
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-view-cache-only)
-	add_test(NAME texture_cache_storage_sampled
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --storage-sampled-only)
-	add_test(NAME texture_cache_depth_readback
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-readback-only)
-	add_test(NAME compute_meta_clear_classification
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --compute-meta-clear-only)
-	add_test(NAME buffer_cache_dirty_gc
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
-	add_test(NAME color_render_target_1d
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --rt1d-only)
-
-	add_test(NAME texture_cache_image_overlap
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
-	add_test(NAME texture_cache_htile_clear
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
-	add_test(NAME buffer_cache_ranges
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-range-only)
 
 	add_custom_target(kyty_tests DEPENDS
-		gpu_blit_shader_tests
 		ime_dialog_tests
-		shader_cfg_tests
-		scalar_provenance_tests
-		image_page_table_tests
-		memory_tracker_tests
 		memory_budget_tests
 		malloc_tuning_tests
 		child_launcher_tests
 		system_params_tests
 		avplayer_nv12_tests
-		page_manager_tests
 		build_flags_tests
 		long_wait_tests
 		archive_file_tests
@@ -1176,7 +939,6 @@ if(BUILD_TESTING)
 		avplayer_file_tests
 		vdecsw_tests
 		bit_array_tests
-		lru_cache_tests
 		rpf9_archive_tests
 		gfx_abc_tests
 		gfx_movie_tests
@@ -1184,18 +946,14 @@ if(BUILD_TESTING)
 		game_restart_tests
 		video_out_vrr_tests
 		common_tests
-		shader_vertex_metadata_tests
-		resource_materialization_tests
-		resource_tracking_tests
 		event_queue_lifetime_tests
 		pass_capture_clock_tests
 		add_content_tests
 		time_step_tests
 		kernel_file_system_tests
 		sync_on_address_tests
-		shader_recompiler_compute_tests
 		virtual_memory_allocation_tests
-		agc_reset_table_cp_tests
+		host_gpu_tests
 		agc_builders_tests
 		audio_out2_port_tests
 		audio_out_timing_tests
@@ -1217,7 +975,6 @@ if(BUILD_TESTING)
 		png_enc_tests
 		jpeg_dec_tests
 		jpeg_enc_tests
-		occlusion_queries_tests
 		ces_tests
 		save_data_dialog_tests
 		msg_dialog_tests

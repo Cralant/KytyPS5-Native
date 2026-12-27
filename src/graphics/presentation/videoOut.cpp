@@ -16,7 +16,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
-#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/picture/control/cadenceSwitches.h"
@@ -1103,8 +1103,8 @@ Graphics::ImageInfo BufferAttributeGroup::ImageInfo(const VideoOutBuffer& buffer
 		info.metadata.kind        = Graphics::ImageMetadataKind::Dcc;
 		info.metadata.compression = compression;
 	}
-	Graphics::ImageOps::Validate(info);
-	if (!Graphics::IsSupportedVideoOutFormat(info)) {
+	if (info.data.address == 0 || info.data.size == 0 || info.extent.width == 0 || info.extent.height == 0 || info.pitch == 0 ||
+	    info.bytes_per_block == 0 || !Graphics::IsSupportedVideoOutFormat(info)) {
 		EXIT("unsupported normalized video-out format\n");
 	}
 	return info;
@@ -1762,11 +1762,6 @@ bool VideoOutDriver::Impl::OverlayFrameReady() {
 		auto&      presenter = m_presenter;
 		const bool queued    = m_renderer.GetGpu().SubmitHostTask(
 		    [&presenter, info, video_out_format](Graphics::CommandBuffer& command) -> void* {
-			    // As FlipQueue::Prepare: in primary mode Kyty never rendered the buffer.
-			    if (Graphics::NativeGpu::ShadowShowsNativeFrames()) {
-				    (void)presenter.Renderer().InvalidateMemory(info.data.address, info.data.size,
-				                                                Graphics::NativeGpu::PrimaryRendering());
-			    }
 			    return &presenter.PrepareFrame(command, info, video_out_format, false);
 		    },
 		    [&presenter, slot = m_overlay_copy, serial](void* frame) {
@@ -2024,19 +2019,10 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		                                  source_info.extent.width, source_info.extent.height,
 		                                  source_info.bytes_per_block,
 		                                  static_cast<uint32_t>(source_info.pixel_format),
-		                                  static_cast<uint32_t>(source_info.tile_mode), EopFlipContext(request_id),
-		                                  [&](uint64_t addr, uint64_t bytes) {
-			                                  return m_presenter.Renderer().DownloadMemoryForDebug(addr, bytes);
-		                                  });
+		                                  static_cast<uint32_t>(source_info.tile_mode), EopFlipContext(request_id));
 		Graphics::NativeGpu::ShadowYieldGfxRing();
 		const auto prepare_t0 = std::chrono::steady_clock::now();
 		if (ahead == nullptr) {
-			if (Graphics::NativeGpu::ShadowShowsNativeFrames()) {
-				// In primary mode Kyty never rendered this surface, so its cached copies are stale and
-				// must not be written back over the native result.
-				(void)m_presenter.Renderer().InvalidateMemory(source_info.data.address, source_info.data.size,
-				                                              Graphics::NativeGpu::PrimaryRendering());
-			}
 			frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
 		}
 		// Frame generation: the guides of this flip's frame, copied now or ahead (PrepareAhead). The tag
@@ -2140,8 +2126,6 @@ bool FlipQueue::PrepareAhead(uint32_t ctx, Graphics::CommandBuffer& buffer) {
 	if (carried > 0) {
 		(void)Graphics::NativeGpu::ShadowDisplayPlain(label, EopFlipContext(request_id), &plain); // as Prepare takes it
 	}
-	(void)m_presenter.Renderer().InvalidateMemory(source_info.data.address, source_info.data.size,
-	                                              Graphics::NativeGpu::PrimaryRendering());
 	Graphics::NativeGpu::ShadowYieldGfxRing();
 	auto* frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, false);
 	if (Picture::LedgerStampOn() && cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN) {

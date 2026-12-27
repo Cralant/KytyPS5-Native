@@ -3,7 +3,7 @@
 // program, which plays the game and the display.
 #pragma once
 #include "graphics/host_gpu/renderer/commandScheduler.h"
-#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/picture/base/base.h"
 #include "graphics/picture/framegen/errands.h"
 #include "graphics/picture/framegen/fsr3/generator.h"

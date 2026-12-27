@@ -197,8 +197,8 @@ public:
 		}
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #if KYTY_GEM_BACKING_SUPPORTED
-		// Opt-in (Linux only, default off): back guest memory with amdgpu GEM buffers so every
-		// mapping is GPU-mappable later at the same virtual address. Falls back to the memfd below.
+		// The title's memory in amdgpu GEM buffers, so that every mapping is GPU-mappable at the same virtual address.
+		// The memfd below is for programs that ask for no GPU (the tests).
 		if (const char* opt = getenv("KYTY_NATIVE_GPU_GEM");
 		    opt != nullptr && opt[0] != '\0' && opt[0] != '0') {
 			m_gem = Libs::Graphics::NativeGpu::GemBacking::Create(m_size);
@@ -211,9 +211,7 @@ public:
 				                       {kExtendedMemoryBase, kExtendedMemorySize}}});
 				return;
 			}
-			LOGF_COLOR(Log::Color::Red,
-			           "\t direct-memory backing: GEM backing requested but unavailable, "
-			           "falling back to memfd\n");
+			Libs::Graphics::NativeGpu::EndNativeStart("the game's memory could not be made as GPU buffers");
 		}
 #endif
 #if defined(__APPLE__)

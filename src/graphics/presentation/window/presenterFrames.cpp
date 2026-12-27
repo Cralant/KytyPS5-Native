@@ -273,34 +273,7 @@ void Presenter::Frame::Transit(vk::CommandBuffer command, vk::ImageLayout layout
 	image.state = {stage, access, layout};
 }
 
-void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source) {
-	command_buffer.EndRendering();
-	auto command = command_buffer.Handle();
-	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
-	               command);
-	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
-	vk::ImageCopy copy {};
-	copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, source.backing.layers};
-	copy.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, image.layers};
-	copy.extent         = {std::min(source.backing.extent.width, image.extent.width),
-	                       std::min(source.backing.extent.height, image.extent.height), 1};
-	EXIT_IF(copy.srcSubresource.layerCount != copy.dstSubresource.layerCount);
-	if (source.backing.format == vk::Format::eA2R10G10B10UnormPack32 && image.format == vk::Format::eA2B10G10R10UnormPack32) {
-		vk::ImageBlit blit {};
-		blit.srcSubresource = copy.srcSubresource;
-		blit.dstSubresource = copy.dstSubresource;
-		blit.srcOffsets[1] = vk::Offset3D {static_cast<int32_t>(copy.extent.width), static_cast<int32_t>(copy.extent.height), 1};
-		blit.dstOffsets[1] = blit.srcOffsets[1];
-		command.blitImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, image.image,
-		                  vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eNearest);
-	} else {
-		command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, image.image,
-		                  vk::ImageLayout::eTransferDstOptimal, copy);
-	}
-}
-
-void Presenter::Frame::UploadFrom(CommandBuffer& command_buffer, const TextureCache::VideoOutUpload& upload) {
-	command_buffer.EndRendering();
+void Presenter::Frame::UploadFrom(CommandBuffer& command_buffer, const DisplayUpload& upload) {
 	auto                     command = command_buffer.Handle();
 	vk::BufferMemoryBarrier2 source {};
 	source.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
@@ -327,8 +300,20 @@ void Presenter::Frame::UploadFrom(CommandBuffer& command_buffer, const TextureCa
 	command.pipelineBarrier2(dependency);
 }
 
+void Presenter::Frame::ConvertFrom(CommandBuffer& command_buffer, Frame& source) {
+	auto command = command_buffer.Handle();
+	source.Transit(command, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
+	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
+	vk::ImageBlit blit {};
+	blit.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	blit.dstSubresource = blit.srcSubresource;
+	blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(source.image.extent.width), static_cast<int32_t>(source.image.extent.height), 1};
+	blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(image.extent.width), static_cast<int32_t>(image.extent.height), 1};
+	command.blitImage(source.image.image, vk::ImageLayout::eTransferSrcOptimal, image.image, vk::ImageLayout::eTransferDstOptimal, blit,
+	                  vk::Filter::eNearest);
+}
+
 void Presenter::Frame::CopyFromTiled(CommandBuffer& command_buffer, vk::Image source, vk::Extent2D extent, bool fresh) {
-	command_buffer.EndRendering();
 	auto command = command_buffer.Handle();
 	// The title's GPU wrote the buffer outside this device (ordered by the kernel's implicit sync on the dma-buf, as
 	// the buffer import of DIRECT_DETILE is): make those writes visible to the copy. The image stays in GENERAL; a
@@ -357,7 +342,6 @@ void Presenter::Frame::CopyFromTiled(CommandBuffer& command_buffer, vk::Image so
 }
 
 void Presenter::Frame::CopyFromDcc(CommandBuffer& command_buffer, vk::Image source, vk::Extent2D extent, uint32_t queue_family) {
-	command_buffer.EndRendering();
 	auto command = command_buffer.Handle();
 	// The title's GPU writes the buffer and its metadata outside this device: acquired from the external owner each
 	// time, contents kept (GENERAL, never UNDEFINED); the texture unit decompresses on the copy's read.
@@ -385,7 +369,6 @@ void Presenter::Frame::CopyFromDcc(CommandBuffer& command_buffer, vk::Image sour
 }
 
 void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColorValue& color) {
-	command_buffer.EndRendering();
 	auto command = command_buffer.Handle();
 	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
 	const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};

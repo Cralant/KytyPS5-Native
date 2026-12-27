@@ -590,7 +590,7 @@ fi
 # the game's TAA or FSR3 there and checks the live bindings before it replaces anything. The profile is copied to the
 # user's profile store (upscaler-profiles/tested), where Kyty keeps its calibration and runtime results next to it.
 # title-defaults/<title id>.json says what is on by default (the in-game menu's last choice wins over it): upscaler, preset, output, frame generation, present mode,
-# native ray tracing ("nativeRt"), and variables of its own ("env"; "env_framegen" when frame generation is on). A
+# and variables of its own ("env"; "env_framegen" when frame generation is on). A
 # profile with render presets (runtime.taa.startup_render_presets) renders the preset's size: its patch is applied
 # when the executable holds the bytes the patch replaces and either an HLX upscaler runs or, with the game's own TAA,
 # the player chose the preset (KYTY_UPSCALE_PRESET in the env file or the menu file; never title-defaults' preset).
@@ -1086,14 +1086,12 @@ if isinstance(defaults, dict):
             for k, v in (defaults.get('env_framegen') or {}).items(): export(k, v)
     if defaults.get('present') in ('Fifo', 'Mailbox', 'Immediate') and E.get('PRESENT_SET') == '0':
         out.append('PRESENT_ARGS=(--present-mode %s)' % defaults['present'])
-    if str(defaults.get('nativeRt', '0')) == '1' and E.get('KYTY_NATIVE_RT', '1') != '0':
-        out.append('EXTRA_ARGS+=(--native-rt)')
 
 # $CONFIG/env-default: values for every game (the Decky plugin's flag manager writes it; NAME=VALUE a line, # starts a
 # comment). Below everything else: the game's env file, the in-game menu and the title's defaults win over it. The names
-# this script decides itself (upscaler, frame generation, flip rate, ray tracing, profiles) are not taken from it.
+# this script decides itself (upscaler, frame generation, flip rate, profiles) are not taken from it.
 OWN = {'KYTY_UPSCALER', 'KYTY_UPSCALE_PRESET', 'KYTY_UPSCALE_OUTPUT', 'KYTY_UPSCALER_PROFILE', 'KYTY_FRAMEGEN', 'KYTY_FLIP_RATE',
-       'KYTY_NATIVE_RT', 'KYTY_MENU_SETTINGS', 'KYTY_RENDER_PRESET_PATCH', 'KYTY_RENDER_RESOLUTION', 'KYTYPS5_TRINITY'}
+       'KYTY_MENU_SETTINGS', 'KYTY_RENDER_PRESET_PATCH', 'KYTY_RENDER_RESOLUTION', 'KYTYPS5_TRINITY'}
 # The Home menu's rows for every game (Console tab: Pause in menu, Headphones) write env-default too. A value this game
 # already has here (its env file) wins: Kyty is told which, and greys those rows.
 export('KYTY_EVERY_GAME_OVERRIDDEN', ','.join(k for k in ('KYTY_MENU_PAUSE', 'KYTY_AUDIO_HEADPHONES') if E.get(k)), force=True)
@@ -1382,7 +1380,26 @@ keep_flips() {
 keep_flips
 printf '%s-%s\n' "$TITLE" "$(date +%Y%m%d-%H%M%S)" > "$SHARE/data/flips.owner"
 MARKER=$SHARE/data/.exit-$TITLE
-rm -f "$MARKER" "$VIDEO_FLAG"
+# Why Kyty itself ended the game (its native GPU mode could not start or go on): Kyty writes it, end_notice shows it.
+END_NOTICE=$SHARE/data/.end-notice-$TITLE
+rm -f "$MARKER" "$VIDEO_FLAG" "$END_NOTICE"
+end_notice() {
+	[ -s "$END_NOTICE" ] || return 0
+	echo "== $(date) ended by Kyty: $(sed -n 's/^text=//p' "$END_NOTICE")" >> "$LOG"
+	if [ "$LAUNCHER" = 0 ]; then
+		touch "$VIDEO_FLAG"
+		front "$VIDEO_APPID"
+		# In the background with a wait, so a stop of this script is not held up by the screen (it closes when we end).
+		KYTY_GAMESCOPE_APPID=$VIDEO_APPID "$EMU" --progress-screen "$END_NOTICE" >> "$LOG" 2>&1 &
+		local screen=$!
+		( sleep 20; kill -KILL $screen 2>/dev/null ) &
+		local guard=$!
+		wait $screen 2>/dev/null
+		kill $guard 2>/dev/null
+		rm -f "$VIDEO_FLAG"
+	fi
+	rm -f "$END_NOTICE"
+}
 front "$GAME_APPID"
 # KYTYPS5_OOM_ADJ=<n> (the env file, or env-default for every game; unset: off): Kyty and everything it starts get
 # oom_score_adj <n> (-999 to 1000) instead of the session's 200, so that when RAM runs out the kernel's OOM killer picks
@@ -1464,12 +1481,13 @@ oom_adj() {
 			# the title defaults' flags.
 			local patch=("${PATCH_ARGS[@]}") a
 			for a in "${LAUNCHER_ARGS[@]}"; do [ "$a" = --game-patch ] && patch=(); done
-			SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" KYTY_RESTART_EXIT_CODE=$RESTART_STATUS "$EMU" \
+			SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" KYTY_RESTART_EXIT_CODE=$RESTART_STATUS \
+				KYTY_END_NOTICE="$END_NOTICE" "$EMU" \
 				"${LAUNCHER_ARGS[@]}" "${patch[@]}" "${EXTRA_ARGS[@]}"
 			return
 		fi
 		SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" KYTY_RESTART_EXIT_CODE=$RESTART_STATUS \
-			KYTY_GAMESCOPE_APPID=$GAME_APPID "$EMU" --game "$GAME" \
+			KYTY_END_NOTICE="$END_NOTICE" KYTY_GAMESCOPE_APPID=$GAME_APPID "$EMU" --game "$GAME" \
 			--screen-width "${SCREEN%x*}" --screen-height "${SCREEN#*x}" --fullscreen --no-splash --skip-notice-screen $HDR_ARGS $LANGUAGE_ARGS \
 			"${ADDCONT_ARGS[@]}" "${PATCH_ARGS[@]}" "${PRESENT_ARGS[@]}" "${VBLANK_ARGS[@]}" "${USER_ARGS[@]}" "${EXTRA_ARGS[@]}"
 	}
@@ -1513,6 +1531,7 @@ done
 wait $EMUPID
 EMU_STATUS=$?
 wait $WATCH
+end_notice
 keep_flips
 # Restart game from the Home menu (see the top): once more as started, unless 3 restarts happened in the last 60 s.
 # KYTYPS5_RESTARTS holds their times (epoch seconds, the last 60 s only). Any other status (Exit game's 0, a crash, a

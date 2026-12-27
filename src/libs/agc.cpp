@@ -14,10 +14,9 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
-#include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/tile.h"
-#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/native_gpu/nativeShadow.h"
@@ -1788,11 +1787,6 @@ struct ContextStateMemory {
 };
 
 static constexpr uint32_t CONTEXT_STATE_TABLE_PAIRS = 0x400u;
-static std::atomic<const uint32_t*> g_context_state_table {nullptr};
-
-bool AgcIsDefaultContextTable(const void* table) {
-	return table != nullptr && table == g_context_state_table.load(std::memory_order_acquire);
-}
 
 static ContextStateMemory* context_state_memory() {
 	static std::mutex           mutex;
@@ -1807,7 +1801,6 @@ static ContextStateMemory* context_state_memory() {
 		mem.flags    = mem.table + 2u * CONTEXT_STATE_TABLE_PAIRS;
 		mem.flags[0] = 0;
 		mem.flags[1] = 1;
-		g_context_state_table.store(mem.table, std::memory_order_release);
 	}
 	const uint32_t ver = AgcRegisterDefaultsVersion();
 	if (mem.version != ver) {
@@ -2505,14 +2498,6 @@ struct ResetTables {
 };
 static constexpr uint32_t RESET_TABLE_PAIRS = 0x400u;
 static constexpr uint32_t RESET_UC_TAIL     = 8u;
-static std::atomic<const uint32_t*> g_reset_tables {nullptr};
-
-bool AgcIsResetTable(const void* table) {
-	// Op 0x800 points into the UCONFIG table (its last 8 pairs), so any address inside the block counts.
-	const auto* base = g_reset_tables.load(std::memory_order_acquire);
-	const auto* p    = static_cast<const uint32_t*>(table);
-	return base != nullptr && p >= base && p < base + 4u * RESET_TABLE_PAIRS;
-}
 
 static ResetTables* reset_tables() {
 	static std::mutex           mutex;
@@ -2524,7 +2509,6 @@ static ResetTables* reset_tables() {
 		EXIT_NOT_IMPLEMENTED(addr == 0);
 		t.sh = reinterpret_cast<uint32_t*>(addr);
 		t.uc = t.sh + 2u * RESET_TABLE_PAIRS;
-		g_reset_tables.store(t.sh, std::memory_order_release);
 	}
 	const uint32_t ver = AgcRegisterDefaultsVersion();
 	if (t.version != ver) {
@@ -6303,8 +6287,7 @@ static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords, uint32_t queue = 
 		});
 		return;
 	}
-	// BC-250 native GPU shadow path: translate and submit this DCB to the amdgpu gfx ring next to
-	// the Vulkan path. No-op unless KYTY_NATIVE_GPU_SHADOW and KYTY_NATIVE_GPU_GEM are both set.
+	// The DCB goes to amdgpu here (synchronous submission, KYTY_NATIVE_GPU_ASYNC=0), then to the command processor.
 	Libs::Graphics::NativeGpu::ShadowSubmitDcb(dcb, size_in_dwords);
 	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords});
 }

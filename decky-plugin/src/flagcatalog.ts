@@ -228,12 +228,6 @@ export const FLAG_TABS: FlagTab[] = [
           f("KYTY_NATIVE_GPU_EXPORT_EXPLICIT_SYNC", "Explicit sync on display buffers", "Off", "Buffers the presenter imports skip the kernel's implicit fences. Ignored with flip ahead; risk of a torn or stale image. Not measured"),
           f("KYTY_VO_KEEP_DCC", "Keep compression on re-registered buffers", "Off", "A video-out buffer registered again keeps its DCC state"),
           {
-            ...f("KYTY_PRESENT_DIRECT_DETILE", "Direct detile into the frame", "Off", "Native mode: the game's display buffer is detiled straight into the presented frame, 3 full-screen passes a frame instead of 5 (no mirror copy, no texture-cache image): 17.24 -> 17.08 ms a frame in the title measured (3+3 runs), same picture; checked on 7 titles. Titles with other layouts or a colour conversion keep the old path", [
-              ["1", "On"],
-            ]),
-            needs: "present_direct_detile",
-          },
-          {
             ...f("KYTY_PRESENT_TILED_IMPORT", "Tiled import of display buffers", "On", "Native mode (on by default since 2026-12-17): the game's display buffer is carved into one VRAM buffer and shown as a tiled Vulkan image, one copy into the frame instead of a detile pass. Present passes 0.84 -> 0.36 ms a flip at 1080p and at 4K (2+2 and 1+1 runs); same picture. Smoke clean on 8 titles (2026-12-17). Under gamescope 3.17.0 frames came less even; not seen with 3.17.1. Buffers that are compressed (DCC) are left to the DCC import row", [
               ["0", "Off"],
             ]),

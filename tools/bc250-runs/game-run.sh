@@ -21,10 +21,8 @@ if [ "${KYTY_FRESH_SAVES:-0}" != 1 ]; then
   done
 fi
 case $MODE in
-  vulkan)  ENVS="" ;;
-  shadow)  ENVS="KYTY_NATIVE_GPU_GEM=1 KYTY_NATIVE_GPU_SHADOW=1" ;;
-  primary) ENVS="KYTY_NATIVE_GPU_GEM=1 KYTY_NATIVE_GPU_PRIMARY=1" ;;
-  *) echo "bad mode"; exit 1 ;;
+  primary) ENVS="" ;;
+  *) echo "bad mode: only primary is left (Kyty's Vulkan renderer, modes vulkan and shadow, is gone)"; exit 1 ;;
 esac
 # The window is fullscreen at the connected display's native mode (KYTY_SCREEN=WxH overrides it), so
 # the presenter's swapchain matches the screen instead of gamescope scaling up a 1280x720 window.

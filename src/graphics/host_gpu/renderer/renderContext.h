@@ -1,28 +1,17 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RENDERCONTEXT_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RENDERCONTEXT_H_
 
-#include "common/abi.h"
-#include "common/assert.h"
 #include "common/common.h"
 #include "common/threads.h"
-#include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
-#include "graphics/host_gpu/renderer/cache/bufferCache.h"
-#include "graphics/host_gpu/renderer/cache/samplerCache.h"
-#include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
-#include "graphics/host_gpu/renderer/occlusionQueries.h"
-#include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
-#include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
-#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
-#include "graphics/host_gpu/renderer/rayTracing.h"
 #include "kernel/eventQueue.h"
 
 #include <memory>
 #include <shared_mutex>
-#include <vector>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace Libs::VideoOut {
 class VideoOutDriver;
@@ -32,10 +21,12 @@ namespace Libs::Graphics {
 
 class GuestGpu;
 
+// What the title's GPU and its display share on the host: the queue of Vulkan work (the presenter's copies; the title's
+// own work goes to amdgpu directly, native_gpu/), the guest GPU's thread, the guest ranges mapped for the GPU and the
+// event queues that take its interrupts.
 class RenderContext {
 public:
-	explicit RenderContext(GraphicContext&              graphics,
-	                       const std::filesystem::path& shader_store = ShaderStorePath());
+	explicit RenderContext(GraphicContext& graphics);
 	~RenderContext();
 	KYTY_CLASS_NO_COPY(RenderContext);
 
@@ -45,31 +36,13 @@ public:
 	[[nodiscard]] GuestGpu&                 GetGpu() const;
 	[[nodiscard]] VideoOut::VideoOutDriver& GetVideoOut() const;
 
-	Common::Mutex&      GetMutex() { return m_mutex; }
-	CommandScheduler&   GetCommandScheduler() { return m_command_scheduler; }
-	PipelineCache&      GetPipelineCache() { return m_pipeline_cache; }
-	DescriptorHeap&     GetDescriptorHeap() { return m_descriptor_heap; }
-	ImageHeap&          GetImageHeap() { return m_image_heap; }
-	SamplerCache&       GetSamplerCache() { return m_sampler_cache; }
-	BufferCache&        GetBufferCache() { return m_buffer_cache; }
-	TextureCache&       GetTextureCache() { return m_texture_cache; }
-	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
-	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
-	RayTracing*         GetRayTracing() { return m_ray_tracing.get(); } // With ray queries only.
+	Common::Mutex&    GetMutex() { return m_mutex; }
+	CommandScheduler& GetCommandScheduler() { return m_command_scheduler; }
 
-	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
-	// `discard_gpu_copies`: the guest bytes are authoritative (BC-250 native rendering), so cached
-	// GPU copies are dropped instead of being written back over them first.
-	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size, bool discard_gpu_copies = false);
-	// Debug (BC-250 native shadow frame comparison): writes Kyty's GPU copy of the images in
-	// [vaddr, vaddr + size) back to guest memory and waits until it has landed.
-	uint32_t           DownloadMemoryForDebug(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
-    void UnmapMemoryBatch(std::span<const std::pair<uint64_t,uint64_t>> ranges);
-	void               PrepareBda();
-	void               RunGarbageCollector();
+	void               UnmapMemoryBatch(std::span<const std::pair<uint64_t, uint64_t>> ranges);
 
 	void AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
 	void DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
@@ -81,28 +54,13 @@ private:
 		int                                 event_id = 0;
 	};
 
-	// Waits for the image write-backs over the range's pages; returns whether any overlapped.
-	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
-
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;
-	RenderExecutor            m_render_executor;
 	CommandScheduler          m_command_scheduler;
-	DescriptorHeap            m_descriptor_heap;
-	PipelineCache             m_pipeline_cache;
-	SamplerCache              m_sampler_cache;
-	PageManager               m_page_manager;
-	BufferCache               m_buffer_cache;
-	TextureCache              m_texture_cache;
-	ImageHeap                 m_image_heap;
-	OcclusionQueries          m_occlusion_queries;
 	mutable std::shared_mutex m_mapped_ranges_mutex;
 	RangeSet                  m_mapped_ranges;
 	std::unique_ptr<GuestGpu> m_gpu;
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
-	bool                      m_fault_process_pending = false;
-
-	std::unique_ptr<RayTracing> m_ray_tracing;
 
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;

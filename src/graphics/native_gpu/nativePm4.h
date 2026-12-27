@@ -24,7 +24,7 @@
 
 // PM4 translator for the BC-250 native GPU backend. Turns one guest DCB (a PS5 draw command
 // buffer, as Kyty's AGC driver submits it) into a self-contained indirect buffer (IB) for the
-// amdgpu gfx ring, so it can run next to Kyty's Vulkan path in shadow mode.
+// amdgpu gfx ring.
 //
 // The translator is pure data manipulation with no hardware or platform dependency, so it builds
 // and is unit-tested everywhere. The submitter (nativeSubmit.h) and the hook (nativeShadow.*) use
@@ -1699,8 +1699,8 @@ public:
 	// so the safety net (the buffer handed to Kyty's command processor) can be exercised without a broken title.
 	void SetForcedRefusals(std::set<uint32_t> ops) { m_force_refuse = std::move(ops); }
 
-	// libSceAgc's packets the translator once refused, each behind a switch (off: refused, the buffer goes to Kyty's
-	// command processor). The backend turns on what the board's probes have run, MEM_SEMAPHORE in its translated form
+	// libSceAgc's packets the translator once refused, each behind a switch (off, for tests: refused, the buffer is
+	// left out). The backend turns on what the board's probes have run, MEM_SEMAPHORE in its translated form
 	// only (as written it took the board down); a bare Pm4Translator has them off. Native labels only.
 	// COPY_DATA (KYTY_NATIVE_GPU_COPY_DATA, KYTY_NATIVE_GPU_MEC_COPY_DATA): memory, immediate or GPU clock to memory, as
 	// written where the GPU may write the destination.

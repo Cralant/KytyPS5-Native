@@ -8,7 +8,7 @@
 // shown alone. So they are when an answer to 2. takes longer than PRESENT waits for one. If it refuses, holds the game's frames up, ends or hangs,
 // frame generation stays off. Only when it has ended or hangs is the timeline signalled from here, so that no presenter submission waits for ever.
 #include "graphics/host_gpu/renderer/commandScheduler.h"
-#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/picture/base/base.h"
 #include "graphics/picture/framegen/mako/answerWaits.h"
 #include "graphics/picture/framegen/mako/generator.h"

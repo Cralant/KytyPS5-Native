@@ -39,7 +39,6 @@ namespace {
 
 using Clock   = std::chrono::steady_clock;
 using Counter = Common::DebugCounters::Counter;
-using Peak    = Common::DebugCounters::Peak;
 
 constexpr auto   REFRESH_INTERVAL  = std::chrono::seconds(1);
 constexpr size_t FRAME_HISTORY     = 120;
@@ -142,8 +141,6 @@ struct Snapshot {
 	size_t                              recent_hitches = 0;
 	Hitch                               last_hitch;
 	std::string                         hitch_activity;
-	uint64_t                            shader_compile_peak_ns  = 0;
-	uint64_t                            pipeline_create_peak_ns = 0;
 	Common::HostStats                   host;
 	std::optional<uint64_t>             device_memory;
 	uint64_t                            device_budget = 0;
@@ -390,40 +387,11 @@ uint64_t Total(const Snapshot& shown, Counter counter) {
 	return shown.totals[static_cast<size_t>(counter)];
 }
 
-void TransferRow(const Snapshot& shown, const char* label, Counter upload, Counter download) {
-	Row(label,
-	    Throughput(Rate(shown, upload)) + " up / " + Throughput(Rate(shown, download)) + " down");
-}
-
 void GpuActivityRows(const Snapshot& shown) {
-	const auto draws = Rate(shown, Counter::Draws);
-	Row("Draw calls", Fmt("%.0f/frame  %.0f/s", draws / std::max(shown.fps, 1.0), draws));
 	// Includes present pacing waits, so a high value alone is not a stall.
 	Row("CPU waiting on GPU",
 	    Fmt("%.0f ms/s  (%.0f waits/s)", Rate(shown, Counter::GpuWaitNs) / 1e6,
 	        Rate(shown, Counter::GpuWaits)));
-	Row("DCC/CMASK readbacks",
-	    Fmt("%.0f ms/s  (%.0f/s)", Rate(shown, Counter::ColorMetadataReadbackNs) / 1e6,
-	        Rate(shown, Counter::ColorMetadataReadbacks)));
-	Row("DCC/CMASK GPU checks", Fmt("%.0f/s", Rate(shown, Counter::ColorMetadataChecks)));
-}
-
-void CompilationRows(const Snapshot& shown) {
-	const auto row = [&](const char* label, Counter count_counter, Counter duration_counter,
-	                     uint64_t peak_ns) {
-		const auto count = Total(shown, count_counter);
-		Row(label,
-		    Fmt("%llu  (avg %.1f ms, peak %.1f ms)", static_cast<unsigned long long>(count),
-		        count != 0 ? static_cast<double>(Total(shown, duration_counter)) / 1e6 /
-		                         static_cast<double>(count)
-		                   : 0.0,
-		        static_cast<double>(peak_ns) / 1e6),
-		    Rate(shown, count_counter) > 0.0 ? MEDIUM : GOOD);
-	};
-	row("Shader recompiler", Counter::ShadersCompiled, Counter::ShaderCompileNs,
-	    shown.shader_compile_peak_ns);
-	row("Pipeline compile", Counter::PipelinesCreated, Counter::PipelineCreateNs,
-	    shown.pipeline_create_peak_ns);
 }
 
 void FrameTimingRows(const Snapshot& shown) {
@@ -435,8 +403,7 @@ void FrameTimingRows(const Snapshot& shown) {
 		               ? Fmt("%.1f / %.1f", first / shown.frame_count, second / shown.frame_count)
 					   : std::string("n/a"));
 	};
-	row("Guest GPU / compile", ms(Counter::GpuThreadBusyNs),
-	    ms(Counter::ShaderCompileNs) + ms(Counter::PipelineCreateNs));
+	Row("Guest GPU thread", shown.frame_count > 0 ? Fmt("%.1f", ms(Counter::GpuThreadBusyNs) / shown.frame_count) : std::string("n/a"));
 	row("GPU wait / present", ms(Counter::GpuWaitNs), ms(Counter::PresentNs));
 	row("Acquire / overlay", ms(Counter::PresentAcquireNs), ms(Counter::OverlayNs));
 }
@@ -451,9 +418,7 @@ std::string HitchActivity(const Hitch& hitch) {
 		double      ms;
 	};
 	std::array activity {
-	    Activity {"compile", ms(Counter::ShaderCompileNs) + ms(Counter::PipelineCreateNs)},
 	    Activity {"GPU wait", ms(Counter::GpuWaitNs)},
-	    Activity {"readback", ms(Counter::ColorMetadataReadbackNs)},
 	    Activity {"acquire", ms(Counter::PresentAcquireNs)},
 	    Activity {"overlay", ms(Counter::OverlayNs)},
 	    Activity {"other present",
@@ -471,12 +436,8 @@ std::string HitchActivity(const Hitch& hitch) {
 	for (const auto& item: std::span(activity).first<2>()) {
 		add(item.ms >= std::max(1.0, hitch.ms * 0.1), Fmt("%s %.0f ms", item.name, item.ms));
 	}
-	const double uploads =
-	    (delta(Counter::TextureUploadBytes) + delta(Counter::BufferUploadBytes)) /
-	    (1024.0 * 1024.0);
 	const double reads = delta(Counter::GuestFileReadBytes) / (1024.0 * 1024.0);
 	add(delta(Counter::SwapchainRecreations) > 0, "swapchain rebuild");
-	add(uploads >= 8.0, Fmt("uploads %.0f MB", uploads));
 	add(reads >= 1.0, Fmt("file reads %.0f MB", reads));
 	if (text.empty()) {
 		add(ms(Counter::GpuThreadBusyNs) >= std::max(1.0, hitch.ms * 0.1),
@@ -500,8 +461,6 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 	if (seconds <= 0.0) {
 		shown.frame_count = 0;
 	}
-	shown.shader_compile_peak_ns  = Common::DebugCounters::Get(Peak::ShaderCompileNs);
-	shown.pipeline_create_peak_ns = Common::DebugCounters::Get(Peak::PipelineCreateNs);
 	shown.sample_time             = now;
 	{
 		std::scoped_lock lock(g_host_mutex);
@@ -603,16 +562,8 @@ void DrawGpu(const Snapshot& shown, const GraphicContext& graphics) {
 		Row("Device", std::string(graphics.GetPhysicalDeviceProperties().deviceName.data()));
 		Row("Utilization", Percent(host.gpu_percent),
 		    host.gpu_percent ? std::optional(LevelColor(*host.gpu_percent, 80, 95)) : std::nullopt);
-		const double fps = std::max(shown.fps, 1.0);
 		GpuActivityRows(shown);
-		Row("Instances", Fmt("%.0f/frame", Rate(shown, Counter::DrawInstances) / fps));
-		Row("Indirect draws", Fmt("%.0f/s", Rate(shown, Counter::IndirectDraws)));
-		Row("Dispatches", Fmt("%.0f/frame  %.0f/s", Rate(shown, Counter::Dispatches) / fps,
-		                      Rate(shown, Counter::Dispatches)));
 		Row("Queue submits", Fmt("%.0f/s", Rate(shown, Counter::QueueSubmits)));
-		const auto faults = Rate(shown, Counter::GpuFaults);
-		Row("Write-tracking faults", Fmt("%.0f/s", faults), LevelColor(faults, 20000, 100000));
-		CompilationRows(shown);
 		ImGui::EndTable();
 	}
 	if (BeginSection("Frame activity (ms/frame)")) {
@@ -635,12 +586,7 @@ void DrawGpu(const Snapshot& shown, const GraphicContext& graphics) {
 			    Bytes(usage.usage) + " / " + Bytes(usage.budget) +
 			        Fmt("  %u allocs", usage.allocations));
 		}
-		TransferRow(shown, "Texture transfers", Counter::TextureUploadBytes,
-		            Counter::TextureDownloadBytes);
-		Row("Texture evictions", Fmt("%.0f/s", Rate(shown, Counter::TextureEvictions)));
-		TransferRow(shown, "Buffer transfers", Counter::BufferUploadBytes,
-		            Counter::BufferDownloadBytes);
-		Row("Buffer evictions", Fmt("%.0f/s", Rate(shown, Counter::BufferEvictions)));
+		Row("Display buffers read", Throughput(Rate(shown, Counter::DisplayReadBytes)));
 		ImGui::EndTable();
 	}
 }
