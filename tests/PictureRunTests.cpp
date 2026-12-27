@@ -1071,14 +1071,15 @@ PICTURE_TEST(RunComesBackAfterALoad) {
 	CHECK(Soon([&] { return run.frames.StageFacts().upscaler_soon; }, 1000) && session.Now().phase == Upscale::Phase::Waiting); // frame generation lets it go first
 	CHECK(Soon([&] { return session.Off(); }, 14000));
 	const auto waited = std::chrono::steady_clock::now() - room;
-	CHECK(waited > std::chrono::milliseconds(9500) && log.Any("\"event\":\"upscaler_waits\"") && log.Any("\"event\":\"upscaler_room_again\""));
+	CHECK(waited > std::chrono::milliseconds(9500));
+	CHECK(log.Any("\"event\":\"upscaler_waits\"") && Soon([&] { return log.Any("\"event\":\"upscaler_room_again\""); })); // (the line comes after the change)
 	CHECK(run.frames.StageFacts().upscaler_ahead);
 	CHECK(asks() == Adapters::Admission::Starts && Soon([&] { return session.Running(); }) && !run.frames.StageFacts().upscaler_soon);
 	CHECK(t_looks == 0 && RowOfUpscaler(run).empty() && run.choices.Now().upscaler == UpscalerKind::Fsr3);
 
 	FakeBoard::g_server.holds = took - 40; // (the game takes 40 MiB at the moment at which it goes: it has not come to take less by that)
 	MemoryIs({.available = took + 20}); // and once more: this time it gives way itself
-	CHECK(Soon([&] { return session.Now().phase == Upscale::Phase::Waiting; }) && log.Any("upscaler_gives_way"));
+	CHECK(Soon([&] { return session.Now().phase == Upscale::Phase::Waiting; }) && Soon([&] { return log.Any("upscaler_gives_way"); }));
 	CHECK(run.upscaler.NeedMiB(UpscalerKind::Fsr3, 1440, 1440) == took);
 	Leaves(run);
 	const int looks = g_looks;
