@@ -250,6 +250,18 @@ void HandleChurn() {
 	Check(hits.load() != 0 && misses.load() != 0, "the signals met live and dead handles");
 }
 
+// A signal of 0 and one of -1 are refused (orezraey, PS5 13.60, AnyPS5 PR 11195).
+void SemaSignalCounts() {
+	Semaphore::KernelSema sem {};
+	Equal(Semaphore::KernelCreateSema(&sem, "counts", kFifo, 1, 3, nullptr), OK, "create");
+	Equal(Semaphore::KernelSignalSema(sem, 0), KERNEL_ERROR_EINVAL, "signal of 0");
+	Equal(Semaphore::KernelSignalSema(sem, -1), KERNEL_ERROR_EINVAL, "signal of -1");
+	Equal(Semaphore::KernelSignalSema(sem, INT32_MIN), KERNEL_ERROR_EINVAL, "signal of the lowest count");
+	Equal(Semaphore::KernelSignalSema(sem, INT32_MAX), KERNEL_ERROR_EINVAL, "signal of the highest count");
+	Equal(Semaphore::KernelPollSema(sem, 1), OK, "the count is as it was");
+	Equal(Semaphore::KernelPollSema(sem, 1), KERNEL_ERROR_EBUSY, "and no higher");
+}
+
 // ---- Time zone ----
 
 struct ZoneRecord {
@@ -589,6 +601,8 @@ const Case kCases[] = {
     {"other_attrs_uninitialized", OtherAttrsUninitialized, nullptr},
     {"cancel_state_bad", CancelStateBad, nullptr},
     {"adaptive_static_unused_destroy", AdaptiveStaticUnusedDestroy, nullptr},
+    {"sema_signal_counts", SemaSignalCounts, nullptr},
+    {"sema_signal_counts_fastpath", SemaSignalCounts, "KYTY_SYNC_FASTPATH=1"},
 };
 
 int RunChild(const Case& c) {

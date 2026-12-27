@@ -183,11 +183,14 @@ KernelSemaObject::Result KernelSemaObject::Cancel(uint32_t life, int set_count, 
 }
 
 KernelSemaObject::Result KernelSemaObject::Signal(uint32_t life, int signal_count) {
+	if (signal_count < 1) {
+		return Life() == life ? Result::InvalCount : Result::Gone;
+	}
 	// The highest count that still has room for it.
 	const auto room = static_cast<int64_t>(m_max_count.load(std::memory_order_relaxed)) - signal_count;
 
 	// Lockless while no waiter is registered: Dekker-ordered with Wait's m_num_waiters increment.
-	if (SyncFastPath() && signal_count > 0 && m_num_waiters.load(std::memory_order_seq_cst) == 0) {
+	if (SyncFastPath() && m_num_waiters.load(std::memory_order_seq_cst) == 0) {
 		uint64_t state = m_state.load(std::memory_order_seq_cst);
 		for (;;) {
 			if (LifeOf(state) != life) {
