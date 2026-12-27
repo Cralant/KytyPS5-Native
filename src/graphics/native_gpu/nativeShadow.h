@@ -1,6 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVESHADOW_H_
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVESHADOW_H_
 
+#include "graphics/guest_gpu/guestQueues.h"
+
 #include <bitset>
 #include <cstdint>
 #include <functional>
@@ -38,12 +40,11 @@ void ShadowSubmitDcb(const uint32_t* dcb, uint32_t size_in_dwords);
 // ring and waits between the rings are real GPU waits.
 void ShadowSubmitAcb(const uint32_t* acb, uint32_t size_in_dwords);
 
-// Guest queues: 0x20 + n (7 pipes x 8 queues) are a title's compute queues, any other number a graphics
-// queue. kGuestAgrQueue is the title's second graphics ring, the one the PS5 kernel gives it next to the
+// Guest queues: 0x20 to 0x58 are a title's compute queues (IsGuestComputeQueue, guestQueues.h), 0 its main graphics
+// queue; the submit calls let no other number of the title's through. kGuestAgrQueue is the title's second graphics ring, the one the PS5 kernel gives it next to the
 // main ring ("AGR", gfx pipe 0 queue 1, its own registers): sceAgcDriverAgrSubmitDcb's buffers. No queue
 // context carries that number.
 constexpr uint32_t kGuestAgrQueue = 0x100;
-constexpr bool     IsGuestComputeQueue(uint32_t queue) { return queue >= 0x20u && queue < 0x58u; }
 
 // KYTY_NATIVE_GPU_THREAD=1: submissions go through a pipeline (ShadowEnqueue) instead of running on the
 // caller's thread: `then` (handing the buffer to Kyty's command processor) runs once the native GPU

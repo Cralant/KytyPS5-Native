@@ -955,6 +955,8 @@ endforeach()
 add_kyty_full_emulator_test(agc_reset_table_cp_tests "${KYTY_TESTS_DIR}/AgcResetTableCpTests.cpp")
 # superkeka 77c6e3d54: the words of the KYTY_AGC_WORDS=1 builders (libs/agcWords.cpp).
 add_kyty_full_emulator_test(agc_hle_words_tests "${KYTY_TESTS_DIR}/AgcHleWordsTests.cpp")
+# libs/agc.cpp's builders against words a PS5 wrote, and the queue numbers of the submit calls.
+add_kyty_full_emulator_test(agc_builders_tests "${KYTY_TESTS_DIR}/AgcBuildersTests.cpp")
 
 add_kyty_full_emulator_test(virtual_memory_allocation_tests "${KYTY_TESTS_DIR}/VirtualMemoryAllocationTests.cpp" OWN_OBJECTS)
 add_library(kyty_test_gtest STATIC EXCLUDE_FROM_ALL
@@ -1132,6 +1134,7 @@ if(BUILD_TESTING)
 	add_test(NAME virtual_memory_allocation
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
 	add_test(NAME agc_reset_table_cp COMMAND $<TARGET_FILE:agc_reset_table_cp_tests>)
+	add_test(NAME agc_builders COMMAND $<TARGET_FILE:agc_builders_tests>)
 	add_test(NAME trinity_mode
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --trinity-only)
 	add_test(NAME psml COMMAND $<TARGET_FILE:psml_tests>)
@@ -1230,6 +1233,7 @@ if(BUILD_TESTING)
 		shader_recompiler_compute_tests
 		virtual_memory_allocation_tests
 		agc_reset_table_cp_tests
+		agc_builders_tests
 		audio_out2_port_tests
 		audio_out_timing_tests
 		ngs2_sampler_tests

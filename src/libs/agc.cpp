@@ -6263,6 +6263,27 @@ static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords) {
 	g_renderer->GetGpu().SubmitCompute(queue, std::span {acb, size_in_dwords});
 }
 
+// Names a queue number no title was known to use, once each and up to 16 of them, with what became of its buffer.
+static void note_unknown_queue(const char* call, uint32_t queue, const char* outcome) {
+	static std::mutex               mutex;
+	static std::array<uint32_t, 16> seen {};
+	static size_t                   count = 0;
+	std::lock_guard<std::mutex>     lock(mutex);
+	if (count < seen.size() && std::find(seen.begin(), seen.begin() + count, queue) == seen.begin() + count) {
+		seen[count++] = queue;
+		std::fprintf(stderr, "agc: %s to queue 0x%x: %s (known are 0 graphics, 0x20 to 0x58 compute)\n", call, queue, outcome);
+	}
+}
+
+// Whether a compute submit names a compute queue: a PS5's driver faulted on 0x1F, so another number's buffer is not run.
+static bool compute_queue(const char* call, uint32_t queue) {
+	if (IsGuestComputeQueue(queue)) {
+		return true;
+	}
+	note_unknown_queue(call, queue, "refused, not a compute queue");
+	return false;
+}
+
 static uint32_t get_driver_queue(const void* queue_context) {
 	uint32_t queue = 0;
 	std::memcpy(&queue, static_cast<const uint8_t*>(queue_context) + 4, sizeof(queue));
@@ -6274,7 +6295,7 @@ static void submit_command_buffer(uint32_t queue, uint32_t* commands, uint32_t s
 		return;
 	}
 
-	if (queue >= 0x20 && queue < 0x58) {
+	if (GuestQueueKindOf(queue) == GuestQueueKind::Compute) {
 		submit_acb(queue, commands, size_in_dwords);
 	} else {
 		submit_dcb(commands, size_in_dwords, queue);
@@ -6299,6 +6320,9 @@ int KYTY_SYSV_ABI AgcDriverSubmitCommandBuffer(void* queue_context, const Packet
 	         "\t flags = 0x%02" PRIx8 "\n",
 	         queue, reinterpret_cast<uint64_t>(packet->addr), packet->dw_num, packet->flags);
 
+	if (GuestQueueKindOf(queue) == GuestQueueKind::Unknown) {
+		note_unknown_queue("SubmitCommandBuffer", queue, "run on the main graphics queue");
+	}
 	submit_command_buffer(queue, packet->addr, packet->dw_num);
 	return OK;
 }
@@ -6322,6 +6346,9 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiCommandBuffers(void*            queue_cont
 	}
 
 	const uint32_t queue = get_driver_queue(queue_context);
+	if (GuestQueueKindOf(queue) == GuestQueueKind::Unknown) {
+		note_unknown_queue("SubmitMultiCommandBuffers", queue, "run on the main graphics queue");
+	}
 	for (uint32_t i = 0; i < count; i++) {
 		submit_command_buffer(queue, command_buffers[i], sizes_in_dwords[i]);
 	}
@@ -6337,6 +6364,9 @@ int KYTY_SYSV_ABI AgcDriverSubmitAcb(uint32_t queue, const Packet* packet) {
 
 	if (packet == nullptr) {
 		return OK;
+	}
+	if (!compute_queue("SubmitAcb", queue)) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 	AgcTrace("\t acb   = 0x%016" PRIx64 "\n"
 	         "\t size  = 0x%08" PRIx32 "\n"
@@ -6359,7 +6389,7 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiAcbs(uint32_t queue, uint32_t* const* acbs
 		// libSceAgcDriver answers an empty submission with 0x8a6d0109 (77c6e3d54), with KYTY_AGC_WORDS=1.
 		return AgcWords::On() ? static_cast<int>(0x8a6d0109u) : OK;
 	}
-	if (acbs == nullptr || sizes_in_dwords == nullptr) {
+	if (acbs == nullptr || sizes_in_dwords == nullptr || !compute_queue("SubmitMultiAcbs", queue)) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 
