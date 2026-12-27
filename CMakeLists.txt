@@ -912,6 +912,8 @@ if(NOT WIN32)
 	add_kyty_full_emulator_test(kernel_console_rules_tests "${KYTY_TESTS_DIR}/KernelConsoleRulesTests.cpp")
 	# Guest waits without a timeout: what ends them, what a signal and a cancel do. Each case is a child process.
 	add_kyty_full_emulator_test(endless_wait_tests "${KYTY_TESTS_DIR}/EndlessWaitTests.cpp")
+	# What KYTY_WAIT_NO_TIMER saves, and what a clock read and a label's wake cost: run by hand.
+	add_kyty_full_emulator_test(kernel_savings_bench "${KYTY_TESTS_DIR}/KernelSavingsBench.cpp")
 	# The cost of the kernel objects' calls: run by hand.
 	add_kyty_full_emulator_test(kernel_sync_bench "${KYTY_TESTS_DIR}/KernelSyncBench.cpp")
 endif()
