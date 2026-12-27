@@ -15,17 +15,9 @@
 #include <mutex>
 #include <vector>
 
-#if defined(_MSC_VER)
-#include <intrin.h>
-#elif defined(__x86_64__)
 #include <xmmintrin.h>
-#endif
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-#include <windows.h>
-#else
 #include <unistd.h>
-#endif
 
 namespace Libs::Graphics {
 namespace {
@@ -56,13 +48,7 @@ class SpinGuard final {
 public:
 	explicit SpinGuard(std::atomic_flag& lock): m_lock(lock) {
 		while (m_lock.test_and_set(std::memory_order_acquire)) {
-#if defined(__x86_64__) || defined(_M_X64)
 			_mm_pause();
-#elif defined(_M_ARM64)
-			__yield();
-#elif defined(__aarch64__)
-			asm volatile("yield");
-#endif
 		}
 	}
 	~SpinGuard() { m_lock.clear(std::memory_order_release); }
@@ -138,24 +124,10 @@ struct PageManager::Impl {
 	using L2Table = std::array<std::atomic<Region*>, L2_SIZE>;
 
 	Impl() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		SYSTEM_INFO info {};
-		GetSystemInfo(&info);
-		if (info.dwPageSize != PAGE_SIZE) {
-			Fatal("unsupported host page size 0x%08" PRIx32,
-			      static_cast<uint32_t>(info.dwPageSize));
-		}
-#elif defined(__APPLE__)
-		// Under Rosetta the host page size is 4 KB, matching TRACKER_PAGE_SIZE.
-		if (static_cast<uint64_t>(getpagesize()) != PAGE_SIZE) {
-			Fatal("unsupported host page size 0x%08" PRIx32, static_cast<uint32_t>(getpagesize()));
-		}
-#else
 		const auto host_page_size = ::sysconf(_SC_PAGESIZE);
 		if (host_page_size < 0 || static_cast<uint64_t>(host_page_size) != PAGE_SIZE) {
 			Fatal("unsupported host page size %ld", static_cast<long>(host_page_size));
 		}
-#endif
 		regions_l1 = std::make_unique<std::atomic<L2Table*>[]>(L1_SIZE);
 	}
 

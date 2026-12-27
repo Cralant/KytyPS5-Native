@@ -11,7 +11,7 @@
 //   pass 1: zero verdicts spread over their own object (neighbours at the same depth: textureless parts of a
 //           character); flagged vectors become zero; the others take the median of the 3x3 offsets (isolated picks
 //           drop out).
-// Tuned offline on frame-generation dumps of PPSA01341 (experiments/auto-upscaler/fg_dump_view.py).
+// Tuned offline on frame-generation dumps of PPSA01341 (tools/fg_dump_view.py).
 // Rebuild the header: glslangValidator -V --target-env vulkan1.2 --vn kFgMvCheckSpv -o fgMvCheck.spv.h fgMvCheck.comp
 layout(local_size_x = 8, local_size_y = 8) in;
 

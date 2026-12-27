@@ -10,7 +10,6 @@
 namespace Common {
 
 enum class MemoryPressure { Unknown, Normal, Warning, Critical };
-enum class ThermalPressure { Unknown, Nominal, Moderate, Heavy, Critical };
 
 struct ThreadUsage {
 	std::string name;
@@ -32,7 +31,6 @@ struct HostStats {
 	std::optional<double>    context_switches_per_s;
 	std::optional<double>    page_faults_per_s;
 	std::optional<double>    page_ins_per_s; // Faults that read from disk.
-	ThermalPressure          thermal_pressure = ThermalPressure::Unknown;
 
 	// Emulator process memory.
 	std::optional<uint64_t> process_memory; // Physical footprint / resident set.
@@ -44,8 +42,6 @@ struct HostStats {
 	// System memory.
 	std::optional<uint64_t> system_memory_used;
 	std::optional<uint64_t> system_memory_total;
-	std::optional<uint64_t> system_wired;
-	std::optional<uint64_t> system_compressed;
 	std::optional<uint64_t> system_cached; // File cache, reclaimable.
 	std::optional<uint64_t> system_free;
 	std::optional<uint64_t> swap_used;
@@ -57,15 +53,8 @@ struct HostStats {
 	std::optional<double> disk_read_per_s;
 	std::optional<double> disk_write_per_s;
 
-	// GPU, whole device (macOS IOAccelerator).
-	std::string             gpu_model;
-	std::optional<uint32_t> gpu_cores;
+	// GPU, whole device (amdgpu).
 	std::optional<double>   gpu_percent;
-	std::optional<double>   gpu_renderer_percent;
-	std::optional<double>   gpu_tiler_percent;
-	std::optional<uint64_t> gpu_memory_in_use; // System memory the GPU driver has in use.
-	std::optional<uint64_t> gpu_memory_allocated;
-	std::optional<uint64_t> gpu_recoveries; // GPU resets since boot.
 	std::optional<double>   gpu_temp_c;     // amdgpu on Linux.
 	std::optional<double>   gpu_clock_mhz;
 	std::optional<double>   gpu_power_w;

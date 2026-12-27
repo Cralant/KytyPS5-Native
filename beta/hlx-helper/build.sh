@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds hlx_server.exe(.so), the Winelib HLX helper, with the system's wineg++ (64-bit). The FidelityFX API headers
-# come from deps/ffx-2.4.0 (MIT; api/include/vk/ffx_api_vk.h from 3rdparty/ffx-api, the same 2.4.0 API). NVIDIA NGX SDK headers are proprietary and must be supplied separately.
+# come from deps/ffx-2.4.0 (MIT; where it is from: its LICENSE.txt). NVIDIA NGX SDK headers are proprietary and must be supplied separately.
 set -euo pipefail
 cd "$(dirname "$0")"
 H=deps/ffx-2.4.0

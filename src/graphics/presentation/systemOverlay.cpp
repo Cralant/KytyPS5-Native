@@ -307,33 +307,26 @@ void AddSystemFontFallbacks(ImGuiIO& io) {
 		return false;
 	};
 	bool found =
-	    add({"C:/Windows/Fonts/segoeui.ttf", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-	         "/Library/Fonts/Arial Unicode.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+	    add({"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 	         "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/noto/NotoSans-Regular.ttf"});
 	const auto  locale     = Common::Localization::LocaleName(Config::GetConsoleLanguage());
 	const char* noto_cjk[] = {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
 	                          "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
 	                          "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"};
 	if (locale == "ja-JP") {
-		found = add({"C:/Windows/Fonts/meiryo.ttc", "C:/Windows/Fonts/YuGothM.ttc",
-		             "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", noto_cjk[0], noto_cjk[1],
+		found = add({noto_cjk[0], noto_cjk[1],
 		             noto_cjk[2]});
 	} else if (locale == "ko-KR") {
-		found = add({"C:/Windows/Fonts/malgun.ttf", "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-		             noto_cjk[0], noto_cjk[1], noto_cjk[2]});
+		found = add({noto_cjk[0], noto_cjk[1], noto_cjk[2]});
 	} else if (locale == "zh-Hans" || locale == "zh-Hant") {
 		found =
-		    add({locale == "zh-Hans" ? "C:/Windows/Fonts/msyh.ttc" : "C:/Windows/Fonts/msjh.ttc",
-		         "/System/Library/Fonts/PingFang.ttc", noto_cjk[0], noto_cjk[1], noto_cjk[2]});
+		    add({noto_cjk[0], noto_cjk[1], noto_cjk[2]});
 	} else if (locale == "th-TH") {
-		found = add({"C:/Windows/Fonts/leelawui.ttf", "C:/Windows/Fonts/tahoma.ttf",
-		             "/System/Library/Fonts/Supplemental/Ayuthaya.ttf",
-		             "/usr/share/fonts/truetype/tlwg/Garuda.ttf",
+		found = add({"/usr/share/fonts/truetype/tlwg/Garuda.ttf",
 		             "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
 		             "/usr/share/fonts/noto/NotoSansThai-Regular.ttf"});
 	} else if (locale == "ar-AE") {
-		found = add({"C:/Windows/Fonts/tahoma.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf",
-		             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+		found = add({"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 		             "/usr/share/fonts/TTF/DejaVuSans.ttf",
 		             "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
 		             "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf"});
@@ -354,7 +347,7 @@ void AddGameMenuFont(ImGuiIO& io) {
 		return;
 	}
 	for (const char* path: {"/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-	                        "/usr/share/fonts/noto/NotoSans-Regular.ttf", "C:/Windows/Fonts/segoeui.ttf"}) {
+	                        "/usr/share/fonts/noto/NotoSans-Regular.ttf"}) {
 		std::error_code error;
 		if (std::filesystem::is_regular_file(path, error)) {
 			ImFontConfig config;

@@ -29,11 +29,9 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
 
 namespace Libs::Graphics {
 
@@ -375,28 +373,6 @@ ImU32 PressureColor(Common::MemoryPressure pressure) {
 	return NEUTRAL;
 }
 
-const char* ThermalName(Common::ThermalPressure thermal) {
-	switch (thermal) {
-		case Common::ThermalPressure::Nominal: return "Nominal";
-		case Common::ThermalPressure::Moderate: return "Moderate";
-		case Common::ThermalPressure::Heavy: return "Heavy (throttling)";
-		case Common::ThermalPressure::Critical: return "Critical (throttling)";
-		case Common::ThermalPressure::Unknown: break;
-	}
-	return "n/a";
-}
-
-ImU32 ThermalColor(Common::ThermalPressure thermal) {
-	switch (thermal) {
-		case Common::ThermalPressure::Nominal: return GOOD;
-		case Common::ThermalPressure::Moderate: return MEDIUM;
-		case Common::ThermalPressure::Heavy:
-		case Common::ThermalPressure::Critical: return BAD;
-		case Common::ThermalPressure::Unknown: break;
-	}
-	return NEUTRAL;
-}
-
 const char* PresentModeName(Config::PresentMode mode) {
 	switch (mode) {
 		case Config::PresentMode::Fifo: return "FIFO";
@@ -610,7 +586,6 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 			Row("Page faults", Fmt("%.0f/s  (%.0f from disk)", *host.page_faults_per_s,
 			                       host.page_ins_per_s.value_or(0.0)));
 		}
-		Row("Thermal", ThermalName(host.thermal_pressure), ThermalColor(host.thermal_pressure));
 		const auto emulated = Rate(shown, Counter::EmulatedInstructions);
 		Row("Emulated instrs", Fmt("%.0f/s", emulated), LevelColor(emulated, 1000, 100000));
 		const auto unresolved = Rate(shown, Counter::UnresolvedImportCalls);
@@ -622,32 +597,12 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 	}
 }
 
-std::string GpuName(const Common::HostStats& host, const GraphicContext& graphics) {
-	if (host.gpu_model.empty()) {
-		return graphics.GetPhysicalDeviceProperties().deviceName.data();
-	}
-	return host.gpu_cores ? Fmt("%s (%u cores)", host.gpu_model.c_str(), *host.gpu_cores)
-	                      : host.gpu_model;
-}
-
 void DrawGpu(const Snapshot& shown, const GraphicContext& graphics) {
 	const auto& host = shown.host;
 	if (BeginSection("GPU")) {
-		Row("Device", GpuName(host, graphics));
+		Row("Device", std::string(graphics.GetPhysicalDeviceProperties().deviceName.data()));
 		Row("Utilization", Percent(host.gpu_percent),
 		    host.gpu_percent ? std::optional(LevelColor(*host.gpu_percent, 80, 95)) : std::nullopt);
-		if (host.gpu_renderer_percent || host.gpu_tiler_percent) {
-			Row("Renderer / tiler",
-			    Percent(host.gpu_renderer_percent) + " / " + Percent(host.gpu_tiler_percent));
-		}
-		if (host.gpu_memory_in_use) {
-			Row("Driver memory", Bytes(*host.gpu_memory_in_use) + " in use / " +
-			                         Bytes(host.gpu_memory_allocated) + " allocated");
-		}
-		if (host.gpu_recoveries) {
-			Row("GPU resets", Fmt("%llu", static_cast<unsigned long long>(*host.gpu_recoveries)),
-			    *host.gpu_recoveries > 0 ? BAD : GOOD);
-		}
 		const double fps = std::max(shown.fps, 1.0);
 		GpuActivityRows(shown);
 		Row("Instances", Fmt("%.0f/frame", Rate(shown, Counter::DrawInstances) / fps));
@@ -736,12 +691,6 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 	if (BeginSection("System memory")) {
 		if (host.system_memory_used && host.system_memory_total) {
 			Row("Used", Bytes(*host.system_memory_used) + " / " + Bytes(*host.system_memory_total));
-		}
-		if (host.system_wired) {
-			Row("Wired", Bytes(*host.system_wired));
-		}
-		if (host.system_compressed) {
-			Row("Compressed", Bytes(*host.system_compressed));
 		}
 		Row("Cached files", Bytes(host.system_cached));
 		Row("Free", Bytes(host.system_free));
@@ -956,7 +905,6 @@ static_assert(offsetof(StatusShm, title_id) == 1064);
 constexpr const char* kStatusShmPath = "/dev/shm/kyty-status";
 
 StatusShm* StatusShmOpen() {
-#if defined(__linux__)
 	static StatusShm* const shm = []() -> StatusShm* {
 		const char* v = std::getenv("KYTY_STATUS_SHM");
 		if (v == nullptr || v[0] != '1') {
@@ -1000,9 +948,6 @@ StatusShm* StatusShmOpen() {
 		return s;
 	}();
 	return shm;
-#else
-	return nullptr;
-#endif
 }
 
 void StatusShmFlip() {
@@ -1177,11 +1122,7 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 				DrawMemoryAndIo(shown);
 				ImGui::EndTable();
 			}
-#if defined(__APPLE__)
-			ImGui::TextDisabled("Cmd+Shift+P back   Cmd+P hide");
-#else
 			ImGui::TextDisabled("Shift+F2 back   F2 hide");
-#endif
 		} else if (view == 0) {
 			FpsText(shown);
 		} else if (view == 1) {

@@ -66,11 +66,6 @@ static void PrintUsage() {
 	::printf("  --vr                                 Enable the virtual VR headset.\n");
 	::printf("  --trinity                            Enable experimental PS5 Pro mode for\n"
 	         "                                       supported titles. Default: off.\n");
-	::printf("  --pssr-upscaler <value>              With --trinity, upscale PSSR with Linear,\n"
-	         "                                       DLSS, or FSR. Default: Linear.\n");
-	::printf("  --dlss-folder <folder>               DLSS model folder.\n");
-	::printf("  --dlss-preset <A-O>                  DLSS preset. Default: the model's own.\n");
-	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows).\n");
 	::printf("  --amd-cpu                            Apply AMD CPU instruction patches.\n");
 	::printf("  --guest-tsc                          Run the guest TSC at the PS5's 1.6 GHz.\n");
 	::printf("  --vblank-frequency <num>|auto        Output refresh rate. Default: auto (the display's: 120 on a display of\n"
@@ -110,9 +105,6 @@ static void PrintUsage() {
 	::printf("  --playgo-hack                        Report 1000 PlayGo chunks without chunk metadata (or KYTY_PLAYGO_HACK=1).\n");
 	::printf("  --skip-notice-screen                 Skip startup logos and notices in supported games.\n");
 	::printf("  --launch-activity <id>               Launch into this activity (1-32 printable ASCII chars).\n");
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	::printf("  --redzone                            Protect the guest SysV red zone.\n");
-#endif
 	::printf("  --keymap <Control=Input>             DualSense mapping; may be repeated.\n");
 	::printf("  --rd                                 Enable RenderDoc capture.\n");
 }
@@ -236,9 +228,6 @@ static constexpr Flag FLAGS[] = {
     {"--perf-overlay", &ConfigOptions::perf_overlay_enabled},
     {"--playgo-hack", &ConfigOptions::playgo_hack_enabled},
     {"--skip-notice-screen", &ConfigOptions::skip_notice_screen},
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-    {"--redzone", &ConfigOptions::red_zone_protection_enabled},
-#endif
 };
 
 static bool IsValidActivityId(std::string_view id) {
@@ -399,21 +388,9 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid present mode: %s\n", value.c_str());
 				return false;
 			}
-		} else if (arg == "--pssr-upscaler") {
-			if (!ParseEnum(value, options.config.pssr_upscaler)) {
-				::printf("invalid PSSR upscaler: %s\n", value.c_str());
-				return false;
-			}
-		} else if (arg == "--dlss-folder") {
-			options.config.dlss_folder = Common::PathFromUtf8(value);
-		} else if (arg == "--dlss-preset") {
-			if (value.size() != 1 || value[0] < 'A' || value[0] > 'O') {
-				::printf("invalid DLSS preset: %s\n", value.c_str());
-				return false;
-			}
-			options.config.dlss_preset = static_cast<uint32_t>(value[0] - 'A' + 1);
-		} else if (arg == "--fsr-folder") {
-			options.config.fsr_folder = Common::PathFromUtf8(value);
+		} else if (arg == "--pssr-upscaler" || arg == "--dlss-folder" || arg == "--dlss-preset" || arg == "--fsr-folder") {
+			// The DLSS and FSR of the Vulkan renderer are gone. A Qt launcher of before passes these with --trinity: the game starts.
+			::printf("%s is not used any more\n", arg.c_str());
 		} else if (arg == "--gpu") {
 			if (!ParseInt32(value, options.config.gpu_index)) {
 				::printf("invalid gpu index: %s\n", value.c_str());
@@ -580,31 +557,6 @@ static int Main(int argc, char* argv[]) {
 	return 0;
 }
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-
-int wmain(int argc, wchar_t* argv[]) {
-    std::vector<std::string> utf8_args;
-    utf8_args.reserve(static_cast<size_t>(argc));
-
-    for (int index = 0; index < argc; index++) {
-        const std::wstring_view wide(argv[index]);
-        const std::u16string utf16(wide.begin(), wide.end());
-
-        utf8_args.push_back(Common::Utf16ToUtf8(utf16));
-    }
-
-    std::vector<char*> utf8_argv;
-    utf8_argv.reserve(utf8_args.size());
-
-    for (auto& argument: utf8_args) {
-        utf8_argv.push_back(argument.data());
-    }
-
-    return Main(argc, utf8_argv.data());
-}
-
-#else
-
 int main(int argc, char* argv[]) {
 	// Line by line: a run that stops by a signal or a fault must not lose what is still in the buffer.
 	std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -620,5 +572,3 @@ int main(int argc, char* argv[]) {
 
     return Main(argc, argv);
 }
-
-#endif

@@ -212,7 +212,6 @@ void KernelEventFlagObject::ReleaseMet(uint64_t set_bits, WaitWakes* wakes, Late
 	m_num_waiters.fetch_sub(static_cast<int>(m_releasing.size()));
 	for (auto* w: m_releasing) {
 		w->result = Result::Ok;
-#ifdef KYTY_WAIT_SLOT_FUTEX
 		if (late != nullptr && late->num < LateWakes::MAX) {
 			// `w` is not touched after this: its thread may return as soon as the slot says released.
 			if (uint32_t* word = w->slot.ReleaseNoWake(); word != nullptr) {
@@ -220,7 +219,6 @@ void KernelEventFlagObject::ReleaseMet(uint64_t set_bits, WaitWakes* wakes, Late
 			}
 			continue;
 		}
-#endif
 		wakes->Release(&w->slot);
 	}
 	m_releasing.clear();
@@ -402,7 +400,6 @@ KernelEventFlagObject::Result KernelEventFlagObject::Set(uint32_t life, uint64_t
 		late_answer = Result::Ok;
 	}
 
-#ifdef KYTY_WAIT_SLOT_FUTEX
 	// KYTY_EVENT_FLAG_WAKE_UNLOCKED=1 (live, common/liveFlags.h; off by default): the released waiters are woken after
 	// m_mutex is left, not under it. The lock is held for no system call then, so another Set or Wait on this flag
 	// waits less for it (a dense-city profile of a title had 1.4% of all CPU in futex wakes inside Set, 2026-12-10).
@@ -426,7 +423,6 @@ KernelEventFlagObject::Result KernelEventFlagObject::Set(uint32_t life, uint64_t
 			return Result::Ok;
 		}
 	}
-#endif
 
 	WaitWakes       wakes;
 	std::lock_guard lock(m_mutex);

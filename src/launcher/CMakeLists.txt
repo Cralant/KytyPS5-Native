@@ -30,7 +30,7 @@ endif()
 if(WIN32)
 target_link_libraries(launcher setupapi)
 endif()
-if (CLANG AND NOT KYTY_CLANG_CL)
+if (CLANG)
 target_compile_options(launcher PRIVATE -frtti)
 target_link_libraries(launcher pthread)
 endif()
@@ -57,7 +57,7 @@ target_link_libraries(launcher_cheat_tests Qt6::Network FFmpeg::ffmpeg kyty_test
 target_include_directories(launcher_cheat_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set_target_properties(launcher_cheat_tests PROPERTIES AUTOMOC ON)
 
-if(WIN32 AND NOT KYTY_CLANG_CL)
+if(WIN32)
 	set_target_properties(launcher PROPERTIES LINK_FLAGS "${KYTY_LD_OPTIONS}")
 elseif(LINUX)
 	# Use the same linker as kyty_emulator.
@@ -71,14 +71,6 @@ add_custom_target(stage_updater
 	DEPENDS kyty_updater
 	VERBATIM)
 add_dependencies(launcher kyty_emulator stage_updater)
-
-if(KYTY_CLANG_CL)
-	add_custom_command(TARGET launcher POST_BUILD
-		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_PDB_FILE:kyty_emulator> $<TARGET_FILE_DIR:launcher>/$<TARGET_PDB_FILE_NAME:kyty_emulator>
-		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE_DIR:kyty_emulator>/${KYTY_EMULATOR_MAP_NAME} $<TARGET_FILE_DIR:launcher>/${KYTY_EMULATOR_MAP_NAME}
-		COMMAND ${CMAKE_COMMAND} -E copy_if_different "${KYTY_THIRD_PARTY_DIR}/winpthread/bin/libwinpthread-1.dll" $<TARGET_FILE_DIR:launcher>/libwinpthread-1.dll
-	)
-endif()
 
 if(WIN32)
     find_program(QT_WINDEPLOYQT NAMES windeployqt PATHS "${Qt6_DIR}/../../../bin")
