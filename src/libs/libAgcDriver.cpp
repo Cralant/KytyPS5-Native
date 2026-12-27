@@ -87,6 +87,8 @@ LIB_DEFINE(InitAgcDriver_1) {
 	AGC_FUNC("H6vHS5cidSA", Gen5::AgcDcbContextStateOpGetSize);
 	AGC_FUNC("PxEFhy0d5v8", Gen5::AgcDcbClearState);
 	AGC_FUNC("73ZZdojLIgs", Gen5::AgcDcbSetCfRegisterDirect);
+	AGC_FUNC("FneFypEDRgY", Gen5::AgcDcbSetWorkloadStreamInactive);
+	AGC_FUNC("FcgdDM3MB+k", Gen5::AgcAcbSetWorkloadStreamInactive);
 	AGC_FUNC("BfBDZGbti7A", Gen5::AgcGetIsTrinityMode);
 	AGC_FUNC("dbOlWdppb4o", Gen5::AgcCreateInterpolantMapping2);
 

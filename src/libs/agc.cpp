@@ -5099,6 +5099,34 @@ uint32_t* KYTY_SYSV_ABI AgcAcbSetWorkloadComplete(CommandBuffer* buf, uint32_t s
 	return agc_set_workload_complete(buf, true, stream_id, workload_id);
 }
 
+// NOT CONFIRMED on a console (G348): assumed to write the stream's marker with an empty mask. Its slot is left alone;
+// null for a stream that is not registered.
+static uint32_t* agc_set_workload_stream_inactive(CommandBuffer* buf, bool acb, uint32_t stream_id) {
+	if (buf == nullptr || stream_id < WORKLOAD_STREAM_MIN_ID || stream_id > WORKLOAD_STREAM_MAX_ID ||
+	    !workload_stream_registered(stream_id)) {
+		return nullptr;
+	}
+	auto* cmd = buf->AllocateDW(agc_marker_payload_size_dw(2));
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	const uint32_t zero[2] = {0, 0};
+	agc_write_marker(cmd, acb, AGC_WORKLOADS_ACTIVE_TAG | stream_id, zero, 2);
+	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbSetWorkloadStreamInactive(CommandBuffer* buf, uint32_t stream_id) {
+	PRINT_NAME();
+
+	return agc_set_workload_stream_inactive(buf, false, stream_id);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbSetWorkloadStreamInactive(CommandBuffer* buf, uint32_t stream_id) {
+	PRINT_NAME();
+
+	return agc_set_workload_stream_inactive(buf, true, stream_id);
+}
+
 // ATOMIC_MEM as libSceAgc writes it: the DCB form also takes the engine (bits 31:30), the loop
 // interval is in units of 64 clocks, at most 0xfff.
 static uint32_t* agc_atomic_mem(CommandBuffer* buf, uint32_t engine, uint8_t op, uint8_t command,

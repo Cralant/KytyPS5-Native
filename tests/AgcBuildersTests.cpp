@@ -224,6 +224,18 @@ void TestContextState() {
 	}
 }
 
+// NOT CONFIRMED on a console (G348): pins what ours writes.
+void TestInactiveStream() {
+	Buffer b;
+	Check(Gen5::AgcDcbSetWorkloadStreamInactive(b(), 7) == nullptr && Gen5::AgcAcbSetWorkloadStreamInactive(b(), 7) == nullptr && b.Used() == 0,
+	      "a stream that is not registered gets no marker");
+	const char name[32] = "t";
+	Check(Gen5::AgcDriverRegisterWorkloadStream(7, name) == 0 && Gen5::AgcDcbSetWorkloadStreamInactive(b(), 7) != nullptr && b.Used() == 9u &&
+	          b.mem[2] == 0xcc000007u,
+	      "a registered stream gets its marker");
+	(void)Gen5::AgcDriverUnregisterWorkloadStream(7);
+}
+
 // An ACB's wait carries its marker without header bit 2, a DCB's with it (a PS5 12.40, obSCEne's 166-agc/acb-wait-reg-mem and
 // dcb-wait-reg-mem); the patch calls refused the ACB's.
 void TestPatchAcbWait() {
@@ -280,6 +292,7 @@ int main() {
 	TestPatchAcbWait();
 	TestClearState();
 	TestContextState();
+	TestInactiveStream();
 	TestQueues();
 	TestOnceTable();
 	if (g_failures != 0) {
