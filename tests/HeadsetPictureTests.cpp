@@ -1,6 +1,7 @@
 // What a title gives the headset to show (libs/hmd2Picture.h), and where a flat picture goes in the eyes' image
 // (graphics/presentation/headsetLayout.h). The structures are those PPSA01317 passed (run of 2026-12-27).
 #include "graphics/presentation/headsetLayout.h"
+#include "graphics/presentation/vrInput.h"
 #include "libs/hmd2Picture.h"
 
 #include <cmath>
@@ -128,12 +129,36 @@ void FlatRect() {
 	CHECK(std::abs(left_centre - 0.0315f / FLAT_DISTANCE_M) < 0.002f && std::abs(right_centre + 0.0315f / FLAT_DISTANCE_M) < 0.002f);
 }
 
+// What a title learns of the headset.
+void Optics() {
+	using namespace Libs::Vr;
+	VrOptics o;
+	CHECK(o.out == FOV_TAN_OUT && o.eye_offset_m == EYE_OFFSET_M);
+	// Each eye sees further outwards; the right eye a little less.
+	const float left[4] = {1.4f, 0.9f, 1.1f, 1.2f}, right[4] = {0.95f, 1.3f, 1.15f, 1.1f};
+	CHECK(CombineEyes(left, right, 0.066f, o));
+	CHECK(o.out == 1.4f && o.in == 0.95f && o.top == 1.15f && o.bottom == 1.2f && std::abs(o.eye_offset_m - 0.033f) < 1e-6f);
+	// Nonsense changes nothing.
+	const float none[4] = {};
+	CHECK(!CombineEyes(none, none, 0.063f, o) && !CombineEyes(left, right, 0.0f, o) && o.out == 1.4f);
+	// Straight ahead, 30 degrees to the right (about -y) and 30 degrees up (about +x).
+	const auto near = [](const VrGaze& g, float x, float y, float z) {
+		return g.valid && std::abs(g.direction[0] - x) < 1e-5f && std::abs(g.direction[1] - y) < 1e-5f && std::abs(g.direction[2] - z) < 1e-5f;
+	};
+	const float s = std::sin(0.2617994f), c = std::cos(0.2617994f);
+	CHECK(near(GazeOf({true}), 0.0f, 0.0f, -1.0f));
+	CHECK(near(GazeOf({true, {0.0f, -s, 0.0f, c}}), 0.5f, 0.0f, -0.8660254f));
+	CHECK(near(GazeOf({true, {s, 0.0f, 0.0f, c}}), 0.0f, 0.5f, -0.8660254f));
+	CHECK(!GazeOf({}).valid);
+}
+
 } // namespace
 
 int main() {
 	Pictures();
 	Flips();
 	FlatRect();
+	Optics();
 	std::printf(g_failed == 0 ? "headset picture tests passed\n" : "headset picture tests: %d failed\n", g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

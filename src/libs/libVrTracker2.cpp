@@ -228,8 +228,9 @@ static int32_t KYTY_SYSV_ABI GetResult(const SceVrTracker2GetResultParam* param,
 		const auto pose = Vr::Compose(origin, Vr::OpenXrGetHeadPose());
 		auto&      hmd  = result->hmdInfo;
 		SetPose(hmd.devicePose, pose);
-		SetPose(hmd.leftEyePose, pose, -Hmd2::EYE_OFFSET_M);
-		SetPose(hmd.rightEyePose, pose, Hmd2::EYE_OFFSET_M);
+		const float eye = Vr::OpenXrGetOptics().eye_offset_m;
+		SetPose(hmd.leftEyePose, pose, -eye);
+		SetPose(hmd.rightEyePose, pose, eye);
 		hmd.headPose       = hmd.devicePose;
 		hmd.gazeOriginPose = hmd.devicePose;
 		return OK;

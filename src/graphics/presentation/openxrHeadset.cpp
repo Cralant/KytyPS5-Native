@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
@@ -60,6 +61,7 @@ struct Staging {
 	VulkanImage image;
 	uint64_t    tick = 0;
 	VrPose head; // The head pose the game last read, so the picture can be placed in the world.
+	VrOptics optics; // The optics it last read: the field of view it drew the picture for.
 };
 
 struct State {
@@ -84,6 +86,7 @@ struct State {
 	bool              session_running = false;
 	uint64_t          shown_tick      = 0;
 	VrPose            shown_head;
+	VrOptics          shown_optics;
 	vk::CommandPool   pool;
 	vk::CommandBuffer command;
 	vk::Fence         fence;
@@ -98,11 +101,17 @@ struct State {
 	XrAction    actions[ACTION_COUNT] {};
 	XrPath      hand_path[2] {};
 	XrSpace     grip_space[2] {};
+	bool        gaze_extension = false; // XR_EXT_eye_gaze_interaction
+	XrAction    gaze_action    = XR_NULL_HANDLE;
+	XrSpace     gaze_space     = XR_NULL_HANDLE;
 
 	std::mutex        input_mutex;
 	VrControllerInput input[2];
 	VrPose            head;
 	VrPose            last_head_read;
+	VrGaze            gaze;
+	VrOptics          optics;
+	VrOptics          last_optics_read;
 	VrPose            origin_in_stage;
 };
 
@@ -245,6 +254,78 @@ bool CreateSwapchain() {
 	return true;
 }
 
+// The eye tracker, before the action sets are attached. Without one the title is told so.
+void CreateGaze() {
+	XrSystemEyeGazeInteractionPropertiesEXT gaze {XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
+	XrSystemProperties                      properties {XR_TYPE_SYSTEM_PROPERTIES, &gaze};
+	if (!g.gaze_extension || XR_FAILED(xrGetSystemProperties(g.instance, g.system, &properties)) ||
+	    gaze.supportsEyeGazeInteraction != XR_TRUE) {
+		Log::WriteToConsoleAndLog("OpenXR: no eye tracking; a title's foveation stays in the middle\n");
+		return;
+	}
+	XrActionCreateInfo info {XR_TYPE_ACTION_CREATE_INFO};
+	info.actionType = XR_ACTION_TYPE_POSE_INPUT;
+	std::strcpy(info.actionName, "gaze");
+	std::strcpy(info.localizedActionName, "Gaze");
+	XrPath path = XR_NULL_PATH;
+	xrStringToPath(g.instance, "/user/eyes_ext/input/gaze_ext/pose", &path);
+	XrInteractionProfileSuggestedBinding suggested {XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+	xrStringToPath(g.instance, "/interaction_profiles/ext/eye_gaze_interaction", &suggested.interactionProfile);
+	if (!Ok(xrCreateAction(g.action_set, &info, &g.gaze_action), "gaze action")) {
+		g.gaze_action = XR_NULL_HANDLE;
+		return;
+	}
+	const XrActionSuggestedBinding binding {g.gaze_action, path};
+	suggested.countSuggestedBindings = 1;
+	suggested.suggestedBindings      = &binding;
+	XrActionSpaceCreateInfo space {XR_TYPE_ACTION_SPACE_CREATE_INFO};
+	space.action            = g.gaze_action;
+	space.poseInActionSpace = {{0, 0, 0, 1}, {0, 0, 0}};
+	if (!Ok(xrSuggestInteractionProfileBindings(g.instance, &suggested), "suggest gaze binding") ||
+	    !Ok(xrCreateActionSpace(g.session, &space, &g.gaze_space), "gaze space")) {
+		g.gaze_space = XR_NULL_HANDLE;
+		return;
+	}
+	Log::WriteToConsoleAndLog("OpenXR: eye tracking drives a title's foveation\n");
+}
+
+// The headset's field of view and eye distance. They can change while it is worn.
+void MeasureOptics(XrTime time) {
+	XrViewLocateInfo locate {XR_TYPE_VIEW_LOCATE_INFO};
+	locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+	locate.displayTime           = time;
+	locate.space                 = g.view_space;
+	XrViewState state {XR_TYPE_VIEW_STATE};
+	XrView      eyes[2] {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+	uint32_t    count = 0;
+	if (XR_FAILED(xrLocateViews(g.session, &locate, &state, 2, &count, eyes)) || count != 2 ||
+	    (state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) == 0) {
+		return;
+	}
+	const auto tangents = [](const XrFovf& f, float (&t)[4]) {
+		t[0] = std::tan(-f.angleLeft);
+		t[1] = std::tan(f.angleRight);
+		t[2] = std::tan(f.angleUp);
+		t[3] = std::tan(-f.angleDown);
+	};
+	float left[4], right[4];
+	tangents(eyes[0].fov, left);
+	tangents(eyes[1].fov, right);
+	const auto &a = eyes[0].pose.position, &b = eyes[1].pose.position;
+	const float distance = std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+	std::lock_guard lock(g.input_mutex);
+	const VrOptics  before = g.optics;
+	const bool      ok     = CombineEyes(left, right, distance, g.optics);
+	static bool     told   = false;
+	if (!told) {
+		told = true;
+		Log::WriteToConsoleAndLog(fmt::format("OpenXR: field of view (tangents) out {:.3f} in {:.3f} top {:.3f} bottom {:.3f}, eyes {:.1f} mm apart{}\n",
+		                                      std::max(left[0], right[1]), std::max(left[1], right[0]), std::max(left[2], right[2]),
+		                                      std::max(left[3], right[3]), distance * 1000.0f,
+		                                      ok ? "" : fmt::format(": not used, the title gets out {:.3f} in {:.3f}", before.out, before.in)));
+	}
+}
+
 bool CreateInput() {
 	XrActionSetCreateInfo set {XR_TYPE_ACTION_SET_CREATE_INFO};
 	std::strcpy(set.actionSetName, "gameplay");
@@ -284,6 +365,7 @@ bool CreateInput() {
 	               &suggested.interactionProfile);
 	suggested.countSuggestedBindings = static_cast<uint32_t>(bindings.size());
 	suggested.suggestedBindings      = bindings.data();
+	CreateGaze();
 	XrSessionActionSetsAttachInfo attach {XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
 	attach.countActionSets = 1;
 	attach.actionSets      = &g.action_set;
@@ -310,6 +392,8 @@ void PollInput(XrTime time) {
 	const auto origin_in_stage =
 	    Locate(g.local_space, time, g.stage_space,
 	           XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT);
+	MeasureOptics(time);
+	VrGaze            gaze;
 	VrControllerInput input[2];
 	XrActiveActionSet active {g.action_set, XR_NULL_PATH};
 	XrActionsSyncInfo sync {XR_TYPE_ACTIONS_SYNC_INFO};
@@ -317,6 +401,15 @@ void PollInput(XrTime time) {
 	sync.activeActionSets      = &active;
 	if (g.action_set != XR_NULL_HANDLE && g.session_state == XR_SESSION_STATE_FOCUSED &&
 	    XR_SUCCEEDED(xrSyncActions(g.session, &sync))) {
+		if (g.gaze_space != XR_NULL_HANDLE) {
+			XrActionStateGetInfo info {XR_TYPE_ACTION_STATE_GET_INFO};
+			info.action = g.gaze_action;
+			XrActionStatePose pose {XR_TYPE_ACTION_STATE_POSE};
+			if (XR_SUCCEEDED(xrGetActionStatePose(g.session, &info, &pose)) && pose.isActive == XR_TRUE) {
+				gaze = GazeOf(Locate(g.gaze_space, time, g.view_space,
+				                     XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT));
+			}
+		}
 		for (int hand = 0; hand < 2; hand++) {
 			const auto get = [&](Action action, auto read, auto state) {
 				XrActionStateGetInfo info {XR_TYPE_ACTION_STATE_GET_INFO};
@@ -355,6 +448,7 @@ void PollInput(XrTime time) {
 	std::lock_guard lock(g.input_mutex);
 	g.head            = head;
 	g.origin_in_stage = origin_in_stage;
+	g.gaze            = gaze;
 	g.input[0]        = input[0];
 	g.input[1]        = input[1];
 }
@@ -383,6 +477,7 @@ void HandleEvents() {
 				g.session_running = false;
 				std::lock_guard lock(g.input_mutex);
 				g.head     = {};
+				g.gaze     = {};
 				g.input[0] = {};
 				g.input[1] = {};
 				break;
@@ -464,6 +559,7 @@ bool UpdateSwapchain() {
 			if (CopyToSwapchain(slot.image)) {
 				g.shown_tick = slot.tick;
 				g.shown_head = slot.head;
+				g.shown_optics = slot.optics;
 			}
 			std::lock_guard lock(g.mutex);
 			g.held = -1;
@@ -488,12 +584,13 @@ void PlaceViews(XrTime time, XrCompositionLayerProjection& layer,
 	    (state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0;
 	const auto& head = g.shown_head;
 	// The outer side of each eye is its temporal side: left for the left eye.
-	const float out    = std::atan(Hmd2::FOV_TAN_OUT);
-	const float in     = std::atan(Hmd2::FOV_TAN_IN);
-	const float top    = std::atan(Hmd2::FOV_TAN_TOP);
-	const float bottom = std::atan(Hmd2::FOV_TAN_BOTTOM);
+	const auto& optics = g.shown_optics;
+	const float out    = std::atan(optics.out);
+	const float in     = std::atan(optics.in);
+	const float top    = std::atan(optics.top);
+	const float bottom = std::atan(optics.bottom);
 	for (int eye = 0; eye < 2; eye++) {
-		const float side = eye == 0 ? -Hmd2::EYE_OFFSET_M : Hmd2::EYE_OFFSET_M;
+		const float side = eye == 0 ? -optics.eye_offset_m : optics.eye_offset_m;
 		auto&       view = views[eye];
 		view.pose        = valid ? located[eye].pose : XrPosef {{0, 0, 0, 1}, {side, 0, 0}};
 		if (head.valid) {
@@ -554,12 +651,19 @@ void OpenXrInit() {
 	    env != nullptr && std::strcmp(env, "0") == 0) {
 		return;
 	}
-	const char*          extensions[] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
+	uint32_t known = 0;
+	xrEnumerateInstanceExtensionProperties(nullptr, 0, &known, nullptr);
+	std::vector<XrExtensionProperties> offered(known, {XR_TYPE_EXTENSION_PROPERTIES});
+	xrEnumerateInstanceExtensionProperties(nullptr, known, &known, offered.data());
+	g.gaze_extension = std::any_of(offered.begin(), offered.end(), [](const auto& e) {
+		return std::strcmp(e.extensionName, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0;
+	});
+	const char*          extensions[] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME};
 	XrInstanceCreateInfo info {XR_TYPE_INSTANCE_CREATE_INFO};
 	std::strcpy(info.applicationInfo.applicationName, "KytyPS5");
 	std::strcpy(info.applicationInfo.engineName, "Kyty");
 	info.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-	info.enabledExtensionCount      = 1;
+	info.enabledExtensionCount      = g.gaze_extension ? 2 : 1;
 	info.enabledExtensionNames      = extensions;
 	if (XR_FAILED(xrCreateInstance(&info, &g.instance))) {
 		DestroyInstance("no runtime available");
@@ -722,6 +826,41 @@ VrPose OpenXrGetHeadPose() {
 	return g.head;
 }
 
+// KYTY_VR_TEST_GAZE
+static VrGaze TestGaze() {
+	static const std::string value = [] {
+		const char* e = std::getenv("KYTY_VR_TEST_GAZE");
+		return std::string(e != nullptr ? e : "");
+	}();
+	float x = 0.0f, y = 0.0f;
+	if (value == "sweep") {
+		const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		x              = 0.6f * static_cast<float>(std::cos(t * 6.2831853 / 12.0));
+		y              = 0.6f * static_cast<float>(std::sin(t * 6.2831853 / 12.0));
+	} else if (value.empty() || std::sscanf(value.c_str(), "%f,%f", &x, &y) != 2) {
+		return {};
+	}
+	const float length = std::sqrt(x * x + y * y + 1.0f);
+	return {true, {x / length, y / length, -1.0f / length}};
+}
+
+VrGaze OpenXrGetGaze() {
+	if (const auto test = TestGaze(); test.valid) {
+		return test;
+	}
+	if (!g.running) {
+		return {};
+	}
+	std::lock_guard lock(g.input_mutex);
+	return g.gaze;
+}
+
+VrOptics OpenXrGetOptics() {
+	std::lock_guard lock(g.input_mutex);
+	g.last_optics_read = g.optics;
+	return g.optics;
+}
+
 VrPose OpenXrGetOriginInStage() {
 	if (!g.running) {
 		return {};
@@ -750,6 +889,12 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 	}
 	auto&      slot       = g.staging[index];
 	const auto vk_command = command.Handle();
+	VrOptics   optics;
+	{
+		std::lock_guard input_lock(g.input_mutex);
+		optics      = g.last_optics_read;
+		slot.optics = optics;
+	}
 	Barrier(vk_command, slot.image.image, vk::ImageLayout::eUndefined,
 	        vk::ImageLayout::eTransferDstOptimal, 1, TRANSFER, TRANSFER_WRITE);
 	if (source == nullptr || flat) {
@@ -769,10 +914,10 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 		blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(slot.image.extent.width),
 		                                    static_cast<int32_t>(slot.image.extent.height), 1};
 		std::array<vk::ImageBlit, 2> blits {blit, blit};
-		constexpr EyeTangents        fov {Hmd2::FOV_TAN_OUT, Hmd2::FOV_TAN_IN, Hmd2::FOV_TAN_TOP, Hmd2::FOV_TAN_BOTTOM};
+		const EyeTangents            fov {optics.out, optics.in, optics.top, optics.bottom};
 		for (int eye = 0; flat && eye < 2; eye++) {
 			const auto r = FlatPictureRect(eye, source->extent.width, source->extent.height, slot.image.extent.width / 2,
-			                               slot.image.extent.height, fov, Hmd2::EYE_OFFSET_M);
+			                               slot.image.extent.height, fov, optics.eye_offset_m);
 			blits[eye].dstOffsets[0] = vk::Offset3D {r.x0, r.y0, 0};
 			blits[eye].dstOffsets[1] = vk::Offset3D {r.x1, r.y1, 1};
 		}

@@ -3,6 +3,7 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/vrInput.h"
 #include "graphics/shader/shaderBindings.h"
 #include "kernel/pthread.h"
 #include "libs/agc.h"
@@ -27,6 +28,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <type_traits>
 
 namespace Libs {
 
@@ -45,6 +47,7 @@ constexpr int32_t ERROR_REPROJECTION_IN_VR_MODE = -1972240356; // 0x8a72001c
 // Any non-negative value is a valid headset handle.
 constexpr int32_t  HMD_HANDLE                    = 0x0f000001;
 constexpr int32_t  GAZE_TRACKING_STATUS_DISABLE  = -1;
+constexpr int32_t  GAZE_TRACKING_STATUS_ENABLE   = 0; // (as Ekt0re has it in KytyPS5 PR 2646)
 constexpr uint32_t VIBRATION_FREQ_MAX            = 25;
 
 struct SceHmd2InitializeParam {
@@ -222,7 +225,7 @@ static int32_t KYTY_SYSV_ABI Hmd2GetDeviceInformation(SceHmd2DeviceInformation* 
 	if (Config::VrEnabled()) {
 		// Virtual headset defaults: READY, MOUNT, 63 mm lens separation.
 		info->hmuMount               = 1;
-		info->lensSeparationDistance = LENS_SEPARATION_MM;
+		info->lensSeparationDistance = static_cast<uint8_t>(std::lround(Vr::OpenXrGetOptics().eye_offset_m * 2000.0f));
 		// Headset characteristics: 4000x2040 panel and 2 m virtual image distance.
 		info->deviceInfo.panelResolution = {PANEL_WIDTH, PANEL_HEIGHT};
 		info->virtualImageDistance       = 2.0f;
@@ -250,7 +253,8 @@ static int32_t KYTY_SYSV_ABI Hmd2GetFieldOfViewWithoutHandle(SceHmd2FieldOfView*
 	if (fov == nullptr) {
 		return ERROR_PARAMETER_NULL;
 	}
-	*fov = {FOV_TAN_OUT, FOV_TAN_IN, FOV_TAN_TOP, FOV_TAN_BOTTOM};
+	const auto optics = Vr::OpenXrGetOptics();
+	*fov              = {optics.out, optics.in, optics.top, optics.bottom};
 	LOGF("Hmd2: FOV tangents out=%f in=%f top=%f bottom=%f\n", fov->tanOut, fov->tanIn,
 	     fov->tanTop, fov->tanBottom);
 	return OK;
@@ -476,7 +480,8 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionGetStatus(SceHmd2ReprojectionStatus
 	return OK;
 }
 
-// No eye tracker: report DISABLE, which a PS5 also returns when the user turned eye tracking off.
+// Where the eyes look, from the headset: a title places the sharp part of its foveated picture there. Without an eye
+// tracker DISABLE, which a PS5 also returns when the user turned eye tracking off, and the display's center.
 template <typename Result>
 static int32_t GazeResult(const SceHmd2GazeGetResultParam* param, Result* result) {
 	if (param == nullptr || result == nullptr) {
@@ -493,6 +498,13 @@ static int32_t GazeResult(const SceHmd2GazeGetResultParam* param, Result* result
 	result->status        = GAZE_TRACKING_STATUS_DISABLE;
 	result->gazeDirection = {0.0f, 0.0f,
 	                         -1.0f}; // The display center; +z points away from the lens.
+	if (const auto gaze = Vr::OpenXrGetGaze(); Config::VrEnabled() && gaze.valid) {
+		result->status        = GAZE_TRACKING_STATUS_ENABLE;
+		result->gazeDirection = {gaze.direction[0], gaze.direction[1], gaze.direction[2]};
+		if constexpr (std::is_same_v<Result, SceHmd2GazeResult>) {
+			result->isGazeValid = 1;
+		}
+	}
 	return OK;
 }
 

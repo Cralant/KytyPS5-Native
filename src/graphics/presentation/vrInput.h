@@ -1,6 +1,10 @@
 #ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_VRINPUT_H_
 #define EMULATOR_SRC_GRAPHICS_PRESENTATION_VRINPUT_H_
 
+#include "libs/hmd2.h"
+
+#include <algorithm>
+
 namespace Libs::Vr {
 
 // A pose in the tracking space: metres, right-handed, +y up, -z forward (the OpenXR convention).
@@ -27,6 +31,42 @@ struct VrPose {
 	         a.position[2] + pz + w * tz + x * ty - y * tx}};
 }
 
+// Where the eyes look, as a direction in head space: x right, y up, -z straight ahead.
+struct VrGaze {
+	bool  valid        = false;
+	float direction[3] = {0.0f, 0.0f, -1.0f};
+};
+
+// The direction an orientation (x, y, z, w) looks in.
+[[nodiscard]] inline VrGaze GazeOf(const VrPose& pose) {
+	const auto [x, y, z, w] = pose.orientation;
+	return {pose.valid, {-2.0f * (x * z + w * y), -2.0f * (y * z - w * x), 2.0f * (x * x + y * y) - 1.0f}};
+}
+
+// The headset's optics as a title learns them: the tangents of one eye's field of view ("out" is the temporal side, the
+// other eye mirrors it) and half the distance between the eyes. Without a headset, those of hmd2.h.
+struct VrOptics {
+	float out          = Hmd2::FOV_TAN_OUT;
+	float in           = Hmd2::FOV_TAN_IN;
+	float top          = Hmd2::FOV_TAN_TOP;
+	float bottom       = Hmd2::FOV_TAN_BOTTOM;
+	float eye_offset_m = Hmd2::EYE_OFFSET_M;
+};
+
+// A title gets one field of view for both eyes, a headset has one for each: the larger of the two on every side, so
+// that neither eye sees past its picture. `left` and `right` hold the tangents to the left, right, top and bottom, all
+// positive. False, and `out` as it was, for values no headset has.
+[[nodiscard]] inline bool CombineEyes(const float (&left)[4], const float (&right)[4], float eye_distance_m, VrOptics& out) {
+	const VrOptics o {std::max(left[0], right[1]), std::max(left[1], right[0]), std::max(left[2], right[2]),
+	                  std::max(left[3], right[3]), eye_distance_m / 2.0f};
+	const auto     tangent = [](float t) { return t > 0.3f && t < 3.0f; };
+	if (!tangent(o.out) || !tangent(o.in) || !tangent(o.top) || !tangent(o.bottom) || !(eye_distance_m > 0.05f && eye_distance_m < 0.08f)) {
+		return false;
+	}
+	out = o;
+	return true;
+}
+
 // One headset controller. Sticks are -1..1 with +y up, the trigger and squeeze 0..1.
 struct VrControllerInput {
 	bool   connected = false;
@@ -46,6 +86,13 @@ struct VrControllerInput {
 
 // The tracking origin in the stage space, whose floor is at y = 0; not valid without a stage.
 [[nodiscard]] VrPose OpenXrGetOriginInStage();
+
+// Where the eyes look now; not valid without an eye tracker or while it does not see the eyes. KYTY_VR_TEST_GAZE=<x>,<y>
+// (tangents to the right and up) or =sweep (a circle in 12 s) stands in for one (test).
+[[nodiscard]] VrGaze OpenXrGetGaze();
+
+// The optics of the headset, or the defaults until one is measured.
+[[nodiscard]] VrOptics OpenXrGetOptics();
 
 // Latest state of the left (0) or right (1) controller. While it is not connected the caller keeps
 // using the keyboard or gamepad.

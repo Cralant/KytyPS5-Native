@@ -25,6 +25,9 @@ VrPose OpenXrGetHeadPose() {
 VrPose OpenXrGetOriginInStage() {
 	return origin_in_stage;
 }
+VrOptics OpenXrGetOptics() {
+	return {};
+}
 VrControllerInput OpenXrGetController(int) {
 	return {};
 }
