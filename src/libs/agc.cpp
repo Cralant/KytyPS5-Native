@@ -3507,6 +3507,8 @@ uint32_t KYTY_SYSV_ABI AgcAcbAcquireMemGetSize() {
 	return AgcDcbAcquireMemGetSize();
 }
 
+// A null address is no error: the packet is written with it (a PS5 12.40, obSCEne's 166-agc/dcb-cond-exec), and the title can fill it
+// in later.
 uint32_t* KYTY_SYSV_ABI AgcDcbCondExec(CommandBuffer* buf, const volatile uint32_t* address,
                                        uint32_t num_dwords) {
 	PRINT_NAME();
@@ -3515,7 +3517,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbCondExec(CommandBuffer* buf, const volatile uint32
 	         "\t num_dwords = %" PRIu32 "\n",
 	         reinterpret_cast<uint64_t>(address), num_dwords);
 
-	if (buf == nullptr || address == nullptr) {
+	if (buf == nullptr) {
 		LOGF_COLOR(Log::Color::Red, "\t invalid arguments\n");
 		return nullptr;
 	}

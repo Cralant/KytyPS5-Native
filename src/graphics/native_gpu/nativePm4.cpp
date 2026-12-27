@@ -10115,6 +10115,12 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					// inside the range (SetExitGuard) get one more right after it, so none of them skips past the range's
 					// end, where the IB may end. KYTY_NATIVE_GPU_ACB_COND_EXEC=0 refuses it on MEC, as before.
 					const uint64_t addr = (bptr[0] & ~3u) | (static_cast<uint64_t>(bptr[1] & 0xffffu) << 32u);
+					// An address the title never filled in (sceAgcDcbCondExec takes null for later): the packet is left out and what
+					// it guards runs, as when the builder wrote nothing for null. The rest of the buffer is not lost for it.
+					if (body_count == 4 && addr == 0) {
+						NoteOnce(53, "a COND_EXEC whose address is still null at submission: left out, the dwords it guards run");
+						break;
+					}
 					// libSceAgc masks EXEC_COUNT to 14 bits (AgcDcbCondExec); the CP reads more of the dword (probe condexec:
 					// a 20005-dword skip on MEC), so a count with higher bits is not libSceAgc's and its range is not known.
 					// A flag the tracker writes in this segment (a store, atomic or timestamp the GPU cannot do) lands on the

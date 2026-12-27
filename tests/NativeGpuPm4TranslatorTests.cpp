@@ -6397,6 +6397,28 @@ void TestCondExecRecount() {
 	Check(at + 5 + count + after.size() <= r.ib.size() && std::equal(after.begin(), after.end(), r.ib.begin() + at + 5 + count),
 	      "its count reaches exactly the translated range's end");
 	Check(PassesBothChecks(r.ib, NativeIbKind::Gfx), "the COND_EXEC passes both packet checks");
+	// An address that is still null: the COND_EXEC alone is left out, with the switch on or off.
+	for (const bool on: {false, true}) {
+		std::vector<uint32_t> cb = dcb;
+		cb[1] = cb[2] = 0u;
+		Pm4Translator n;
+		TestOracle    on_labels;
+		n.SetNativeLabels(&on_labels, kTrackerVa);
+		n.SetCondExec(on);
+		const auto rn   = n.Translate(cb);
+		bool       cond = false, draw = false;
+		for (size_t i = 0; i + 2 < rn.ib.size(); i++) {
+			cond = cond || (rn.ib[i] == Pkt3(IT_COND_EXEC_T, 4, false) && rn.ib[i + 1] == 0u && rn.ib[i + 2] == 0u);
+			draw = draw || (rn.ib[i] == range[0] && rn.ib[i + 1] == range[1] && rn.ib[i + 2] == range[2]);
+		}
+		Check(rn.ok && rn.stats.cond_execs == 0 && !cond && draw, "a COND_EXEC with a null address is left out, what it guards runs");
+		// As the passthrough hands it over: the packet alone, its range elsewhere.
+		Pm4Translator cut;
+		cut.SetNativeLabels(&on_labels, kTrackerVa);
+		cut.SetCondExec(on);
+		const auto rc = cut.Translate(std::span<const uint32_t>(cb).first(5));
+		Check(rc.ok && rc.stats.cond_execs == 0, "and so is the packet without its range");
+	}
 	bool unknown = false;
 	for (const auto& seg: r.segments) {
 		for (const auto& w: seg.writes) {

@@ -155,6 +155,15 @@ void TestSetCfRegister() {
 	}
 }
 
+// A PS5 12.40 (obSCEne, 166-agc/dcb-cond-exec) wrote the packet for a null address and no dwords.
+void TestCondExecNull() {
+	Buffer null, plain;
+	Check(Gen5::AgcDcbCondExec(null(), nullptr, 0) == null.mem.data(), "CondExec takes a null address");
+	Words(null, {0xc0032200u, 0u, 0u, 0u, 0u}, "CondExec with a null address");
+	(void)Gen5::AgcDcbCondExec(plain(), DwordAt(0x5610001230ull), 0x24u);
+	Words(plain, {0xc0032200u, 0x10001230u, 0x56u, 0u, 0x24u}, "CondExec");
+}
+
 // An ACB's wait carries its marker without header bit 2, a DCB's with it (a PS5 12.40, obSCEne's 166-agc/acb-wait-reg-mem and
 // dcb-wait-reg-mem); the patch calls refused the ACB's.
 void TestPatchAcbWait() {
@@ -197,6 +206,7 @@ int main() {
 	InitSubsystems();
 	TestInterpolants();
 	TestSetCfRegister();
+	TestCondExecNull();
 	TestPatchAcbWait();
 	TestQueues();
 	if (g_failures != 0) {
