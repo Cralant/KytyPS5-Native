@@ -119,6 +119,8 @@ public:
 	int  ResolverCreate(const char* name, int memid);
 	bool ResolverDestroy(int rid);
 	bool ResolverValid(int rid);
+	void ResolverSetError(int rid, int error);
+	bool ResolverGetError(int rid, int* error);
 
 	Id   SslInit(uint64_t pool_size);
 	bool SslTerm(Id ssl_ctx_id);
@@ -182,6 +184,7 @@ private:
 		bool        used = false;
 		std::string name;
 		int         memid = 0;
+		int         error = 0; // how its last lookup ended
 	};
 
 	struct Http {
@@ -349,6 +352,24 @@ bool Network::ResolverDestroy(int rid) {
 	}
 
 	return false;
+}
+
+void Network::ResolverSetError(int rid, int error) {
+	Common::LockGuard lock(m_mutex);
+
+	if (rid >= 0 && rid < RESOLVERS_MAX && m_resolvers[rid].used) {
+		m_resolvers[rid].error = error;
+	}
+}
+
+bool Network::ResolverGetError(int rid, int* error) {
+	Common::LockGuard lock(m_mutex);
+
+	if (rid < 0 || rid >= RESOLVERS_MAX || !m_resolvers[rid].used) {
+		return false;
+	}
+	*error = m_resolvers[rid].error;
+	return true;
 }
 
 bool Network::ResolverValid(int rid) {
@@ -1329,6 +1350,8 @@ static int ConvertMessageFlags(int flags) {
 	return host_flags;
 }
 
+constexpr uint32_t GUEST_SOCKADDR_IN_SIZE = 16;
+
 static int ConvertGuestSockaddr(const void* addr, uint32_t addrlen, sockaddr_storage* out,
                                 SocketLength* out_len) {
 	EXIT_IF(out == nullptr);
@@ -1351,7 +1374,8 @@ static int ConvertGuestSockaddr(const void* addr, uint32_t addrlen, sockaddr_sto
 		return -1;
 	}
 
-	if (addrlen < 8) {
+	// Port and address are in the first 8 bytes, but a PS5 (12.40) refuses a sendto with a record of 8, as FreeBSD does.
+	if (addrlen < GUEST_SOCKADDR_IN_SIZE) {
 		*Posix::GetErrorAddr() = Posix::POSIX_EINVAL;
 		return -1;
 	}
@@ -1456,21 +1480,13 @@ static int ConvertHostSockaddr(const sockaddr_storage* addr, SocketLength addrle
 		return -1;
 	}
 
-	static constexpr uint32_t guest_addrlen = 16;
-	if (*out_len < guest_addrlen) {
-		*out_len               = guest_addrlen;
-		*Posix::GetErrorAddr() = Posix::POSIX_EINVAL;
-		return -1;
-	}
-
-	auto*       bytes = static_cast<uint8_t*>(out);
-	const auto* in    = reinterpret_cast<const sockaddr_in*>(addr);
-	std::memset(bytes, 0, guest_addrlen);
-	bytes[0] = static_cast<uint8_t>(guest_addrlen);
-	bytes[1] = 2;
+	uint8_t     bytes[GUEST_SOCKADDR_IN_SIZE] = {GUEST_SOCKADDR_IN_SIZE, 2};
+	const auto* in                            = reinterpret_cast<const sockaddr_in*>(addr);
 	std::memcpy(bytes + 2, &in->sin_port, sizeof(in->sin_port));
 	std::memcpy(bytes + 4, &in->sin_addr, sizeof(in->sin_addr));
-	*out_len = guest_addrlen;
+	// As much as there is room for: a PS5 (12.40) answers a datagram's 13 bytes and 4 bytes of its sender to a room of 4.
+	*out_len = std::min(*out_len, GUEST_SOCKADDR_IN_SIZE);
+	std::memcpy(out, bytes, *out_len);
 	return 0;
 }
 
@@ -1727,11 +1743,19 @@ int KYTY_SYSV_ABI NetResolverAbort(int rid, int flags) {
 	return OK;
 }
 
-int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostname,
-                                                      NetResolverInfo* info, int timeout, int retry,
-                                                      int flags) {
+// How the resolver's last lookup ended: 0 or the error the lookup returned (one title reads it, and looks at 0 or not 0).
+int KYTY_SYSV_ABI NetResolverGetError(int rid, int* result) {
 	PRINT_NAME();
 
+	if (result == nullptr) {
+		return NET_ERROR_EINVAL;
+	}
+
+	EXIT_IF(g_net == nullptr);
+	return g_net->ResolverGetError(rid, result) ? OK : NET_ERROR_EBADF;
+}
+
+static int ResolveIpv4(int rid, const char* hostname, NetResolverInfo* info, int timeout, int retry, int flags) {
 	LOGF("\t rid      = %d\n"
 	     "\t hostname = %s\n"
 	     "\t timeout  = %d\n"
@@ -1749,7 +1773,7 @@ int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostn
 	}
 
 	*info = {};
-	if ((flags & 0x00010000) == 0 && NetInetPton(2, hostname, &info->addrs[0].addr) == 1) {
+	if ((flags & 0x00010000) == 0 && InetPton(2, hostname, &info->addrs[0].addr) == 1) {
 		info->addrs[0].af = 2;
 		info->records     = 1;
 		info->dns4records = 1;
@@ -1809,6 +1833,17 @@ int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostn
 	return info->records > 0 ? OK : NET_ERROR_RESOLVER_ENORECORD;
 }
 
+int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostname,
+                                                      NetResolverInfo* info, int timeout, int retry,
+                                                      int flags) {
+	PRINT_NAME();
+
+	const int result = ResolveIpv4(rid, hostname, info, timeout, retry, flags);
+	EXIT_IF(g_net == nullptr);
+	g_net->ResolverSetError(rid, result);
+	return result;
+}
+
 int KYTY_SYSV_ABI NetResolverStartNtoa(int rid, const char* hostname, void* addr, int timeout,
                                        int retry, int flags) {
 	PRINT_NAME();
@@ -1826,9 +1861,7 @@ int KYTY_SYSV_ABI NetResolverStartNtoa(int rid, const char* hostname, void* addr
 	return ret;
 }
 
-int KYTY_SYSV_ABI NetInetPton(int af, const char* src, void* dst) {
-	PRINT_NAME();
-
+int InetPton(int af, const char* src, void* dst) {
 	if (src == nullptr || dst == nullptr) {
 		return NET_ERROR_EINVAL;
 	}
@@ -1848,6 +1881,26 @@ int KYTY_SYSV_ABI NetInetPton(int af, const char* src, void* dst) {
 	return result < 0 ? NET_ERROR_EINVAL : result;
 }
 
+// Two things a PS5 (12.40) does here: blanks behind an IPv4 address are let pass, and the output may be missing.
+int KYTY_SYSV_ABI NetInetPton(int af, const char* src, void* dst) {
+	PRINT_NAME();
+
+	if (src == nullptr) {
+		return NET_ERROR_EINVAL;
+	}
+	constexpr int GUEST_AF_INET = 2;
+	std::string   text(src);
+	if (af == GUEST_AF_INET) {
+		text.erase(text.find_last_not_of(' ') + 1);
+	}
+	uint8_t   address[16] = {};
+	const int result      = InetPton(af, text.c_str(), address);
+	if (result == 1 && dst != nullptr) {
+		std::memcpy(dst, address, af == GUEST_AF_INET ? 4 : sizeof(address));
+	}
+	return result;
+}
+
 const char* KYTY_SYSV_ABI NetInetNtop(int af, const void* src, char* dst, uint32_t size) {
 	PRINT_NAME();
 
@@ -1855,17 +1908,18 @@ const char* KYTY_SYSV_ABI NetInetNtop(int af, const void* src, char* dst, uint32
 		return nullptr;
 	}
 
-	if (af != 2 && af != 28) {
+	// The guest's number for IPv6 is not the host's.
+	const int host_family = ConvertFamily(af);
+	if (host_family < 0) {
 		return nullptr;
 	}
 
 #if defined(_WIN32)
-	const int win_af = (af == 28 ? AF_INET6 : AF_INET);
-	if (::InetNtopA(win_af, const_cast<void*>(src), dst, size) == nullptr) {
+	if (::InetNtopA(host_family, const_cast<void*>(src), dst, size) == nullptr) {
 		return nullptr;
 	}
 #else
-	if (::inet_ntop(af, src, dst, size) == nullptr) {
+	if (::inet_ntop(host_family, src, dst, size) == nullptr) {
 		return nullptr;
 	}
 #endif
@@ -2458,7 +2512,7 @@ int KYTY_SYSV_ABI Getsockname(int s, void* addr, uint32_t* addrlen) {
 	}
 
 	const int result = ConvertHostSockaddr(&host_addr, host_addrlen, addr, addrlen);
-	if (result == 0 && state.p2p) {
+	if (result == 0 && state.p2p && *addrlen >= 8 + sizeof(uint16_t)) {
 		std::memcpy(static_cast<uint8_t*>(addr) + 8, &state.p2p->virtual_port, sizeof(uint16_t));
 	}
 	return result;
@@ -2486,22 +2540,10 @@ int KYTY_SYSV_ABI Getpeername(int s, void* addr, uint32_t* addrlen) {
 		return SetHostSocketError();
 	}
 
-	// Like FreeBSD, copy out at most the caller's capacity and write back the truncated length.
-	uint8_t  guest_addr[16] = {};
-	uint32_t guest_addrlen  = sizeof(guest_addr);
-	if (ConvertHostSockaddr(&host_addr, host_addrlen, guest_addr, &guest_addrlen) != 0) {
-		return -1;
+	if (*addrlen == 0) {
+		return 0; // (no room, and then the address may be null)
 	}
-
-	const uint32_t len = std::min<uint32_t>(*addrlen, guest_addrlen);
-	if (len != 0) {
-		if (addr == nullptr) {
-			return SetGuestSocketError(Posix::POSIX_EFAULT);
-		}
-		std::memcpy(addr, guest_addr, len);
-	}
-	*addrlen = len;
-	return 0;
+	return ConvertHostSockaddr(&host_addr, host_addrlen, addr, addrlen);
 }
 
 int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32_t* optlen) {
@@ -4020,6 +4062,7 @@ constexpr int NET_CTL_ERROR_INVALID_CODE  = -2143215354; /* 0x80412106 */
 constexpr int NET_CTL_ERROR_INVALID_ADDR  = -2143215353; /* 0x80412107 */
 constexpr int NET_CTL_ERROR_NOT_CONNECTED = -2143215352; /* 0x80412108 */
 constexpr int NET_CTL_ERROR_INVALID_TYPE  = -2143215345; /* 0x8041210f */
+constexpr int NET_CTL_ERROR_INVALID_SIZE  = -2143215343; /* 0x80412111 */
 
 struct NetInAddr {
 	uint32_t s_addr = 0;
@@ -4264,8 +4307,13 @@ void KYTY_SYSV_ABI NetCtlTerm() {
 int KYTY_SYSV_ABI NetCtlGetNatInfo(NetCtlNatInfo* nat_info) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(nat_info == nullptr);
-	EXIT_NOT_IMPLEMENTED(nat_info->size != sizeof(NetCtlNatInfo));
+	// A PS5 (11.60, 12.40) answers these two with an error and leaves the record as it is.
+	if (nat_info == nullptr) {
+		return NET_CTL_ERROR_INVALID_ADDR;
+	}
+	if (nat_info->size != sizeof(NetCtlNatInfo)) {
+		return NET_CTL_ERROR_INVALID_SIZE;
+	}
 
 	nat_info->stunStatus        = 0;
 	nat_info->natType           = 0;
@@ -4365,9 +4413,8 @@ int KYTY_SYSV_ABI NetCtlGetResult(int event_type, int* error_code) {
 	LOGF("\t event_type = %d\n", event_type);
 
 	switch (event_type) {
-		case NET_CTL_EVENT_DISCONNECTED:
-		case 2:
-		case NET_CTL_EVENT_IPOBTAINED: *error_code = OK; break;
+		// Only a disconnect has a result to ask for (PS5 12.40).
+		case NET_CTL_EVENT_DISCONNECTED: *error_code = OK; break;
 		default: return NET_CTL_ERROR_INVALID_TYPE;
 	}
 

@@ -1,3 +1,4 @@
+#include "graphics/native_gpu/nativePs5Regs.h"
 #include "graphics/native_gpu/nativeStreamFlush.h"
 #include "graphics/native_gpu/nativeWatch.h"
 
@@ -39,6 +40,27 @@ void TestLockupTimeout() {
 	Check(WatchConfig::DefaultStreamMaxMs(5000) == 3000.0 && WatchConfig::DefaultStreamMaxMs(2000) == 1000.0 &&
 	          WatchConfig::DefaultStreamMaxMs(-1) == 0.0,
 	      "stream bound: T - 2 s, half of a short T, none without");
+}
+
+// KYTY_NATIVE_GPU_PS5_REGS: one reader for the graphics VMID and the KFD process, the PS5's alignment mode in its default.
+void TestPs5Regs() {
+	using namespace Libs::Graphics::NativeGpu;
+	constexpr uint32_t standard = kPs5Hqd | kPs5KfdGds | kPs5ShMem | kPs5Align;
+	Check(ParsePs5Regs(nullptr, true) == standard && ParsePs5Regs("", true) == standard, "unset in primary mode: the default, with align");
+	Check(ParsePs5Regs(nullptr, false) == 0 && ParsePs5Regs("", false) == 0, "unset outside primary mode: nothing");
+	Check(ParsePs5Regs("hqd,kfd_gds,shmem", true) == (standard & ~kPs5Align), "a list without align turns it off");
+	Check(ParsePs5Regs("0", true) == 0, "0: nothing");
+	Check(ParsePs5Regs("1", true) == (kPs5GfxPipe | kPs5Accum | kPs5KfdGds) && ParsePs5Regs("all", true) == ParsePs5Regs("1", true),
+	      "all and 1 as before");
+	std::string unknown;
+	Check(ParsePs5Regs("align,,hdq,golden,x", false, &unknown) == (kPs5Align | kPs5Golden) && unknown == "hdq,x", "unknown names are named");
+	setenv("KYTY_NATIVE_GPU_PRIMARY", "1", 1);
+	unsetenv("KYTY_NATIVE_GPU_PS5_REGS");
+	Check(Ps5RegsWanted() == standard, "from the environment, unset");
+	setenv("KYTY_NATIVE_GPU_PS5_REGS", "shmem", 1);
+	Check(Ps5RegsWanted() == kPs5ShMem, "from the environment, a list");
+	unsetenv("KYTY_NATIVE_GPU_PS5_REGS");
+	unsetenv("KYTY_NATIVE_GPU_PRIMARY");
 }
 
 void TestFaultDecode() {
@@ -205,6 +227,7 @@ void TestEmptyStreamClosePreservesWatchParkAndTrampolines() {
 
 int main() {
 	TestLockupTimeout();
+	TestPs5Regs();
 	TestFaultDecode();
 	TestStall();
 	TestStreamPark();

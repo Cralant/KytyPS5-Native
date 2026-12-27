@@ -8,8 +8,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace Libs {
 void InitUserService_1(Loader::SymbolDatabase* symbols);
@@ -40,6 +42,57 @@ TEST_F(UserService, TerminateIgnoresArguments) {
 	EXPECT_EQ(terminate(Config::GetUserId(), nullptr), OK);
 }
 
+// A PS5's answers (13.60, a payload process: olegon85, AnyPS5 PR 25405; the second initialise also 12.40, obSCEne's log).
+TEST_F(UserService, InitializeOnceWithAValidPriority) {
+	const auto initialize  = Find<int(KYTY_SYSV_ABI*)(const int32_t*)>("j3YMu1MVNNo");
+	const auto initialize2 = Find<int(KYTY_SYSV_ABI*)(int)>("az-0R6eviZ0");
+	const auto terminate   = Find<int(KYTY_SYSV_ABI*)()>("bwFjS+bX9mA");
+
+	EXPECT_EQ(terminate(), OK);
+	EXPECT_EQ(initialize(nullptr), OK);
+	EXPECT_EQ(initialize(nullptr), USER_SERVICE_ERROR_ALREADY_INITIALIZED);
+	for (const int32_t priority: {256, 700, 767}) {
+		EXPECT_EQ(initialize(&priority), USER_SERVICE_ERROR_ALREADY_INITIALIZED);
+		EXPECT_EQ(initialize2(priority), USER_SERVICE_ERROR_ALREADY_INITIALIZED);
+	}
+	for (const int32_t priority: {0, 1, -1, 255, 768}) {
+		EXPECT_EQ(initialize(&priority), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+		EXPECT_EQ(initialize2(priority), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+	}
+	EXPECT_EQ(terminate(), OK);
+	EXPECT_EQ(initialize2(700), OK);
+	EXPECT_EQ(terminate(), OK);
+}
+
+// obSCEne's log of a PS5 (12.40). It ended the emulator.
+TEST_F(UserService, NoEventRecordIsAnError) {
+	const auto get_event = Find<int(KYTY_SYSV_ABI*)(void*)>("yH17Q6NWtVg");
+
+	EXPECT_EQ(get_event(nullptr), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+}
+
+TEST_F(UserService, NoOutputIsAnErrorNotTheEnd) {
+	EXPECT_EQ(Find<int(KYTY_SYSV_ABI*)(int*)>("fPhymKNvK-A")(nullptr), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+	EXPECT_EQ(Find<int(KYTY_SYSV_ABI*)(int*)>("CdWp0oHWGr0")(nullptr), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+}
+
+// obSCEne's log of a PS5 (12.40), asked with room for 17 bytes.
+TEST_F(UserService, TheRestOfTheNameIsCleared) {
+	const auto get_name = Find<int(KYTY_SYSV_ABI*)(int, char*, size_t)>("1xxcMiGu2fo");
+	const auto length   = Config::GetUserName().size();
+	ASSERT_LT(length, 17u);
+
+	for (const size_t size: {length + 1, size_t {17}, size_t {32}}) {
+		char name[40];
+		std::memset(name, 0x5a, sizeof(name));
+		ASSERT_EQ(get_name(Config::GetUserId(), name, size), OK);
+		EXPECT_EQ(std::string(name), Config::GetUserName());
+		for (size_t i = length; i < sizeof(name); i++) {
+			EXPECT_EQ(name[i], i <= length || i < std::min<size_t>(size, 17) ? 0 : 0x5a) << size << " " << i;
+		}
+	}
+}
+
 TEST_F(UserService, NoParentalRestriction) {
 	const auto get_age   = Find<int(KYTY_SYSV_ABI*)(int, uint32_t*)>("woNpu+45RLk");
 	const auto get_focus = Find<int(KYTY_SYSV_ABI*)(int, int32_t*)>("O6IW1-Dwm-w");
@@ -51,6 +104,19 @@ TEST_F(UserService, NoParentalRestriction) {
 	EXPECT_EQ(age, 0xffffffffu);
 	EXPECT_EQ(get_focus(Config::GetUserId(), &focus), OK);
 	EXPECT_EQ(focus, 1);
+}
+
+// Data collection: what the title's variable held before must not be taken for the user's consent.
+TEST_F(UserService, DataCollectionIsNotAllowed) {
+	const auto get_privacy = Find<int(KYTY_SYSV_ABI*)(int, int32_t*)>("D-CzAxQL0XI");
+
+	int32_t allowed = 0x5a5a5a5a;
+	EXPECT_EQ(get_privacy(Config::GetUserId(), &allowed), OK);
+	EXPECT_EQ(allowed, 0);
+	EXPECT_EQ(get_privacy(Config::GetUserId(), nullptr), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+	allowed = 1;
+	EXPECT_EQ(get_privacy(-1, &allowed), USER_SERVICE_ERROR_NOT_LOGGED_IN);
+	EXPECT_EQ(allowed, 0);
 }
 
 TEST_F(UserService, ForegroundUserIsThePrimaryUser) {

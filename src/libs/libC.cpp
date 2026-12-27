@@ -1,5 +1,6 @@
 #include "common/abi.h"
 #include "common/assert.h"
+#include "common/cancelWait.h"
 #include "common/common.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
@@ -691,7 +692,10 @@ static KYTY_SYSV_ABI int std_execute_once(int* flag, execute_once_func_t func, v
 	{
 		std::unique_lock lock(g_execute_once_mutex);
 		while (*flag == once_running) {
-			g_execute_once_cv.wait_for(lock, std::chrono::microseconds(Common::GuestWaitSliceMicros()));
+			{
+				const Common::NoCancel no_cancel;
+				g_execute_once_cv.wait_for(lock, std::chrono::microseconds(Common::GuestWaitSliceMicros()));
+			}
 			if (*flag == once_running) {
 				lock.unlock();
 				LibKernel::KernelPollPendingSignalsForCurrentThread();
@@ -705,7 +709,17 @@ static KYTY_SYSV_ABI int std_execute_once(int* flag, execute_once_func_t func, v
 	}
 
 	void* callback_context = nullptr;
-	int   result           = func(nullptr, arg, &callback_context);
+	int   result           = 0;
+	Common::SleepOrCancel(
+	    [&] { result = func(nullptr, arg, &callback_context); },
+	    [](void* canceled_flag) { // as pthread_once: canceled in the function, it counts as not run
+		    {
+			    std::lock_guard lock(g_execute_once_mutex);
+			    *static_cast<int*>(canceled_flag) = 0;
+		    }
+		    g_execute_once_cv.notify_all();
+	    },
+	    flag);
 
 	{
 		std::lock_guard lock(g_execute_once_mutex);

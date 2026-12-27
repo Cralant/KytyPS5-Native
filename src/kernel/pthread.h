@@ -47,15 +47,17 @@ struct KernelTimeval {
 };
 
 struct KernelTimezone {
-	int32_t tz_minuteswest;
-	int32_t tz_dsttime;
+	int32_t minutes_east; // standard time
+	int32_t daylight_minutes; // in force
 };
 
 struct KernelTimesec {
-	int64_t  t;
-	uint32_t west_sec;
-	uint32_t dst_sec;
+	int64_t t;
+	int32_t standard_sec; // east of UTC
+	int32_t daylight_sec; // in force at that moment
 };
+
+static_assert(sizeof(KernelTimesec) == 16);
 
 using PthreadAttr       = PthreadAttrPrivate*;
 using Pthread           = PthreadPrivate*;
@@ -82,6 +84,7 @@ void  PthreadDeleteStaticObjects(Loader::Program* program);
 int KYTY_SYSV_ABI PthreadMutexattrInit(PthreadMutexattr* attr);
 int KYTY_SYSV_ABI PthreadMutexattrDestroy(PthreadMutexattr* attr);
 int KYTY_SYSV_ABI PthreadMutexattrSettype(PthreadMutexattr* attr, int type);
+int KYTY_SYSV_ABI PthreadMutexattrGettype(const PthreadMutexattr* attr, int* type);
 int KYTY_SYSV_ABI PthreadMutexattrSetprotocol(PthreadMutexattr* attr, int protocol);
 int KYTY_SYSV_ABI PthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* attr,
                                    const char* name);
@@ -198,11 +201,11 @@ int KYTY_SYSV_ABI      KernelClockGetres(KernelClockid clock_id, KernelTimespec*
 int KYTY_SYSV_ABI      KernelClockGettime(KernelClockid clock_id, KernelTimespec* tp);
 int KYTY_SYSV_ABI      KernelGettimeofday(KernelTimeval* tp);
 int KYTY_SYSV_ABI      KernelGettimezone(KernelTimezone* tz);
-int KYTY_SYSV_ABI      KernelConvertLocaltimeToUtc(int64_t local_time, int64_t reserved,
-                                                   int64_t* utc_time, KernelTimezone* timezone,
-                                                   int32_t* dst_seconds);
+int KYTY_SYSV_ABI      KernelConvertLocaltimeToUtc(int64_t local_time, int32_t isdst,
+                                                   int64_t* utc_time, KernelTimesec* record,
+                                                   uint32_t* daylight_amount);
 int KYTY_SYSV_ABI      KernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_time,
-                                                   KernelTimesec* st, uint64_t* dst_sec);
+                                                   KernelTimesec* record, uint32_t* daylight_amount);
 uint64_t KYTY_SYSV_ABI KernelGetTscFrequency();
 // Guest TSC = host TSC * multiplier >> 32.
 uint64_t               KernelGuestTscMultiplier();
@@ -326,6 +329,7 @@ int KYTY_SYSV_ABI   pthread_mutex_init(LibKernel::PthreadMutex*           mutex,
                                        const LibKernel::PthreadMutexattr* attr);
 int KYTY_SYSV_ABI   pthread_mutexattr_init(LibKernel::PthreadMutexattr* attr);
 int KYTY_SYSV_ABI   pthread_mutexattr_settype(LibKernel::PthreadMutexattr* attr, int type);
+int KYTY_SYSV_ABI   pthread_mutexattr_gettype(const LibKernel::PthreadMutexattr* attr, int* type);
 int KYTY_SYSV_ABI   pthread_mutexattr_setprotocol(LibKernel::PthreadMutexattr* attr, int protocol);
 int KYTY_SYSV_ABI   pthread_mutexattr_destroy(LibKernel::PthreadMutexattr* attr);
 int KYTY_SYSV_ABI   pthread_getstack(const LibKernel::PthreadAttr* __restrict attr,

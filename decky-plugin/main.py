@@ -138,6 +138,9 @@ CINEMATIC_SCALE_MARK = b"would scale it too"
 # Rows of switches newer than a Kyty may be: a log format each brings.
 PRESENT_DIRECT_DETILE_MARK = b"presenter: KYTY_PRESENT_DIRECT_DETILE: "
 VRR_ANCHOR_MARK = b"counted from their due time (KYTY_VRR_ANCHOR="
+VRR_TELL_MARK = b"KYTY_VRR_TELL_TITLE=1: the title is told"
+# What amdgpu says of each connector's variable refresh range (its debug files, which root may read).
+VRR_RANGE_FILES = "/sys/kernel/debug/dri/*/*/vrr_range"
 VBLANK_FOLLOW_MARK = b"KYTY_VBLANK_FOLLOW"
 DISPLAY_PACE_MARK = b"KYTY_DISPLAY_PACE"
 PRESENT_TILED_IMPORT_MARK = b"presenter: KYTY_PRESENT_TILED_IMPORT: "
@@ -680,6 +683,49 @@ ENV_DIR = os.path.join(CONFIG_DIR, "env")
 # "env_starts": the env file's unpinned values of names the menu file does not hold.
 ENV_NOTE_KEYS = ("KYTY_UPSCALER", "KYTY_FLIP_RATE", "KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT", "KYTY_UPSCALER_SHARPNESS",
                  "KYTY_RENDER_RESOLUTION", "KYTY_HLX_DESPECKLE")
+
+
+# What a row's "Standard" wrote before Kyty's own default changed (KYTY_NATIVE_GPU_PS5_REGS without align, 2026-12-27). A file
+# that still holds it would now turn off what the default has on.
+FLAG_FORMER_STANDARD = {"KYTY_NATIVE_GPU_PS5_REGS": "hqd,kfd_gds,shmem"}
+
+
+def _keep_beside(path, suffix):
+    """A copy of one of the user's files beside it, byte for byte; one that is there already stays. The copy's path."""
+    to = path + suffix
+    with _files_lock:
+        with open(path, "rb") as f:
+            data = f.read()
+        try:
+            # Root writes in the user's folder: never through a link put there.
+            out = os.open(to, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        except FileExistsError:
+            return to
+        with os.fdopen(out, "wb") as f:
+            f.write(data)
+        os.lchown(to, *_ids())
+    return to
+
+
+def _drop_former_standards():
+    """Takes those lines out of env-default and every game's env file, once per PC: the row is at its default again, and
+    the same words chosen or written after that stay. Only env-default and files named as a title id, never copies beside
+    them; a line KYTYPS5_PIN names was meant and stays. Each file changed is kept beside it as it was."""
+    if _load().get("former_standards_dropped"):
+        return
+    try:
+        games = [os.path.join(ENV_DIR, name) for name in sorted(os.listdir(ENV_DIR)) if TITLE_ID.fullmatch(name)]
+    except FileNotFoundError:
+        games = []
+    for path in [ENV_DEFAULT] + games:
+        for name, value in FLAG_FORMER_STANDARD.items():
+            keys = _keys_read(path)
+            if keys.get(name) == value and not _env_pinned(keys, name):
+                backup = _keep_beside(path, ".bak-align-default")
+                _keys_write(path, name, None)
+                decky.logger.info("%s: %s=%s was the old standard, now the default; the file as it was: %s", path, name, value, backup)
+    with _settings() as s:
+        s["former_standards_dropped"] = True
 
 
 def _env_pinned(env, key):
@@ -2444,6 +2490,24 @@ def _flag_values(keys):
     return _names_now({str(k): str(v) for k, v in keys.items() if FLAG_NAME.fullmatch(str(k))})
 
 
+def _screen_vrr():
+    """Whether a connected screen takes a variable refresh rate: amdgpu's vrr_range of each connector ("Min: 48", "Max: 120"; no range: both 0 or
+    the same; not connected: the read fails). None when nothing says it (another driver, debugfs not mounted)."""
+    known = False
+    for path in glob.glob(VRR_RANGE_FILES):
+        try:
+            with open(path, encoding="ascii", errors="replace") as f:
+                said = dict(re.findall(r"^(Min|Max):\s*(\d+)", f.read(256), re.M))
+        except OSError:
+            continue
+        if len(said) != 2:
+            continue
+        known = True
+        if 0 < int(said["Min"]) < int(said["Max"]):
+            return True
+    return False if known else None
+
+
 def _flags(tid):
     """The flag manager's view: Kyty switches for every game (env-default), and with a title id the game's
     own (its env file) and its title defaults' ("env" of title-defaults/<title id>.json)."""
@@ -2471,7 +2535,7 @@ def _flags(tid):
                      "rr_composite": _binary_has(_emulator(), RR_COMPOSITE_MARK),
                      "cinematic_scale": _binary_has(_emulator(), CINEMATIC_SCALE_MARK),
                      "present_direct_detile": _binary_has(_emulator(), PRESENT_DIRECT_DETILE_MARK),
-                     "vrr_anchor": _binary_has(_emulator(), VRR_ANCHOR_MARK), "vblank_follow": _binary_has(_emulator(), VBLANK_FOLLOW_MARK),
+                     "vrr_anchor": _binary_has(_emulator(), VRR_ANCHOR_MARK), "vrr_tell": _binary_has(_emulator(), VRR_TELL_MARK), "vblank_follow": _binary_has(_emulator(), VBLANK_FOLLOW_MARK),
                      "display_pace": _binary_has(_emulator(), DISPLAY_PACE_MARK),
                      "present_tiled_import": _binary_has(_emulator(), PRESENT_TILED_IMPORT_MARK),
                      "present_dcc_import": _binary_has(_emulator(), PRESENT_DCC_IMPORT_MARK),
@@ -2494,6 +2558,8 @@ def _flags(tid):
                      "mako_fg": _binary_has(_emulator(), MAKO_FG_MARK), "fg_pace": _binary_has(_emulator(), FG_PACE_MARK)},
         # HLX FSR 4's skip list (the Upscaler tab's row while there is one).
         "hlx_skip": _hlx_skip(),
+        # What a row needs of the screen (flagcatalog.ts "screen"): false greys it out; None (not known) does not.
+        "screen": {"vrr": _screen_vrr()},
     }
     # Title gates: on a game's page only for their titles; on the page for every game with their titles.
     gates = _flag_titles()
@@ -3279,9 +3345,13 @@ def _trophies(path, language):
 class Plugin:
     async def _main(self):
         decky.logger.info("KytyPS5-Native plugin %s", decky.DECKY_PLUGIN_VERSION)
-        # Nothing is scanned, written or downloaded at start: a game's add-ons are looked for when the
+        # Nothing is scanned or downloaded at start: a game's add-ons are looked for when the
         # game is opened or launched in Steam (look_for_addons_at) or from its page here (find_addons),
-        # releases when Updates is pressed.
+        # releases when Updates is pressed. Written once: _drop_former_standards.
+        try:
+            await asyncio.to_thread(_drop_former_standards)
+        except OSError:
+            decky.logger.exception("old standards")  # (tried again at the next start)
         loop = asyncio.get_event_loop()
         loop.create_task(self._repair_helper())
 

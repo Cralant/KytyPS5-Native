@@ -21,6 +21,8 @@ using Libs::Graphics::NativeGpu::LabelOracle;
 using Libs::Graphics::NativeGpu::Pm4Segment;
 using Libs::Graphics::NativeGpu::TrackerPoint;
 using Libs::Graphics::NativeGpu::WaitCond;
+using Libs::Graphics::NativeGpu::CpuCondWrite;
+using Libs::Graphics::NativeGpu::ForEachMemoryWait;
 using Libs::Graphics::NativeGpu::LodStatsHandoff;
 using Libs::Graphics::NativeGpu::LodStatsMode;
 using Libs::Graphics::NativeGpu::ParseLodStatsMode;
@@ -6395,6 +6397,28 @@ void TestCondExecRecount() {
 	Check(at + 5 + count + after.size() <= r.ib.size() && std::equal(after.begin(), after.end(), r.ib.begin() + at + 5 + count),
 	      "its count reaches exactly the translated range's end");
 	Check(PassesBothChecks(r.ib, NativeIbKind::Gfx), "the COND_EXEC passes both packet checks");
+	// An address that is still null: the COND_EXEC alone is left out, with the switch on or off.
+	for (const bool on: {false, true}) {
+		std::vector<uint32_t> cb = dcb;
+		cb[1] = cb[2] = 0u;
+		Pm4Translator n;
+		TestOracle    on_labels;
+		n.SetNativeLabels(&on_labels, kTrackerVa);
+		n.SetCondExec(on);
+		const auto rn   = n.Translate(cb);
+		bool       cond = false, draw = false;
+		for (size_t i = 0; i + 2 < rn.ib.size(); i++) {
+			cond = cond || (rn.ib[i] == Pkt3(IT_COND_EXEC_T, 4, false) && rn.ib[i + 1] == 0u && rn.ib[i + 2] == 0u);
+			draw = draw || (rn.ib[i] == range[0] && rn.ib[i + 1] == range[1] && rn.ib[i + 2] == range[2]);
+		}
+		Check(rn.ok && rn.stats.cond_execs == 0 && !cond && draw, "a COND_EXEC with a null address is left out, what it guards runs");
+		// As the passthrough hands it over: the packet alone, its range elsewhere.
+		Pm4Translator cut;
+		cut.SetNativeLabels(&on_labels, kTrackerVa);
+		cut.SetCondExec(on);
+		const auto rc = cut.Translate(std::span<const uint32_t>(cb).first(5));
+		Check(rc.ok && rc.stats.cond_execs == 0, "and so is the packet without its range");
+	}
 	bool unknown = false;
 	for (const auto& seg: r.segments) {
 		for (const auto& w: seg.writes) {
@@ -7203,6 +7227,118 @@ void TestCopyDataForms() {
 	}
 	const auto rm = m.Translate(copy(mem_to_mem | (2u << 30u), src, dst));
 	Check(!rm.ok && RefusedFor(rm, RefuseWhy::CopyDataForm), "COPY_DATA on MEC with ENGINE_SEL 2 refused, as on the gfx ring");
+}
+
+// COND_WRITE from memory to memory (libSceAgc's AgcCbCondWrite; the packet's fields as in Mesa's cp_pm4_table_data_gfx11.json):
+// as the title wrote it, or by the tracker; a register or scratch on either side is refused.
+void TestCondWrite() {
+	constexpr uint32_t         IT_COND_WRITE_T = 0x45u;
+	alignas(8) static uint32_t words[2]        = {5u, 0u};
+	const uint64_t             poll            = reinterpret_cast<uint64_t>(&words[0]);
+	const uint64_t             dst             = reinterpret_cast<uint64_t>(&words[1]);
+	auto body = [&](uint32_t control, uint32_t ref, uint32_t mask, uint64_t from, uint64_t to) {
+		return std::vector<uint32_t> {control, static_cast<uint32_t>(from), static_cast<uint32_t>(from >> 32u), ref, mask,
+		                              static_cast<uint32_t>(to), static_cast<uint32_t>(to >> 32u), 0x77u};
+	};
+	auto packet = [&](const std::vector<uint32_t>& b) {
+		std::vector<uint32_t> cb;
+		Append(cb, IT_COND_WRITE_T, b, false);
+		return cb;
+	};
+	for (const bool mec: {false, true}) {
+		Pm4Translator t;
+		TestOracle    o;
+		t.SetNativeLabels(&o, kTrackerVa);
+		t.SetAudit(true); // the refusals' reasons
+		t.SetComputeQueue(mec);
+		t.SetComputeRing(mec);
+		const NativeIbKind kind = mec ? NativeIbKind::Compute : NativeIbKind::Gfx;
+		const auto         b    = body(0x115u, 5u, 0xffu, poll, dst);
+		const auto         r    = t.Translate(packet(b));
+		Check(r.ok && r.stats.cond_writes == 1 && Count(Decode(r.ib), IT_COND_WRITE_T) == 1 &&
+		          std::search(r.ib.begin(), r.ib.end(), b.begin(), b.end()) != r.ib.end() && PassesBothChecks(r.ib, kind),
+		      "COND_WRITE from memory to memory goes to the GPU with the title's body");
+		// A register or scratch written, a register polled, the reserved function, an address off a dword.
+		for (const auto& bad: {body(0x013u, 5u, ~0u, poll, dst), body(0x213u, 5u, ~0u, poll, dst), body(0x103u, 5u, ~0u, poll, dst),
+		                       body(0x117u, 5u, ~0u, poll, dst), body(0x113u, 5u, ~0u, poll + 1u, dst), body(0x113u, 5u, ~0u, poll, dst + 2u)}) {
+			const auto rb = t.Translate(packet(bad));
+			Check(!rb.ok && RefusedFor(rb, RefuseWhy::CondWriteForm), "COND_WRITE outside the memory form refused");
+		}
+	}
+	{
+		// A wait behind it is not planned as met: nobody knows yet whether it writes.
+		Pm4Translator t;
+		TestOracle    o;
+		t.SetNativeLabels(&o, kTrackerVa);
+		auto cb = packet(body(0x113u, 5u, ~0u, poll, dst));
+		Append(cb, 0x3Cu, {0x13u, static_cast<uint32_t>(dst), static_cast<uint32_t>(dst >> 32u), 0x77u, ~0u, 4u}, false);
+		const auto r = t.Translate(cb);
+		bool unknown = false;
+		for (const auto& s: r.segments) {
+			for (const auto& w: s.writes) {
+				unknown = unknown || (w.addr == dst && !w.known && w.gpu);
+			}
+		}
+		Check(r.ok && unknown, "COND_WRITE's label is written by the GPU with a value not known when translating");
+	}
+	{
+		Pm4Translator t;
+		TestOracle    o;
+		o.unwritable = dst;
+		t.SetNativeLabels(&o, kTrackerVa);
+		const auto b   = body(0x113u, 5u, ~0u, poll, dst);
+		const auto r   = t.Translate(packet(b));
+		bool       cpu = false;
+		for (const auto& p: AllPoints(r)) {
+			cpu = cpu || (p.kind == TrackerPoint::Kind::CondWrite && p.addr == dst && p.data == b);
+		}
+		Check(r.ok && Count(Decode(r.ib), IT_COND_WRITE_T) == 0 && cpu, "the tracker gets the COND_WRITE the GPU cannot do");
+	}
+	// The tracker's side: a compare that holds writes, one that does not leaves the word.
+	struct Case {
+		uint32_t function, value, ref, mask;
+		bool     met;
+	};
+	for (const Case& c: {Case {3, 5, 5, ~0u, true}, Case {3, 6, 5, ~0u, false}, Case {5, 6, 5, ~0u, true}, Case {5, 4, 5, ~0u, false},
+	                     Case {1, 4, 5, ~0u, true}, Case {2, 6, 5, ~0u, false}, Case {4, 5, 5, ~0u, false}, Case {6, 6, 5, ~0u, true},
+	                     Case {0, 9, 5, ~0u, true}, Case {3, 0x105, 5, 0xffu, true}}) {
+		words[0] = c.value;
+		words[1] = 0x11u;
+		Check(CpuCondWrite(body(0x110u | c.function, c.ref, c.mask, poll, dst)) == c.met && words[1] == (c.met ? 0x77u : 0x11u),
+		      "COND_WRITE on the CPU writes when, and only when, the compare holds");
+	}
+	words[1] = 0x11u;
+	Check(!CpuCondWrite(body(0x013u, words[0], ~0u, poll, dst)) && words[1] == 0x11u, "the register form is not run on the CPU either");
+}
+
+// The hang dump's reading of an IB: every wait on memory, 32 and 64 bits, by its own compare function.
+void TestReadMemoryWaits() {
+	const uint64_t        addr = 0x1004278860ull;
+	std::vector<uint32_t> ib;
+	Append(ib, IT_DISPATCH_DIRECT, {1u, 1u, 1u, 1u}, false);
+	ib.push_back(0xffff1000u); // the one-dword NOP: its count is no length
+	const size_t first = ib.size();
+	Append(ib, 0x3Cu, {0x15u, static_cast<uint32_t>(addr), static_cast<uint32_t>(addr >> 32u), 0x1970u, ~0u, 0x19u}, false);
+	Append(ib, 0x3Cu, {0x05u, 0x1234u, 0u, 1u, ~0u, 4u}, false); // a register
+	const size_t second = ib.size();
+	Append(ib, 0x93u, {0x113u, static_cast<uint32_t>(addr) + 8u, static_cast<uint32_t>(addr >> 32u), 1u, 2u, ~0u, ~0u, 4u}, false);
+	std::vector<std::pair<size_t, WaitCond>> waits;
+	ForEachMemoryWait(ib, [&](size_t dw, const WaitCond& w) {
+		waits.emplace_back(dw, w);
+		return true;
+	});
+	Check(waits.size() == 2 && waits[0].first == first && waits[1].first == second, "both waits on memory, not the register's");
+	const WaitCond& a = waits[0].second;
+	const WaitCond& b = waits[1].second;
+	Check(a.addr == addr && a.ref == 0x1970u && a.mask == 0xffffffffull && a.function == 5 && !a.wide && !a.pfp, "the 32-bit wait's fields");
+	Check(a.Met(0x1970u) && a.Met(0x1971u) && !a.Met(0x196fu), "GREATER_EQUAL: a counter past the reference has met it");
+	Check(b.addr == addr + 8u && b.ref == 0x200000001ull && b.mask == ~0ull && b.function == 3 && b.wide && b.pfp, "the 64-bit wait's fields");
+	Check(b.Met(0x200000001ull) && !b.Met(1u), "the 64-bit wait compares both halves");
+	uint32_t n = 0;
+	ForEachMemoryWait(ib, [&](size_t, const WaitCond&) { return ++n < 1u; });
+	Check(n == 1, "stops when told to");
+	ForEachMemoryWait(std::span(ib).first(second + 4u), [&](size_t, const WaitCond&) { return ++n != 0u; });
+	Check(n == 2, "a wait cut off at the end is not read");
 }
 
 // An integer ATOMIC_MEM on MEC goes as written (probe atomicops and mecplain on compute ring 1, 2.11), and its value is
@@ -8968,6 +9104,8 @@ void RunAllCases() {
 	TestCondExecMec();
 	TestFlattenCondExecCount();
 	TestCopyDataForms();
+	TestCondWrite();
+	TestReadMemoryWaits();
 	TestRegisterForms();
 	TestAtomicOpTable();
 	TestMemSemaphoreForms();

@@ -2590,6 +2590,11 @@ private:
 				}
 				break;
 			case kCondExec:
+				// (ours) An address the title never filled in: the five dwords alone are cut, and the translator leaves them out and
+				// says so. What they guard is laid out like any other packets. In a segment the CP would read its flag at address 0.
+				if (n == 4u && (b[0] & ~3u) == 0u && (b[1] & 0xffffu) == 0u) {
+					Stronger(&a, Act::Cut, Item::Packet);
+				}
 				if (n == 4u && (b[3] & 0x3fffu) != 0u && a.act == Act::AsIs) {
 					CondBegin(f, va, b[3] & 0x3fffu); // placed with its range, once that is complete (CondResolve)
 					return;

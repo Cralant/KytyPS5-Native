@@ -40,6 +40,7 @@
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__) && defined(__x86_64__)
 #include "loader/pssrUnlockInstall.h" // KYTY_PSSR_BASE: PSSR on the base console (PPSA38500 01.002.001)
 #endif
+#include "loader/selfStop.h"
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
 #include "loader/timeStep.h"
@@ -1160,6 +1161,39 @@ static bool SetGuestThreadPointer(const Common::HostException::ExceptionInfo& in
 }
 #endif
 
+static bool InMainProgram(uint64_t addr) {
+	const auto* main_program = g_tls_main_program;
+	return main_program != nullptr && addr >= main_program->base_vaddr &&
+	       addr < main_program->base_vaddr + main_program->base_size_aligned;
+}
+
+// The title's own `mov [0], <number>` (loader/selfStop.h) at a write fault on address 0. A library of the host may crash itself in the same
+// way, so the code must not belong to one; where that cannot be asked, only the title's main program counts.
+static std::optional<SelfStop::Store> SelfStopAt(const Common::HostException::ExceptionInfo& info) {
+	if (info.type != Common::HostException::ExceptionType::AccessViolation || info.access_violation_vaddr != 0 ||
+	    info.access_violation_type != Common::HostException::AccessViolationType::Write) {
+		return std::nullopt;
+	}
+	if (!InMainProgram(info.exception_address)) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+		Dl_info dl {};
+		if (dladdr(reinterpret_cast<void*>(info.exception_address), &dl) != 0) {
+			return std::nullopt;
+		}
+#else
+		return std::nullopt;
+#endif
+	}
+	// Byte by byte: the instruction may be the last one of its mapping.
+	uint8_t code[SelfStop::CODE_BYTES];
+	size_t  size = 0;
+	while (size < sizeof(code) && IsReadableRange(info.exception_address + size, 1)) {
+		code[size] = *reinterpret_cast<const uint8_t*>(info.exception_address + size);
+		size++;
+	}
+	return SelfStop::DecodeStore({code, size});
+}
+
 static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && defined(__x86_64__)
@@ -1259,6 +1293,16 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			            ": the title stopped itself; this is not an emulator memory fault\n",
 			            info->exception_address);
 		}
+		if (const auto store = SelfStopAt(*info)) {
+			char where[48] = "";
+			if (InMainProgram(info->exception_address)) {
+				std::snprintf(where, sizeof(where), " (eboot+0x%" PRIx64 ")",
+				              info->exception_address - g_tls_main_program->base_vaddr);
+			}
+			std::printf("guest fatal assert (store of 0x%" PRIx64 " to address 0%s) at pc 0x%016" PRIx64
+			            "%s: the title stopped itself; this is not an emulator memory fault\n",
+			            store->value, store->then_int_41 ? ", then int 0x41" : "", info->exception_address, where);
+		}
 		std::printf("rax=%016" PRIx64 " rbx=%016" PRIx64 " rcx=%016" PRIx64 " rdx=%016" PRIx64 "\n"
 		            "rsi=%016" PRIx64 " rdi=%016" PRIx64 " rbp=%016" PRIx64 " rsp=%016" PRIx64 "\n"
 		            "r8 =%016" PRIx64 " r9 =%016" PRIx64 " r10=%016" PRIx64 " r11=%016" PRIx64 "\n"
@@ -1288,14 +1332,12 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			void*       guest_frames[32];
 			const int   depth        = WalkGuestStack(info->rbp, info->rsp, guest_frames,
 			                                          static_cast<int>(std::size(guest_frames)));
-			const auto* main_program = g_tls_main_program;
 			std::printf("guest frames (rbp chain, %d):\n", depth);
 			for (int i = 0; i < depth; i++) {
 				const auto addr = reinterpret_cast<uint64_t>(guest_frames[i]);
-				if (main_program != nullptr && addr >= main_program->base_vaddr &&
-				    addr < main_program->base_vaddr + main_program->base_size_aligned) {
+				if (InMainProgram(addr)) {
 					std::printf("  [%2d] %016" PRIx64 " eboot+0x%" PRIx64 "\n", i, addr,
-					            addr - main_program->base_vaddr);
+					            addr - g_tls_main_program->base_vaddr);
 				} else {
 					std::printf("  [%2d] %016" PRIx64 "\n", i, addr);
 				}

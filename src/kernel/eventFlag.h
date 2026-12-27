@@ -7,9 +7,9 @@
 
 namespace Libs::LibKernel::EventFlag {
 
-class KernelEventFlagPrivate;
+using KernelEventFlag = int64_t; // kernel/handleTable.h
 
-using KernelEventFlag = KernelEventFlagPrivate*;
+constexpr KernelEventFlag KERNEL_EVENT_FLAG_INVALID = 0;
 
 int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, uint32_t attr,
                                         uint64_t init_pattern, const void* param);

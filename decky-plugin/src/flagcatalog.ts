@@ -24,7 +24,10 @@ export interface Flag {
   needs?: string;
   // Does nothing unless this other switch is on (1): greyed out until it is. One that has a value can still be changed.
   with?: string;
+  // Does nothing on a screen without this (get_flags' "screen"): greyed out, with the reason. One that has a value can still be changed.
+  screen?: keyof typeof SCREEN_NEEDS;
 }
+export const SCREEN_NEEDS = { vrr: "Needs a VRR screen" };
 export interface Section {
   title: string;
   flags: Flag[];
@@ -89,9 +92,9 @@ export const FLAG_TABS: FlagTab[] = [
         title: "Shaders and registers",
         flags: [
           f("KYTY_NATIVE_GPU_GS_CUS_PER_SH", "Geometry waves: CUs per shader array", "Off", "Geometry (NGG) waves start only on the first N CUs of each shader array; pixel, hull and compute waves keep every CU. For the BC-250 stall with heavily instanced draws at more than 24 CUs; 6 is the factory 24 CUs' share. Frame-time cost not measured", nums("4", "6", "8", "10", "12")),
-          f("KYTY_NATIVE_GPU_PS5_REGS", "PS5 register settings", "hqd,kfd_gds,shmem", "Register settings applied in native mode; align also sets DWORD alignment, for a game whose buffer atomics at unaligned offsets halt the GPU", [
-            ["hqd,kfd_gds,shmem", "Standard"],
-            ["hqd,kfd_gds,shmem,align", "Standard + align"],
+          f("KYTY_NATIVE_GPU_PS5_REGS", "PS5 register settings", "hqd,kfd_gds,shmem,align", "Register settings applied in native mode. align is the PS5's DWORD alignment mode; without it a buffer atomic at an unaligned offset halts the GPU", [
+            ["hqd,kfd_gds,shmem,align", "Standard"],
+            ["hqd,kfd_gds,shmem", "Without align"],
           ]),
           f("KYTY_NATIVE_GPU_ATOMIC_ALIGN", "Align buffer atomics", "Off", "Atomics at unaligned offsets get an aligned offset; the fallback for align", [
             ["1", "In place"],
@@ -257,6 +260,11 @@ export const FLAG_TABS: FlagTab[] = [
             ]),
             needs: "vrr_anchor",
           },
+          {
+            ...f("KYTY_VRR_TELL_TITLE", "Tell the game about VRR", "Off", "On a VRR screen the game is told that VRR is in use, as on a console, and can choose its pacing for it: some games then offer a VRR option, or a higher frame rate in their 120 Hz mode. A game may also ask for a fixed rate then. Not measured yet"),
+            needs: "vrr_tell",
+            screen: "vrr",
+          },
           f("KYTY_MENU_PAUSE", "Pause in menu", "Off", "While the Home menu is open the game is told the system's menu covers it, as on a console. A game that checks this pauses itself and goes on when the menu closes; one that does not check keeps running. Online games usually keep running by design. The Home menu has the same choice (Settings, Console), where it takes effect at once; both change the same setting for every game, and a value on a game's own page wins for that game"),
           {
             ...f("KYTY_MENU_LEGACY", "Home menu: old menu", "Off", "The old Home menu instead of the new one. The new menu is a side panel with tabs (L1 / R1) and PS5 button icons; Left / Right change values, Cross opens and runs rows; the upscaler, frame generation and a live render resolution are applied together with Square, then kept or undone after 15 s; Triangle held resets a row; Exit and Restart ask in a small card; after a change that needs a restart the menu offers one. Temporary: the old menu goes once the new one is checked"),
@@ -352,7 +360,7 @@ export const FLAG_TABS: FlagTab[] = [
       {
         title: "Audio",
         flags: [
-          f("KYTY_AUDIO2_PUSH_WAIT_SLOT", "Wait for a free audio slot", "Off", "A synchronous AudioOut2 push returns only once a queue entry is free"),
+          f("KYTY_AUDIO2_PUSH_WAIT_SLOT", "Audio queue as on the console", "Off", "The game's sound queue holds one block more, and a waiting push returns only once a block is free, as on the console. Up to 21 ms more sound delay in some games; no gain measured yet"),
           f("KYTY_ACM_ASYNC", "Audio codec on its own thread", "Off", "ACM batch jobs run on a thread of their own"),
           f("KYTY_SPEAKER_ANGLES", "Speaker directions as on the console", "On", "A game that asks where the speakers stand is told left and right, sides and backs as a console says them. Off: as Kyty said before, left and right the other way round, for a game whose sound seems mirrored"),
           f("KYTY_ACM_PANNER", "Mix the console's sound chip does", "On", "Some games hand part of their mix to the console's sound hardware: the echo of a room worked out by ray tracing, or a busy scene's effects. On: Kyty does that mix. Off: it is left out, as before, and the echo has the wrong colour or sounds are missing"),
@@ -442,6 +450,7 @@ export const FLAG_TABS: FlagTab[] = [
         title: "Network",
         flags: [
           f("KYTY_DATA_MOUNT", "Writable /data for the game", "Off", "Gives the game a writable /data folder of its own (_Data/<title id>, also as /SYSTEM_ROOT/data), for a game or patch that keeps data there; without it such a store shows a loading error"),
+          f("KYTY_DEVLOG", "Log folder for the game", "Off", "Gives the game the folder /devlog/app that development consoles have, for a game that writes its own logs there or stops when it is missing. It is _DevLog/<title id>, emptied at every start, and takes at most 64 MiB in a run. Writing there costs disk time while the game loads"),
           f("KYTY_APP0_OVERLAY", "Replacement files beside the game", "On", "Files in a folder named <title id>.overlay beside the game's folder or archive are used in place of the game's own files of the same path, and files only there are added; the game itself stays unchanged. The log lists every file used. Off: the folder is ignored"),
           f("KYTY_NET_CONNECTED", "Network connected", "Off", "The game is told the console is on a network. Nothing it sends leaves the PC unless Internet access is on too. For a game that stops when it finds no connection. Off: it is told there is no network, and a connection it tries anyway is refused"),
           { ...f("KYTY_NET_INTERNET", "Internet access", "Off", "What the game sends goes out: its connections and web requests reach its real servers, which can include usage data. Needs Network connected. Online play does not work even so"), with: "KYTY_NET_CONNECTED" },
@@ -455,7 +464,7 @@ export const FLAG_TABS: FlagTab[] = [
         title: "Console settings",
         flags: [
           f("KYTY_SAVE_DIALOG", "Show the console's save dialog", "On", "When a game asks the console to let you choose a save, to confirm overwriting or deleting one, or to say there is no space, it appears over the picture and waits for your answer. Off: nothing is shown and everything is declined, so no save is chosen, overwritten or deleted, and saving by hand does not work in games that use it"),
-          f("KYTY_MSG_DIALOG", "Show the game's message boxes", "On", "A question or message the game hands to the console to show (Yes / No, OK / Cancel, a progress bar) appears over the picture and waits for your answer: Left / Right and Cross, Circle for the last button. Off: it is not shown and answered at once with its first button, also where that is Yes to deleting something. Every text is in live.log either way"),
+          f("KYTY_MSG_DIALOG", "Show the game's message boxes", "On", "A question or message the game hands to the console to show (Yes / No, OK / Cancel, a progress bar) appears over the picture and waits for your answer: Left / Right and Cross, Circle for the last button. Off: it is not shown and answered at once with the button the game put the focus on: the first, also where that is Yes to deleting something, or No where the game starts on No. Every text is in live.log either way"),
           f("KYTY_SYSPARAM_HOST", "Date and time settings from this system", "On", "The time zone, daylight saving, date format and 12 or 24-hour clock a game asks the console for are this system's (its time zone; the formats of its locale, from the session or locale.conf). Off: UTC+3 without daylight saving, day/month/year and 24-hour, wherever the system is. The clock itself follows this system either way"),
         ],
       },

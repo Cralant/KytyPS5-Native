@@ -6,6 +6,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/liveFlags.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <random>
 #include <string_view>
@@ -95,6 +97,26 @@ struct Overlay {
 	std::vector<Entry> entries; // sorted by key, keys unique
 };
 
+// What may still be written below one mount (MountDevLog). Written bytes count, not the files' size: a file written over and over, or
+// deleted and written again, is disk traffic all the same. So does the room a file grows by without a write (truncated longer, or written
+// behind its end): not every file system keeps that as a hole.
+struct WriteBudget {
+	explicit WriteBudget(uint64_t bytes): left(bytes) {}
+
+	// All of a write or nothing, as a full disk refuses it.
+	bool Take(uint64_t bytes) {
+		auto now = left.load(std::memory_order_relaxed);
+		do {
+			if (bytes > now) {
+				return false;
+			}
+		} while (!left.compare_exchange_weak(now, now - bytes, std::memory_order_relaxed));
+		return true;
+	}
+
+	std::atomic<uint64_t> left;
+};
+
 class MountPoints {
 public:
 	struct MountPair {
@@ -103,6 +125,7 @@ public:
 		std::shared_ptr<Common::ArchiveReader> archive;
 		bool                                   read_only;
 		std::shared_ptr<const Overlay>         overlay;
+		std::shared_ptr<WriteBudget>           budget;
 	};
 
 	MountPoints() { EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread()); }
@@ -110,8 +133,11 @@ public:
 
 	KYTY_CLASS_NO_COPY(MountPoints);
 
-	void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only);
+	void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only,
+	           std::shared_ptr<WriteBudget> budget = nullptr);
 	void Umount(const std::string& folder_or_point);
+	// What may still be written to a file the guest named; nullptr: its mount has no bound.
+	[[nodiscard]] std::shared_ptr<WriteBudget> Budget(const std::string& mounted_name);
 	OverlayResult MountOverlay(const std::filesystem::path& folder, const std::string& point);
 	// The listing of a directory the guest named, with what an overlay of its mount adds.
 	[[nodiscard]] std::vector<Common::File::DirEntry> DirEntries(const std::string&           mounted_name,
@@ -141,6 +167,7 @@ struct File {
 	Common::Mutex                       mutex;
 	std::vector<uint8_t>                dirents;
 	uint64_t                            dents_offset;
+	std::shared_ptr<WriteBudget>        budget;
 };
 
 class FileDescriptors {
@@ -336,7 +363,7 @@ void FileDescriptors::CloseAll() {
 }
 
 void MountPoints::Mount(const std::filesystem::path& folder, const std::string& point,
-                        bool read_only) {
+                        bool read_only, std::shared_ptr<WriteBudget> budget) {
 	Common::LockGuard lock(m_mutex);
 
 	auto point_str  = Common::FixDirectorySlash(point);
@@ -348,6 +375,7 @@ void MountPoints::Mount(const std::filesystem::path& folder, const std::string& 
 	p.point = point_str;
 	p.archive = Common::OpenArchive(folder);
 	p.read_only = read_only || Common::IsArchivePath(folder);
+	p.budget    = std::move(budget);
 
 	m_mount_pairs.push_back(std::move(p));
 }
@@ -374,6 +402,14 @@ static std::string NormalizeGuestPath(const std::string& mounted_name) {
 	                             [](char a, char b) { return a == '/' && b == '/'; }),
 	                 normalized.end());
 	return normalized;
+}
+
+std::shared_ptr<WriteBudget> MountPoints::Budget(const std::string& mounted_name) {
+	Common::LockGuard lock(m_mutex);
+
+	const auto mounted_path = Common::FixDirectorySlash(NormalizeGuestPath(mounted_name));
+	const auto it = std::ranges::find_if(m_mount_pairs, [&mounted_path](const MountPair& p) { return mounted_path.starts_with(p.point); });
+	return it != m_mount_pairs.end() ? it->budget : nullptr;
 }
 
 bool MountPoints::IsMountPoint(const std::string& point) {
@@ -623,6 +659,16 @@ void Mount(const std::filesystem::path& folder, const std::string& point, bool r
 	g_mount_points->Mount(folder, point, read_only);
 }
 
+bool MountDevLog(const std::filesystem::path& folder, uint64_t max_bytes) {
+	std::error_code error;
+	std::filesystem::remove_all(folder, error); // (a link is removed, not what it leads to)
+	if (error || !std::filesystem::create_directories(folder, error)) {
+		return false;
+	}
+	g_mount_points->Mount(folder, "/devlog/app", false, std::make_shared<WriteBudget>(max_bytes));
+	return true;
+}
+
 void Umount(const std::string& folder_or_point) {
 
 	g_mount_points->Umount(folder_or_point);
@@ -670,6 +716,24 @@ static void LogMissing(const char* what, const char* guest_path,
 	}
 }
 
+// Whether a mount still takes this many bytes; ENOSPC for the title when not.
+static bool TakeBudget(WriteBudget* budget, uint64_t bytes, const std::string& name) {
+	if (budget == nullptr || budget->Take(bytes)) {
+		return true;
+	}
+	Common::Live::StatOnce("write-budget", ("[file] the title's log folder has had all it may be written in one run: no space for " + name).c_str());
+	return false;
+}
+
+// The same for a write at an offset, with the gap it leaves behind the file's end. Under the file's mutex.
+static bool TakeWriteBudget(File& file, uint64_t offset, uint64_t bytes) {
+	if (file.budget == nullptr) {
+		return true;
+	}
+	const uint64_t size = file.f.Size();
+	return TakeBudget(file.budget.get(), bytes + (offset > size && bytes != 0 ? offset - size : 0), file.name);
+}
+
 bool IsOpenDescriptor(int d) {
 	const auto* file = g_files->GetFile(d);
 	return file != nullptr && file->opened;
@@ -680,7 +744,7 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 	PRINT_NAME();
 
 	if (path == nullptr) {
-		return KERNEL_ERROR_EINVAL;
+		return KERNEL_ERROR_EFAULT;
 	}
 
 	auto flags_u = static_cast<uint32_t>(flags);
@@ -839,15 +903,24 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 		}
 	}
 
+	if (file->writable) {
+		file->budget = g_mount_points->Budget(file->name);
+	}
+
 	file->opened = true;
 	return descriptor;
+}
+
+// The standard streams, 0 to 2, are not the title's to use; below them there is no descriptor.
+static int ReservedDescriptorError(int d) {
+	return d < 0 ? KERNEL_ERROR_EBADF : KERNEL_ERROR_EPERM;
 }
 
 int KYTY_SYSV_ABI KernelClose(int d) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (::Libs::Network::Net::IsSocket(d)) {
@@ -901,7 +974,7 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (buf == nullptr) {
@@ -1008,6 +1081,11 @@ int64_t KYTY_SYSV_ABI KernelWrite(int d, const void* buf, size_t nbytes) {
 
 	file->mutex.Lock();
 
+	if (!TakeWriteBudget(*file, file->append ? 0 : file->f.Tell(), nbytes)) {
+		file->mutex.Unlock();
+		return KERNEL_ERROR_ENOSPC;
+	}
+
 	bool     is_invalid    = file->f.IsInvalid();
 	uint32_t bytes_written = 0;
 	if (file->append) {
@@ -1035,7 +1113,7 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (buf == nullptr) {
@@ -1200,7 +1278,7 @@ int64_t KYTY_SYSV_ABI KernelPwrite(int d, const void* buf, size_t nbytes, int64_
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (buf == nullptr) {
@@ -1225,6 +1303,11 @@ int64_t KYTY_SYSV_ABI KernelPwrite(int d, const void* buf, size_t nbytes, int64_
 	EXIT_NOT_IMPLEMENTED(nbytes > UINT_MAX);
 
 	file->mutex.Lock();
+
+	if (!TakeWriteBudget(*file, file->append ? 0 : static_cast<uint64_t>(offset), nbytes)) {
+		file->mutex.Unlock();
+		return KERNEL_ERROR_ENOSPC;
+	}
 
 	bool     is_invalid    = file->f.IsInvalid();
 	auto     pos           = file->f.Tell();
@@ -1280,6 +1363,9 @@ static int64_t Writev(int d, const KernelIovec* iov, int iovcnt, std::optional<i
 	}
 	if (file->f.IsInvalid()) {
 		return KERNEL_ERROR_EIO;
+	}
+	if (!TakeWriteBudget(*file, file->append ? 0 : static_cast<uint64_t>(offset.value_or(static_cast<int64_t>(file->f.Tell()))), total)) {
+		return KERNEL_ERROR_ENOSPC;
 	}
 
 	const auto position = file->f.Tell();
@@ -1446,7 +1532,7 @@ int KYTY_SYSV_ABI KernelFstat(int d, FileStat* sb) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (sb == nullptr) {
@@ -1541,6 +1627,11 @@ int KYTY_SYSV_ABI KernelTruncate(const char* path, int64_t length) {
 			return KERNEL_ERROR_EISDIR;
 		}
 		if (std::filesystem::is_regular_file(status)) {
+			const auto size = std::filesystem::file_size(real_name, error);
+			if (!error && static_cast<uint64_t>(length) > size &&
+			    !TakeBudget(g_mount_points->Budget(path).get(), static_cast<uint64_t>(length) - size, path)) {
+				return KERNEL_ERROR_ENOSPC;
+			}
 			std::filesystem::resize_file(real_name, static_cast<uint64_t>(length), error);
 		}
 	}
@@ -1593,7 +1684,16 @@ int KYTY_SYSV_ABI KernelFtruncate(int d, int64_t length) {
 
 	Common::LockGuard lock(file->mutex);
 
-	if (file->f.IsInvalid() || !file->f.Truncate(static_cast<uint64_t>(length))) {
+	if (file->f.IsInvalid()) {
+		return KERNEL_ERROR_EIO;
+	}
+	if (file->budget != nullptr) {
+		const uint64_t size = file->f.Size();
+		if (static_cast<uint64_t>(length) > size && !TakeBudget(file->budget.get(), static_cast<uint64_t>(length) - size, file->name)) {
+			return KERNEL_ERROR_ENOSPC;
+		}
+	}
+	if (!file->f.Truncate(static_cast<uint64_t>(length))) {
 		return KERNEL_ERROR_EIO;
 	}
 

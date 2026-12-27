@@ -837,6 +837,34 @@ class Launch(unittest.TestCase):
         self.assertFalse(main._flags("PPSA00001")["supports"]["pad_glyphs"])  # another game
         self.assertFalse(main._flags("")["supports"]["pad_glyphs"])  # the page for every game
 
+    def test_screen_vrr(self):
+        """The screen's range as amdgpu's debug files give it; a connector without a screen fails to be read; no file: not known."""
+        root = tempfile.mkdtemp(dir=TMP)
+        saved, main.VRR_RANGE_FILES = main.VRR_RANGE_FILES, os.path.join(root, "*", "*", "vrr_range")
+        self.addCleanup(setattr, main, "VRR_RANGE_FILES", saved)
+
+        def connector(name, text):
+            path = os.path.join(root, "0", name, "vrr_range")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if text is None:
+                os.makedirs(path, exist_ok=True)  # (a read of it fails, as of a connector without a screen)
+            else:
+                with open(path, "w") as f:
+                    f.write(text)
+
+        self.assertIsNone(main._screen_vrr())
+        connector("HDMI-A-1", None)
+        self.assertIsNone(main._screen_vrr())
+        connector("DP-1", "Min: 0\nMax: 0\n")
+        self.assertIs(main._screen_vrr(), False)
+        connector("DP-1", "Min: 60\nMax: 60\n")
+        self.assertIs(main._screen_vrr(), False)
+        connector("DP-1", "nonsense")
+        self.assertIsNone(main._screen_vrr())
+        connector("DP-1", "Min: 48\nMax: 120\n")
+        self.assertIs(main._screen_vrr(), True)
+        self.assertEqual(main._flags("")["screen"], {"vrr": True})
+
     def test_title_gates(self):
         """A title-gated row or value (FLAG_TITLES) is offered on its titles' pages, their other regions' IDs included,
         on no other game's page, and on the page for every game with its titles named (gaps.md G43)."""
@@ -893,6 +921,40 @@ class Launch(unittest.TestCase):
             f.write("%s=0\n" % former)
         self.assertEqual(main._flags("")["global"], {new: "0"})
 
+    def test_former_standard_is_dropped_once(self):
+        """The PS5 register row's old "Standard" was a list without align: it must not turn off what the default has on."""
+        settings = settings_file(self)
+        saved = main.ENV_DEFAULT, main.ENV_DIR, main._ids
+        main.ENV_DEFAULT, main.ENV_DIR = os.path.join(self.root, "env-default-s"), os.path.join(self.root, "env-s")
+        main._ids = lambda: (os.getuid(), os.getgid())
+        self.addCleanup(lambda: [setattr(main, k, v) for k, v in zip(("ENV_DEFAULT", "ENV_DIR", "_ids"), saved)])
+        os.makedirs(main.ENV_DIR)
+        key, old = "KYTY_NATIVE_GPU_PS5_REGS", main.FLAG_FORMER_STANDARD["KYTY_NATIVE_GPU_PS5_REGS"]
+        files = {main.ENV_DEFAULT: "%s=%s\n" % (key, old),
+                 os.path.join(main.ENV_DIR, "PPSA00001"): "# mine\n%s=%s  # Standard\nKYTY_A=1\n" % (key, old),
+                 os.path.join(main.ENV_DIR, "PPSA00002"): "%s=hqd\n" % key,
+                 os.path.join(main.ENV_DIR, "PPSA00003"): "KYTYPS5_PIN=%s\n%s=%s\n" % (key, key, old),
+                 os.path.join(main.ENV_DIR, "PPSA00001.bak-mine"): "%s=%s\n" % (key, old)}
+        for path, text in files.items():
+            with open(path, "w") as f:
+                f.write(text)
+        main._drop_former_standards()
+        self.assertFalse(os.path.exists(main.ENV_DEFAULT))
+        self.assertEqual(main._keys_read(os.path.join(main.ENV_DIR, "PPSA00001")), {"KYTY_A": "1"})
+        self.assertEqual(main._keys_read(os.path.join(main.ENV_DIR, "PPSA00002")), {key: "hqd"})  # a list of one's own stays
+        self.assertEqual(main._keys_read(os.path.join(main.ENV_DIR, "PPSA00003"))[key], old)  # and a pinned line
+        self.assertEqual(main._keys_read(os.path.join(main.ENV_DIR, "PPSA00001.bak-mine")), {key: old})  # and a copy
+        kept = [main.ENV_DEFAULT, os.path.join(main.ENV_DIR, "PPSA00001")]
+        for path in kept:  # what was changed is kept as it was, nothing else is
+            with open(path + ".bak-align-default") as f:
+                self.assertEqual(f.read(), files[path])
+        self.assertEqual(sorted(n for n in os.listdir(main.ENV_DIR) if n.endswith(".bak-align-default")), ["PPSA00001.bak-align-default"])
+        self.assertTrue(settings()["former_standards_dropped"])
+        # "Without align" is the same list: chosen from now on, it stays.
+        self.assertTrue(asyncio.run(main.Plugin().set_flag("PPSA00001", key, old))["ok"])
+        main._drop_former_standards()
+        self.assertEqual(main._keys_read(os.path.join(main.ENV_DIR, "PPSA00001"))[key], old)
+
     def test_image_row_with_a_former_name(self):
         """A menu or env file from before 2026-12-23 has the pacing rows under MAKO FG's names (a pin too)."""
         saved = main.MENU_DIR, main.ENV_DIR, main.ENV_DEFAULT, main._ids
@@ -935,13 +997,13 @@ class Launch(unittest.TestCase):
             self.assertFalse(f["global_supported"])  # no wrapper script in the test's Kyty folder
             self.assertEqual(f["game"], {"KYTY_SYNC_FASTPATH": "1"})
             self.assertEqual(f["title_defaults"], {"KYTY_AMM_APR_ORDER": "0"})
-            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "exact_inputs": False, "fg_flow_direct": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "vblank_follow": False, "display_pace": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "fallback_tick": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False, "native_pssr": False, "pssr_base": False, "trinity": False, "mako_fg": False, "fg_pace": False, "pad_glyphs": False, "pssr_live": False, "pssr_base_free": False, "pssr_live_fov": False, "pssr_cb_sil": False, "pssr_tonemap_bridge": False, "pssr_hlx": False, "rr_mode": False, "rr_step": False, "rr_bounds": False, "rr_upsampling": False, "rr_tier": False, "dmem_range_1000000000": False, "dmem_range_8000000000": False, "dmem_range_2000000000": False})  # no helper or Kyty in the test's folder
+            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "exact_inputs": False, "fg_flow_direct": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "vrr_tell": False, "vblank_follow": False, "display_pace": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "fallback_tick": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False, "native_pssr": False, "pssr_base": False, "trinity": False, "mako_fg": False, "fg_pace": False, "pad_glyphs": False, "pssr_live": False, "pssr_base_free": False, "pssr_live_fov": False, "pssr_cb_sil": False, "pssr_tonemap_bridge": False, "pssr_hlx": False, "rr_mode": False, "rr_step": False, "rr_bounds": False, "rr_upsampling": False, "rr_tier": False, "dmem_range_1000000000": False, "dmem_range_8000000000": False, "dmem_range_2000000000": False})  # no helper or Kyty in the test's folder
             helper = os.path.join(self.root, "hlx-helper.so")
             with open(helper, "wb") as fh:
                 fh.write(b"\0" * 100 + main.HLX_VULKAN_MARK + b" (HelixSR)\0")
             saved_helper, main.HLX_HELPER = main.HLX_HELPER, helper
             try:
-                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "exact_inputs": False, "fg_flow_direct": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "vblank_follow": False, "display_pace": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "fallback_tick": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False, "native_pssr": False, "pssr_base": False, "trinity": False, "mako_fg": False, "fg_pace": False, "pad_glyphs": False, "pssr_live": False, "pssr_base_free": False, "pssr_live_fov": False, "pssr_cb_sil": False, "pssr_tonemap_bridge": False, "pssr_hlx": True, "rr_mode": True, "rr_step": True, "rr_bounds": True, "rr_upsampling": True, "rr_tier": True, "dmem_range_1000000000": True, "dmem_range_8000000000": True, "dmem_range_2000000000": True})
+                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "exact_inputs": False, "fg_flow_direct": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "vrr_tell": False, "vblank_follow": False, "display_pace": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "fallback_tick": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False, "native_pssr": False, "pssr_base": False, "trinity": False, "mako_fg": False, "fg_pace": False, "pad_glyphs": False, "pssr_live": False, "pssr_base_free": False, "pssr_live_fov": False, "pssr_cb_sil": False, "pssr_tonemap_bridge": False, "pssr_hlx": True, "rr_mode": True, "rr_step": True, "rr_bounds": True, "rr_upsampling": True, "rr_tier": True, "dmem_range_1000000000": True, "dmem_range_8000000000": True, "dmem_range_2000000000": True})
             finally:
                 main.HLX_HELPER = saved_helper
             emu = os.path.join(self.root, "kyty_emulator")

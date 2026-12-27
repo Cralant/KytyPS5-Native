@@ -10,6 +10,7 @@
 #include "common/singleton.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "kernel/barrier.h"
 #include "kernel/eventFlag.h"
 #include "kernel/eventQueue.h"
 #include "kernel/fileSystem.h"
@@ -2377,7 +2378,7 @@ int64_t KYTY_SYSV_ABI recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 int KYTY_SYSV_ABI inet_pton(int af, const char* src, void* dst) {
 	PRINT_NAME();
 
-	const int result = Network::Net::NetInetPton(af, src, dst);
+	const int result = Network::Net::InetPton(af, src, dst);
 	if (result < 0) {
 		*GetErrorAddr() = Network::NetToPosix(result);
 		return -1;
@@ -2388,9 +2389,16 @@ int KYTY_SYSV_ABI inet_pton(int af, const char* src, void* dst) {
 const char* KYTY_SYSV_ABI inet_ntop(int af, const void* src, char* dst, uint32_t size) {
 	PRINT_NAME();
 
+	constexpr int GUEST_AF_INET6 = 28;
+
 	const char* result = Network::Net::NetInetNtop(af, src, dst, size);
 	if (result == nullptr) {
 		*GetErrorAddr() = (af == 2 ? POSIX_ENOSPC : POSIX_EAFNOSUPPORT);
+	} else if (af == GUEST_AF_INET6) {
+		// A PS5 (12.70) fills the room behind an IPv6 text with zeros, and leaves it alone behind an IPv4 one (ionut27001,
+		// AnyPS5 PR 7539).
+		const size_t used = std::strlen(dst) + 1;
+		std::memset(dst + used, 0, size - used);
 	}
 
 	return result;
@@ -2445,6 +2453,9 @@ int KYTY_SYSV_ABI UmtxOp(volatile void* address, int operation, uint64_t value,
 
 	EXIT_NOT_IMPLEMENTED(uaddr != nullptr);
 
+	// A value that already differs is a wait that is over: 0 here, where the sceKernelSyncOnAddress calls say EAGAIN.
+	const auto wait_result = [](int answer) { return POSIX_CALL(answer == LibKernel::KERNEL_ERROR_EAGAIN ? OK : answer); };
+
 	switch (operation) {
 		case UMTX_OP_WAIT:
 			if (timeout != nullptr) {
@@ -2458,11 +2469,11 @@ int KYTY_SYSV_ABI UmtxOp(volatile void* address, int operation, uint64_t value,
 				const auto timeout_ns = duration.tv_sec > (max_ns - duration.tv_nsec) / 1000000000
 				                            ? max_ns
 				                            : duration.tv_sec * 1000000000 + duration.tv_nsec;
-				return POSIX_CALL(LibKernel::SyncOnAddress::Wait64(
+				return wait_result(LibKernel::SyncOnAddress::Wait64(
 				    static_cast<volatile uint64_t*>(address), value, std::chrono::nanoseconds(timeout_ns),
 				    LibKernel::KernelPollPendingSignalsForCurrentThread));
 			}
-			return POSIX_CALL(LibKernel::SyncOnAddress::Wait64(
+			return wait_result(LibKernel::SyncOnAddress::Wait64(
 			    static_cast<volatile uint64_t*>(address), value, nullptr,
 			    LibKernel::KernelPollPendingSignalsForCurrentThread));
 		case UMTX_OP_WAKE:
@@ -2540,8 +2551,16 @@ LIB_DEFINE(InitLibKernel_1_Posix) {
 	LIB_FUNC("ttHNfU+qDBU", Posix::pthread_mutex_init);
 	LIB_FUNC("dQHWEsJtoE4", Posix::pthread_mutexattr_init);
 	LIB_FUNC("mDmgMOGVUqg", Posix::pthread_mutexattr_settype);
+	LIB_FUNC("GZFlI7RhuQo", Posix::pthread_mutexattr_gettype);
 	LIB_FUNC("5txKfcMUAok", Posix::pthread_mutexattr_setprotocol);
 	LIB_FUNC("HF7lK46xzjY", Posix::pthread_mutexattr_destroy);
+	LIB_FUNC("ZsXLFtd2jqQ", Posix::pthread_barrier_init);
+	LIB_FUNC("+Pqub9HZCPo", Posix::pthread_barrier_destroy);
+	LIB_FUNC("CawZgCYqXWk", Posix::pthread_barrier_wait);
+	LIB_FUNC("4nqCnLJSvck", Posix::pthread_barrierattr_init);
+	LIB_FUNC("AsCQCYTbe80", Posix::pthread_barrierattr_destroy);
+	LIB_FUNC("a5JZMyjFV68", Posix::pthread_barrierattr_getpshared);
+	LIB_FUNC("jqrGJJxFhmU", Posix::pthread_barrierattr_setpshared);
 	LIB_FUNC("ltCfaGr2JGE", Posix::pthread_mutex_destroy);
 	LIB_FUNC("mkx2fVhNMsg", Posix::pthread_cond_broadcast);
 	LIB_FUNC("2MOy+rUfuhQ", Posix::pthread_cond_signal);
@@ -3597,7 +3616,12 @@ LIB_DEFINE(InitLibKernel_1_Pthread) {
 	LIB_FUNC("smWEktiyyG0", LibKernel::PthreadMutexattrDestroy);
 	LIB_FUNC("F8bUHwAG284", LibKernel::PthreadMutexattrInit);
 	LIB_FUNC("iMp8QpE+XO4", LibKernel::PthreadMutexattrSettype);
+	LIB_FUNC("gquEhBrS2iw", LibKernel::PthreadMutexattrGettype);
 	LIB_FUNC("1FGvU0i9saQ", LibKernel::PthreadMutexattrSetprotocol);
+
+	LIB_FUNC("5dgOEPsEGqw", LibKernel::PthreadBarrierInit);
+	LIB_FUNC("HudB2Jv2MPY", LibKernel::PthreadBarrierDestroy);
+	LIB_FUNC("t9vVyTglqHQ", LibKernel::PthreadBarrierWait);
 
 	LIB_FUNC("aI+OeCz8xrQ", LibKernel::PthreadSelf);
 	LIB_FUNC("EotR8a3ASf4", LibKernel::PthreadSelf);

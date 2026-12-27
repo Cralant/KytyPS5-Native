@@ -141,7 +141,7 @@ void GuestGpu::Submit(std::span<const uint32_t> commands, uint64_t flip_watermar
 void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands) {
 	EXIT_IF(commands.empty());
 
-	EXIT_NOT_IMPLEMENTED(queue < ComputeQueueBase || queue >= ComputeQueueBase + ComputeQueueCount);
+	EXIT_NOT_IMPLEMENTED(!IsGuestComputeQueue(queue));
 
 	const auto compute_queue = queue - ComputeQueueBase;
 	Submission submission;

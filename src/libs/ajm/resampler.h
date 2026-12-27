@@ -24,9 +24,7 @@ public:
 			return AJM_RESULT_INVALID_PARAMETER;
 		}
 		if ((flags & AJM_RESAMPLE_FLAG_RESET) != 0) {
-			m_pcm.clear();
-			m_position = 0;
-			m_end      = false;
+			Restart();
 		}
 		if ((flags & AJM_RESAMPLE_FLAG_IGNORE_RATIO_PARAMETER) == 0) {
 			m_ratio  = ratio;
@@ -34,6 +32,13 @@ public:
 		}
 		m_end |= (flags & AJM_RESAMPLE_FLAG_END) != 0;
 		return OK;
+	}
+
+	// The samples held are gone, and the end that was said (AJM_RESAMPLE_FLAG_END) is forgotten. The ratio stays.
+	void Restart() {
+		m_pcm.clear();
+		m_position = 0;
+		m_end      = false;
 	}
 
 	[[nodiscard]] AjmSidebandResampleInfo GetInfo() const {
@@ -45,9 +50,11 @@ public:
 		return info;
 	}
 
+	// `whole_jobs`: a job gives every sample that lies inside its input, also those behind the last frame of it, which is then repeated as at the end of a stream.
+	// Without it they wait for the frame that the next job brings.
 	AjmDecodeResult Decode(AjmDecoder& decoder, uint64_t flags, const void* input,
 	                       size_t input_size, void* output, size_t output_size,
-	                       bool multiple_frames, AjmGaplessState* gapless) {
+	                       bool multiple_frames, AjmGaplessState* gapless, bool whole_jobs = false) {
 		auto result = decoder.MakeResult();
 		if (result.format.channel_num == 0) {
 			return decoder.Decode(input, input_size, output, output_size, multiple_frames, gapless);
@@ -101,7 +108,7 @@ public:
 					}
 					continue;
 				}
-				if (!m_end || m_position >= Samples()) {
+				if ((!m_end && !whole_jobs) || m_position >= Samples()) {
 					if (!m_end && !stop_decoding && (gapless == nullptr || !gapless->IsEnd())) {
 						result.result |= AJM_RESULT_PARTIAL_INPUT;
 					}

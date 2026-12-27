@@ -38,7 +38,7 @@ struct Audio3dInternal {
 	Audio3dData*          data                        = nullptr;
 	Common::Mutex*        data_mutex                  = nullptr;
 	uint64_t              data_delay                  = 0;
-	Semaphore::KernelSema playback_sema               = nullptr;
+	Semaphore::KernelSema playback_sema               = Semaphore::KERNEL_SEMA_INVALID;
 	Audio3dOpenParameters params                      = {};
 	int                   user_id                     = 0;
 	float                 late_reverb_level           = 0.0f;
@@ -144,7 +144,7 @@ int KYTY_SYSV_ABI Audio3dPortOpen(int user_id, const Audio3dOpenParameters* para
 
 	EXIT_IF(g_ports[port].data != nullptr);
 	EXIT_IF(g_ports[port].data_mutex != nullptr);
-	EXIT_IF(g_ports[port].playback_sema != nullptr);
+	EXIT_IF(g_ports[port].playback_sema != Semaphore::KERNEL_SEMA_INVALID);
 
 	g_ports[port].data       = new Audio3dData[parameters->queue_depth];
 	g_ports[port].data_index = 0;

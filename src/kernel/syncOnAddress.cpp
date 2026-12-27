@@ -1,49 +1,34 @@
 #include "kernel/syncOnAddress.h"
 
+#include "common/hostException.h"
 #include "common/threads.h"
+#include "kernel/waitSlot.h"
 #include "libs/errno.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <climits>
 #include <cstdint>
-#include <list>
-#include <memory>
 #include <mutex>
-#include <unordered_map>
-
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
-#include <cerrno>
-#include <linux/futex.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
 
 namespace Libs::LibKernel::SyncOnAddress {
 
 namespace {
 
-// Between looks for a pending guest signal (Common::GuestWaitSliceMicros).
-static uint32_t SignalPollMicros() {
-	return Common::GuestWaitSliceMicros();
-}
-
 using Clock = std::chrono::steady_clock;
 
-template <typename T>
-[[nodiscard]] bool IsValidWaitAddress(const volatile T* address) {
-	return address != nullptr && (reinterpret_cast<uintptr_t>(address) & (alignof(T) - 1u)) == 0;
-}
-
 // The top four address bits carry the wait's width in the console's system call.
-[[nodiscard]] bool IsWaitAddressInRange(const volatile void* address) {
-	return (reinterpret_cast<uintptr_t>(address) >> 60u) == 0;
+[[nodiscard]] bool IsWaitAddress(const volatile void* address) {
+	return address != nullptr && (reinterpret_cast<uintptr_t>(address) >> 60u) == 0;
 }
 
+// One load, at any alignment, as the console does it: a title may wait on a misaligned value, which C++ has no atomic
+// load for. (An x86 load is an acquire. Across a cache line it can tear, the console's as well.)
 template <typename T>
-[[nodiscard]] T ReadWord(const volatile T* address) {
-	return __atomic_load_n(address, __ATOMIC_ACQUIRE);
+[[nodiscard]] T ReadValue(const volatile T* address) {
+	T value;
+	asm volatile("mov %1, %0" : "=q"(value) : "m"(*address) : "memory");
+	return value;
 }
 
 struct WaitDeadline {
@@ -52,24 +37,9 @@ struct WaitDeadline {
 };
 
 [[nodiscard]] WaitDeadline MakeDeadline(std::chrono::nanoseconds timeout) {
-	const auto now = Clock::now();
+	const auto now       = Clock::now();
 	const auto remaining = Clock::time_point::max() - now;
 	return {true, timeout >= remaining ? Clock::time_point::max() : now + timeout};
-}
-
-[[nodiscard]] uint32_t GetWaitSliceMicros(const WaitDeadline& deadline, bool first_wait) {
-	if (!deadline.finite) {
-		return SignalPollMicros();
-	}
-
-	const auto now = Clock::now();
-	if (now >= deadline.end) {
-		return first_wait ? 0u : UINT32_MAX;
-	}
-
-	const auto remaining =
-	    std::chrono::ceil<std::chrono::microseconds>(deadline.end - now).count();
-	return static_cast<uint32_t>(std::min<int64_t>(remaining, SignalPollMicros()));
 }
 
 void PollSignals(signal_poll_func_t signal_poll) {
@@ -78,238 +48,189 @@ void PollSignals(signal_poll_func_t signal_poll) {
 	}
 }
 
-// Sleepers per address bucket, for HasWaiters. 8-byte granules so a 64-bit wait and the store to
-// either of its words share a bucket.
-std::atomic<uint32_t> g_waiters[1024];
+// The threads that wait, in the order they came, each under the very address it waits on: a wake releases waits on its own
+// address only, whatever their width, and never one on a neighbouring byte. (A futex on the title's memory cannot do that:
+// it is an aligned 32-bit word, so bytes share one and a 64-bit value does not fit.)
+//
+// No wake is lost: a wait queues itself first and looks at the value then, all of it. A store that comes with its wake is
+// either seen by that look, or its wake finds the wait in the queue.
+struct Waiter {
+	explicit Waiter(const volatile void* address): address(reinterpret_cast<uintptr_t>(address)) {}
 
-std::atomic<uint32_t>& WaiterCount(volatile void* address) {
-	const auto granule = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(address) >> 3u);
-	return g_waiters[(granule * 0x9e3779b1u) >> 22u];
-}
-
-struct CountedWaiter {
-	std::atomic<uint32_t>& count;
-	explicit CountedWaiter(volatile void* address): count(WaiterCount(address)) { count.fetch_add(1, std::memory_order_seq_cst); }
-	~CountedWaiter() { count.fetch_sub(1, std::memory_order_release); }
-	CountedWaiter(const CountedWaiter&)            = delete;
-	CountedWaiter& operator=(const CountedWaiter&) = delete;
+	const uintptr_t address;
+	WaitSlot        slot;
+	// Under the queue's lock:
+	Waiter*  previous = nullptr;
+	Waiter*  next     = nullptr;
+	bool     queued   = false;
+	uint64_t number   = 0; // of all that ever waited in this queue
+	uint64_t last     = 0; // released: the number of the last one that had come by then
+	// The thread's own, for LeaveWaits: a wait it was in when a guest signal's handler began this one.
+	Waiter* outer = nullptr;
 };
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+// The calling thread's innermost wait. Changed with the guest signal held off, or while the node is still there.
+constinit thread_local Waiter* t_waiting = nullptr;
 
-// The compare and the sleep are one step in the futex, so no wake is lost, and a raised exception comes
-// as a host signal, which ends the sleep: it sleeps the whole wait, not in slices that would leave gaps a
-// wake of an unchanged value could fall into.
-template <typename T>
-int WaitLinux(volatile T* address, T expected, const WaitDeadline& deadline,
-              signal_poll_func_t signal_poll) {
-	const CountedWaiter counted(address);
+// The waits in all queues together, counted like those of each (Queue::waits) and at the same moments. Nearly every label the
+// GPU writes is woken for while nobody waits anywhere, and labels lie all over: the count of a label's own queue is then
+// seldom in the cache, this one stays there from label to label.
+struct alignas(64) AllWaits {
+	std::atomic<uint32_t> count {0};
+};
+AllWaits g_all_waits;
 
-	// A futex is a 32-bit word: a 64-bit wait sleeps on its low half, a byte or halfword wait on the word
-	// holding it.
-	auto* word = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(address) & ~uintptr_t {3});
+// Bound: a fixed number of queues, shared by the addresses that hash to them; a waiter lives on its thread's stack.
+struct alignas(64) Queue {
+	// The waits in the queue, each from before it looks at the value the last time: a wake that finds 0 has nothing to do.
+	std::atomic<uint32_t> waits {0};
+	std::mutex            mutex;
+	uint64_t              number = 0;
+	Waiter*               first  = nullptr;
+	Waiter*               last   = nullptr;
 
-	for (;;) {
-		const uint32_t word_value = sizeof(T) >= sizeof(uint32_t) ? static_cast<uint32_t>(expected)
-		                                                          : __atomic_load_n(word, __ATOMIC_ACQUIRE);
-		if (ReadWord(address) != expected) {
-			return OK;
-		}
-
-		timespec  remaining {};
-		timespec* timeout = nullptr;
-		if (deadline.finite) {
-			const auto now = Clock::now();
-			if (now >= deadline.end) {
-				return KERNEL_ERROR_ETIMEDOUT;
-			}
-			const auto nanos  = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.end - now).count();
-			remaining.tv_sec  = static_cast<time_t>(nanos / 1000000000);
-			remaining.tv_nsec = static_cast<long>(nanos % 1000000000);
-			timeout           = &remaining;
-		}
-
-		const long result = syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, word_value, timeout, nullptr, 0);
-		if (result == 0) {
-			return OK;
-		}
-		const int wait_error = errno;
-		if (wait_error == EAGAIN) {
-			if constexpr (sizeof(T) >= sizeof(uint32_t)) {
-				return OK;
-			}
-			// The word changed: it may be a neighbour of the waited byte or halfword.
-			continue;
-		}
-		if (wait_error != ETIMEDOUT && wait_error != EINTR) {
-			return KERNEL_ERROR_EINVAL;
-		}
-		PollSignals(signal_poll);
+	void Append(Waiter* waiter) {
+		waiter->previous                       = last;
+		(last != nullptr ? last->next : first) = waiter;
+		last                                   = waiter;
+		waiter->number                            = ++number;
+		waiter->queued                            = true;
+		waits.fetch_add(1, std::memory_order_seq_cst);
+		g_all_waits.count.fetch_add(1, std::memory_order_seq_cst);
 	}
+	void Remove(Waiter* waiter) {
+		(waiter->previous != nullptr ? waiter->previous->next : first) = waiter->next;
+		(waiter->next != nullptr ? waiter->next->previous : last)      = waiter->previous;
+		waiter->queued                                                 = false;
+		waits.fetch_sub(1, std::memory_order_release);
+		g_all_waits.count.fetch_sub(1, std::memory_order_release);
+	}
+};
+
+Queue g_queues[1024];
+
+// By 8-byte granule: the bytes of one share a queue.
+Queue& QueueOf(uintptr_t address) {
+	return g_queues[(static_cast<uint32_t>(address >> 3u) * 0x9e3779b1u) >> 22u];
 }
 
-int WakeLinux(volatile void* address, int32_t count) {
-	// The legacy FUTEX_WAKE path may wake one waiter when count is zero.
-	if (count == 0) {
-		return 0;
-	}
+// A queue's lock. The console's queues are in its kernel, where no signal handler of the title runs: here one is held off
+// while the lock is held, as it could wait for a thread that needs this very queue. Guest memory is not touched under it
+// either: a page fault may have to wait for the GPU's thread, which wakes through here.
+class QueueLock {
+public:
+	explicit QueueLock(Queue& queue): m_lock(queue.mutex) {}
+	QueueLock(const QueueLock&)            = delete;
+	QueueLock& operator=(const QueueLock&) = delete;
 
-	const auto result = syscall(SYS_futex, reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(address) & ~uintptr_t {3}),
-	                            FUTEX_WAKE_PRIVATE, count, nullptr, nullptr, 0);
-	return result < 0 ? KERNEL_ERROR_EINVAL : static_cast<int>(result);
-}
-
+private:
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	Common::HostException::GuestSignalDispatchBlock m_block; // first: blocked before the lock, unblocked after it
 #endif
-
-struct PortableWaiter {
-	Common::CondVar condition;
-	bool            wake_requested = false;
+	std::lock_guard<std::mutex> m_lock;
 };
 
-struct PortableAddressEntry {
-	Common::Mutex              mutex;
-	std::list<PortableWaiter*> waiters;
-};
-
-struct PortableAddressRegistry {
-	std::mutex                                                           mutex;
-	std::unordered_map<uintptr_t, std::shared_ptr<PortableAddressEntry>> entries;
-};
-
-PortableAddressRegistry& GetPortableRegistry() {
-	static PortableAddressRegistry registry;
-	return registry;
-}
-
-std::shared_ptr<PortableAddressEntry> RegisterPortableWaiter(volatile void*  address,
-                                                             PortableWaiter* waiter) {
-	auto&           registry = GetPortableRegistry();
-	std::lock_guard registry_lock(registry.mutex);
-	auto&           entry = registry.entries[reinterpret_cast<uintptr_t>(address)];
-	if (!entry) {
-		entry = std::make_shared<PortableAddressEntry>();
-	}
-	entry->mutex.Lock();
-	entry->waiters.push_back(waiter);
-	return entry;
-}
-
-void UnregisterPortableWaiter(volatile void*                               address,
-                              const std::shared_ptr<PortableAddressEntry>& entry,
-                              PortableWaiter*                              waiter) {
-	entry->waiters.remove(waiter);
-	const bool empty = entry->waiters.empty();
-	entry->mutex.Unlock();
-	if (!empty) {
-		return;
-	}
-
-	auto&           registry = GetPortableRegistry();
-	std::lock_guard registry_lock(registry.mutex);
-	entry->mutex.Lock();
-	const auto it = registry.entries.find(reinterpret_cast<uintptr_t>(address));
-	if (it != registry.entries.end() && it->second == entry && entry->waiters.empty()) {
-		registry.entries.erase(it);
-	}
-	entry->mutex.Unlock();
-}
-
-template <typename T>
-int WaitPortable(volatile T* address, T expected, const WaitDeadline& deadline,
-                 signal_poll_func_t signal_poll) {
-	PortableWaiter waiter;
-	auto           entry      = RegisterPortableWaiter(address, &waiter);
-	bool           first_wait = true;
-	int            result     = OK;
-
-	while (ReadWord(address) == expected && !waiter.wake_requested) {
-		const auto slice_micros = GetWaitSliceMicros(deadline, first_wait);
-		if (slice_micros == UINT32_MAX) {
-			result = KERNEL_ERROR_ETIMEDOUT;
-			break;
-		}
-		if (slice_micros == 0) {
-			result = KERNEL_ERROR_ETIMEDOUT;
-			break;
-		}
-
-		(void)waiter.condition.WaitFor(&entry->mutex, slice_micros);
-		entry->mutex.Unlock();
-		PollSignals(signal_poll);
-		entry->mutex.Lock();
-
-		if (deadline.finite && Clock::now() >= deadline.end && ReadWord(address) == expected &&
-		    !waiter.wake_requested) {
-			result = KERNEL_ERROR_ETIMEDOUT;
-			break;
-		}
-		first_wait = false;
-	}
-
-	UnregisterPortableWaiter(address, entry, &waiter);
-	return result;
-}
-
-int WakePortable(volatile void* address, int32_t count) {
-	if (count == 0) {
+// Releases up to `count` waits whose address is in [first, end), which is within one granule, and whose number is not above
+// `last`.
+int Release(uintptr_t first, uintptr_t end, int32_t count, uint64_t last = UINT64_MAX) {
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	if (g_all_waits.count.load(std::memory_order_relaxed) == 0) {
 		return 0;
 	}
-	auto&            registry = GetPortableRegistry();
-	std::unique_lock registry_lock(registry.mutex);
-	const auto       it = registry.entries.find(reinterpret_cast<uintptr_t>(address));
-	if (it == registry.entries.end()) {
+	Queue& queue = QueueOf(first);
+	if (queue.waits.load(std::memory_order_relaxed) == 0) {
 		return 0;
 	}
-	auto entry = it->second;
-	entry->mutex.Lock();
-	registry_lock.unlock();
-
-	int32_t woken = 0;
-	for (auto* waiter: entry->waiters) {
-		if (!waiter->wake_requested) {
-			waiter->wake_requested = true;
-			waiter->condition.Signal();
-			if (++woken == count) {
-				break;
-			}
+	int             woken = 0;
+	WaitWakes       wakes;
+	const QueueLock lock(queue);
+	for (Waiter* waiter = queue.first; waiter != nullptr && woken < count;) {
+		Waiter* const next = waiter->next;
+		if (waiter->address >= first && waiter->address < end && waiter->number <= last) {
+			waiter->last = queue.number;
+			queue.Remove(waiter);
+			woken++;
+			wakes.Release(&waiter->slot); // (its thread may be gone after this)
 		}
+		waiter = next;
 	}
-	entry->mutex.Unlock();
 	return woken;
 }
 
-template <typename T>
-int WaitImpl(volatile T* address, T expected, const WaitDeadline& deadline,
-             signal_poll_func_t signal_poll) {
-	if (!IsValidWaitAddress(address)) {
-		return KERNEL_ERROR_EINVAL;
+// True when released, false at the deadline.
+bool SleepUntil(WaitSlot* slot, const WaitDeadline& deadline, signal_poll_func_t signal_poll) {
+	for (;;) {
+		bool released = false;
+		if (deadline.finite) {
+			const auto now = Clock::now();
+			if (now >= deadline.end) {
+				return slot->Released();
+			}
+			const auto left = std::chrono::ceil<std::chrono::microseconds>(deadline.end - now).count();
+			released        = slot->Sleep(static_cast<uint32_t>(std::min<int64_t>(left, Common::GuestWaitSliceMicros())));
+		} else {
+			released = EndlessSleep(slot);
+		}
+		if (released) {
+			return true;
+		}
+		PollSignals(signal_poll);
 	}
-	if (!IsWaitAddressInRange(address)) {
-		return KERNEL_ERROR_EFAULT;
+}
+
+template <typename T>
+int WaitQueued(volatile T* address, T expected, const WaitDeadline& deadline, signal_poll_func_t signal_poll) {
+	if (ReadValue(address) != expected) {
+		return KERNEL_ERROR_EAGAIN;
 	}
 
-	int result = OK;
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
-	result = WaitLinux(address, expected, deadline, signal_poll);
-#else
-	result = WaitPortable(address, expected, deadline, signal_poll);
-#endif
+	Waiter waiter(address);
+	Queue& queue = QueueOf(waiter.address);
+	{
+		const QueueLock lock(queue);
+		waiter.outer = t_waiting;
+		t_waiting    = &waiter;
+		queue.Append(&waiter);
+	}
+
+	const bool differs = ReadValue(address) != expected;
+	if (!differs && SleepUntil(&waiter.slot, deadline, signal_poll)) {
+		t_waiting = waiter.outer;
+		std::atomic_signal_fence(std::memory_order_seq_cst); // before the node goes
+		return OK;
+	}
+	{
+		const QueueLock lock(queue);
+		t_waiting = waiter.outer;
+		if (waiter.queued) {
+			queue.Remove(&waiter);
+			return differs ? KERNEL_ERROR_EAGAIN : KERNEL_ERROR_ETIMEDOUT;
+		}
+	}
+	if (differs) {
+		// It never slept: the wake it got meanwhile was for the next of those that waited here then.
+		(void)Release(waiter.address, waiter.address + 1, 1, waiter.last);
+		return KERNEL_ERROR_EAGAIN;
+	}
+	return OK;
+}
+
+template <typename T>
+int WaitImpl(volatile T* address, T expected, const WaitDeadline& deadline, signal_poll_func_t signal_poll) {
+	if (!IsWaitAddress(address)) {
+		return KERNEL_ERROR_EFAULT;
+	}
+	const int result = WaitQueued(address, expected, deadline, signal_poll);
 	PollSignals(signal_poll);
 	return result;
 }
 
-// The timeout goes in and out: what is left of it after a wake, 0 after a timeout. A timeout of 0 has
-// already passed: the wait times out without looking at the value.
+// The timeout goes in and out: what is left of it after a wake, 0 after a timeout, as it was when the value differs. A
+// timeout of 0 has already passed: the wait times out without looking at the value or its address.
 template <typename T>
 int WaitMicros(volatile T* address, T expected, uint32_t* timeout_micros, signal_poll_func_t signal_poll) {
 	if (timeout_micros == nullptr) {
 		return WaitImpl(address, expected, WaitDeadline {}, signal_poll);
-	}
-	if (!IsValidWaitAddress(address)) {
-		return KERNEL_ERROR_EINVAL;
-	}
-	if (!IsWaitAddressInRange(address)) {
-		return KERNEL_ERROR_EFAULT;
 	}
 	if (*timeout_micros == 0) {
 		return KERNEL_ERROR_ETIMEDOUT;
@@ -348,23 +269,31 @@ int Wait64(volatile uint64_t* address, uint64_t expected, std::chrono::nanosecon
 	return WaitImpl(address, expected, MakeDeadline(timeout), signal_poll);
 }
 
-bool HasWaiters(volatile void* address) {
-	std::atomic_thread_fence(std::memory_order_seq_cst);
-	return WaiterCount(address).load(std::memory_order_relaxed) != 0;
+int Wake(volatile void* address, int32_t count) {
+	const auto first = reinterpret_cast<uintptr_t>(address);
+	// 0 and below wake one, as 1 does.
+	return first == 0 ? 0 : Release(first, first + 1, std::max(count, 1));
 }
 
-int Wake(volatile void* address, int32_t count) {
-	if (address == nullptr || count < 0) {
-		return KERNEL_ERROR_EINVAL;
-	}
-	if ((reinterpret_cast<uintptr_t>(address) >> 63u) != 0) {
-		return 0;
-	}
+void WakeStoredWord(volatile void* address) {
+	const auto word = reinterpret_cast<uintptr_t>(address) & ~uintptr_t {3};
+	(void)Release(word, word + 4, INT32_MAX);
+}
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
-	return WakeLinux(address, count);
-#endif
-	return WakePortable(address, count);
+bool HasWaiters(volatile void* address) {
+	return QueueOf(reinterpret_cast<uintptr_t>(address)).waits.load(std::memory_order_seq_cst) != 0;
+}
+
+void LeaveWaits() {
+	while (t_waiting != nullptr) {
+		Waiter* const   waiter = t_waiting;
+		Queue&          queue  = QueueOf(waiter->address);
+		const QueueLock lock(queue);
+		if (waiter->queued) {
+			queue.Remove(waiter);
+		}
+		t_waiting = waiter->outer;
+	}
 }
 
 } // namespace Libs::LibKernel::SyncOnAddress

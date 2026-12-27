@@ -103,6 +103,21 @@ static void MountSandboxDirs() {
 			MountOrCreateDir("_Data/" + title_id, "/SYSTEM_ROOT/data");
 		}
 	}
+
+	// KYTY_DEVLOG=1 (off by default): /devlog/app, where a title built with its logs on writes them (PPSA07631, PPSA01341 name it), as the
+	// folder _DevLog/<TITLE_ID>, emptied at every start and bounded (FileSystem::MountDevLog). Without it the title's open fails, which some
+	// may not expect. Off because a title that finds the folder starts to write to it: disk traffic while the game streams.
+	if (const char* v = std::getenv("KYTY_DEVLOG"); v != nullptr && v[0] == '1') {
+		// The folder is deleted first: the ID must be a plain name.
+		const bool plain = std::ranges::all_of(title_id, [](char c) {
+			return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '-';
+		});
+		const std::string folder = "_DevLog/" + title_id;
+		const bool        done   = plain && Libs::LibKernel::FileSystem::MountDevLog(folder);
+		Log::WriteToConsoleAndLog(done ? fmt::format("KYTY_DEVLOG: /devlog/app is {}, emptied, at most {} MiB written in this run\n", folder,
+		                                             Libs::LibKernel::FileSystem::DevLogMaxBytes >> 20u)
+		                               : fmt::format("KYTY_DEVLOG: no /devlog/app: {} cannot be used\n", folder));
+	}
 }
 
 // The app overlay (KYTY_APP0_OVERLAY, on by default, =0 turns it off): files in the folder <TITLE_ID>.overlay beside

@@ -5,6 +5,7 @@
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #endif
 
@@ -19,6 +20,11 @@ using wait_poll_func_t = void (*)();
 // the wait, so a wait sleeps until it is signalled or times out (a slice of an hour; a wait that wakes on every
 // slice costs a context switch for nothing, ~100 a second per idle guest thread). KYTY_GUEST_WAIT_SLICE_US=<us> sets it.
 uint32_t GuestWaitSliceMicros();
+
+// A guest wait without a timeout sleeps without one in the host's kernel too. KYTY_WAIT_NO_TIMER=0, read once: it asks for the
+// slice of an hour, for which the kernel arms and cancels a timer around every sleep. False on Windows, where the slices
+// dispatch the guest signals, and when KYTY_GUEST_WAIT_SLICE_US asks for slices.
+bool GuestWaitWithoutTimer();
 
 namespace Thread {
 
@@ -73,8 +79,14 @@ public:
 	void Signal();
 	void SignalAll();
 #else
-	void Signal() { m_cv.notify_one(); }
-	void SignalAll() { m_cv.notify_all(); }
+	void Signal() {
+		std::lock_guard lock(m_sleepers->mutex);
+		m_sleepers->cv.notify_one();
+	}
+	void SignalAll() {
+		std::lock_guard lock(m_sleepers->mutex);
+		m_sleepers->cv.notify_all();
+	}
 #endif
 
 	static void SetWaitPollCallback(wait_poll_func_t callback);
@@ -86,7 +98,16 @@ private:
 	// A CONDITION_VARIABLE, whose initial state is zero.
 	void* m_cv = nullptr;
 #else
-	std::condition_variable_any m_cv;
+	// What std::condition_variable_any does, for any mutex, but a thread canceled in the wait leaves nothing locked: neither
+	// `mutex` of the call, nor the one in here. The last thread to leave a wait may outlive the CondVar.
+	struct Sleepers {
+		std::mutex              mutex;
+		std::condition_variable cv;
+	};
+	static void Canceled(void* arg);
+	bool        Sleep(Mutex* mutex, const uint32_t* micros);
+
+	std::shared_ptr<Sleepers> m_sleepers = std::make_shared<Sleepers>();
 #endif
 };
 

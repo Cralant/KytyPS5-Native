@@ -899,6 +899,26 @@ void TestPlanCondExec() {
 		s.Run(Cat({CondExec(Cat({Draw(), CondExec(Draw()), Draw()})), Draw()}));
 		Check(s.Kinds() == std::vector<K> {K::Segment}, "nothing cut in either range: as written");
 	}
+	{
+		// An address that is still null: the five dwords alone go through the translator, which leaves them out
+		// (native_gpu_pm4_translator, TestCondExecRecount); none of them is in a segment the CP runs from the title's memory.
+		const std::vector<uint32_t> two = Cat({Draw(), Draw()});
+		for (const uint32_t count: {static_cast<uint32_t>(two.size()), 0u}) {
+			PlanScan   s;
+			const auto top = Cat({Draw(), {Pkt3(0x22, 4), 0, 0, 0, count}, two, Draw()});
+			s.Run(top);
+			Check(s.P().refuse == SF::Refuse::None && s.Kinds() == std::vector<K> {K::Segment, K::Packet, K::Segment}, "a null address: its packet is cut");
+			Check(s.P().items[0].dw == 3 && s.P().items[1].va == kTop + 12 && s.P().items[1].dw == 5 && !s.P().items[1].cond &&
+			          s.P().items[2].va == kTop + 32 && s.P().items[2].dw == two.size() + 3,
+			      "the range and what follows are one segment, without the COND_EXEC");
+		}
+		// Inside another's range: the outer one goes through the translator with it.
+		PlanScan   s;
+		const auto top = Cat({CondExec(Cat({Draw(), {Pkt3(0x22, 4), 0, 0, 0, 3}, Draw()})), Draw()});
+		s.Run(top);
+		Check(s.Kinds() == std::vector<K> {K::Packet, K::Segment} && s.P().items[0].cond && s.P().items[0].dw == 16 && s.Stream() == top,
+		      "a null address in a range: one cut of the outer one");
+	}
 	const auto end = std::vector<uint32_t> {0xffff1000u};
 	{
 		// An IB call in a range: its target runs where the CP would call it, inside the range.

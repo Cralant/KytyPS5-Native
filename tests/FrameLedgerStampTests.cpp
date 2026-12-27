@@ -85,11 +85,11 @@ struct Result {
 		return g;
 	}
 };
-Result Translate(const Words& dcb, bool compute_queue = false, bool accept = true) {
+Result Translate(const Words& dcb, bool compute_queue = false, bool accept = true, bool fence = true) {
 	Pm4Translator t;
 	Oracle        o;
 	t.SetNativeLabels(&o, 0x400000fff410ull);
-	t.SetFenceAddress(0x2000001000ull);
+	if (fence) t.SetFenceAddress(0x2000001000ull);
 	t.SetSource({SourcePiece {0, static_cast<uint32_t>(dcb.size()), 0x10000}});
 	Result r;
 	{
@@ -372,6 +372,15 @@ void StampTests() {
 		const Result r = Translate(Dispatch(kTaa, 100));
 		Check(r.shader == kTaa && r.data == std::array<uint32_t, 6> {11, 12, 13, 14, 15, 16}, "the title's values are back");
 		Check(Stamps(r) == (on ? 1u : 0u), "stamped");
+	}
+	{ // No fence address: the barriers around the upscaler's passes would be empty, so nothing of it goes in and the title's pass stays.
+		g_up.hit                    = true;
+		g_up.boundary.id            = 5;
+		g_up.boundary.skip_dispatch = true;
+		g_up.boundary.after         = Dispatch(0x999900, 50);
+		const auto g                = Translate(frame, false, true, false).Groups();
+		Check(g.size() == 2 && g[0].shader == kTaa && g[1].shader == kOther, "no upscaler without a fence address");
+		g_up.hit = false, g_up.boundary = {};
 	}
 	if (Picture::LedgerOn()) { // An FSR 3 call is known by its first packet: in this buffer, once, and again when the buffer is translated again.
 		g_up.picture = Words(8, 0);

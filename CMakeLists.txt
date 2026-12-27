@@ -907,6 +907,19 @@ add_kyty_full_emulator_test(event_flag_tests
 add_kyty_full_emulator_test(semaphore_tests
 	"${KYTY_TESTS_DIR}/SemaphoreTests.cpp")
 
+# libkernel's answers where a console's were measured. Each case is a child process.
+if(NOT WIN32)
+	add_kyty_full_emulator_test(kernel_console_rules_tests "${KYTY_TESTS_DIR}/KernelConsoleRulesTests.cpp")
+	# Guest waits without a timeout: what ends them, what a signal and a cancel do. Each case is a child process.
+	add_kyty_full_emulator_test(endless_wait_tests "${KYTY_TESTS_DIR}/EndlessWaitTests.cpp")
+	# Guest threads canceled in a wait. Each case is a child process.
+	add_kyty_full_emulator_test(cancel_wait_tests "${KYTY_TESTS_DIR}/CancelWaitTests.cpp")
+	# What KYTY_WAIT_NO_TIMER saves, and what a clock read and a label's wake cost: run by hand.
+	add_kyty_full_emulator_test(kernel_savings_bench "${KYTY_TESTS_DIR}/KernelSavingsBench.cpp")
+	# The cost of the kernel objects' calls: run by hand.
+	add_kyty_full_emulator_test(kernel_sync_bench "${KYTY_TESTS_DIR}/KernelSyncBench.cpp")
+endif()
+
 add_kyty_full_emulator_test(kernel_module_info_tests "${KYTY_TESTS_DIR}/KernelModuleInfoTests.cpp")
 target_link_libraries(kernel_module_info_tests kyty_test_gtest)
 
@@ -916,6 +929,23 @@ add_executable(sync_on_address_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(sync_on_address_tests common)
 target_include_directories(sync_on_address_tests PRIVATE ${inc_headers})
+# The same with a wait that looks at the value before it is in the queue, or before it is in the count of all waits: each passes
+# when it sees wakes lost. Run by hand.
+if(NOT WIN32)
+	foreach(kyty_break order count)
+		set(kyty_broken "${CMAKE_CURRENT_BINARY_DIR}/syncOnAddressBroken_${kyty_break}.cpp")
+		add_custom_command(OUTPUT "${kyty_broken}"
+			COMMAND "${CMAKE_COMMAND}" "-DBREAK=${kyty_break}" "-DIN=${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp"
+				"-DOUT=${kyty_broken}" -P "${KYTY_TESTS_DIR}/BreakWakeOrder.cmake"
+			DEPENDS "${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp" "${KYTY_TESTS_DIR}/BreakWakeOrder.cmake")
+		add_executable(sync_on_address_broken_${kyty_break} EXCLUDE_FROM_ALL
+			"${KYTY_TESTS_DIR}/SyncOnAddressTests.cpp"
+			"${kyty_broken}")
+		target_compile_definitions(sync_on_address_broken_${kyty_break} PRIVATE KYTY_TEST_BROKEN_WAKE_ORDER)
+		target_link_libraries(sync_on_address_broken_${kyty_break} common)
+		target_include_directories(sync_on_address_broken_${kyty_break} PRIVATE ${inc_headers})
+	endforeach()
+endif()
 
 # The guest dispatch signal block that pthread.cpp holds with a thread's native_mutex (POSIX hosts only).
 if(NOT WIN32)
@@ -955,6 +985,8 @@ endforeach()
 add_kyty_full_emulator_test(agc_reset_table_cp_tests "${KYTY_TESTS_DIR}/AgcResetTableCpTests.cpp")
 # superkeka 77c6e3d54: the words of the KYTY_AGC_WORDS=1 builders (libs/agcWords.cpp).
 add_kyty_full_emulator_test(agc_hle_words_tests "${KYTY_TESTS_DIR}/AgcHleWordsTests.cpp")
+# libs/agc.cpp's builders against words a PS5 wrote, and the queue numbers of the submit calls.
+add_kyty_full_emulator_test(agc_builders_tests "${KYTY_TESTS_DIR}/AgcBuildersTests.cpp")
 
 add_kyty_full_emulator_test(virtual_memory_allocation_tests "${KYTY_TESTS_DIR}/VirtualMemoryAllocationTests.cpp" OWN_OBJECTS)
 add_library(kyty_test_gtest STATIC EXCLUDE_FROM_ALL
@@ -968,6 +1000,17 @@ target_link_libraries(net_resolver_tests kyty_test_gtest)
 
 add_kyty_full_emulator_test(user_service_tests "${KYTY_TESTS_DIR}/UserServiceTests.cpp")
 target_link_libraries(user_service_tests kyty_test_gtest)
+
+# Our libraries' answers beside a real console's; forks a child per group of calls.
+if (NOT WIN32)
+	add_kyty_full_emulator_test(console_answer_tests "${KYTY_TESTS_DIR}/ConsoleAnswerTests.cpp")
+	target_link_libraries(console_answer_tests kyty_test_gtest)
+	target_compile_definitions(console_answer_tests PRIVATE KYTY_CONSOLE_ANSWERS="${KYTY_TESTS_DIR}/data/console-answers")
+endif()
+
+# Small answers of the system libraries, called as a title calls them.
+add_kyty_full_emulator_test(library_answers_tests "${KYTY_TESTS_DIR}/LibraryAnswersTests.cpp")
+target_link_libraries(library_answers_tests kyty_test_gtest)
 
 add_executable(dlss_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DlssTests.cpp"
@@ -1063,6 +1106,11 @@ if(BUILD_TESTING)
 	add_test(NAME kernel_file_system_mutex_fast COMMAND $<TARGET_FILE:kernel_file_system_tests>)
 	set_tests_properties(kernel_file_system_mutex_fast PROPERTIES ENVIRONMENT "KYTY_GUEST_MUTEX_FAST=1")
 	add_test(NAME event_flag COMMAND $<TARGET_FILE:event_flag_tests>)
+	if(TARGET kernel_console_rules_tests)
+		add_test(NAME kernel_console_rules COMMAND $<TARGET_FILE:kernel_console_rules_tests>)
+		add_test(NAME endless_wait COMMAND $<TARGET_FILE:endless_wait_tests>)
+		add_test(NAME cancel_wait COMMAND $<TARGET_FILE:cancel_wait_tests>)
+	endif()
 	add_test(NAME sync_on_address COMMAND $<TARGET_FILE:sync_on_address_tests>)
 	if(TARGET guest_signal_dispatch_block_tests)
 		add_test(NAME guest_signal_dispatch_block COMMAND $<TARGET_FILE:guest_signal_dispatch_block_tests>)
@@ -1110,6 +1158,10 @@ if(BUILD_TESTING)
 	add_test(NAME rtc COMMAND $<TARGET_FILE:rtc_tests>)
 	add_test(NAME playgo COMMAND $<TARGET_FILE:playgo_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
+	if (TARGET console_answer_tests)
+		add_test(NAME console_answers COMMAND $<TARGET_FILE:console_answer_tests>)
+	endif()
+	add_test(NAME library_answers COMMAND $<TARGET_FILE:library_answers_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	add_test(NAME shader_recompiler_tessellation
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --tessellation-only)
@@ -1136,6 +1188,7 @@ if(BUILD_TESTING)
 	add_test(NAME virtual_memory_allocation
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
 	add_test(NAME agc_reset_table_cp COMMAND $<TARGET_FILE:agc_reset_table_cp_tests>)
+	add_test(NAME agc_builders COMMAND $<TARGET_FILE:agc_builders_tests>)
 	add_test(NAME trinity_mode
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --trinity-only)
 	add_test(NAME psml COMMAND $<TARGET_FILE:psml_tests>)
@@ -1234,6 +1287,7 @@ if(BUILD_TESTING)
 		shader_recompiler_compute_tests
 		virtual_memory_allocation_tests
 		agc_reset_table_cp_tests
+		agc_builders_tests
 		audio_out2_port_tests
 		audio_out_timing_tests
 		ngs2_sampler_tests
@@ -1268,12 +1322,16 @@ if(BUILD_TESTING)
 		playgo_tests
 		psml_tests
 		user_service_tests
+		library_answers_tests
 	)
 	if(TARGET save_data_transaction_tests)
 		add_dependencies(kyty_tests save_data_transaction_tests)
 	endif()
 	if(TARGET web_client_tests)
 		add_dependencies(kyty_tests web_client_tests)
+	endif()
+	if(TARGET console_answer_tests)
+		add_dependencies(kyty_tests console_answer_tests)
 	endif()
 	if(TARGET game_patch_tests)
 		add_dependencies(kyty_tests game_patch_tests)

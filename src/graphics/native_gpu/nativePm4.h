@@ -368,6 +368,7 @@ struct Pm4TranslateStats {
 	uint32_t cp_dma_idle       = 0; // zero-byte DMA_DATA with CP_SYNC before a job end after a DMA without one
 	uint32_t waits_dropped     = 0; // WAIT_REG_MEM(_64) on memory, dropped in shadow mode
 	uint32_t waits_flip        = 0; // WaitUntilSafeForRendering's WAIT_REG_MEM_64, left to Kyty's CP (its padding NOP)
+	uint32_t cond_writes       = 0; // COND_WRITE, on the GPU or by the tracker (TrackerPoint::Kind::CondWrite)
 	uint32_t atomics_cpu       = 0; // native labels: ATOMIC_MEM the tracker performs on the CPU (TrackerPoint::Kind::Atomic)
 	uint32_t atomics_mec       = 0; // ATOMIC_MEM a compute ring runs as written (the title's or a MEM_SEMAPHORE's)
 	uint32_t waits_unmet       = 0; // of those, condition not yet true when the DCB was translated
@@ -496,6 +497,7 @@ enum class RefuseWhy : uint8_t {
 	AtomicForm,
 	CopyDataForm,  // COPY_DATA from or to registers, GDS, perf counters or atomic results, of the constant engine, a 64-bit
 	               // copy off an 8-byte address; or memory to memory the GPU cannot write
+	CondWriteForm, // COND_WRITE polling or writing a register or scratch, or off a dword address
 	SemaphoreForm, // MEM_SEMAPHORE not in libSceAgc's form, on MEC, or on memory the GPU cannot reach
 	InPlace,
 	Validate,
@@ -738,6 +740,12 @@ struct WaitCond {
 	[[nodiscard]] bool Met(uint64_t value) const;
 };
 
+// The wait on memory that `packet` (its header first) is: WAIT_REG_MEM of 7 dwords or WAIT_REG_MEM_64 of 9, polling
+// memory. False for any other packet and for a wait on a register.
+bool ReadMemoryWait(std::span<const uint32_t> packet, WaitCond* out);
+// Calls `visit` with the dword offset and the condition of every such wait in `ib`, in order, until it returns false.
+void ForEachMemoryWait(std::span<const uint32_t> ib, const std::function<bool(size_t dw, const WaitCond& wait)>& visit);
+
 // A label write a buffer performs, for deciding who satisfies later waits.
 struct LabelWrite {
 	uint64_t addr  = 0;
@@ -777,6 +785,7 @@ struct TrackerPoint {
 		Flip,      // AgcDcbSetFlip: request the flip `data` holds (handle, index, mode, arg low, arg high)
 		Atomic,    // ATOMIC_MEM at `addr` on the CPU: `data` holds its control dword (TC_OP), source low and high
 		           // (libSceAgc's workload swap 0x67 and AND 0x75, where the GPU may not run it)
+		CondWrite, // COND_WRITE on the CPU, where the GPU may not run it: `data` holds the packet's body
 		FlipMark,  // WaitUntilSafeForRendering's padding, whose wait Kyty's CP does from the CPU tail: note which EOP
 		           // flips have released by the time the GPU gets here, for the padding copy whose token is `ctx`
 		           // (SetWaitFlipMarks)
@@ -1019,6 +1028,11 @@ constexpr uint32_t kExitGuardMaxSkip = 20000;
 // where the GPU does not (TrackerPoint::Kind::Atomic): 64-bit with bit 5 set; `src` the source data, `cmp` the compare
 // value of a compare-swap. False for an op it does not know, or a looping compare-swap whose compare never held.
 bool CpuAtomicMem(void* addr, uint32_t control, uint64_t src, uint64_t cmp);
+
+// COND_WRITE, `body` its 8 dwords in the memory form CondWriteToMemory takes, on the CPU: the dword at the poll address,
+// masked, is compared with the reference, and the data dword is written when the function holds. True when it wrote.
+bool CondWriteToMemory(std::span<const uint32_t> body);
+bool CpuCondWrite(std::span<const uint32_t> body);
 
 // A value that satisfies `w`, given the label's `current` value (only the masked bits change).
 uint64_t SatisfyingValue(const WaitCond& w, uint64_t current);
