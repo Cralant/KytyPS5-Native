@@ -770,6 +770,8 @@ add_executable(guest_signal_dispatch_block_tests EXCLUDE_FROM_ALL
 target_link_libraries(guest_signal_dispatch_block_tests common)
 target_include_directories(guest_signal_dispatch_block_tests PRIVATE ${inc_headers})
 
+# The scheduler, the stream buffer, the detiler, the command processor's waits and flips, on a harness of their own (any Vulkan device will do).
+add_kyty_full_emulator_test(host_gpu_tests "${KYTY_TESTS_DIR}/HostGpuTests.cpp")
 # superkeka 77c6e3d54: the words of the KYTY_AGC_WORDS=1 builders (libs/agcWords.cpp).
 add_kyty_full_emulator_test(agc_hle_words_tests "${KYTY_TESTS_DIR}/AgcHleWordsTests.cpp")
 # libs/agc.cpp's builders against words a PS5 wrote, and the queue numbers of the submit calls.
@@ -914,6 +916,7 @@ if(BUILD_TESTING)
 	add_test(NAME library_answers COMMAND $<TARGET_FILE:library_answers_tests>)
 	add_test(NAME virtual_memory_allocation
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
+	add_test(NAME host_gpu COMMAND $<TARGET_FILE:host_gpu_tests>)
 	add_test(NAME agc_builders COMMAND $<TARGET_FILE:agc_builders_tests>)
 	add_test(NAME trinity_mode
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --trinity-only)
@@ -950,6 +953,7 @@ if(BUILD_TESTING)
 		kernel_file_system_tests
 		sync_on_address_tests
 		virtual_memory_allocation_tests
+		host_gpu_tests
 		agc_builders_tests
 		audio_out2_port_tests
 		audio_out_timing_tests
