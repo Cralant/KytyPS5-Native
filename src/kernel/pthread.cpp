@@ -16,6 +16,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "graphics/native_gpu/renderNode.h"
 #include "kernel/memory.h"
 #include "kernel/syncOnAddress.h"
 #include "kernel/waitSlot.h"
@@ -225,7 +226,7 @@ uint64_t TscFrequencyFromGpuClock(uint64_t wall_frequency) {
 	if (const char* v = std::getenv("KYTY_TSC_GPU_LOCK"); v != nullptr && v[0] == '0') {
 		return 0;
 	}
-	const int fd = ::open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+	const int fd = ::open(Libs::Graphics::NativeGpu::RenderNode().c_str(), O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		return 0;
 	}

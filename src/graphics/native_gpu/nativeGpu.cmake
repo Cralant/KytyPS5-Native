@@ -235,6 +235,16 @@ if(BUILD_TESTING)
 	add_dependencies(kyty_tests native_gpu_watch_tests)
 endif()
 
+# The APU's render node (renderNode.h): header-only, on a made-up /sys/class/drm.
+add_executable(native_gpu_render_node_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NativeGpuRenderNodeTests.cpp"
+)
+target_include_directories(native_gpu_render_node_tests PRIVATE ${inc_headers})
+if(BUILD_TESTING)
+	add_test(NAME native_gpu_render_node COMMAND $<TARGET_FILE:native_gpu_render_node_tests>)
+	add_dependencies(kyty_tests native_gpu_render_node_tests)
+endif()
+
 # Which buffers go ahead of a graphics buffer being translated (nativeJobsAhead.h): header-only and pure.
 add_executable(native_gpu_jobs_ahead_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/NativeGpuJobsAheadTests.cpp"

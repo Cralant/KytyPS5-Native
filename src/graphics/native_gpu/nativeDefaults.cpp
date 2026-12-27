@@ -1,4 +1,5 @@
 #include "graphics/native_gpu/nativeShadow.h"
+#include "graphics/native_gpu/renderNode.h"
 #include "libs/dialog.h"
 
 #include <cstdio>
@@ -74,18 +75,17 @@ void ApplyNativeDefaults() {
 #if defined(__linux__)
 	for (int card = 0; card < 16; card++) {
 		const std::string dir    = "/sys/class/drm/card" + std::to_string(card) + "/device/";
-		const unsigned    device = std::strtoul(ReadLine(dir + "device").c_str(), nullptr, 16);
-		if (std::strtoul(ReadLine(dir + "vendor").c_str(), nullptr, 16) != 0x1002u ||
-		    (device != 0x13feu && device != 0x13dau && device != 0x13fcu)) {
+		const uint32_t    device = ReadSysfsHex(dir + "device");
+		if (!IsPs5Apu(ReadSysfsHex(dir + "vendor"), device)) {
 			continue;
 		}
-		if (!PrintSystem(dir, device == 0x13feu)) {
+		if (!PrintSystem(dir, device == kBc250DeviceId)) {
 			Libs::Dialog::SystemDialog::HostNotice(
 			    "System settings not recommended",
 			    "The kernel's amdgpu options, GTT size or VRAM share differ from the recommended ones: expect lower performance "
 			    "or hangs.\nApply the recommended settings from the README (Requirements) and reboot.");
 		}
-		const char* name = device == 0x13feu ? "BC-250" : "PS5";
+		const char* name = device == kBc250DeviceId ? "BC-250" : "PS5";
 		if (const char* v = std::getenv("KYTY_NATIVE_GPU"); v != nullptr && v[0] == '0') {
 			std::fprintf(stderr, "native GPU: %s (1002:%04x), native mode off (KYTY_NATIVE_GPU=0)\n", name, device);
 			return;
@@ -94,7 +94,7 @@ void ApplyNativeDefaults() {
 		setenv("KYTY_NATIVE_GPU_PRIMARY", "1", 0);
 		// The validated gfx1013 replacements target BC-250. A PS5 keeps its
 		// native PS5 ISA; other devices require an explicit opt-in.
-		setenv("KYTY_NATIVE_GPU_INTEGER_PATCH", device == 0x13feu ? "1" : "0", 0);
+		setenv("KYTY_NATIVE_GPU_INTEGER_PATCH", device == kBc250DeviceId ? "1" : "0", 0);
 		std::fprintf(stderr, "native GPU: %s (1002:%04x), native mode on (KYTY_NATIVE_GPU=0 turns it off)\n", name, device);
 		return;
 	}
