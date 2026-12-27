@@ -2389,9 +2389,16 @@ int KYTY_SYSV_ABI inet_pton(int af, const char* src, void* dst) {
 const char* KYTY_SYSV_ABI inet_ntop(int af, const void* src, char* dst, uint32_t size) {
 	PRINT_NAME();
 
+	constexpr int GUEST_AF_INET6 = 28;
+
 	const char* result = Network::Net::NetInetNtop(af, src, dst, size);
 	if (result == nullptr) {
 		*GetErrorAddr() = (af == 2 ? POSIX_ENOSPC : POSIX_EAFNOSUPPORT);
+	} else if (af == GUEST_AF_INET6) {
+		// A PS5 (12.70) fills the room behind an IPv6 text with zeros, and leaves it alone behind an IPv4 one (ionut27001,
+		// AnyPS5 PR 7539).
+		const size_t used = std::strlen(dst) + 1;
+		std::memset(dst + used, 0, size - used);
 	}
 
 	return result;

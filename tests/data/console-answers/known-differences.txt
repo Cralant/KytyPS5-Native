@@ -9,7 +9,6 @@ dialog-initialize-again | G345 | a second initialize is refused there
 
 # ---- Network ----
 netctl-check-calls-nobody | G342 | on purpose: a new callback is told the state at the first check; a title may learn it only there
-text-of-ipv6-loopback | G336 | zeros fill the room behind the text there
 
 # ---- Sound jobs ----
 ajm-register-3 | G345 | on purpose: Kyty has no decoder for this codec and says so; the console has one

@@ -288,6 +288,30 @@ TEST_F(NetResolverTest, AddressesOfBothFamiliesBecomeText) {
   }
 }
 
+// ionut27001's measurement on a PS5 (12.70), AnyPS5 PR 7539.
+TEST_F(NetResolverTest, ZerosBehindAnIpv6Text) {
+  using Ntop = const char *(KYTY_SYSV_ABI *)(int, const void *, char *, uint32_t);
+  Libs::InitLibKernel_1(&symbols);
+  const auto ntop = Function<Ntop>("5jRCs2axtr4");
+  ASSERT_NE(ntop, nullptr);
+
+  std::array<uint8_t, 16> address{};
+  address[15] = 1;
+  std::array<char, 64> text;
+  for (const uint32_t size : {4u, 5u, 46u}) {
+    text.fill('Z');
+    EXPECT_EQ(ntop(28, address.data(), text.data(), size), text.data());
+    EXPECT_STREQ(text.data(), "::1");
+    for (size_t i = 3; i < text.size(); i++) {
+      EXPECT_EQ(text[i], i < size ? 0 : 'Z') << size << " " << i;
+    }
+  }
+  text.fill('Z');
+  EXPECT_EQ(ntop(2, address.data(), text.data(), 46), text.data());
+  EXPECT_STREQ(text.data(), "0.0.0.0");
+  EXPECT_EQ(text[8], 'Z');
+}
+
 // obSCEne's log of a PS5 (12.40), for libSceNet's call only.
 TEST_F(NetResolverTest, AddressTextWithBlanksOrWithoutOutput) {
   using Pton = int(KYTY_SYSV_ABI *)(int, const char *, void *);
