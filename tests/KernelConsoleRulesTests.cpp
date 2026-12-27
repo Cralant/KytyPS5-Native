@@ -433,6 +433,86 @@ void WaitLeftByExit() {
 	next.join();
 }
 
+// ---- Calls on unused, destroyed or bad pthread objects ----
+
+void CondUnusedDestroy() {
+	PthreadCond cond = nullptr;
+	Equal(PthreadCondDestroy(&cond), OK, "destroy a static condition nobody used");
+	Equal(PthreadCondDestroy(nullptr), KERNEL_ERROR_EINVAL, "a null pointer");
+	Equal(PthreadCondSignal(&cond), OK, "it still works");
+	Equal(PthreadCondDestroy(&cond), OK, "destroy it used");
+	Equal(PthreadCondDestroy(&cond), KERNEL_ERROR_EINVAL, "a second time");
+	Equal(Libs::Posix::pthread_cond_destroy(&cond), 22, "a second time, POSIX");
+}
+
+void RwlockFirstUseTrywrlock() {
+	PthreadRwlock lock = nullptr;
+	Equal(PthreadRwlockTrywrlock(&lock), OK, "trywrlock sets a static lock up");
+	Equal(PthreadRwlockUnlock(&lock), OK, "unlock");
+	PthreadRwlock posix = nullptr;
+	Equal(Libs::Posix::pthread_rwlock_trywrlock(&posix), 0, "the POSIX call as well");
+}
+
+void MutexattrBad() {
+	PthreadMutexattr attr = nullptr;
+	Equal(PthreadMutexattrSettype(&attr, 1), KERNEL_ERROR_EINVAL, "settype of an uninitialized attribute");
+	Equal(PthreadMutexattrSetprotocol(&attr, 0), KERNEL_ERROR_EINVAL, "setprotocol of an uninitialized attribute");
+	Equal(PthreadMutexattrDestroy(&attr), KERNEL_ERROR_EINVAL, "destroy of an uninitialized attribute");
+	Equal(PthreadMutexattrDestroy(nullptr), KERNEL_ERROR_EINVAL, "destroy of null");
+	PthreadMutex mutex = nullptr;
+	Equal(PthreadMutexInit(&mutex, &attr, "default"), OK, "an uninitialized attribute is the default one");
+	Equal(PthreadMutexLock(&mutex), OK, "lock");
+	Equal(PthreadMutexLock(&mutex), KERNEL_ERROR_EDEADLK, "the default type checks errors");
+	Equal(PthreadMutexUnlock(&mutex), OK, "unlock");
+	Equal(PthreadMutexattrInit(&attr), OK, "init");
+	Equal(PthreadMutexattrSetprotocol(&attr, 3), KERNEL_ERROR_EINVAL, "protocol 3");
+	Equal(PthreadMutexattrSetprotocol(&attr, -1), KERNEL_ERROR_EINVAL, "protocol -1");
+	Equal(PthreadMutexattrSetprotocol(&attr, 2), OK, "protocol 2");
+	Equal(PthreadMutexattrDestroy(&attr), OK, "destroy");
+	Equal(PthreadMutexattrDestroy(&attr), KERNEL_ERROR_EINVAL, "destroy twice");
+}
+
+void AttrBad() {
+	PthreadAttr attr = nullptr;
+	Equal(PthreadAttrInit(&attr), OK, "init");
+	Equal(PthreadAttrSetdetachstate(&attr, 2), KERNEL_ERROR_EINVAL, "detach state 2");
+	Equal(PthreadAttrSetinheritsched(&attr, 1), KERNEL_ERROR_ENOTSUP, "inherit 1");
+	Equal(PthreadAttrSetinheritsched(&attr, 2), KERNEL_ERROR_ENOTSUP, "inherit 2");
+	int state = -1, inherit = -1;
+	Equal(PthreadAttrGetdetachstate(&attr, &state), OK, "read the detach state");
+	Equal(PthreadAttrGetinheritsched(&attr, &inherit), OK, "read the inheritance");
+	Check(state == 0 && inherit == 4, "a refused value changes nothing");
+}
+
+void OtherAttrsUninitialized() {
+	PthreadCondattr   cond = nullptr;
+	PthreadRwlockattr lock = nullptr;
+	Equal(PthreadCondattrDestroy(&cond), KERNEL_ERROR_EINVAL, "a condition attribute");
+	Equal(PthreadRwlockattrDestroy(&lock), KERNEL_ERROR_EINVAL, "a rwlock attribute");
+	int type = 0;
+	Equal(PthreadRwlockattrSettype(&lock, 1), KERNEL_ERROR_EINVAL, "its type");
+	Equal(PthreadRwlockattrGettype(&lock, &type), KERNEL_ERROR_EINVAL, "its type, read");
+	PthreadCond c = nullptr;
+	Equal(PthreadCondInit(&c, &cond, "default"), OK, "an uninitialized attribute is the default one");
+}
+
+void CancelStateBad() {
+	int old = 5;
+	Equal(PthreadSetcancelstate(2, &old), KERNEL_ERROR_EINVAL, "state 2");
+	Equal(PthreadSetcancelstate(-1, &old), KERNEL_ERROR_EINVAL, "state -1");
+	Equal(PthreadSetcanceltype(1, &old), KERNEL_ERROR_EINVAL, "type 1");
+	Check(old == 5, "a refused value writes nothing");
+}
+
+// A static mutex of the adaptive kind (value 1) destroyed before its first use. What a console answers is not measured.
+void AdaptiveStaticUnusedDestroy() {
+	auto mutex = reinterpret_cast<PthreadMutex>(uintptr_t {1});
+	Equal(PthreadMutexDestroy(&mutex), OK, "destroy it unused");
+	Equal(PthreadMutexLock(&mutex), OK, "its first use still makes it");
+	Equal(PthreadMutexUnlock(&mutex), OK, "unlock");
+	Equal(PthreadMutexDestroy(&mutex), OK, "destroy it used");
+}
+
 // _umtx_op's wait is over with 0 when the value already differs, its wake answers 0.
 void UmtxDiffers() {
 	const auto umtx = Export<int(KYTY_SYSV_ABI*)(volatile void*, int, uint64_t, void*, const void*)>("04AjkP0jO9U");
@@ -502,6 +582,13 @@ const Case kCases[] = {
     {"wait_left_by_exit", WaitLeftByExit, nullptr},
     {"umtx_differs", UmtxDiffers, nullptr},
     {"umtx_wake_counts", UmtxWakeCounts, nullptr},
+    {"cond_unused_destroy", CondUnusedDestroy, nullptr},
+    {"rwlock_first_use_trywrlock", RwlockFirstUseTrywrlock, nullptr},
+    {"mutexattr_bad", MutexattrBad, nullptr},
+    {"attr_bad", AttrBad, nullptr},
+    {"other_attrs_uninitialized", OtherAttrsUninitialized, nullptr},
+    {"cancel_state_bad", CancelStateBad, nullptr},
+    {"adaptive_static_unused_destroy", AdaptiveStaticUnusedDestroy, nullptr},
 };
 
 int RunChild(const Case& c) {

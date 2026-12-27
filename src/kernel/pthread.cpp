@@ -741,6 +741,19 @@ static void SleepMicroWithSignalPoll(uint64_t microseconds) {
 	SleepNanoWithSignalPoll(microseconds * 1000ull);
 }
 
+// What a lock's 8 bytes hold while there is no object, as in the console's library: 0 a static one not used yet, 1 in a
+// mutex a static one of the adaptive kind; a destroyed one is told from both.
+constexpr uintptr_t MUTEX_ADAPTIVE_UNUSED = 1;
+constexpr uintptr_t MUTEX_DESTROYED       = 2;
+constexpr uintptr_t COND_DESTROYED        = 1;
+constexpr uintptr_t RWLOCK_DESTROYED      = 1;
+constexpr uintptr_t LAST_WITHOUT_OBJECT   = 2;
+
+template <typename Object>
+static bool HasObject(const Object* value) {
+	return reinterpret_cast<uintptr_t>(value) > LAST_WITHOUT_OBJECT;
+}
+
 struct PthreadStaticObject {
 	enum class Type { Mutex, Cond, Rwlock };
 
@@ -761,7 +774,7 @@ public:
 		if (addr == nullptr) {
 			return addr;
 		}
-		if (const void* value = std::atomic_ref<void*>(*static_cast<void**>(addr)).load(std::memory_order_acquire); Made(value, type)) [[likely]] {
+		if (const void* value = std::atomic_ref<void*>(*static_cast<void**>(addr)).load(std::memory_order_acquire); HasObject(value)) [[likely]] {
 			return addr;
 		}
 		return Create(addr, type);
@@ -769,10 +782,6 @@ public:
 	void  DeleteObjects(Loader::Program* program);
 
 private:
-	// 0: never used; 1 in a mutex: a static one of the adaptive kind, not used yet
-	static bool Made(const void* value, PthreadStaticObject::Type type) {
-		return value != nullptr && !(type == PthreadStaticObject::Type::Mutex && reinterpret_cast<uintptr_t>(value) == 1);
-	}
 	void* Create(void* addr, PthreadStaticObject::Type type);
 
 	std::vector<PthreadStaticObject*> m_objects;
@@ -2194,10 +2203,11 @@ void* PthreadStaticObjects::Create(void* addr, PthreadStaticObject::Type type) {
 	Common::LockGuard lock(m_mutex);
 
 	const void* current_value = std::atomic_ref<void*>(*static_cast<void**>(addr)).load(std::memory_order_acquire);
-	if (Made(current_value, type)) { // (another thread was quicker)
+	if (HasObject(current_value)) { // (another thread was quicker)
 		return addr;
 	}
-	const bool adaptive_static_mutex_after_lock = current_value != nullptr;
+	const bool adaptive_static_mutex =
+	    type == PthreadStaticObject::Type::Mutex && reinterpret_cast<uintptr_t>(current_value) == MUTEX_ADAPTIVE_UNUSED;
 
 	auto* rt      = Common::Singleton<Loader::RuntimeLinker>::Instance();
 	auto  vaddr   = reinterpret_cast<uint64_t>(addr);
@@ -2209,7 +2219,7 @@ void* PthreadStaticObjects::Create(void* addr, PthreadStaticObject::Type type) {
 	switch (type) {
 		case PthreadStaticObject::Type::Mutex:
 			result = PthreadMutexInitNamed(static_cast<PthreadMutex*>(addr), nullptr, name.c_str(),
-			                               adaptive_static_mutex_after_lock ? 4 : 0);
+			                               adaptive_static_mutex ? 4 : 0);
 			break;
 		case PthreadStaticObject::Type::Cond:
 			result = PthreadCondInitNamed(static_cast<PthreadCond*>(addr), nullptr, name.c_str());
@@ -2249,21 +2259,13 @@ void PthreadStaticObjects::DeleteObjects(Loader::Program* program) {
 
 	for (auto& obj: m_objects) {
 		if (obj != nullptr && obj->program == program) {
-			int result = OK;
+			// The module goes, whatever they answer: one the title destroyed itself is gone already, one still held
+			// stays behind.
 			switch (obj->type) {
-				case PthreadStaticObject::Type::Mutex:
-					result = PthreadMutexDestroy(reinterpret_cast<PthreadMutex*>(obj->vaddr));
-					break;
-				case PthreadStaticObject::Type::Cond:
-					result = PthreadCondDestroy(reinterpret_cast<PthreadCond*>(obj->vaddr));
-					break;
-				case PthreadStaticObject::Type::Rwlock:
-					result = PthreadRwlockDestroy(reinterpret_cast<PthreadRwlock*>(obj->vaddr));
-					break;
-				default: EXIT("unknown type: %d\n", static_cast<int>(obj->type));
+				case PthreadStaticObject::Type::Mutex: PthreadMutexDestroy(reinterpret_cast<PthreadMutex*>(obj->vaddr)); break;
+				case PthreadStaticObject::Type::Cond: PthreadCondDestroy(reinterpret_cast<PthreadCond*>(obj->vaddr)); break;
+				case PthreadStaticObject::Type::Rwlock: PthreadRwlockDestroy(reinterpret_cast<PthreadRwlock*>(obj->vaddr)); break;
 			}
-
-			EXIT_NOT_IMPLEMENTED(result != OK);
 
 			delete obj;
 			obj = nullptr;
@@ -2342,7 +2344,9 @@ static void DestructPthreadSpecific() {
 int KYTY_SYSV_ABI PthreadMutexattrInit(PthreadMutexattr* attr) {
 	// PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(attr == nullptr);
+	if (attr == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
 
 	*attr = new PthreadMutexattrPrivate {};
 
@@ -2361,7 +2365,9 @@ int KYTY_SYSV_ABI PthreadMutexattrInit(PthreadMutexattr* attr) {
 int KYTY_SYSV_ABI PthreadMutexattrDestroy(PthreadMutexattr* attr) {
 	// PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(attr == nullptr || *attr == nullptr);
+	if (attr == nullptr || *attr == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
 
 	int result = pthread_mutexattr_destroy(&(*attr)->p);
 
@@ -2378,7 +2384,9 @@ int KYTY_SYSV_ABI PthreadMutexattrDestroy(PthreadMutexattr* attr) {
 int KYTY_SYSV_ABI PthreadMutexattrSettype(PthreadMutexattr* attr, int type) {
 	// PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(attr == nullptr || *attr == nullptr);
+	if (attr == nullptr || *attr == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
 
 	int ptype = PTHREAD_MUTEX_DEFAULT;
 	switch (type) {
@@ -2403,14 +2411,16 @@ int KYTY_SYSV_ABI PthreadMutexattrSetprotocol([[maybe_unused]] PthreadMutexattr*
                                               int                                protocol) {
 	// PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(attr == nullptr || *attr == nullptr);
+	if (attr == nullptr || *attr == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
 
 	[[maybe_unused]] int pprotocol = PTHREAD_PRIO_NONE;
 	switch (protocol) {
 		case 0: pprotocol = PTHREAD_PRIO_NONE; break;
 		case 1: pprotocol = PTHREAD_PRIO_INHERIT; break;
 		case 2: pprotocol = PTHREAD_PRIO_PROTECT; break;
-		default: EXIT("invalid protocol: %d\n", protocol);
+		default: return KERNEL_ERROR_EINVAL;
 	}
 
 	// protocol doesn't work in winpthreads
@@ -2444,7 +2454,7 @@ static int PthreadMutexInitNamed(PthreadMutex* mutex, const PthreadMutexattr* at
 		PthreadMutexattrSettype(&static_attr_ptr, static_type);
 		PthreadMutexattrSetprotocol(&static_attr_ptr, 0);
 		attr = &static_attr_ptr;
-	} else if (attr == nullptr) {
+	} else if (attr == nullptr || *attr == nullptr) {
 
 		attr = g_pthread_context->GetDefaultMutexattr();
 	}
@@ -2484,8 +2494,12 @@ int KYTY_SYSV_ABI PthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* 
 int KYTY_SYSV_ABI PthreadMutexDestroy(PthreadMutex* mutex) {
 	// Hot path for Python/Ren'Py startup; keep this quiet unless it fails.
 
-	if (mutex == nullptr || *mutex == nullptr) {
+	if (mutex == nullptr) {
 		return KERNEL_ERROR_EINVAL;
+	}
+	if (!HasObject(*mutex)) {
+		// A static one of the adaptive kind that nobody used: nothing to free, and its first use still makes it.
+		return reinterpret_cast<uintptr_t>(*mutex) == MUTEX_ADAPTIVE_UNUSED ? OK : KERNEL_ERROR_EINVAL;
 	}
 
 	int result = ((*mutex)->owner == nullptr ? 0 : EBUSY);
@@ -2500,7 +2514,7 @@ int KYTY_SYSV_ABI PthreadMutexDestroy(PthreadMutex* mutex) {
 	}
 
 	delete *mutex;
-	*mutex = nullptr;
+	*mutex = reinterpret_cast<PthreadMutex>(MUTEX_DESTROYED);
 
 	switch (result) {
 		case 0: return OK;
@@ -2864,7 +2878,7 @@ int KYTY_SYSV_ABI PthreadAttrSetdetachstate(PthreadAttr* attr, int state) {
 	switch (state) {
 		case 0: pstate = PTHREAD_CREATE_JOINABLE; break;
 		case 1: pstate = PTHREAD_CREATE_DETACHED; break;
-		default: EXIT("unknown state: %d\n", state);
+		default: return KERNEL_ERROR_EINVAL;
 	}
 
 	// int result = pthread_attr_setdetachstate(&(*attr)->p, pstate);
@@ -2902,7 +2916,7 @@ int KYTY_SYSV_ABI PthreadAttrSetinheritsched(PthreadAttr* attr, int inherit_sche
 	switch (inherit_sched) {
 		case 0:
 		case 4: break;
-		default: EXIT("unknown inherit_sched: %d\n", inherit_sched);
+		default: return KERNEL_ERROR_ENOTSUP;
 	}
 
 	// Keep this in Kyty state. winpthreads' inheritsched support is not needed for guest-visible
@@ -3039,7 +3053,7 @@ int KYTY_SYSV_ABI PthreadRwlockDestroy(PthreadRwlock* rwlock) {
 	}
 
 	// SCE_PTHREAD_RWLOCK_INITIALIZER has no allocated resources until first use.
-	if (*rwlock == nullptr) {
+	if (!HasObject(*rwlock)) {
 		return OK;
 	}
 
@@ -3053,7 +3067,7 @@ int KYTY_SYSV_ABI PthreadRwlockDestroy(PthreadRwlock* rwlock) {
 	LOGF("\trwlock destroy: %s, 0\n", (*rwlock)->name.c_str());
 
 	delete *rwlock;
-	*rwlock = nullptr;
+	*rwlock = reinterpret_cast<PthreadRwlock>(RWLOCK_DESTROYED);
 
 	return OK;
 }
@@ -3284,6 +3298,11 @@ int KYTY_SYSV_ABI PthreadRwlockTryrdlock(PthreadRwlock* rwlock) {
 int KYTY_SYSV_ABI PthreadRwlockTrywrlock(PthreadRwlock* rwlock) {
 	PRINT_NAME();
 
+	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
+
+	rwlock = static_cast<PthreadRwlock*>(
+	    pthread_static_objects->CreateObject(rwlock, PthreadStaticObject::Type::Rwlock));
+
 	if (rwlock == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
@@ -3370,11 +3389,9 @@ int KYTY_SYSV_ABI PthreadRwlockWrlock(PthreadRwlock* rwlock) {
 int KYTY_SYSV_ABI PthreadRwlockattrDestroy(PthreadRwlockattr* attr) {
 	PRINT_NAME();
 
-	if (attr == nullptr) {
+	if (attr == nullptr || *attr == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
-
-	EXIT_NOT_IMPLEMENTED(*attr == nullptr);
 
 	int result = pthread_rwlockattr_destroy(&(*attr)->p);
 
@@ -3406,7 +3423,7 @@ int KYTY_SYSV_ABI PthreadRwlockattrInit(PthreadRwlockattr* attr) {
 int KYTY_SYSV_ABI PthreadRwlockattrGettype(PthreadRwlockattr* attr, int* type) {
 	PRINT_NAME();
 
-	if (type == nullptr || attr == nullptr) {
+	if (type == nullptr || attr == nullptr || *attr == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
@@ -3418,7 +3435,7 @@ int KYTY_SYSV_ABI PthreadRwlockattrGettype(PthreadRwlockattr* attr, int* type) {
 int KYTY_SYSV_ABI PthreadRwlockattrSettype(PthreadRwlockattr* attr, int type) {
 	PRINT_NAME();
 
-	if (attr == nullptr) {
+	if (attr == nullptr || *attr == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
@@ -3430,11 +3447,9 @@ int KYTY_SYSV_ABI PthreadRwlockattrSettype(PthreadRwlockattr* attr, int type) {
 int KYTY_SYSV_ABI PthreadCondattrDestroy(PthreadCondattr* attr) {
 	PRINT_NAME();
 
-	if (attr == nullptr) {
+	if (attr == nullptr || *attr == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
-
-	EXIT_NOT_IMPLEMENTED(*attr == nullptr);
 
 	int result = pthread_condattr_destroy(&(*attr)->p);
 
@@ -3529,14 +3544,17 @@ int KYTY_SYSV_ABI PthreadCondDestroy(PthreadCond* cond) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	EXIT_NOT_IMPLEMENTED(*cond == nullptr);
+	if (!HasObject(*cond)) {
+		// Nobody used it: nothing to free. Destroyed already: refused.
+		return *cond == nullptr ? OK : KERNEL_ERROR_EINVAL;
+	}
 
 	int result = 0;
 
 	LOGF("\tcond destroy: %s, %d\n", (*cond)->name.c_str(), result);
 
 	delete *cond;
-	*cond = nullptr;
+	*cond = reinterpret_cast<PthreadCond>(COND_DESTROYED);
 
 	switch (result) {
 		case 0: return OK;
@@ -3555,7 +3573,7 @@ static int PthreadCondInitNamed(PthreadCond* cond, const PthreadCondattr* attr, 
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	if (attr == nullptr) {
+	if (attr == nullptr || *attr == nullptr) {
 
 		attr = g_pthread_context->GetDefaultCondattr();
 	}
@@ -4280,7 +4298,7 @@ int KYTY_SYSV_ABI PthreadSetcancelstate(int state, int* old_state) {
 	switch (state) {
 		case 0: pstate = PTHREAD_CANCEL_ENABLE; break;
 		case 1: pstate = PTHREAD_CANCEL_DISABLE; break;
-		default: EXIT("unknown state: %d", state);
+		default: return KERNEL_ERROR_EINVAL;
 	}
 
 	int result = pthread_setcancelstate(pstate, old_state);
@@ -4309,7 +4327,7 @@ int KYTY_SYSV_ABI PthreadSetcanceltype(int type, int* old_type) {
 	switch (type) {
 		case 0: ptype = PTHREAD_CANCEL_DEFERRED; break;
 		case 2: ptype = PTHREAD_CANCEL_ASYNCHRONOUS; break;
-		default: EXIT("unknown type: %d", type);
+		default: return KERNEL_ERROR_EINVAL;
 	}
 
 	int result = pthread_setcanceltype(ptype, old_type);
