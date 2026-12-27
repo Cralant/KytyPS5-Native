@@ -13,6 +13,7 @@
 #include "graphics/native_gpu/nativeBlackbox.h"
 #include "graphics/native_gpu/nativeJobsAhead.h"
 #include "graphics/native_gpu/nativePm4.h"
+#include "graphics/native_gpu/nativePs5Regs.h"
 #include "graphics/native_gpu/nativeRecord.h"
 #include "graphics/native_gpu/nativeScanShadow.h" // KYTY_NATIVE_GPU_SCAN_SHADOW (superkeka's scan beside the translator)
 #include "graphics/native_gpu/nativeStreamFlush.h"
@@ -6505,42 +6506,35 @@ public:
 				}
 				subs++;
 				bool first_unmet = true;
-				for (size_t i = 0; i + 6 < ib.size();) {
-					const uint32_t h = ib[i];
-					if ((h >> 30u) != 3u) {
-						i++;
-						continue;
-					}
-					const size_t n = h == 0xffff1000u ? 1u : ((h >> 16u) & 0x3fffu) + 2u; // 0xffff1000: a one-dword NOP
-					if (((h >> 8u) & 0xffu) == 0x3cu && n == 7 && (ib[i + 1] & 0x10u) != 0) {
-						const uint64_t addr = ib[i + 2] | (static_cast<uint64_t>(ib[i + 3]) << 32u);
-						uint32_t       now  = 0;
-						const bool     ok   = ReadWordCpu(addr, &now);
-						const bool     met  = ok && (now & ib[i + 5]) == ib[i + 4];
-						std::fprintf(f, "slot %u%s seq %llu dw %zu wait 0x%llx ref 0x%x mask 0x%x CPU reads %s0x%x%s | %s\n", slot,
-						             kfd ? " (KFD)" : "", static_cast<unsigned long long>(seq), i, static_cast<unsigned long long>(addr),
-						             ib[i + 4], ib[i + 5], ok ? "" : "?", now, met ? "" : "  <-- UNMET",
-						             m_gem != nullptr ? m_gem->DescribeGpuPage(addr).c_str() : "");
-						if (!met && first_unmet) {
-							first_unmet = false;
-							const uint64_t base = (addr & ~0x3full) - 0x40u;
-							std::fprintf(f, "  words from 0x%llx:", static_cast<unsigned long long>(base));
-							for (uint64_t a = base; a < base + 0x80u; a += 4) {
-								uint32_t   w  = 0;
-								const bool rd = ReadWordCpu(a, &w);
-								std::fprintf(f, "%s%s%x", (a - base) % 0x20u == 0 ? "  " : " ", rd ? "" : "?", w);
-							}
-							std::fprintf(f, "\n");
+				ForEachMemoryWait(ib, [&, seq = seq](size_t dw, const WaitCond& w) {
+					uint64_t   now = 0;
+					const bool ok  = ReadWaitWord(w, &now);
+					const bool met = ok && w.Met(now);
+					std::fprintf(f, "slot %u%s seq %llu dw %zu wait%s 0x%llx func %u (%s) ref 0x%llx mask 0x%llx CPU reads %s0x%llx%s | %s\n", slot,
+					             kfd ? " (KFD)" : "", static_cast<unsigned long long>(seq), dw, w.wide ? "64" : "",
+					             static_cast<unsigned long long>(w.addr), w.function, WaitFunctionText(w.function),
+					             static_cast<unsigned long long>(w.ref), static_cast<unsigned long long>(w.mask), ok ? "" : "?",
+					             static_cast<unsigned long long>(now), met ? "" : "  <-- UNMET",
+					             m_gem != nullptr ? m_gem->DescribeGpuPage(w.addr).c_str() : "");
+					if (!met && first_unmet) {
+						first_unmet = false;
+						const uint64_t base = (w.addr & ~0x3full) - 0x40u;
+						std::fprintf(f, "  words from 0x%llx:", static_cast<unsigned long long>(base));
+						for (uint64_t a = base; a < base + 0x80u; a += 4) {
+							uint32_t   word = 0;
+							const bool rd   = ReadCpu(a, &word, sizeof(word));
+							std::fprintf(f, "%s%s%x", (a - base) % 0x20u == 0 ? "  " : " ", rd ? "" : "?", word);
 						}
-						if (!met && m_hang_unmet.size() < 6) {
-							m_hang_unmet.push_back(addr);
-							if (list != nullptr) {
-								std::fprintf(list, "%llx\n", static_cast<unsigned long long>(addr));
-							}
+						std::fprintf(f, "\n");
+					}
+					if (!met && m_hang_unmet.size() < 6) {
+						m_hang_unmet.push_back(w);
+						if (list != nullptr) {
+							std::fprintf(list, "%llx\n", static_cast<unsigned long long>(w.addr));
 						}
 					}
-					i += n;
-				}
+					return true;
+				});
 			}
 		}
 		if (list != nullptr) {
@@ -6602,37 +6596,22 @@ public:
 				}
 				subs++;
 				uint32_t found = 0;
-				for (size_t i = 0; i + 6 < ib.size() && found < 4 && n < max;) {
-					const uint32_t h = ib[i];
-					if ((h >> 30u) != 3u) {
-						i++;
-						continue;
+				ForEachMemoryWait(ib, [&, seq = seq](size_t dw, const WaitCond& w) {
+					uint64_t   now = 0;
+					const bool ok  = ReadWaitWord(w, &now);
+					if (!ok || !w.Met(now)) {
+						BlackboxLabel& l = out[n++];
+						l.addr           = w.addr;
+						l.expected       = w.ref;
+						l.current        = now;
+						l.read_ok        = ok;
+						std::snprintf(l.what, sizeof(l.what), "slot %u%s%s seq %llu dw %zu func %u mask 0x%llx%s (hang dump)", slot,
+						              GfxSlot(slot) ? " (gfx)" : "", kfd ? " (KFD)" : "", static_cast<unsigned long long>(seq), dw,
+						              w.function, static_cast<unsigned long long>(w.mask), w.wide ? " 64-bit" : "");
+						found++;
 					}
-					const size_t len = h == 0xffff1000u ? 1u : ((h >> 16u) & 0x3fffu) + 2u; // 0xffff1000: a one-dword NOP
-					if (((h >> 8u) & 0xffu) == 0x3cu && len == 7 && (ib[i + 1] & 0x10u) != 0) {
-						const uint64_t addr = ib[i + 2] | (static_cast<uint64_t>(ib[i + 3]) << 32u);
-						const uint32_t ref  = ib[i + 4];
-						const uint32_t mask = ib[i + 5];
-						const uint32_t func = ib[i + 1] & 7u;
-						uint32_t       now  = 0;
-						const bool     ok   = ReadWordCpu(addr, &now);
-						const uint32_t v    = now & mask;
-						const bool met = ok && (func == 0 || (func == 1 && v < ref) || (func == 2 && v <= ref) || (func == 3 && v == ref) ||
-						                        (func == 4 && v != ref) || (func == 5 && v >= ref) || (func == 6 && v > ref));
-						if (!met) {
-							BlackboxLabel& l = out[n++];
-							l.addr           = addr;
-							l.expected       = ref;
-							l.current        = now;
-							l.read_ok        = ok;
-							std::snprintf(l.what, sizeof(l.what), "slot %u%s%s seq %llu dw %zu func %u mask 0x%x (hang dump)", slot,
-							              GfxSlot(slot) ? " (gfx)" : "", kfd ? " (KFD)" : "", static_cast<unsigned long long>(seq), i,
-							              func, mask);
-							found++;
-						}
-					}
-					i += len;
-				}
+					return found < 4 && n < max;
+				});
 			}
 		}
 #else
@@ -7921,18 +7900,23 @@ private:
 	//   align     SH_MEM_CONFIG.ALIGNMENT_MODE = DWORD on the game's VMIDs (amdgpu and KFD set UNALIGNED): the hardware then
 	//             rounds a memory access's address down to its element or a dword, whichever is smaller. A buffer
 	//             atomic at an address that is not a multiple of four halts its wave in UNALIGNED mode on the BC-250,
-	//             and here lands on the dword below, as KYTY_NATIVE_GPU_ATOMIC_ALIGN's instructions make it. Not in
-	//             the default: it applies to every access of the VMID, and which mode the PS5 runs is not known.
+	//             and here lands on the dword below, as KYTY_NATIVE_GPU_ATOMIC_ALIGN's instructions make it. A PS5
+	//             (13.40, one compute kernel run inside a title, frankea in AnyPS5 PR 7965) did as this mode does in
+	//             the three cases tried: an atomic at byte 0x0D changed the dword at 0x0C, and two unaligned raw dword
+	//             loads returned the aligned dword. Not measured there: bytes and shorts, loads of two to four dwords,
+	//             64-bit atomics, graphics shaders. This board (tools/bc250-native-probe/sample_adjust_probe.py, loads):
+	//             Linux's mode reads the exact bytes, unlike the PS5 in those two loads; this mode reads the dword below for
+	//             loads of one, two and four dwords, the even address below for shorts, and bytes as they are. The kernel keeps the mode where it can (gemBacking.h,
+	//             KernelKeepsAlignDword), without the helper too.
 	//   hqd       on each active KFD compute queue: TUNNEL_DISPATCH, the PS5 PERSISTENT_STATE bits and
 	//             the GDS resource state (OA and 48 GWS); written while it runs, and KFD's scheduler
 	//             may reload the queue from its MQD on any remap
 	//   golden    the helper's local golden table (/etc/kyty/ps5-golden.conf)
 	// "all" (or 1) is gfx_pipe,accum,kfd_gds. The game's VMIDs are this VM's gfx VMID (reserved at start;
-	// KYTY_NATIVE_GPU_FIXED_VMID=0 or a failed reservation: found by PASID and followed per flip) and, with KFD queues, 8-15. Unset, primary mode writes hqd,kfd_gds,shmem: the compute
-	// queues as the PS5 kernel sets them up (with the OA and GWS their GDS resource state asks for) and its
-	// aperture bases, which FLAT accesses with the PS5's aperture addresses in literals need (BC5 F249); 0
-	// writes nothing. The helper puts every register back when the connection closes (exit or crash).
-	static constexpr uint32_t kPs5GfxPipe = 1u, kPs5Accum = 2u, kPs5KfdGds = 4u, kPs5ShMem = 8u, kPs5Hqd = 16u, kPs5Golden = 32u, kPs5Align = 64u;
+	// KYTY_NATIVE_GPU_FIXED_VMID=0 or a failed reservation: found by PASID and followed per flip) and, with KFD queues, 8-15. Unset, primary mode writes kPs5RegsDefault
+	// (nativePs5Regs.h): the compute queues as the PS5 kernel sets them up (with the OA and GWS their GDS resource
+	// state asks for), its aperture bases, which FLAT accesses with the PS5's aperture addresses in literals need (BC5
+	// F249), and its alignment mode; 0 writes nothing. The helper puts every register back when the connection closes (exit or crash).
 	// Absolute dword offsets (GC segment 0 is 0x1260).
 	static constexpr uint32_t kPs5GfxPipeControl = 0x1260 + 0x100d, kPs5ShMemBases = 0x1260 + 0x10aa, kPs5ShMemConfig = 0x1260 + 0x10ad,
 	                          kPs5UserAccumVmid = 0x1260 + 0x11df, kPs5SpiConfigCntl1 = 0x1260 + 0x11ef,
@@ -7945,40 +7929,28 @@ private:
 
 	void InitPs5Regs() {
 #if KYTY_GEM_BACKING_SUPPORTED
-		const char* v = std::getenv("KYTY_NATIVE_GPU_PS5_REGS");
-		if ((v == nullptr || v[0] == '\0') && EnvOn("KYTY_NATIVE_GPU_PRIMARY")) {
-			v = "hqd,kfd_gds,shmem";
+		std::string    unknown;
+		const uint32_t regs = Ps5RegsWanted(&unknown);
+		if (!unknown.empty()) {
+			std::fprintf(stderr, "native shadow: KYTY_NATIVE_GPU_PS5_REGS: unknown setting '%s'\n", unknown.c_str());
 		}
-		if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
+		if (regs == 0) {
 			return;
 		}
-		uint32_t    regs = 0;
-		std::string list = v;
-		for (size_t pos = 0; pos <= list.size();) {
-			size_t end = list.find(',', pos);
-			end        = end == std::string::npos ? list.size() : end;
-			const std::string name = list.substr(pos, end - pos);
-			pos                    = end + 1;
-			static const std::pair<const char*, uint32_t> kNames[] = {
-			    {"all", kPs5GfxPipe | kPs5Accum | kPs5KfdGds}, {"1", kPs5GfxPipe | kPs5Accum | kPs5KfdGds},
-			    {"gfx_pipe", kPs5GfxPipe}, {"accum", kPs5Accum}, {"kfd_gds", kPs5KfdGds}, {"shmem", kPs5ShMem},
-			    {"hqd", kPs5Hqd}, {"golden", kPs5Golden}, {"align", kPs5Align}};
-			const auto* it = std::find_if(std::begin(kNames), std::end(kNames), [&](const auto& n) { return name == n.first; });
-			if (it != std::end(kNames)) {
-				regs |= it->second;
-			} else if (!name.empty()) {
-				std::fprintf(stderr, "native shadow: KYTY_NATIVE_GPU_PS5_REGS: unknown setting '%s'\n", name.c_str());
-			}
-		}
 		uint32_t probe = 0;
-		if (regs == 0 || !m_ps5_hw.Connect()) {
-			std::fprintf(stderr, "native shadow: KYTY_NATIVE_GPU_PS5_REGS set but %s; no PS5 registers written\n",
-			             regs == 0 ? "no known setting" : "the kyty-lodhw helper is not running");
+		if (!m_ps5_hw.Connect()) {
+			std::fprintf(stderr, "native shadow: the kyty-lodhw helper is not running; no PS5 registers written (KYTY_NATIVE_GPU_PS5_REGS)\n");
+			if ((regs & kPs5Align) != 0) {
+				AlignWithoutHelper("no kyty-lodhw helper");
+			}
 			return;
 		}
 		if (m_ps5_hw.ReadReg(kPs5SpiConfigCntl1, 0, &probe) != 0) {
 			std::fprintf(stderr, "native shadow: the kyty-lodhw helper has no banked register ops (rebuild it); no PS5 registers written\n");
 			m_ps5_hw.Disconnect();
+			if ((regs & kPs5Align) != 0) {
+				AlignWithoutHelper("an outdated kyty-lodhw helper");
+			}
 			return;
 		}
 		std::lock_guard<std::mutex> lock(m_ps5_mutex);
@@ -8012,6 +7984,33 @@ private:
 			});
 		}
 #endif
+	}
+
+	// "align" without a helper that can set it (`helper` says why): a kernel with 0041 keeps DWORD on the reserved gfx VMID and on
+	// the KFD process (KfdAlignDwordWanted) by itself. Otherwise the title runs in Linux's mode, where an unaligned buffer
+	// atomic halts the GPU, and the log says where.
+	void AlignWithoutHelper(const char* helper) {
+		const char* fixed = std::getenv("KYTY_NATIVE_GPU_FIXED_VMID");
+		const char* why   = nullptr;
+		int         err   = 0;
+		uint32_t    vmid  = 0;
+		if (!KernelKeepsAlignDword()) {
+			why = "this kernel cannot keep it itself";
+		} else if (fixed != nullptr && std::strcmp(fixed, "0") == 0) {
+			why = "KYTY_NATIVE_GPU_FIXED_VMID=0";
+		} else if ((err = m_submitter->ReserveGfxVmid()) != 0) {
+			why = "the gfx VMID could not be reserved";
+		} else if ((err = m_submitter->AlignReservedGfxVmid(&vmid)) != 0) {
+			why = "the kernel refused AMDGPU_VM_OP_BC250_ALIGN";
+		}
+		if (why == nullptr) {
+			std::fprintf(stderr, "native shadow: gfx VMID %u alignment mode DWORD, kept by the kernel (AMDGPU_VM_OP_BC250_ALIGN)\n", vmid);
+			return;
+		}
+		std::fprintf(stderr,
+		             "native shadow: WARNING: the PS5's DWORD alignment mode is not set for %s: %s, and %s%s%s. A title with unaligned "
+		             "buffer atomics stalls the GPU like this; install the helper (--install-helper)\n",
+		             KernelKeepsAlignDword() ? "graphics (the compute queues have it from the kernel)" : "graphics and the compute queues", helper, why, err != 0 ? ": " : "", err != 0 ? std::strerror(-err) : "");
 	}
 
 	// The gfx VMIDs (1-7) whose IH LUT entry is `pasid`, as a bit mask; 0 when a read fails.
@@ -10696,7 +10695,7 @@ private:
 	std::array<std::atomic<uint64_t>, kIrqPaths * kIrqQueues> m_irq_count {};
 	std::array<std::atomic<uint32_t>, kIrqPaths * kIrqQueues> m_irq_last_ctx {};
 	std::array<std::atomic<double>, kIrqPaths * kIrqQueues>   m_irq_last_ms {};
-	std::vector<uint64_t> m_hang_unmet; // the labels the hang dump listed in unmet_labels.txt (read again after the hook)
+	std::vector<WaitCond> m_hang_unmet; // the labels the hang dump listed in unmet_labels.txt (read again after the hook)
 public:
 	void NoteIrq(uint32_t path, int queue, uint32_t ctx) {
 		const uint32_t i = path * kIrqQueues + (static_cast<uint32_t>(queue) & (kIrqQueues - 1u));
@@ -10706,14 +10705,26 @@ public:
 	}
 
 private:
-	// The CPU's view of 4 bytes at a guest address. Through a pipe: write() takes the bytes with copy_from_user, which
+	// The CPU's view of `bytes` (up to 8) at a guest address. Through a pipe: write() takes the bytes with copy_from_user, which
 	// reads a GEM mapping too and fails with EFAULT on a hole, where process_vm_readv refuses such mappings.
-	static bool ReadWordCpu(uint64_t addr, uint32_t* out) {
+	static bool ReadCpu(uint64_t addr, void* out, size_t bytes) {
 		static int pipe_fds[2] = {-1, -1};
 		if (pipe_fds[0] < 0 && ::pipe(pipe_fds) != 0) {
 			pipe_fds[0] = pipe_fds[1] = -1;
 		}
-		return pipe_fds[1] >= 0 && ::write(pipe_fds[1], reinterpret_cast<void*>(addr), 4) == 4 && ::read(pipe_fds[0], out, 4) == 4;
+		const auto n = static_cast<ssize_t>(bytes);
+		// A write that ends early at a page boundary leaves its bytes in the pipe: taken out, or the next read gets them.
+		const ssize_t put = pipe_fds[1] >= 0 ? ::write(pipe_fds[1], reinterpret_cast<void*>(addr), bytes) : -1;
+		return put > 0 && ::read(pipe_fds[0], out, static_cast<size_t>(put)) == put && put == n;
+	}
+	// What the CP compares: the wait's 4 or 8 bytes.
+	static bool ReadWaitWord(const WaitCond& w, uint64_t* out) {
+		*out = 0;
+		return ReadCpu(w.addr, out, w.wide ? 8u : 4u);
+	}
+	static const char* WaitFunctionText(uint32_t function) {
+		static const char* const kText[8] = {"always", "<", "<=", "==", "!=", ">=", ">", "reserved"};
+		return kText[function & 7u];
 	}
 	// The labels the hang dump listed, read again (after the hang hook), appended to kfd_waits.txt.
 	void RereadUnmetLabels(const char* when) {
@@ -10721,10 +10732,11 @@ private:
 			return;
 		}
 		if (std::FILE* f = std::fopen((m_hang_dump + "/kfd_waits.txt").c_str(), "a"); f != nullptr) {
-			for (const uint64_t addr: m_hang_unmet) {
-				uint32_t   now = 0;
-				const bool ok  = ReadWordCpu(addr, &now);
-				std::fprintf(f, "%s: 0x%llx CPU reads %s0x%x\n", when, static_cast<unsigned long long>(addr), ok ? "" : "?", now);
+			for (const WaitCond& w: m_hang_unmet) {
+				uint64_t   now = 0;
+				const bool ok  = ReadWaitWord(w, &now);
+				std::fprintf(f, "%s: 0x%llx CPU reads %s0x%llx%s\n", when, static_cast<unsigned long long>(w.addr), ok ? "" : "?",
+				             static_cast<unsigned long long>(now), ok && w.Met(now) ? " (met now)" : "");
 			}
 			std::fclose(f);
 		}
@@ -13896,6 +13908,11 @@ private:
 				}
 				break;
 			}
+			case TrackerPoint::Kind::CondWrite:
+				if (CpuCondWrite(p.data)) {
+					WakeAddress(p.addr);
+				}
+				break;
 			case TrackerPoint::Kind::Timestamp: {
 				const uint64_t clock = HostCallbacks().reference_clock ? HostCallbacks().reference_clock() : 0;
 				std::memcpy(reinterpret_cast<void*>(p.addr), &clock, std::min<uint32_t>(p.size, 8));
@@ -14161,7 +14178,7 @@ void ShadowEnqueue(const uint32_t* buffer, uint32_t size_in_dwords, uint32_t que
 		LabelPipeline::Instance().Enqueue(buffer, size_in_dwords, queue, std::move(then));
 		return;
 	}
-	Pipeline::Instance().Enqueue(buffer, size_in_dwords, queue >= 0x20u && queue < 0x58u,
+	Pipeline::Instance().Enqueue(buffer, size_in_dwords, IsGuestComputeQueue(queue),
 	                             [then = std::move(then), buffer, size_in_dwords] {
 		                             then(std::span<const uint32_t>(buffer, size_in_dwords));
 	                             });

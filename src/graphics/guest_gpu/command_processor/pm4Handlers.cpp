@@ -728,8 +728,16 @@ KYTY_CP_OP_PARSER(CpOpCondExec) {
 
 	EXIT_NOT_IMPLEMENTED(control != 0);
 	EXIT_NOT_IMPLEMENTED(buffer[2] != 0);
-	EXIT_NOT_IMPLEMENTED(addr == 0);
 	EXIT_NOT_IMPLEMENTED(payload_dw + exec_count >= dw);
+
+	// Never filled in by the title (sceAgcDcbCondExec takes null for later): what it guards runs, as in the native path.
+	if (addr == 0) {
+		static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+		if (!logged.test_and_set()) {
+			std::fprintf(stderr, "cp: a COND_EXEC whose address is still null at submission: the dwords it guards run\n");
+		}
+		return payload_dw;
+	}
 
 	if (*reinterpret_cast<const volatile uint32_t*>(addr) == 0) {
 		return payload_dw + exec_count;

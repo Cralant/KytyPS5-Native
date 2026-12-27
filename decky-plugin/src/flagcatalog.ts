@@ -92,9 +92,9 @@ export const FLAG_TABS: FlagTab[] = [
         title: "Shaders and registers",
         flags: [
           f("KYTY_NATIVE_GPU_GS_CUS_PER_SH", "Geometry waves: CUs per shader array", "Off", "Geometry (NGG) waves start only on the first N CUs of each shader array; pixel, hull and compute waves keep every CU. For the BC-250 stall with heavily instanced draws at more than 24 CUs; 6 is the factory 24 CUs' share. Frame-time cost not measured", nums("4", "6", "8", "10", "12")),
-          f("KYTY_NATIVE_GPU_PS5_REGS", "PS5 register settings", "hqd,kfd_gds,shmem", "Register settings applied in native mode; align also sets DWORD alignment, for a game whose buffer atomics at unaligned offsets halt the GPU", [
-            ["hqd,kfd_gds,shmem", "Standard"],
-            ["hqd,kfd_gds,shmem,align", "Standard + align"],
+          f("KYTY_NATIVE_GPU_PS5_REGS", "PS5 register settings", "hqd,kfd_gds,shmem,align", "Register settings applied in native mode. align is the PS5's DWORD alignment mode; without it a buffer atomic at an unaligned offset halts the GPU", [
+            ["hqd,kfd_gds,shmem,align", "Standard"],
+            ["hqd,kfd_gds,shmem", "Without align"],
           ]),
           f("KYTY_NATIVE_GPU_ATOMIC_ALIGN", "Align buffer atomics", "Off", "Atomics at unaligned offsets get an aligned offset; the fallback for align", [
             ["1", "In place"],

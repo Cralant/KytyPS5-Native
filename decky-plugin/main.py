@@ -685,6 +685,49 @@ ENV_NOTE_KEYS = ("KYTY_UPSCALER", "KYTY_FLIP_RATE", "KYTY_UPSCALE_PRESET", "KYTY
                  "KYTY_RENDER_RESOLUTION", "KYTY_HLX_DESPECKLE")
 
 
+# What a row's "Standard" wrote before Kyty's own default changed (KYTY_NATIVE_GPU_PS5_REGS without align, 2026-12-27). A file
+# that still holds it would now turn off what the default has on.
+FLAG_FORMER_STANDARD = {"KYTY_NATIVE_GPU_PS5_REGS": "hqd,kfd_gds,shmem"}
+
+
+def _keep_beside(path, suffix):
+    """A copy of one of the user's files beside it, byte for byte; one that is there already stays. The copy's path."""
+    to = path + suffix
+    with _files_lock:
+        with open(path, "rb") as f:
+            data = f.read()
+        try:
+            # Root writes in the user's folder: never through a link put there.
+            out = os.open(to, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        except FileExistsError:
+            return to
+        with os.fdopen(out, "wb") as f:
+            f.write(data)
+        os.lchown(to, *_ids())
+    return to
+
+
+def _drop_former_standards():
+    """Takes those lines out of env-default and every game's env file, once per PC: the row is at its default again, and
+    the same words chosen or written after that stay. Only env-default and files named as a title id, never copies beside
+    them; a line KYTYPS5_PIN names was meant and stays. Each file changed is kept beside it as it was."""
+    if _load().get("former_standards_dropped"):
+        return
+    try:
+        games = [os.path.join(ENV_DIR, name) for name in sorted(os.listdir(ENV_DIR)) if TITLE_ID.fullmatch(name)]
+    except FileNotFoundError:
+        games = []
+    for path in [ENV_DEFAULT] + games:
+        for name, value in FLAG_FORMER_STANDARD.items():
+            keys = _keys_read(path)
+            if keys.get(name) == value and not _env_pinned(keys, name):
+                backup = _keep_beside(path, ".bak-align-default")
+                _keys_write(path, name, None)
+                decky.logger.info("%s: %s=%s was the old standard, now the default; the file as it was: %s", path, name, value, backup)
+    with _settings() as s:
+        s["former_standards_dropped"] = True
+
+
 def _env_pinned(env, key):
     pins = {x.strip() for x in env.get("KYTYPS5_PIN", "").split(",") if x.strip()}
     return "all" in pins or key in pins or FLAG_FORMER.get(key) in pins
@@ -3302,9 +3345,13 @@ def _trophies(path, language):
 class Plugin:
     async def _main(self):
         decky.logger.info("KytyPS5-Native plugin %s", decky.DECKY_PLUGIN_VERSION)
-        # Nothing is scanned, written or downloaded at start: a game's add-ons are looked for when the
+        # Nothing is scanned or downloaded at start: a game's add-ons are looked for when the
         # game is opened or launched in Steam (look_for_addons_at) or from its page here (find_addons),
-        # releases when Updates is pressed.
+        # releases when Updates is pressed. Written once: _drop_former_standards.
+        try:
+            await asyncio.to_thread(_drop_former_standards)
+        except OSError:
+            decky.logger.exception("old standards")  # (tried again at the next start)
         loop = asyncio.get_event_loop()
         loop.create_task(self._repair_helper())
 

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "graphics/native_gpu/nativeShaderPatches.h"
 
+#include "common/onceTable.h"
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/native_gpu/gemBacking.h"
+#include "graphics/native_gpu/nativeSampleAdjust.h"
 #include "graphics/native_gpu/shaderNativePatcher.h"
 #include "graphics/native_gpu/shaderScan.h"
 #include "graphics/picture/facts/codeHash.h"
@@ -38,18 +40,6 @@ namespace {
 struct ShaderArena {
 	uint64_t base = 0, size = 0, used = 0;
 };
-// The PS5's sample and gather opcodes with the adjustment flag (ImageOps.cpp, the _a entries): image_sample_*_a
-// 0xa0-0xbe and image_gather4_*_a 0xc0-0xde, each its ordinary gfx10 opcode (0x20-0x5e) with bit 7 set. (huntyh, #36)
-bool IsSampleAdjustOpcode(uint32_t op) {
-	static constexpr uint8_t kAdjust[] = {0xa0, 0xa1, 0xa5, 0xa6, 0xa8, 0xa9, 0xad, 0xae, 0xb0, 0xb1, 0xb5, 0xb6, 0xb8, 0xb9, 0xbd, 0xbe,
-	                                      0xc0, 0xc1, 0xc5, 0xc6, 0xc8, 0xc9, 0xcd, 0xce, 0xd0, 0xd1, 0xd5, 0xd6, 0xd8, 0xd9, 0xdd, 0xde};
-	for (const auto a: kAdjust) {
-		if (op == a) {
-			return true;
-		}
-	}
-	return false;
-}
 ShaderArena& Arena() {
 	static ShaderArena arena;
 	return arena;
@@ -178,8 +168,19 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	static const bool align_on = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v != nullptr && (v[0] == '1' || v[0] == '2'); }();
 	static const bool align_inline = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v == nullptr || v[0] != '2'; }();
 	const bool integer_on = control && control[0] == '1';
+	static const SampleAdjustForms sample_forms = [] {
+		const char* v       = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST");
+		bool        unknown = false;
+		const auto  forms   = ParseSampleAdjust(v, &unknown);
+		if (unknown) std::fprintf(stderr, "native shader: KYTY_NATIVE_GPU_SAMPLE_ADJUST=%s is not 0, 1 or all: 1 is used\n", v);
+		if (std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_EXPERIMENT") != nullptr) {
+			std::fprintf(stderr, "native shader: KYTY_NATIVE_GPU_SAMPLE_ADJUST_EXPERIMENT was renamed and is not read: its 1 is now "
+			                     "KYTY_NATIVE_GPU_SAMPLE_ADJUST=all\n");
+		}
+		return forms;
+	}();
 	if (primary != nullptr && primary[0] == '1') LengthenPopsSleep(shader);
-	if (!primary || primary[0] != '1' || (!integer_on && !align_on)) return true;
+	if (!primary || primary[0] != '1' || (!integer_on && !align_on && sample_forms == SampleAdjustForms::None)) return true;
 	auto* gem = Libs::LibKernel::Memory::GetGemBacking();
 	if (!gem || !shader || !shader->code || !shader->shader_size || (shader->shader_size & 3))
 		return true;
@@ -220,11 +221,8 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	for (uint32_t dw = 0; align_on && dw + 1 < original.size(); ++dw)
 		align_sites += scan.IsStart(dw) && IsAlignableBufferAtomic(original[dw], original[dw + 1]) ? 1u : 0u;
 	needs_scratch |= align_sites != 0;
-	// The sampling experiment below edits words by their original position: no moved code with it.
-	const char*    sample_env = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_EXPERIMENT");
-	const bool     move_ok    = align_inline && !(sample_env != nullptr && sample_env[0] == '1');
 	const uint32_t kinds      = (other_patch ? kNativePatchLowerings : 0u) |
-	                            (align_sites != 0 ? kNativePatchAtomicAlign | (move_ok ? kNativePatchAtomicInline : 0u) : 0u);
+	                            (align_sites != 0 ? kNativePatchAtomicAlign | (align_inline ? kNativePatchAtomicInline : 0u) : 0u);
 	{
 		static std::atomic<uint32_t> calls {0}, with_sites {0};
 		const uint32_t n = calls.fetch_add(1) + 1, m = with_sites.fetch_add(align_sites != 0 ? 1u : 0u) + (align_sites != 0 ? 1u : 0u);
@@ -233,28 +231,25 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 			             static_cast<unsigned>(shader->type), const_cast<const void*>(shader->code), static_cast<unsigned>(original_bytes),
 			             scan.decode_error ? "decode error" : "ok", scan.truncated ? " truncated" : "", scan.findings.size(), align_sites, m);
 	}
-    // Explicitly opt-in A/B experiment. The PS5's adjustment flag is not
-    // implemented by gfx1013's public ISA. Ordinary sampling preserves the
-    // operands and instruction length but is not a proven equivalent.
-    const char* sample_control = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_EXPERIMENT");
-    const bool sample_on = sample_control && sample_control[0]=='1';
-    std::vector<uint32_t> sample_sites;
-    if(sample_on) {
-        for(uint32_t dw=0;dw<original.size();++dw) {
-            if(!scan.IsStart(dw)) continue;
-            const uint32_t w=original[dw];
-            if((w>>26)!=0x3cu) continue;
-            const uint32_t op=((w>>18)&0x7fu)|((w&1u)<<7u);
-            // Every PS5 sample/gather opcode with the adjustment flag, not only 0xa0/0xa5: the gfx10 opcode with bit 7
-            // set, the low seven bits name the ordinary form (0xa8 image_sample_c_a -> 0x28). GT7 hung on the others.
-            if(IsSampleAdjustOpcode(op)) sample_sites.push_back(dw);
-        }
-    }
-    if (!needs_patch && sample_sites.empty() && align_sites == 0) return true;
+	// The sample opcodes with the adjustment flag first, on a copy: the other patches may move code. `original` stays the title's,
+	// for the hash the upscaler's passes are matched with.
+	std::vector<uint32_t> source       = original;
+	const uint32_t        sample_sites = RewriteSampleAdjust(source, sample_forms, [&](uint32_t dw) { return scan.IsStart(dw); });
+	if (!needs_patch && sample_sites == 0 && align_sites == 0) return true;
 
 	auto refuse = [&](const char* why) {
 		std::fprintf(stderr, "native shader: instruction patch refused for %p: %s\n",
 		             const_cast<const void*>(shader->code), why);
+		if (sample_sites != 0) {
+			// It runs as the title wrote it: named by its hash, each shader once.
+			const uint32_t hanging = CountHangingSamples(original, [&](uint32_t dw) { return scan.IsStart(dw); });
+			static Common::OnceTable<16> told;
+			if (const uint64_t hash = hanging != 0 ? OriginalHash(reinterpret_cast<uint64_t>(shader->code), original) : 0;
+			    hanging != 0 && told.Note(hash) == Common::OnceTable<16>::Seen::New) {
+				std::fprintf(stderr, "native shader: WARNING: shader %016llx keeps %u sample opcode(s) from 0xa8 up, which can hang the GPU (%s)\n",
+				             static_cast<unsigned long long>(hash), hanging, why);
+			}
+		}
 		// KYTY_NATIVE_GPU_DUMP_REFUSED=DIR (diagnostic): the refused shader's code as DIR/<address>-<type>.bin.
 		if (static const char* dir = std::getenv("KYTY_NATIVE_GPU_DUMP_REFUSED"); dir != nullptr && dir[0] != '\0') {
 			char path[512];
@@ -334,23 +329,15 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	std::lock_guard                  lock(mutex);
 	{
 		ShaderPatchResult patched;
-        if(kinds != 0) {
-            patched=PatchNativeInstructions(original,plan->original_count,kinds);
-        } else {
-            patched.code=original;
-        }
-        if(!patched.unsupported_sites && !patched.decode_error) {
-            for(uint32_t dw:sample_sites) {
-                // Integer/float lowerings keep original offsets. Verify the
-                // actual opcode at each site before changing its high bit.
-                if(patched.code[dw]!=original[dw]) continue;
-                patched.code[dw]&=~1u;
-                ++patched.patched_sites;
-            }
-            if(log_success && !sample_sites.empty())
-                std::fprintf(stderr,"NATIVE_SAMPLE_EXPERIMENT code=%p candidates=%zu\n",
-                  const_cast<const void*>(shader->code),sample_sites.size());
-        }
+		if (kinds != 0) {
+			patched = PatchNativeInstructions(source, plan->original_count, kinds);
+		} else {
+			patched.code = source;
+		}
+		patched.patched_sites += sample_sites;
+		if (log_success && sample_sites != 0)
+			std::fprintf(stderr, "native shader: %u sample opcode(s) with the adjustment flag rewritten, %p\n", sample_sites,
+			             const_cast<const void*>(shader->code));
 		if (patched.unsupported_sites || patched.decode_error)
 			return refuse("unsupported operand form, control flow or register allocation");
 		if (!patched.patched_sites ||
