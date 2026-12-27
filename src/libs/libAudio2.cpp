@@ -211,6 +211,10 @@ struct AudioOut2GrainPort {
 };
 using AudioOut2Grain = std::vector<AudioOut2GrainPort>;
 
+// What KYTY_AUDIO_SPATIAL gives a context (audioout2_spatial_mode).
+enum class SpatialMode { Off, Surround71, NeuralX };
+constexpr uint32_t SPATIAL_CHANGES_LOGGED = 16;
+
 struct AudioOut2ContextState {
 	bool                   used                = false;
 	AudioOut2ContextHandle handle              = 0;
@@ -220,6 +224,9 @@ struct AudioOut2ContextState {
 	uint64_t               last_update         = 0;
 	int                    object_audio_handle = 0;
 	uint32_t               object_channels     = 2; // object mix: 2, or 8 (FL FR C LFE BL BR SL SR)
+	SpatialMode            spatial             = SpatialMode::Off;
+	int                    spatial_order       = -1; // the ambisonics scene's at the last push; -1: none
+	uint32_t               spatial_changes     = 0;  // of the order, up to SPATIAL_CHANGES_LOGGED
 	uint32_t               max_ports           = 0;
 	// Channel slots precede object slots; each partition has its own creation limit.
 	std::vector<AudioOut2PortStateEntry> ports;
@@ -490,49 +497,93 @@ static const std::array<float, 8>* audioout2_ambisonics_decoder(int acn) {
 	}
 }
 
-// KYTY_AUDIO_SPATIAL (off by default) decodes every ambisonics channel a title sends, up to the
-// fifth order, to 7.1 speakers instead of the first-order horizontal ones: 1 gives sharper
+// KYTY_AUDIO_SPATIAL (off by default) decodes every ACN channel (64 + n) of an ambisonics scene, up
+// to the fifth order, to 7.1 speakers instead of the first-order horizontal ones: 1 gives sharper
 // directions, with sounds above spread over all speakers; neuralx also mixes the sounds above so
 // that a receiver in DTS Neural:X mode sends them to its height speakers (elsewhere they play in
-// front and back). Needs a surround host.
-enum class SpatialMode { Off, Surround71, NeuralX };
-
-static SpatialMode audioout2_spatial_mode() {
-	static const SpatialMode mode = [] {
-		const char*            env = std::getenv("KYTY_AUDIO_SPATIAL");
-		const std::string_view v   = env != nullptr ? env : "";
-		return v == "1"         ? SpatialMode::Surround71
-		       : v == "neuralx" ? SpatialMode::NeuralX
-		                        : SpatialMode::Off;
-	}();
+// front and back). For a host with more than two channels: the mix is 7.1, and SDL folds it for a 5.1
+// one. neuralx needs all eight: that fold puts the sides into front and back alike, which is what the
+// receiver lifts.
+static SpatialMode audioout2_spatial_mode(uint32_t object_channels) {
+	const char*            env   = std::getenv("KYTY_AUDIO_SPATIAL");
+	const std::string_view asked = env != nullptr ? env : "";
+	if (asked.empty() || asked == "0") {
+		return SpatialMode::Off;
+	}
+	const int   host   = Libs::Audio::DetectedOutputChannels();
+	SpatialMode mode   = SpatialMode::Off;
+	const char* runs   = "the decode without it";
+	const char* reason = "";
+	if (asked != "1" && asked != "neuralx") {
+		reason = ": the value is not known (1, neuralx, 0)";
+	} else if (object_channels != 8) {
+		reason = ": it needs more than two";
+	} else if (asked == "neuralx" && host >= 8) {
+		mode = SpatialMode::NeuralX;
+		runs = "7.1 for Neural:X";
+	} else {
+		mode   = SpatialMode::Surround71;
+		runs   = "7.1";
+		reason = asked == "neuralx" ? ": Neural:X needs eight" : "";
+	}
+	char line[192];
+	std::snprintf(line, sizeof(line),
+	              "[audio-api] KYTY_AUDIO_SPATIAL=%.16s: an ambisonics scene gets %s (host channels: %d%s)",
+	              env, runs, host, reason);
+	Common::Live::StatOnce(line, line);
 	return mode;
 }
 
-static const Ambisonics::Table& audioout2_spatial_table(int order) {
-	static const auto tables = [] {
-		std::array<Ambisonics::Table, Ambisonics::MAX_ORDER + 1> t {};
-		const auto layout = audioout2_spatial_mode() == SpatialMode::NeuralX
-		                        ? Ambisonics::Layout::NeuralX
-		                        : Ambisonics::Layout::Surround71;
+// Both layouts' tables, each made once per process, at the first context that needs it.
+static const Ambisonics::Table& audioout2_spatial_table(SpatialMode mode, int order) {
+	using Tables           = std::array<Ambisonics::Table, Ambisonics::MAX_ORDER + 1>;
+	static const auto make = [](Ambisonics::Layout layout) {
+		Tables t {};
 		for (int o = 1; o <= Ambisonics::MAX_ORDER; o++) {
 			t[static_cast<size_t>(o)] = Ambisonics::MakeTable(layout, o);
 		}
 		return t;
-	}();
-	return tables[static_cast<size_t>(std::clamp(order, 1, Ambisonics::MAX_ORDER))];
+	};
+	const auto at = static_cast<size_t>(std::clamp(order, 1, Ambisonics::MAX_ORDER));
+	if (mode == SpatialMode::NeuralX) {
+		static const Tables neuralx = make(Ambisonics::Layout::NeuralX);
+		return neuralx[at];
+	}
+	static const Tables surround = make(Ambisonics::Layout::Surround71);
+	return surround[at];
 }
 
-// The order of the scene in a grain: that of its highest ambisonics channel. 0 without any.
-static int audioout2_ambisonics_order(const AudioOut2Grain& grain) {
-	int highest = -1;
-	for (const auto& port: grain) {
+static bool audioout2_ambisonics_is_fuma(uint32_t ambisonics) {
+	return ambisonics < 4;
+}
+
+// The order of the scene a context plays: that of the highest ambisonics channel among its open
+// object ports, whether or not each has sound in this grain. Taken from the sound alone, a title
+// that leaves silent channels out would change the whole decoder from grain to grain. The grain's
+// own channels count too: a port can have got another one since. FuMa channels (0 to 3) are a scene of
+// the first order of their own. -1: no ACN scene.
+static int audioout2_ambisonics_order_locked(const AudioOut2ContextState& context,
+                                             const AudioOut2Grain&        grain) {
+	int        highest = -1;
+	const auto look    = [&highest](uint32_t ambisonics) {
 		int   acn   = 0;
 		float scale = 1.0f;
-		if (port.ambisonics != UINT32_MAX &&
-		    audioout2_ambisonics_acn(port.ambisonics, &acn, &scale) &&
+		if (ambisonics != UINT32_MAX && !audioout2_ambisonics_is_fuma(ambisonics) &&
+		    audioout2_ambisonics_acn(ambisonics, &acn, &scale) &&
 		    acn < Ambisonics::MAX_CHANNELS) {
 			highest = std::max(highest, acn);
 		}
+	};
+	for (const auto& port: context.ports) {
+		if (port.used && audioout2_port_type_is_object(port.port_type)) {
+			look(port.ambisonics);
+		}
+	}
+	for (const auto& port: grain) {
+		look(port.ambisonics);
+	}
+	if (highest < 0) {
+		return -1;
 	}
 	int order = 0;
 	while ((order + 1) * (order + 1) <= highest) {
@@ -548,7 +599,8 @@ static int audioout2_ambisonics_order(const AudioOut2Grain& grain) {
 // played on the front pair alone on a surround host.
 static void audioout2_mix_object(std::vector<float>& mix, uint32_t num_grains, uint32_t channels,
                                  const AudioOut2PortStateEntry& object,
-                                 const AudioOut2GrainPort& grain, int spatial_order) {
+                                 const AudioOut2GrainPort& grain, SpatialMode spatial,
+                                 int spatial_order) {
 	if (mix.empty()) {
 		mix.resize(static_cast<size_t>(num_grains) * channels, 0.0f);
 	}
@@ -561,11 +613,12 @@ static void audioout2_mix_object(std::vector<float>& mix, uint32_t num_grains, u
 		gain[0] = gain[1] = half_power;
 	} else if (!audioout2_ambisonics_acn(grain.ambisonics, &acn, &scale)) {
 		return;
-	} else if (channels == 8 && audioout2_spatial_mode() != SpatialMode::Off) {
+	} else if (channels == 8 && spatial != SpatialMode::Off) {
 		if (acn >= Ambisonics::MAX_CHANNELS) {
 			return;
 		}
-		const auto& row = audioout2_spatial_table(spatial_order)[static_cast<size_t>(acn)];
+		const int   order = audioout2_ambisonics_is_fuma(grain.ambisonics) ? 1 : spatial_order;
+		const auto& row   = audioout2_spatial_table(spatial, order)[static_cast<size_t>(acn)];
 		for (uint32_t c = 0; c < 8; c++) {
 			gain[c] = row[c] * scale;
 		}
@@ -641,16 +694,18 @@ static void audioout2_queue_context_audio(AudioOut2ContextHandle ctx, AudioOut2S
 	std::vector<AudioInternal::OutputParam> params;
 	params.reserve(AudioInternal::OUT_PORTS_MAX);
 	const int spatial_order =
-	    audioout2_spatial_mode() != SpatialMode::Off ? audioout2_ambisonics_order(grain) : 0;
-	if (spatial_order > 0) {
-		char key[32], line[128];
-		std::snprintf(key, sizeof(key), "spatial-order:%d", spatial_order);
-		std::snprintf(line, sizeof(line),
-		              "[audio-api] ambisonics scene of order %d decoded to %s (KYTY_AUDIO_SPATIAL)",
-		              spatial_order,
-		              audioout2_spatial_mode() == SpatialMode::NeuralX ? "7.1 for Neural:X"
-		                                                               : "7.1");
-		Common::Live::StatOnce(key, line);
+	    context->spatial != SpatialMode::Off ? audioout2_ambisonics_order_locked(*context, grain) : -1;
+	if (spatial_order != context->spatial_order) {
+		if (context->spatial_changes < SPATIAL_CHANGES_LOGGED) {
+			context->spatial_changes++;
+			char line[128];
+			std::snprintf(line, sizeof(line),
+			              "[audio-api] context %" PRIu64 ": ambisonics scene of order %d (before: %d; -1: none)%s",
+			              static_cast<uint64_t>(ctx), spatial_order, context->spatial_order,
+			              context->spatial_changes == SPATIAL_CHANGES_LOGGED ? "; no more changes are logged" : "");
+			Common::Live::Stat(line);
+		}
+		context->spatial_order = spatial_order;
 	}
 	for (auto& port: grain) {
 		if (port.slot >= context->ports.size()) {
@@ -662,7 +717,7 @@ static void audioout2_queue_context_audio(AudioOut2ContextHandle ctx, AudioOut2S
 		}
 		if (audioout2_port_type_is_object(state.port_type)) {
 			audioout2_mix_object(out.object_mix, context->num_grains, context->object_channels,
-			                     state, port, spatial_order);
+			                     state, port, context->spatial, spatial_order);
 		} else if (state.audio_handle > 0 && params.size() < AudioInternal::OUT_PORTS_MAX) {
 			const auto i = params.size();
 			out.pcm[i].swap(port.pcm);
@@ -753,9 +808,11 @@ int KYTY_SYSV_ABI AudioOut2ContextCreate(const AudioOut2ContextParam* params, vo
 		return AUDIO_OUT2_ERROR_OUT_OF_RESOURCE;
 	}
 
-	if (object_channels == 8 && object_audio_handle != 0 &&
-	    audioout2_spatial_mode() != SpatialMode::Off) {
-		(void)audioout2_spatial_table(1); // made here, not on the title's audio thread
+	const SpatialMode spatial =
+	    object_audio_handle != 0 ? audioout2_spatial_mode(object_channels) : SpatialMode::Off;
+	if (spatial != SpatialMode::Off) {
+		// Made here (tens of milliseconds, once per process), so that no push does it.
+		(void)audioout2_spatial_table(spatial, 1);
 	}
 
 	g_audioout2_state_mutex.Lock();
@@ -776,6 +833,7 @@ int KYTY_SYSV_ABI AudioOut2ContextCreate(const AudioOut2ContextParam* params, vo
 	state->last_update         = audioout2_clock();
 	state->object_audio_handle = object_audio_handle;
 	state->object_channels     = object_channels;
+	state->spatial             = spatial;
 	state->max_ports           = params->max_ports;
 	state->ports.resize(params->max_ports + params->max_object_ports);
 	g_audioout2_state_mutex.Unlock();
@@ -1150,6 +1208,12 @@ int KYTY_SYSV_ABI AudioOut2PortSetAttributes(AudioOut2PortHandle       port,
 				if (ambisonics != UINT32_MAX && ambisonics > 15 &&
 				    (ambisonics < 64 || ambisonics > 99)) {
 					return AUDIO_OUT2_ERROR_INVALID_PARAM;
+				}
+				if (ambisonics >= 4 && ambisonics <= 15 && ambisonics != state->ambisonics) {
+					char line[96];
+					std::snprintf(line, sizeof(line),
+					              "[audio-api] ambisonics channel %" PRIu32 " (FuMa) is not decoded: silent", ambisonics);
+					Common::Live::StatOnce(line, line);
 				}
 				break;
 		}
