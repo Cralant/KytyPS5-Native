@@ -40,7 +40,6 @@ struct Change {
 	std::optional<UpscalerKind> upscaler {};
 	std::optional<RenderSize>   render {};
 	std::optional<int>          output_h {};
-	std::optional<int>          sharpness {};
 	[[nodiscard]] Settings      Of(Settings now) const;
 };
 struct Choices: Settings {

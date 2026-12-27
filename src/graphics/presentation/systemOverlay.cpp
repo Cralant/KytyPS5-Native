@@ -337,15 +337,12 @@ void AddSystemFontFallbacks(ImGuiIO& io) {
 	}
 }
 
-// menu V2: the menu's proportional font (menu-design.md section 5), a font of its own after the default one, so
-// every other overlay keeps ImGui's built-in font. Not loaded without the switch. (The button icons are drawn, not
+// The menu's proportional font (menu-design.md section 5), a font of its own after the default one, so
+// every other overlay keeps ImGui's built-in font. (The button icons are drawn, not
 // taken from a font: gameMenu.cpp V2DrawIcon.)
-ImFont* g_toast_font = nullptr; // menu V2: the trophy popup uses the menu's font too
+ImFont* g_toast_font = nullptr; // the trophy popup uses the menu's font too
 
 void AddGameMenuFont(ImGuiIO& io) {
-	if (!GameMenuV2()) {
-		return;
-	}
 	for (const char* path: {"/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 	                        "/usr/share/fonts/noto/NotoSans-Regular.ttf"}) {
 		std::error_code error;
@@ -1077,37 +1074,6 @@ struct SystemOverlay::Impl {
 		stbi_image_free(pixels);
 		ImGui::RegisterUserTexture(texture.get());
 		LOGF("Loaded touchpad cursor image: %s\n", Common::PathToString(path).c_str());
-		return texture;
-	}
-
-	std::unique_ptr<ImTextureData> LoadTrophyIcon(std::span<const std::byte> encoded) {
-		if (encoded.empty() ||
-		    encoded.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-			return nullptr;
-		}
-
-		const auto* data   = reinterpret_cast<const stbi_uc*>(encoded.data());
-		const int   size   = static_cast<int>(encoded.size());
-		int         width  = 0;
-		int         height = 0;
-		if (!stbi_info_from_memory(data, size, &width, &height, nullptr) || width <= 0 ||
-		    height <= 0 || width > 512 || height > 512) {
-			LOGF("[Trophy] invalid icon or dimensions exceed 512x512\n");
-			return nullptr;
-		}
-		auto* pixels = stbi_load_from_memory(data, size, &width, &height, nullptr, 4);
-		if (pixels == nullptr) {
-			LOGF("[Trophy] could not decode trophy icon: %s\n", stbi_failure_reason());
-			return nullptr;
-		}
-
-		auto texture = std::make_unique<ImTextureData>();
-		texture->Create(ImTextureFormat_RGBA32, width, height);
-		std::memcpy(texture->Pixels, pixels,
-		            static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
-		texture->UseColors = true;
-		stbi_image_free(pixels);
-		ImGui::RegisterUserTexture(texture.get());
 		return texture;
 	}
 
@@ -1854,25 +1820,16 @@ struct SystemOverlay::Impl {
 			                                   ? PrepareTrophySubtitle(Config::GetConsoleLanguage())
 			                                   : trophy_notification->subtitle;
 			trophy_notification_born     = now;
-			if (GameMenuV2()) { // shrunk to the size it is drawn at (below): 175 px at 4K instead of up to 512
-				const float s             = static_cast<float>(frame_extent.height) / 2160.0f;
-				trophy_notification_image = DecodeMenuIcon(trophy_notification->icon_png, static_cast<int>(std::round(175.0f * s)));
-			} else {
-				trophy_notification_image = LoadTrophyIcon(trophy_notification->icon_png);
-			}
+			// shrunk to the size it is drawn at (below): 175 px at 4K instead of up to 512
+			const float s             = static_cast<float>(frame_extent.height) / 2160.0f;
+			trophy_notification_image = DecodeMenuIcon(trophy_notification->icon_png, static_cast<int>(std::round(175.0f * s)));
 			PlayTrophySound();
 		}
 		const float age = std::chrono::duration<float>(now - trophy_notification_born).count();
-		// Menu V2: the menu's card (its font, colours and corner radius), sized like the menu (s = 1 at 2160 lines);
-		// otherwise the original popup.
-		const bool   v2 = GameMenuV2();
-		ImFont*      tfont = v2 ? g_toast_font : nullptr;
+		// The menu's card (its font, colours and corner radius), sized like the menu (s = 1 at 2160 lines).
+		ImFont*      tfont = g_toast_font;
 		const float  ms = static_cast<float>(frame_extent.height) / 2160.0f;
-		const float screen_scale =
-		    v2 ? 2.08f * ms
-		       : std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
-		                             static_cast<float>(frame_extent.height) / 1080.0f),
-		                    0.65f, 1.25f);
+		const float  screen_scale = 2.08f * ms;
 		const float width = std::max(
 		    0.0f, std::min(520.0f * screen_scale, static_cast<float>(frame_extent.width) - 32.0f));
 		constexpr std::array GRADE_COLORS {
@@ -1895,12 +1852,12 @@ struct SystemOverlay::Impl {
 		const float block_height =
 		    static_cast<float>(title_lines.size()) * line_height + 28.0f * screen_scale;
 		const float  height   = std::max(base_height, block_height + 2.0f * text_padding);
-		const float  rounding = v2 ? 28.0f * ms : 14.0f * screen_scale;
+		const float  rounding = 28.0f * ms;
 		const float  fade_in  = std::clamp(age / 0.22f, 0.0f, 1.0f);
 		const float  fade_out = std::clamp((TOAST_LIFETIME - age) / 0.4f, 0.0f, 1.0f);
 		const float  alpha    = std::min(fade_in, fade_out);
 		const float  slide    = (1.0f - fade_in) * (width + 24.0f);
-		const float  margin = v2 ? static_cast<float>(frame_extent.height) * 0.05f : 32.0f; // (V2: the menu's 5 %)
+		const float  margin = static_cast<float>(frame_extent.height) * 0.05f; // (the menu's 5 %)
 		const ImVec2 top_left {static_cast<float>(frame_extent.width) - margin - width + slide,
 		                       std::max(margin, min_top + 12.0f)};
 		const ImVec2 bottom_right {top_left.x + width, top_left.y + height};
@@ -1911,7 +1868,7 @@ struct SystemOverlay::Impl {
 		draw->AddRectFilled({top_left.x + 3.0f, top_left.y + 5.0f},
 		                    {bottom_right.x + 3.0f, bottom_right.y + 5.0f}, fade(0, 0, 0, 90),
 		                    rounding);
-		draw->AddRectFilled(top_left, bottom_right, v2 ? fade(22, 25, 33, 248) : fade(24, 26, 32, 235), rounding);
+		draw->AddRectFilled(top_left, bottom_right, fade(22, 25, 33, 248), rounding);
 		draw->AddRect(top_left, bottom_right, fade(255, 255, 255, 28), rounding,
 		              ImDrawFlags_RoundCornersAll, 1.0f);
 
