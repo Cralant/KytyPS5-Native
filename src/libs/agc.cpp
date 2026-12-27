@@ -5170,7 +5170,9 @@ uint32_t* KYTY_SYSV_ABI AgcAcbAtomicGds(CommandBuffer* buf, uint32_t op, uint32_
 	return agc_atomic_gds(buf, 0, op, command, write_confirm, gds_base, offset0, offset1, mask, data0, data1, data2);
 }
 
-static uint32_t* agc_prime_utcl2(CommandBuffer* buf, uint32_t permission, uint32_t prime_mode, uint64_t address, uint32_t num_pages) {
+// The DCB form names the prefetch parser (bit 30); a compute queue's packet has no engine field (Mesa's
+// cp_pm4_table_data_gfx11.json, mec against pfp).
+static uint32_t* agc_prime_utcl2(CommandBuffer* buf, bool acb, uint32_t permission, uint32_t prime_mode, uint64_t address, uint32_t num_pages) {
 	if (buf == nullptr) {
 		return nullptr;
 	}
@@ -5179,7 +5181,7 @@ static uint32_t* agc_prime_utcl2(CommandBuffer* buf, uint32_t permission, uint32
 		return nullptr;
 	}
 	cmd[0] = KYTY_PM4(5, 0x5du /* PRIME_UTCL2 */, 0u);
-	cmd[1] = (permission & 0x7u) | ((prime_mode & 0x1u) << 3u) | (1u << 30u);
+	cmd[1] = (permission & 0x7u) | ((prime_mode & 0x1u) << 3u) | (acb ? 0u : 1u << 30u);
 	cmd[2] = static_cast<uint32_t>(address) & ~0x3fffu;
 	cmd[3] = static_cast<uint32_t>(address >> 32u);
 	cmd[4] = num_pages & 0x3fffu;
@@ -5188,12 +5190,12 @@ static uint32_t* agc_prime_utcl2(CommandBuffer* buf, uint32_t permission, uint32
 
 uint32_t* KYTY_SYSV_ABI AgcDcbPrimeUtcl2(CommandBuffer* buf, uint32_t permission, uint32_t prime_mode, uint64_t address,
                                          uint32_t num_pages) {
-	return agc_prime_utcl2(buf, permission, prime_mode, address, num_pages);
+	return agc_prime_utcl2(buf, false, permission, prime_mode, address, num_pages);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcAcbPrimeUtcl2(CommandBuffer* buf, uint32_t permission, uint32_t prime_mode, uint64_t address,
                                          uint32_t num_pages) {
-	return agc_prime_utcl2(buf, permission, prime_mode, address, num_pages);
+	return agc_prime_utcl2(buf, true, permission, prime_mode, address, num_pages);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexIndirectArgs(CommandBuffer* buf, uint64_t address, uint16_t mode) {

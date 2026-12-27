@@ -164,6 +164,15 @@ void TestCondExecNull() {
 	Words(plain, {0xc0032200u, 0x10001230u, 0x56u, 0u, 0x24u}, "CondExec");
 }
 
+// Word 1 has an engine field (bits 31:30, 1 the prefetch parser) in the graphics queue's packet and none in a compute queue's (Mesa).
+void TestPrimeUtcl2() {
+	Buffer dcb, acb;
+	(void)Gen5::AgcDcbPrimeUtcl2(dcb(), 5u, 1u, 0x5612344000ull, 0x20u);
+	(void)Gen5::AgcAcbPrimeUtcl2(acb(), 5u, 1u, 0x5612344000ull, 0x20u);
+	Words(dcb, {0xc0035d00u, 0x4000000du, 0x12344000u, 0x56u, 0x20u}, "a DCB's PrimeUtcl2 names the prefetch parser");
+	Words(acb, {0xc0035d00u, 0x0000000du, 0x12344000u, 0x56u, 0x20u}, "an ACB's PrimeUtcl2 names no engine");
+}
+
 // An ACB's wait carries its marker without header bit 2, a DCB's with it (a PS5 12.40, obSCEne's 166-agc/acb-wait-reg-mem and
 // dcb-wait-reg-mem); the patch calls refused the ACB's.
 void TestPatchAcbWait() {
@@ -207,6 +216,7 @@ int main() {
 	TestInterpolants();
 	TestSetCfRegister();
 	TestCondExecNull();
+	TestPrimeUtcl2();
 	TestPatchAcbWait();
 	TestQueues();
 	if (g_failures != 0) {
