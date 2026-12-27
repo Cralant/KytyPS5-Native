@@ -1350,6 +1350,8 @@ static int ConvertMessageFlags(int flags) {
 	return host_flags;
 }
 
+constexpr uint32_t GUEST_SOCKADDR_IN_SIZE = 16;
+
 static int ConvertGuestSockaddr(const void* addr, uint32_t addrlen, sockaddr_storage* out,
                                 SocketLength* out_len) {
 	EXIT_IF(out == nullptr);
@@ -1372,7 +1374,8 @@ static int ConvertGuestSockaddr(const void* addr, uint32_t addrlen, sockaddr_sto
 		return -1;
 	}
 
-	if (addrlen < 8) {
+	// Port and address are in the first 8 bytes, but a PS5 (12.40) refuses a sendto with a record of 8, as FreeBSD does.
+	if (addrlen < GUEST_SOCKADDR_IN_SIZE) {
 		*Posix::GetErrorAddr() = Posix::POSIX_EINVAL;
 		return -1;
 	}
@@ -1477,21 +1480,13 @@ static int ConvertHostSockaddr(const sockaddr_storage* addr, SocketLength addrle
 		return -1;
 	}
 
-	static constexpr uint32_t guest_addrlen = 16;
-	if (*out_len < guest_addrlen) {
-		*out_len               = guest_addrlen;
-		*Posix::GetErrorAddr() = Posix::POSIX_EINVAL;
-		return -1;
-	}
-
-	auto*       bytes = static_cast<uint8_t*>(out);
-	const auto* in    = reinterpret_cast<const sockaddr_in*>(addr);
-	std::memset(bytes, 0, guest_addrlen);
-	bytes[0] = static_cast<uint8_t>(guest_addrlen);
-	bytes[1] = 2;
+	uint8_t     bytes[GUEST_SOCKADDR_IN_SIZE] = {GUEST_SOCKADDR_IN_SIZE, 2};
+	const auto* in                            = reinterpret_cast<const sockaddr_in*>(addr);
 	std::memcpy(bytes + 2, &in->sin_port, sizeof(in->sin_port));
 	std::memcpy(bytes + 4, &in->sin_addr, sizeof(in->sin_addr));
-	*out_len = guest_addrlen;
+	// As much as there is room for: a PS5 (12.40) answers a datagram's 13 bytes and 4 bytes of its sender to a room of 4.
+	*out_len = std::min(*out_len, GUEST_SOCKADDR_IN_SIZE);
+	std::memcpy(out, bytes, *out_len);
 	return 0;
 }
 
@@ -2499,7 +2494,7 @@ int KYTY_SYSV_ABI Getsockname(int s, void* addr, uint32_t* addrlen) {
 	}
 
 	const int result = ConvertHostSockaddr(&host_addr, host_addrlen, addr, addrlen);
-	if (result == 0 && state.p2p) {
+	if (result == 0 && state.p2p && *addrlen >= 8 + sizeof(uint16_t)) {
 		std::memcpy(static_cast<uint8_t*>(addr) + 8, &state.p2p->virtual_port, sizeof(uint16_t));
 	}
 	return result;
@@ -2527,22 +2522,10 @@ int KYTY_SYSV_ABI Getpeername(int s, void* addr, uint32_t* addrlen) {
 		return SetHostSocketError();
 	}
 
-	// Like FreeBSD, copy out at most the caller's capacity and write back the truncated length.
-	uint8_t  guest_addr[16] = {};
-	uint32_t guest_addrlen  = sizeof(guest_addr);
-	if (ConvertHostSockaddr(&host_addr, host_addrlen, guest_addr, &guest_addrlen) != 0) {
-		return -1;
+	if (*addrlen == 0) {
+		return 0; // (no room, and then the address may be null)
 	}
-
-	const uint32_t len = std::min<uint32_t>(*addrlen, guest_addrlen);
-	if (len != 0) {
-		if (addr == nullptr) {
-			return SetGuestSocketError(Posix::POSIX_EFAULT);
-		}
-		std::memcpy(addr, guest_addr, len);
-	}
-	*addrlen = len;
-	return 0;
+	return ConvertHostSockaddr(&host_addr, host_addrlen, addr, addrlen);
 }
 
 int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32_t* optlen) {
@@ -4412,9 +4395,8 @@ int KYTY_SYSV_ABI NetCtlGetResult(int event_type, int* error_code) {
 	LOGF("\t event_type = %d\n", event_type);
 
 	switch (event_type) {
-		case NET_CTL_EVENT_DISCONNECTED:
-		case 2:
-		case NET_CTL_EVENT_IPOBTAINED: *error_code = OK; break;
+		// Only a disconnect has a result to ask for (PS5 12.40).
+		case NET_CTL_EVENT_DISCONNECTED: *error_code = OK; break;
 		default: return NET_CTL_ERROR_INVALID_TYPE;
 	}
 

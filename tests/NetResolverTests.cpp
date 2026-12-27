@@ -122,6 +122,53 @@ TEST_F(NetResolverTest, BooleanSocketOptions) {
   check(28, 41, 27);     // IPV6_V6ONLY
 }
 
+// obSCEne's log of a PS5 (12.40): the sender's address is cut to the room there is and the datagram is delivered; a record
+// of 8 bytes is refused as an address to send to.
+TEST_F(NetResolverTest, AddressRecordsOfAnotherSize) {
+  const int sender = Network::Net::Socket(2, 2, 0);
+  const int receiver = Network::Net::Socket(2, 2, 0);
+  ASSERT_GE(sender, 0);
+  ASSERT_GE(receiver, 0);
+  std::array<uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+  ASSERT_EQ(Network::Net::Bind(receiver, address.data(), address.size()), 0);
+  uint32_t size = address.size();
+  ASSERT_EQ(Network::Net::Getsockname(receiver, address.data(), &size), 0);
+  EXPECT_EQ(size, 16u);
+
+  const std::array<char, 13> text{'a', ' ', 'd', 'a', 't', 'a', 'g', 'r', 'a', 'm', ' ', '1', '3'};
+  for (const uint32_t room : {0u, 4u, 8u, 16u, 32u}) {
+    ASSERT_EQ(Network::Net::Sendto(sender, text.data(), text.size(), 0, address.data(), 16), 13);
+    std::array<char, 64> data{};
+    std::array<uint8_t, 32> from;
+    from.fill(0xa5);
+    size = room;
+    EXPECT_EQ(Network::Net::Recvfrom(receiver, data.data(), data.size(), 0, from.data(), &size), 13) << room;
+    EXPECT_EQ(std::memcmp(data.data(), text.data(), text.size()), 0) << room;
+    const uint32_t written = room < 16 ? room : 16;
+    EXPECT_EQ(size, written);
+    const std::array<uint8_t, 8> known{16, 2, from[2], from[3], 127, 0, 0, 1};
+    EXPECT_EQ(std::memcmp(from.data(), known.data(), written < 8 ? written : 8), 0) << room;
+    for (size_t i = written; i < from.size(); i++) {
+      EXPECT_EQ(from[i], 0xa5) << room << " " << i;
+    }
+  }
+
+  size = 4;
+  std::array<uint8_t, 8> name;
+  name.fill(0xa5);
+  EXPECT_EQ(Network::Net::Getsockname(receiver, name.data(), &size), 0);
+  EXPECT_EQ(size, 4u);
+  EXPECT_EQ(name[1], 2);
+  EXPECT_EQ(name[4], 0xa5);
+
+  for (const uint32_t short_size : {0u, 2u, 8u, 15u}) {
+    EXPECT_EQ(Network::Net::Sendto(sender, text.data(), text.size(), 0, address.data(), short_size), -1) << short_size;
+    EXPECT_EQ(*Libs::Posix::GetErrorAddr(), Libs::Posix::POSIX_EINVAL) << short_size;
+  }
+  EXPECT_EQ(Network::Net::SocketClose(sender), 0);
+  EXPECT_EQ(Network::Net::SocketClose(receiver), 0);
+}
+
 TEST_F(NetResolverTest, OfflineBlocksExternalDnsAndSockets) {
   const char *connected = std::getenv("KYTY_NET_CONNECTED");
   if (connected != nullptr && connected[0] == '1') {

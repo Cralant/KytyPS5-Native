@@ -21,14 +21,10 @@ keyboard-open-again | G345 | a keyboard that is open already is refused there
 keyboard-open-bad-user | G345 | an unknown user is refused there
 
 # ---- Network ----
-netctl-check-calls-nobody | G342 | a new callback is called at the first check; there only when the state changes
-netctl-result-2 | G342 | only event 1 has a result there
-netctl-result-3 | G342 | only event 1 has a result there
+netctl-check-calls-nobody | G342 | on purpose: a new callback is told the state at the first check; a title may learn it only there
 address-v4-trailing-space | G342 | a blank behind an IPv4 address is accepted there
 address-null-output | G342 | a null output is not an error there
 text-of-ipv6-loopback | G336 | zeros fill the room behind the text there
-udp-receive-short-address | G342 | a sender's address is cut to the room given there; refused here, and the datagram is lost to the title
-udp-send-address-size-8 | G342 | an address record that is too short is refused there
 
 # ---- Sound jobs ----
 ajm-register-3 | G345 | on purpose: Kyty has no decoder for this codec and says so; the console has one
