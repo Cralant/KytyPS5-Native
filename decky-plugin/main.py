@@ -532,6 +532,8 @@ RESOLUTION_WRAPPER_MARK = "KYTY_MENU_OUTPUT_HLX"
 # A wrapper that offers HLX output sizes with startup render patches (PPSA38500; Kyty sizes HLX's output on the
 # composite route at or above the render height).
 RESOLUTION_COMPOSITE_MARK = "hlx_comp = bool("
+# ... and one that does so where Kyty writes the size into the game's mode table.
+RESOLUTION_WRITTEN_MARK = "written = E.get('KYTY_UPSCALER_RR_COMPOSITE')"
 UPSCALE_OUTPUTS = tuple(v for v in IMAGE_ROWS["KYTY_UPSCALE_OUTPUT"] if v)
 # With one of Kyty's upscalers: all of them with a wrapper that has the list, else what the wrappers before it took.
 KYTY_OUTPUTS_MARK = "KYTY_OUTPUTS = ('1800', '1440', '1080')"
@@ -2343,7 +2345,10 @@ def _resolution_offer(size_facts, defaults, fixed, env):
     if mapped:  # Kyty offers every preset, and the game's own scaling
         presets = ["dynamic"] + list(fixed)
     comp = taa.get("upscale_composite") if isinstance(taa.get("upscale_composite"), dict) else {}
-    composite = bool(srp and comp.get("shader_hash")) and _wrapper_has(RESOLUTION_COMPOSITE_MARK)
+    # (KYTY_UPSCALER_RR_COMPOSITE=1, a title default or the env file's: the size written into the game's mode table counts as a patch.)
+    title_env = defaults.get("env") if isinstance(defaults.get("env"), dict) else {}
+    written = str(env.get("KYTY_UPSCALER_RR_COMPOSITE", title_env.get("KYTY_UPSCALER_RR_COMPOSITE", ""))) == "1" and _wrapper_has(RESOLUTION_WRITTEN_MARK)
+    composite = bool((srp or written) and comp.get("shader_hash")) and _wrapper_has(RESOLUTION_COMPOSITE_MARK)
     # (a profile that names the engine's upsampling TAA shader, with a Kyty that sets the engine's upscale target, and
     # neither of that backend's switches off)
     engine = (bool(taa.get("upsampling_shader_hashes")) and _binary_has(_emulator(), RR_UPSCALE_TARGET_MARK)

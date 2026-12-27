@@ -225,6 +225,13 @@ void FrameGenRow(const Ask& a, const OptionRoom& room, Plan& p) {
 	}
 }
 
+// A size in the game's mode table is written at the start. The upscaler works at the game's last pass, and so at an output of its own, only with one that is a level
+// (Titles::LevelsWritten); with any other it takes the place of a pass that writes what it always does. A Scale of 100 % writes none (loader/renderModeTable.cpp).
+bool PassKeepsItsSize(const TitleCaps& caps, const ImageSettings& s) {
+	if (caps.backend != Backend::Mode) return false;
+	if (s.render.kind == RR::Kind::Scale && s.render_h == caps.ps5_h) return true;
+	return Titles::LevelOfSize({static_cast<uint32_t>(RR::ModeTableWidth(s.render_h)), static_cast<uint32_t>(s.render_h)}) == Titles::kNoLevel;
+}
 // The outputs below 4K: with a Kyty upscaler where the title takes them, with the game's own where that was checked (1080: it is told of such a screen).
 void OutputRow(const Ask& a, const OptionRoom& room, Plan& p) {
 	const auto& caps     = a.caps;
@@ -244,6 +251,7 @@ void OutputRow(const Ask& a, const OptionRoom& room, Plan& p) {
 		}
 		if (!kytys) Off(o, Needs(RowKey::Upscaler, "game"));
 		if (!s.render_follows && !TakesOutput(caps, h, s.render_h)) Off(o, "below_render");
+		if (h != caps.ps5_h && PassKeepsItsSize(caps, s)) Off(o, Needs(RowKey::Render, "fixed")); // (ps5_h: what that pass writes)
 		SetMiB(o, AddedMiB(a, s.upscaler, h, s.framegen, s.source));
 	}
 	// (where the size changes at once the upscaler starts again for a larger one)

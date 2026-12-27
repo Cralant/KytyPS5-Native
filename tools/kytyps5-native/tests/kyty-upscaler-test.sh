@@ -387,6 +387,10 @@ if [ -f "$REPO/beta/title-defaults/PPSA01342.json" ]; then
 	check "the emulator's own default frees the images" '[ -z "$(envv KYTY_HLX_DEFER_FREE)" ]'
 	check "and sizes them" '[ -z "$(envv KYTY_UPSCALER_FIT)" ]'
 	check "composite route on" '[ "$(envv KYTY_UPSCALER_RR_COMPOSITE)" = 1 ]'
+	check "its outputs offered" '[ "$(envv KYTY_MENU_OUTPUT_HLX)" = 1800,1440,1080 ]'
+	printf 'KYTY_UPSCALER_RR_COMPOSITE=0\n' > "$C/env/$ID"
+	run
+	check "without the route: not offered" '[ -z "$(envv KYTY_MENU_OUTPUT_HLX)" ]'
 	rm -rf "$T"
 	ID=TEST00001
 fi

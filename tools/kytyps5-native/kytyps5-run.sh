@@ -1258,7 +1258,9 @@ export('KYTY_MENU_PROFILE_UNTESTED', '1' if title in untested else '', force=Tru
 # render patches with the profile's final composite (PPSA38500: HLX's output is the composite's scene; an output at or
 # above the preset's render height applies, one below it keeps 4K and logs hlx_output_kept).
 # A profile with neither (PPSA03671's) leaves the render size to the game: HLX keeps 4K.
-hlx_comp = bool(taa.get('startup_render_presets') and (taa.get('upscale_composite') or {}).get('shader_hash'))
+# (written: the size that Kyty writes into the game's mode table counts as such a patch, picture/run/title.cpp Written)
+written = E.get('KYTY_UPSCALER_RR_COMPOSITE') == '1' and E.get('KYTY_RENDER_MODE_TABLE') != '0'
+hlx_comp = bool((taa.get('startup_render_presets') or written) and (taa.get('upscale_composite') or {}).get('shader_hash'))
 hlx_out = bool(E.get('KYTY_UPSCALER_PROFILE') and (hlx_comp or mapped))
 # (a title with a PSSR route: the route's packets are upscaled to that size and stretched, picture/upscale/imageLayout.cpp)
 # (a profile that names the engine's upsampling TAA shader: the engine's TAA step writes at that size, renderDrsBounds.cpp,
