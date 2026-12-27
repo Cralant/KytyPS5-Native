@@ -42,6 +42,7 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/postFx.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/vrr.h"
 #include "graphics/picture/control/makoSwitches.h"
 #include "graphics/picture/control/makoVariant.h"
@@ -1407,6 +1408,12 @@ int TargetIndex(const std::string& target) {
 std::string TargetLabel(const std::string& target) {
 	const int i = TargetIndex(target);
 	return i >= 0 ? Profiles::kTargets[i].label : target;
+}
+
+// The mapping rows' value without a line in any layer: what the source does then on this pad.
+std::string DefaultLabel(int pad, const char* source) {
+	const auto control = HostInputPadDefault(pad, source);
+	return control.empty() ? "Default" : "Default (" + TargetLabel(control) + ")";
 }
 
 void StepMappingRow(const MenuState& state, int row, int step) {
@@ -3296,7 +3303,11 @@ void V2MappingRows(V2Page& p, const MenuState& state) {
 			} else if (const auto every = title ? Profiles::TargetIn(state.pad, source, false) : std::string {}; !every.empty()) {
 				r.value = "All games: " + TargetLabel(every);
 			} else {
-				r.value = "Default";
+				r.value = DefaultLabel(state.pad, source);
+			}
+			if ((own.empty() ? Profiles::Target(state.pad, source) : own) == "GyroToggle" && HostInputPadHasGyro(state.pad)) {
+				r.greyed = true;
+				r.desc   = "No effect: this controller has a gyro of its own. " + r.desc;
 			}
 			r.label = Profiles::kSources[m].label;
 			V2Sides(r, own.empty() ? 0 : TargetIndex(own), Profiles::kTargetCount);
@@ -3316,8 +3327,8 @@ void V2MappingRows(V2Page& p, const MenuState& state) {
 }
 
 // The button picker (Cross on a mapping row): Profiles::kTargets as a grid of 4 columns, in the table's order (Default,
-// Nothing, the face buttons, shoulders, L2 / R2 with their pulls, sticks and Options / touchpad, the d-pad), so any
-// choice is at most 2 + 3 presses away instead of up to 23. The current choice is marked; Cross saves and goes back.
+// Nothing, the face buttons, shoulders, L2 / R2 with their pulls, sticks and Options / touchpad, the d-pad, the gyro
+// toggle), so any choice is at most 2 + 3 presses away instead of up to 24. The current choice is marked; Cross saves and goes back.
 constexpr int kPickColumns = 4;
 void V2PickRows(V2Page& p, const MenuState& state) {
 	const bool title = !state.all_games;
@@ -4146,7 +4157,7 @@ bool V2Navigate(int up_down, int left_right, bool accept, bool back, bool repeat
 			if (!repeat || (c >= 0 && c < in_row)) to = row * cols + (c + in_row) % in_row;
 		} else if (up_down != 0) {
 			const int r = row + up_down;
-			if (!repeat || (r >= 0 && r < rows)) {
+			if (!repeat || (r >= 0 && r < rows && r * cols + col < n)) {
 				int rr = (r + rows) % rows;
 				if (rr * cols + col >= n) rr = up_down > 0 ? 0 : rr - 1; // a short last row
 				to = rr * cols + col;
@@ -6251,7 +6262,7 @@ void DrawGameMenu(vk::Extent2D extent) {
 				           !every.empty()) {
 					value = "< All games: " + TargetLabel(every) + " >";
 				} else {
-					value = "< Default >";
+					value = "< " + DefaultLabel(state.pad, source) + " >";
 				}
 				row(index, Profiles::kSources[r].label, value.c_str());
 			}

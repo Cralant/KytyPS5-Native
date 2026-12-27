@@ -1,3 +1,4 @@
+#include "libs/ambisonicsDecoder.h"
 #include "libs/audio.h"
 #include "libs/audioHeadphones.h"
 #include "libs/audio_internal.h"
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -559,6 +561,160 @@ void TestSynchronousPushLeavesFreeEntry() {
 			AudioOut2::AudioOut2ContextDestroy(context);
 		}
 	}
+}
+
+// KYTY_AUDIO_SPATIAL=1 or neuralx: a full third-order plane wave is loudest on
+// the speaker it comes from. With neuralx a sound above on one side is alike in
+// the front and back of that side, and one at ear level is not.
+void TestSpatialDecoder(bool neuralx) {
+	using namespace Libs::Audio::Ambisonics;
+	g_host_channels    = 8;
+	const auto context = CreateContext(1, 16);
+	auto       param   = MakeParam(0x100);
+	param.port_type    = 0x100;
+	std::array<AudioOut2::AudioOut2PortHandle, 16> ports {};
+	for (auto& port: ports) {
+		port = CreatePort(context, param);
+	}
+	struct Case {
+		double azimuth, elevation;
+		int    speaker;
+	};
+	std::vector<Case> cases {{0, 0, 2},    {30, 0, 0}, {-30, 0, 1}, {135, 0, 4},
+	                         {-135, 0, 5}, {90, 0, 6}, {-90, 0, 7}};
+	if (neuralx) {
+		cases.insert(cases.end(), {{70, 50, 0}, {-70, 50, 1}});
+	}
+	for (const auto& test: cases) {
+		const auto harmonics = Harmonics(Direction(test.azimuth, test.elevation));
+		std::vector<std::vector<float>> pcm(16);
+		for (uint32_t acn = 0; acn < 16; acn++) {
+			pcm[acn].assign(512, static_cast<float>(0.5 * harmonics[acn]));
+			const Pcm       input {pcm[acn].data()};
+			const float     gain    = 1.0f;
+			const uint32_t  channel = 64 + acn;
+			const Attribute attributes[] {{0, 0, &input, sizeof(input)},
+			                              {1, 0, &gain, sizeof(gain)},
+			                              {8, 0, &channel, sizeof(channel)}};
+			Check(AudioOut2::AudioOut2PortSetAttributes(ports[acn], AsAttribute(attributes), 3) ==
+			          OK,
+			      "spatial attributes could not be set");
+		}
+		Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+		const auto output = PushPcm(context, 512 * 8 * sizeof(float));
+		Check(output.size() == 1, "spatial push did not output exactly once");
+		float g[8];
+		std::memcpy(g, output[0].data(), sizeof(g));
+		double power = 0;
+		for (int s = 0; s < 8; s++) {
+			power += g[s] * g[s] / 0.25;
+			Check(s == test.speaker || g[s] < g[test.speaker],
+			      "a sound is not loudest on its own speaker");
+			Check(g[s] > -0.02f, "a sound plays in anti-phase on a speaker");
+		}
+		if (neuralx) {
+			const float left  = g[0] * g[4] / 0.25f,
+			            right = g[1] * g[5] / 0.25f; // played alike in front and back
+			if (test.elevation == 0) {
+				// 0.12 at this order (less at higher ones); 0.23 without the lower edge
+				// of the height area
+				Check(left < 0.15f && right < 0.15f, "an ear-level sound would be lifted");
+			} else {
+				Check(std::max(left, right) > 0.25f && std::min(left, right) < 0.03f,
+				      "a height sound would not be lifted on its side");
+			}
+		}
+		Check(g[3] == 0.0f, "the LFE got a part of the scene");
+		Check(power > 0.6 && power < 1.4, "a sound's power depends too much on its direction");
+		// The first-order decoder gives a front or side speaker 0.31 to 0.38 of its own sound, this
+		// one 0.58 or more.
+		Check(test.speaker == 2 || g[test.speaker] * g[test.speaker] / 0.25 > 0.5 * power,
+		      "the scene was not decoded in full");
+	}
+	// A title may send no sound for its silent channels: the scene keeps its order, and the four
+	// channels left are decoded as before, not as a scene of the first order.
+	const auto table = MakeTable(neuralx ? Layout::NeuralX : Layout::Surround71, 3);
+	std::vector<std::vector<float>> some(4);
+	std::array<float, 8>            want {};
+	for (uint32_t acn = 0; acn < 4; acn++) {
+		const float sample = 0.1f * static_cast<float>(acn + 1);
+		some[acn].assign(512, sample);
+		SetPcm(ports[acn], some[acn].data());
+		for (size_t s = 0; s < 8; s++) {
+			want[s] += sample * table[acn][s];
+		}
+	}
+	Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+	const auto part = PushPcm(context, 512 * 8 * sizeof(float));
+	Check(part.size() == 1, "a scene with silent channels did not play");
+	std::array<float, 8> got {};
+	std::memcpy(got.data(), part[0].data(), sizeof(got));
+	for (size_t s = 0; s < 8; s++) {
+		Check(std::abs(got[s] - want[s]) < 1e-4f, "silent channels changed the decoder");
+	}
+	AudioOut2::AudioOut2ContextDestroy(context);
+	Check(LiveDeviceCount() == 0, "spatial context leaked its output device");
+	g_host_channels = 2;
+}
+
+// The tables of Layout::NeuralX from the third order on: a height sound is alike in front and back of
+// its side, one at ear level is not. (Lower orders are too blurred for it.) No table has a part for
+// the LFE or a value that is not finite.
+void TestSpatialTables() {
+	using namespace Libs::Audio::Ambisonics;
+	for (const auto layout: {Layout::Surround71, Layout::NeuralX}) {
+		for (int order = 1; order <= MAX_ORDER; order++) {
+			const auto table = MakeTable(layout, order);
+			for (const auto& row: table) {
+				Check(row[3] == 0.0f && std::all_of(row.begin(), row.end(), [](float v) { return std::isfinite(v); }),
+				      "a decoder table feeds the LFE or is not finite");
+			}
+			if (layout == Layout::Surround71 || order < 3) {
+				continue;
+			}
+			const auto alike = [&table, order](double azimuth, double elevation) { // front times back of the left side
+				const auto harmonics = Harmonics(Direction(azimuth, elevation));
+				double     front     = 0;
+				double     back      = 0;
+				for (int acn = 0; acn < (order + 1) * (order + 1); acn++) {
+					front += table[acn][0] * harmonics[acn];
+					back += table[acn][4] * harmonics[acn];
+				}
+				return front * back;
+			};
+			for (const double azimuth: {30.0, 60.0, 90.0, 110.0, 135.0}) {
+				Check(alike(azimuth, 0) < 0.15, "an ear-level sound would be lifted");
+			}
+			Check(alike(70, 50) > 0.25, "a height sound would not be lifted");
+		}
+	}
+}
+
+// A 5.1 host: SDL folds the 7.1 mix, and the fold makes a sound at the side alike in front and back.
+// So the scene is decoded without the Neural:X part, whichever was asked for.
+void TestSpatialOnFiveOne() {
+	using namespace Libs::Audio::Ambisonics;
+	g_host_channels      = 6;
+	const auto context   = CreateContext(1, 4);
+	auto       param     = MakeParam(0x100);
+	param.port_type      = 0x100;
+	const auto     port  = CreatePort(context, param);
+	const uint32_t w     = 64;
+	SetAttribute(port, 8, w);
+	const std::vector<float> pcm(512, 0.5f);
+	SetPcm(port, pcm.data());
+	Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+	const auto output = PushPcm(context, 512 * 8 * sizeof(float));
+	Check(output.size() == 1, "a scene did not play on a 5.1 host");
+	std::array<float, 8> got {};
+	std::memcpy(got.data(), output[0].data(), sizeof(got));
+	const auto table = MakeTable(Layout::Surround71, 1);
+	for (size_t s = 0; s < 8; s++) {
+		Check(std::abs(got[s] - 0.5f * table[0][s]) < 1e-4f, "a 5.1 host did not get the plain decoder");
+	}
+	AudioOut2::AudioOut2ContextDestroy(context);
+	Check(LiveDeviceCount() == 0, "5.1 context leaked its output device");
+	g_host_channels = 2;
 }
 
 void TestFloat12ChannelPortOutputsPcm() {
@@ -1274,7 +1430,15 @@ int main() {
 	TestPortGainAndValidation();
 	TestPadPortsFollowTheActivePad();
 	TestObjectGainAndAmbisonics();
-	TestObjectAmbisonicsOnSurroundHost();
+	const char*            env     = std::getenv("KYTY_AUDIO_SPATIAL");
+	const std::string_view spatial = env != nullptr ? env : "";
+	TestSpatialTables();
+	if (spatial == "1" || spatial == "neuralx") {
+		TestSpatialDecoder(spatial == "neuralx");
+		TestSpatialOnFiveOne();
+	} else {
+		TestObjectAmbisonicsOnSurroundHost();
+	}
 	TestObjectBusRouting();
 	TestBlockedPushOnlyHoldsItsContext();
 	Check(AudioOut2::AudioOut2UserDestroy(g_user_handle) == OK, "test user destroy failed");
