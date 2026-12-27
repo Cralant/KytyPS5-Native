@@ -689,6 +689,8 @@ void Answers() {
 	};
 	(void)Play(w, PaceMode::Midway);
 	CHECK(asked == 1);
+	CHECK(OutputResolutionClass(1280, 720) == 1 && OutputResolutionClass(1920, 1080) == 1 && OutputResolutionClass(2560, 1080) == 1 && OutputResolutionClass(1440, 2560) == 1);
+	CHECK(OutputResolutionClass(2560, 1440) == 2 && OutputResolutionClass(3440, 1440) == 2 && OutputResolutionClass(3840, 2160) == 2);
 }
 } // namespace
 

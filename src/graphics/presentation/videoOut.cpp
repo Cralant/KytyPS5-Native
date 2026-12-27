@@ -4025,6 +4025,12 @@ KYTY_SYSV_ABI int VideoOutWaitVblank(int handle) {
 	return OK;
 }
 
+// The class of an output of this size: 1 up to 1080p, 2 from 1440p on (PS5 13.60 on a 4K panel: 720p, 1080i and 1080p are 1; 1440p, 2160p and Automatic 2;
+// AnyPS5 PR 30574).
+constexpr uint32_t OutputResolutionClass(uint32_t width, uint32_t height) {
+	return width >= 2560 && height >= 1440 ? 2u : 1u;
+}
+
 KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* status) {
 	PRINT_NAME();
 
@@ -4056,7 +4062,7 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	}();
 	status->resolution =
 	    forced != 0 ? static_cast<uint32_t>(forced)
-	                : ((attribute3 & 4) != 0 && driver.width < 3840 && driver.height < 2160 ? 1u : 2u);
+	                : ((attribute3 & 4) != 0 ? OutputResolutionClass(driver.width, driver.height) : 2u);
 	status->dynamicRange = (attribute & 0x20000000) != 0 && driver.IsHdrSupported() ? 2u : 1u;
 	NativeUpscaler::NoteTitleHdr(status->dynamicRange == 2u);
 	status->refreshRate =
