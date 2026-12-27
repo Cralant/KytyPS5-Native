@@ -5,7 +5,7 @@
 # row | gap | reason
 
 # ---- User and system service ----
-dialog-initialize-again | G345 | a second initialize is refused there
+dialog-initialize-again | G345 | on purpose: refused there with 0x80b80002; PPSA07631, 05754, 10112, 12544 and 38500 give something up when it fails, and which call comes first is not known
 
 # ---- Network ----
 netctl-check-calls-nobody | G342 | on purpose: a new callback is told the state at the first check; a title may learn it only there
