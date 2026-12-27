@@ -490,8 +490,23 @@ static int KYTY_SYSV_ABI SystemServiceReportAbnormalTermination(const void* info
 	return OK;
 }
 
-static void KYTY_SYSV_ABI SystemServiceInitializePlayerDialogParam() {
+// What a PS5 fills in (11.60, xXPBSXx's measurement, AnyPS5 PR 16546): 0x40 bytes, the size first, user -1 at 0x0c, zeros. The other fields have no known name.
+struct SystemServicePlayerDialogParam {
+	uint64_t size;
+	uint32_t unknown;
+	int32_t  user_id;
+	uint8_t  reserved[48];
+};
+static_assert(sizeof(SystemServicePlayerDialogParam) == 0x40);
+
+static void KYTY_SYSV_ABI SystemServiceInitializePlayerDialogParam(SystemServicePlayerDialogParam* param) {
 	PRINT_NAME();
+
+	if (param != nullptr) {
+		*param         = {};
+		param->size    = sizeof(*param);
+		param->user_id = -1;
+	}
 }
 
 static int KYTY_SYSV_ABI SystemServiceLaunchPlayerDialog() {

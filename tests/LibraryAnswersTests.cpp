@@ -17,6 +17,7 @@
 
 namespace Libs {
 void InitPad_1(Loader::SymbolDatabase* symbols);
+void InitSystemService_1(Loader::SymbolDatabase* symbols);
 namespace LibNetCtl {
 void InitNet_1_NetCtl(Loader::SymbolDatabase* symbols);
 } // namespace LibNetCtl
@@ -70,6 +71,25 @@ TEST_F(LibraryAnswers, NatInfoOfAnotherSize) {
 	}
 	std::array<uint32_t, 4> info {16};
 	EXPECT_EQ(get_nat_info(info.data()), OK);
+}
+
+// A PS5 (11.60, a payload process: xXPBSXx, AnyPS5 PR 16546).
+TEST_F(LibraryAnswers, PlayerDialogParameter) {
+	Libs::InitSystemService_1(&m_symbols);
+	const auto initialize = Find<void(KYTY_SYSV_ABI*)(void*)>("m5CYKX20wfg");
+
+	std::array<uint32_t, 20> param;
+	param.fill(0xaaaaaaaa);
+	initialize(param.data());
+	EXPECT_EQ(param[0], 0x40u);
+	EXPECT_EQ(param[3], 0xffffffffu);
+	for (size_t i = 1; i < 16; i++) {
+		if (i != 3) {
+			EXPECT_EQ(param[i], 0u) << i;
+		}
+	}
+	EXPECT_EQ(param[16], 0xaaaaaaaau);
+	initialize(nullptr);
 }
 
 } // namespace
