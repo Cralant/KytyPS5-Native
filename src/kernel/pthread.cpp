@@ -2590,7 +2590,10 @@ int KYTY_SYSV_ABI PthreadMutexDestroy(PthreadMutex* mutex) {
 	auto* const gone = std::atomic_ref<PthreadMutex>(*mutex).load(std::memory_order_acquire);
 	if (!HasObject(gone)) {
 		// A static one of the adaptive kind that nobody used: nothing to free, and its first use still makes it.
-		return reinterpret_cast<uintptr_t>(gone) == MUTEX_ADAPTIVE_UNUSED ? OK : KERNEL_ERROR_EINVAL;
+		// One of the plain kind likewise with the rules (a PS5 Pro 11.60, our own probe).
+		return reinterpret_cast<uintptr_t>(gone) == MUTEX_ADAPTIVE_UNUSED || (gone == nullptr && ConsoleRuleApplies(ConsoleRule::UnusedMutexDestroy))
+		           ? OK
+		           : KERNEL_ERROR_EINVAL;
 	}
 
 	int result = (gone->owner == nullptr ? 0 : EBUSY);
@@ -3271,9 +3274,9 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 			};
 
 			if (write) {
-				// The writer waits for itself: with a timeout a console lets it run out. (A reader's: not measured.)
-				if ((rwlock->writer == self && !(has_timeout && ConsoleRuleApplies(ConsoleRule::RwlockTimedHeld))) ||
-				    RwlockFindReader(rwlock, self) != nullptr) {
+				// The holder waits for itself: with a timeout a console lets it run out (a reader's: a PS5 Pro 11.60, our own probe).
+				if ((rwlock->writer == self || RwlockFindReader(rwlock, self) != nullptr) &&
+				    !(has_timeout && ConsoleRuleApplies(ConsoleRule::RwlockTimedHeld))) {
 					unregister_writer_wait();
 					return KERNEL_ERROR_EDEADLK;
 				}

@@ -22,7 +22,8 @@
 #include <vector>
 
 // The words libs/agc.cpp's builders write. Each test says where its expected values come from: a console's own (obSCEne's report of a
-// PS5 12.40, github.com/project-oops/obSCEne, report-20261014-004800.log; aKazm1's on a 13.00), the packet's fields in Mesa's
+// PS5 12.40, github.com/project-oops/obSCEne, report-20261014-004800.log; aKazm1's on a 13.00; our own probe's on a PS5 Pro 11.60, with
+// the library not initialised), the packet's fields in Mesa's
 // cp_pm4_table_data_gfx11.json. A test marked NOT CONFIRMED only pins what our builder writes. The arguments are our own.
 
 namespace {
@@ -146,8 +147,45 @@ void TestInterpolants() {
 	}
 }
 
-// NOT CONFIRMED on a console (G348): pins that ours writes the Create's values and nothing past the inputs. Only the plain one without
-// inputs was seen on a console (12.40, obSCEne's 166-agc/update-interpolant-mapping): 0, and the first four registers left alone.
+// Six kinds of input (smooth, flat, custom, both, and two of 16 bits) and two outputs, as all six exports answered on the Pro. There a
+// register is named by a token until the library is initialised, so only the values are compared.
+void TestInterpolantsOfThePro() {
+	std::array<ShaderSemantic, 6> in {SemanticOf(0x00000020u), SemanticOf(0x00400020u), SemanticOf(0x01000020u),
+	                                  SemanticOf(0x01400020u), SemanticOf(0x00500021u), SemanticOf(0x00600021u)};
+	std::array<ShaderSemantic, 2> out {SemanticOf(0x00000220u), SemanticOf(0x00300321u)};
+	Shader                        gs {}, ps {};
+	gs.output_semantics     = out.data();
+	gs.num_output_semantics = 2;
+	ps.input_semantics      = in.data();
+	ps.num_input_semantics  = 6;
+	using Call = int(KYTY_SYSV_ABI*)(ShaderRegister*, const Shader*, const Shader*);
+	struct Export {
+		Call                    create, update;
+		std::array<uint32_t, 6> values;
+	};
+	for (const Export& e: {Export {&Gen5::AgcCreateInterpolantMappingFlat, &Gen5::AgcUpdateInterpolantMappingFlat,
+	                               {0x2u, 0x422u, 0x422u, 0x422u, 0x01180403u, 0x02080423u}},
+	                       Export {&Gen5::AgcCreateInterpolantMapping, &Gen5::AgcUpdateInterpolantMapping,
+	                               {0x2u, 0x402u, 0x422u, 0x422u, 0x01180403u, 0x02080423u}},
+	                       Export {&Gen5::AgcCreateInterpolantMapping2, &Gen5::AgcUpdateInterpolantMapping2,
+	                               {0x2u, 0x402u, 0x422u, 0x422u, 0x01180403u, 0x02080403u}}}) {
+		std::array<ShaderRegister, 32> created {}, updated {};
+		updated.fill({0xaaaau, 0xbbbbu});
+		bool ok = e.create(created.data(), &gs, &ps) == 0 && e.update(updated.data(), &gs, &ps) == 0;
+		for (uint32_t i = 0; i < 32u; i++) {
+			const uint32_t made = i < 6u ? e.values[i] : i, changed = i < 6u ? e.values[i] : 0xbbbbu;
+			if (created[i].value != made || updated[i].value != changed) {
+				std::fprintf(stderr, "AgcBuildersTests: input %u: created 0x%x (0x%x), updated 0x%x (0x%x)\n", i, created[i].value, made,
+				             updated[i].value, changed);
+				ok = false;
+			}
+		}
+		Check(ok, "the interpolants a PS5 Pro made");
+	}
+}
+
+// An Update writes the Create's values and nothing past the inputs (the Pro, above). The plain one without inputs: 0, and the first four
+// registers left alone (12.40, obSCEne's 166-agc/update-interpolant-mapping); the other two crash on the Pro without a pixel shader.
 void TestUpdates() {
 	ShaderSemantic in = SemanticOf(0x00400020u), out = SemanticOf(0x220u | 0x20u);
 	Shader         gs {}, ps {};
@@ -196,7 +234,7 @@ void TestPrimeUtcl2() {
 	Words(acb, {0xc0035d00u, 0x0000000du, 0x12344000u, 0x56u, 0x20u}, "an ACB's PrimeUtcl2 names no engine");
 }
 
-// NOT CONFIRMED on a console (G348): pins what ours writes. CLEAR_STATE's command is 4 bits wide (Mesa).
+// The Pro's words. CLEAR_STATE's command is 4 bits wide (Mesa).
 void TestClearState() {
 	for (const auto& [mode, word]: {std::pair {1u, 1u}, std::pair {0x25u, 5u}}) {
 		Buffer b;
@@ -205,7 +243,7 @@ void TestClearState() {
 	}
 }
 
-// NOT CONFIRMED on a console (G348): pins what ours writes.
+// The Pro's words, but for the versioned export.
 void TestContextState() {
 	{
 		Buffer b;
@@ -236,7 +274,7 @@ void TestInactiveStream() {
 	(void)Gen5::AgcDriverUnregisterWorkloadStream(7);
 }
 
-// NOT CONFIRMED on a console (G348): pins what ours writes. The widths are the packet's fields (Mesa).
+// The Pro's words. The widths are the packet's fields (Mesa).
 void TestCondExecFields() {
 	Buffer dcb, acb;
 	(void)Gen5::AgcDcbCondExec(dcb(), DwordAt(0x5610001233ull), 0x4024u);
@@ -245,21 +283,21 @@ void TestCondExecFields() {
 	Words(acb, {0xc0032200u, 0x10001230u, 0x56u, 0u, 0x24u}, "an ACB's CondExec too");
 }
 
-// NOT CONFIRMED on a console (G348): pins what ours writes.
+// The Pro's words.
 void TestIndexBufferOdd() {
 	Buffer b;
 	(void)Gen5::AgcDcbSetIndexBuffer(b(), 0x5610000101ull);
 	Words(b, {0xc0012600u, 0x10000100u, 0x56u}, "SetIndexBuffer");
 }
 
-// NOT CONFIRMED on a console (G348): pins what ours writes.
+// The Pro's form: the packet alone.
 void TestCbMemSemaphore() {
 	Buffer b;
 	(void)Gen5::AgcCbMemSemaphore(b(), At(0x561000123cull), 1, 1, 2);
 	Words(b, {0xc0023900u, 0x10001238u, 0x56u, 0x40110000u}, "CbMemSemaphore");
 }
 
-// NOT CONFIRMED on a console (G348): pins what ours writes.
+// The Pro's words: only the end marker of a DCB's wait has header bit 2 set.
 void TestMemSemaphore() {
 	const auto* address = At(0x561000123cull);
 	Buffer      dcb, acb, wait, signal;
@@ -273,6 +311,38 @@ void TestMemSemaphore() {
 	Check(signal.Used() == 11u && signal.mem[2] == 0xc9010000u && signal.mem[7] == 0xc0023900u, "a signal");
 	Check(Gen5::AgcIsInternalDataPacket(wait.mem[0], &wait.mem[1]) && Gen5::AgcIsInternalDataPacket(signal.mem[0], &signal.mem[1]),
 	      "the begin marker is known as one");
+}
+
+// The Pro's words. With cb_db_op bit 26 it writes another form, which ours has behind KYTY_AGC_DB_ACTION=1.
+void TestAcquireMem() {
+	struct Row {
+		uint32_t cb_db_op, gcr_cntl;
+	};
+	for (const Row& row: {Row {0u, 0u}, Row {0x4000u, 0u}, Row {0x2000000u, 0u}, Row {0u, 0x100au}, Row {0x4000u, 0x100au}}) {
+		Buffer b;
+		(void)Gen5::AgcDcbAcquireMem(b(), 0, row.cb_db_op, row.gcr_cntl, At(0x5612345600ull), 0x1000u, 0xa0u);
+		Words(b, {0xc0065800u, row.cb_db_op, 0x10u, 0u, 0x56123456u, 0u, 0xau, row.gcr_cntl}, "AcquireMem");
+	}
+}
+
+// The Pro's words.
+void TestCondWrite() {
+	Buffer b, other;
+	(void)Gen5::AgcCbCondWrite(b(), 3, 1, const_cast<volatile void*>(At(0x5610002220ull)), 0x11112222u, DwordAt(0x5630004440ull), 0x33334444u, 0x55556666u);
+	(void)Gen5::AgcCbCondWrite(other(), 0xb, 0, const_cast<volatile void*>(At(0x5610002221ull)), 1u, DwordAt(0x5630004441ull), 2u, 3u);
+	Words(b, {0xc0074500u, 0x113u, 0x30004440u, 0x56u, 0x33334444u, 0x55556666u, 0x10002220u, 0x56u, 0x11112222u}, "CondWrite");
+	Words(other, {0xc0074500u, 0x13u, 0x30004441u, 0x56u, 2u, 3u, 0x10002221u, 0x56u, 1u}, "CondWrite, unaligned and a wide function");
+}
+
+// The Pro's words, before and after the two patches.
+void TestAcbWaitOfThePro() {
+	Buffer b;
+	auto*  cmd = Gen5::AgcAcbWaitRegMem(b(), 0, 3, 0, At(0x5610001230ull), 0x1111u, 0xffffu, 0xa0u);
+	Words(b, {0xc0027900u, 0x342u, 0xc8010056u, 0x10001230u, 0xc0053c00u, 0x13u, 0x10001230u, 0x56u, 0x1111u, 0xffffu, 0xau, 0xc0017900u, 0x342u, 0xc8000000u},
+	      "an ACB's wait");
+	Check(Gen5::AgcWaitRegMemPatchAddress(cmd, At(0x5630004440ull)) == 0 && Gen5::AgcWaitRegMemPatchReference(cmd, 0x2222u) == 0, "it is patched");
+	Words(b, {0xc0027900u, 0x342u, 0xc8010056u, 0x30004440u, 0xc0053c00u, 0x13u, 0x30004440u, 0x56u, 0x2222u, 0xffffu, 0xau, 0xc0017900u, 0x342u, 0xc8000000u},
+	      "an ACB's wait, patched");
 }
 
 // An ACB's wait carries its marker without header bit 2, a DCB's with it (a PS5 12.40, obSCEne's 166-agc/acb-wait-reg-mem and
@@ -324,6 +394,7 @@ int main() {
 	unsetenv("KYTY_AGC_WORDS");
 	InitSubsystems();
 	TestInterpolants();
+	TestInterpolantsOfThePro();
 	TestUpdates();
 	TestSetCfRegister();
 	TestCondExecNull();
@@ -336,6 +407,9 @@ int main() {
 	TestIndexBufferOdd();
 	TestCbMemSemaphore();
 	TestMemSemaphore();
+	TestAcquireMem();
+	TestCondWrite();
+	TestAcbWaitOfThePro();
 	TestQueues();
 	TestOnceTable();
 	if (g_failures != 0) {

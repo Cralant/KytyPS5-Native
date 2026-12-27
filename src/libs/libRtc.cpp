@@ -97,7 +97,7 @@ static int KYTY_SYSV_ABI RtcCheckValid(const RtcDateTime* time) {
 static int KYTY_SYSV_ABI RtcIsLeapYear(int year) {
 	PRINT_NAME();
 
-	// NOT CONFIRMED on a console (G348): that there is no upper bound here, unlike in the calls that take a whole date.
+	// No upper bound here, unlike in the calls that take a whole date (a PS5 Pro 11.60, our own probe).
 	if (year <= 0) {
 		return RTC_ERROR_INVALID_YEAR;
 	}

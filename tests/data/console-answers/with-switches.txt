@@ -12,3 +12,7 @@ again destroyed-rwlock rules KYTY_KERNEL_CONSOLE_RULES=1
 again static-rwlock rules KYTY_KERNEL_CONSOLE_RULES=1
 again rwlock-held-for-writing rules KYTY_KERNEL_CONSOLE_RULES=1
 again event-order rules KYTY_KERNEL_CONSOLE_RULES=1
+again probe-destroyed-objects rules KYTY_KERNEL_CONSOLE_RULES=1
+again probe-never-initialized rules KYTY_KERNEL_CONSOLE_RULES=1
+again probe-lock-held-by-the-caller rules KYTY_KERNEL_CONSOLE_RULES=1
+again probe-event-queue rules KYTY_KERNEL_CONSOLE_RULES=1
