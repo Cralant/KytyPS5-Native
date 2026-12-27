@@ -1,5 +1,6 @@
 #include "libs/audio.h"
 #include "libs/audioHeadphones.h"
+#include "libs/audioHeights.h"
 
 #include "common/liveFlags.h"
 
@@ -202,8 +203,9 @@ int DetectedOutputChannels(bool refresh) {
 	int           frames = 0;
 	int           found  = 0;
 	if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &frames)) {
-		found = spec.channels;
+		found = std::min(spec.channels, 8); // SDL plays no more, whatever the device has
 	}
+	(void)HeightsHost(refresh);
 	SDL_QuitSubSystem(SDL_INIT_AUDIO);
 
 	if (found > 0) {
@@ -290,6 +292,7 @@ private:
 		uint64_t    taken_time      = 0; // when the device was last seen taking audio
 
 		SDL_AudioStream*                      stream  = nullptr;
+		std::unique_ptr<HeightsStream>        heights; // instead of stream: 12 channels
 		Controller::DualSenseHaptics::Stream* haptics = nullptr;
 	};
 
@@ -330,6 +333,10 @@ private:
 static Audio* g_audio = nullptr;
 
 namespace AudioInternal {
+
+bool HeightsAvailable() {
+	return HeightsHost();
+}
 
 int AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format) {
 	if (g_audio == nullptr) {
@@ -401,13 +408,15 @@ bool Audio::FormatIsFloat(Format format) {
 		case Format::FloatStereo:
 		case Format::Float8Ch:
 		case Format::Float8ChStd:
-		case Format::Float12Ch: return true;
+		case Format::Float12Ch:
+		case Format::Float12ChStd: return true;
 		default: return false;
 	}
 }
 
 bool Audio::FormatIsStd(Format format) {
-	return (format == Format::Signed16bit8ChStd || format == Format::Float8ChStd);
+	return (format == Format::Signed16bit8ChStd || format == Format::Float8ChStd ||
+	        format == Format::Float12ChStd);
 }
 
 uint32_t Audio::BytesPerSample(Format format) {
@@ -415,6 +424,9 @@ uint32_t Audio::BytesPerSample(Format format) {
 }
 
 uint32_t Audio::OutputChannels(const PortOut& port) {
+	if (port.heights != nullptr) {
+		return HeightsStream::CHANNELS;
+	}
 	// A stereo device takes the port as stereo, folded down here (see PrepareOutputBuffer). The device's channel count
 	// does not change while a stream is open.
 	if (port.channels_num > 2 && DetectedOutputChannels() == 2) {
@@ -439,6 +451,18 @@ bool Audio::OpenSdlDevice(PortOut* port) {
 	(void)DetectedOutputChannels();
 
 	EnsureHolder(static_cast<int>(port->freq));
+
+	if (port->channels_num == static_cast<int>(HeightsStream::CHANNELS)) {
+		port->heights = OpenHeightsStream(port->freq);
+		if (port->heights != nullptr) {
+			g_open_streams.fetch_add(1, std::memory_order_relaxed);
+			port->device_period_s = port->heights->PeriodSeconds();
+			RaiseAudioLink();
+			LOGF("AudioOut: opened 7.1.4 stream (%u Hz)\n", port->freq);
+			SDL_QuitSubSystem(SDL_INIT_AUDIO);
+			return true;
+		}
+	}
 
 	SDL_AudioSpec desired {};
 	desired.freq     = static_cast<int>(port->freq);
@@ -478,6 +502,10 @@ void Audio::CloseSdlDevice(PortOut* port) {
 	Controller::DualSenseHaptics::Close(port->haptics);
 	port->haptics = nullptr;
 
+	if (port->heights != nullptr) {
+		port->heights.reset();
+		g_open_streams.fetch_sub(1, std::memory_order_relaxed);
+	}
 	if (port->stream != nullptr) {
 		SDL_DestroyAudioStream(port->stream);
 		SDL_QuitSubSystem(SDL_INIT_AUDIO);
@@ -554,11 +582,11 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 
 		for (uint32_t frame = 0; frame < frames; frame++) {
 			for (uint32_t ch = 0; ch < output_channels; ch++) {
-				const auto src_ch = reorder ? SDL_8CH_MAP[ch] : ch;
+				const auto src_ch = reorder && ch < 8 ? SDL_8CH_MAP[ch] : ch;
 				dst[frame * output_channels + ch] =
 				    static_cast<float>(src[frame * channels + src_ch] * scales[src_ch]);
 			}
-			if (channels == 12) {
+			if (channels == 12 && output_channels == 8) {
 				// Add the four top channels to their front/back channels, turning 12 into 8.
 				// SDL handles the rest if the output device has fewer channels.
 				static constexpr uint32_t HEIGHT_DST[4] = {0, 1, 4, 5};
@@ -589,9 +617,25 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
                           const float* gains) {
 	EXIT_IF(port == nullptr);
 
-	if (port->stream == nullptr || data == nullptr) {
+	if ((port->stream == nullptr && port->heights == nullptr) || data == nullptr) {
 		return false;
 	}
+	const auto stream_queued = [port] {
+		return port->heights != nullptr ? port->heights->Queued()
+		                                : SDL_GetAudioStreamQueued(port->stream);
+	};
+	const auto stream_clear = [port] {
+		if (port->heights != nullptr) {
+			port->heights->Clear();
+		} else {
+			SDL_ClearAudioStream(port->stream);
+		}
+	};
+	const auto stream_put = [port](const void* bytes, int size) {
+		return port->heights != nullptr
+		           ? port->heights->Put(bytes, static_cast<uint32_t>(size))
+		           : SDL_PutAudioStreamData(port->stream, bytes, size);
+	};
 
 	std::vector<uint8_t> prepared_buffer;
 	const void*          prepared_data = PrepareOutputBuffer(*port, data, &prepared_buffer, gain, gains);
@@ -622,7 +666,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		const auto margin =
 		    static_cast<int>(static_cast<double>(prepared_size) * port->freq / port->samples_num *
 		                     (2 * port->device_period_s + 0.03));
-		queued = SDL_GetAudioStreamQueued(port->stream);
+		queued = stream_queued();
 		if (port->taken_time == 0 || queued < port->after_put) {
 			port->taken_time = now;
 		}
@@ -638,12 +682,11 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		const bool dry =
 		    blocking && port->queue_primed && !late && queued < static_cast<int>(prepared_size);
 		if (((port->queue_primed || !blocking) && (stalled || backlog)) || dry) {
-			SDL_ClearAudioStream(port->stream);
+			stream_clear();
 			queued = 0;
 			if (blocking) {
 				const std::vector<uint8_t> silence(min_queued_size - prepared_size, 0);
-				if (SDL_PutAudioStreamData(port->stream, silence.data(),
-				                           static_cast<int>(silence.size()))) {
+				if (stream_put(silence.data(), static_cast<int>(silence.size()))) {
 					queued = static_cast<int>(silence.size());
 				}
 			}
@@ -663,8 +706,9 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		}
 	}
 
-	if (!SDL_PutAudioStreamData(port->stream, prepared_data, static_cast<int>(prepared_size))) {
-		LOGF("AudioOut: SDL_PutAudioStreamData failed: %s\n", SDL_GetError());
+	if (!stream_put(prepared_data, static_cast<int>(prepared_size))) {
+		LOGF("AudioOut: queueing audio failed: %s\n",
+		     port->heights != nullptr ? "the sound server is gone" : SDL_GetError());
 		port->queue_primed = false;
 		port->after_put    = queued;
 		return false;
@@ -676,7 +720,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 	// What the device takes while the block goes in counts too: the queue it would hold without it.
 	port->after_put = queued + static_cast<int>(prepared_size);
 	if (blocking && !port->queue_primed &&
-	    SDL_GetAudioStreamQueued(port->stream) >= static_cast<int>(min_queued_size)) {
+	    stream_queued() >= static_cast<int>(min_queued_size)) {
 		port->queue_primed = true;
 	}
 
@@ -710,7 +754,8 @@ Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, For
 				case Format::Float8Ch:
 				case Format::Signed16bit8ChStd:
 				case Format::Float8ChStd: port.channels_num = 8; break;
-				case Format::Float12Ch: port.channels_num = 12; break;
+				case Format::Float12Ch:
+				case Format::Float12ChStd: port.channels_num = 12; break;
 				default: EXIT("unknown format");
 			}
 
@@ -767,7 +812,9 @@ bool Audio::AudioOutHasDevice(Id handle) {
 	Common::LockGuard lock(m_mutex);
 
 	return (handle.GetId() >= 0 && handle.GetId() < OUT_PORTS_MAX &&
-	        m_out_ports[handle.GetId()].used && m_out_ports[handle.GetId()].stream != nullptr);
+	        m_out_ports[handle.GetId()].used &&
+	        (m_out_ports[handle.GetId()].stream != nullptr ||
+	         m_out_ports[handle.GetId()].heights != nullptr));
 }
 
 bool Audio::AudioOutGetStatus(Id handle, int* type, int* channels_num) {

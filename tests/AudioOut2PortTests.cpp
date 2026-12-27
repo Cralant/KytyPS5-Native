@@ -42,6 +42,7 @@ std::vector<int>                  g_blocked_output;
 std::atomic_uint64_t              g_process_time {0};
 std::atomic_bool                  g_process_time_frozen {false};
 int                                             g_host_channels = 2; // DetectedOutputChannels
+bool                                            g_host_heights  = false; // HeightsAvailable
 std::vector<Libs::Audio::AudioInternal::Format> g_open_formats;
 // Run the binary once without and once with KYTY_AUDIO2_PUSH_WAIT_SLOT=1.
 const bool g_push_wait_slot = [] {
@@ -717,6 +718,112 @@ void TestSpatialOnFiveOne() {
 	g_host_channels = 2;
 }
 
+// KYTY_AUDIO_SPATIAL=1 on an output with ceiling channels: the scene is decoded to 7.1.4, a sound
+// above plays on the ceiling and one at ear level hardly does.
+void TestCeilingDecoder() {
+	using namespace Libs::Audio::Ambisonics;
+	using Libs::Audio::AudioInternal::Format;
+	g_host_channels = 8;
+	g_host_heights  = true;
+	{
+		std::lock_guard lock(g_device_mutex);
+		g_open_formats.clear();
+	}
+	const auto context = CreateContext(1, 16);
+	{
+		std::lock_guard lock(g_device_mutex);
+		Check(g_open_formats.size() == 1 && g_open_formats[0] == Format::Float12ChStd,
+		      "an output with ceiling channels did not get a 12-channel object mix");
+	}
+	auto param      = MakeParam(0x100);
+	param.port_type = 0x100;
+	std::array<AudioOut2::AudioOut2PortHandle, 16> ports {};
+	for (auto& port: ports) {
+		port = CreatePort(context, param);
+	}
+	const auto play = [&](double azimuth, double elevation) {
+		const auto harmonics = Harmonics(Direction(azimuth, elevation));
+		std::vector<std::vector<float>> pcm(16);
+		for (uint32_t acn = 0; acn < 16; acn++) {
+			pcm[acn].assign(512, static_cast<float>(0.5 * harmonics[acn]));
+			const Pcm       input {pcm[acn].data()};
+			const float     gain    = 1.0f;
+			const uint32_t  channel = 64 + acn;
+			const Attribute attributes[] {{0, 0, &input, sizeof(input)},
+			                              {1, 0, &gain, sizeof(gain)},
+			                              {8, 0, &channel, sizeof(channel)}};
+			Check(AudioOut2::AudioOut2PortSetAttributes(ports[acn], AsAttribute(attributes), 3) == OK,
+			      "ceiling attributes could not be set");
+		}
+		Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+		const auto output = PushPcm(context, 512 * 12 * sizeof(float));
+		Check(output.size() == 1, "ceiling push did not output exactly once");
+		std::array<float, 12> g {};
+		std::memcpy(g.data(), output[0].data(), sizeof(g));
+		for (auto& v: g) {
+			v /= 0.5f;
+		}
+		return g;
+	};
+	struct Case {
+		double azimuth, elevation;
+		int    speaker;
+	};
+	const Case cases[] {{0, 0, 2},     {30, 0, 0},   {-30, 0, 1},   {135, 0, 4},   {-135, 0, 5}, {90, 0, 6},
+	                    {-90, 0, 7},   {45, 45, 8},  {-45, 45, 9},  {135, 45, 10}, {-135, 45, 11}};
+	for (const auto& test: cases) {
+		const auto g     = play(test.azimuth, test.elevation);
+		double     power = 0, above = 0;
+		for (int s = 0; s < 12; s++) {
+			power += g[s] * g[s];
+			above += s >= 8 ? g[s] * g[s] : 0.0;
+			Check(s == test.speaker || g[s] < g[test.speaker],
+			      "a sound is not loudest on its own speaker (7.1.4)");
+			Check(g[s] > -0.05f, "a sound plays in anti-phase on a speaker (7.1.4)");
+		}
+		std::printf("7.1.4 %4.0f/%2.0f: own speaker %.2f, power %.2f, ceiling %.0f %%\n", test.azimuth,
+		            test.elevation, g[test.speaker], power, 100 * above / power);
+		Check(g[3] == 0.0f, "the LFE got a part of the scene (7.1.4)");
+		Check(power > 0.6 && power < 1.4, "a sound's power depends too much on its direction (7.1.4)");
+		// A scene of the third order is blurred: 5 to 12 % of a sound at ear level is above it.
+		Check(test.elevation > 0 ? above > 0.6 * power : above < 0.15 * power,
+		      "the ceiling plays the wrong share of a sound");
+	}
+	const auto top = play(0, 90);
+	for (int s = 0; s < 12; s++) {
+		Check(s < 8 ? std::abs(top[s]) < 0.1f : std::abs(top[s] - top[8]) < 0.01f && top[s] > 0.3f,
+		      "a sound overhead does not play alike on the four ceiling speakers");
+	}
+	const auto below = play(0, -90);
+	for (int s = 8; s < 12; s++) {
+		Check(std::abs(below[s]) < 0.1f, "a sound below plays on the ceiling");
+	}
+	AudioOut2::AudioOut2ContextDestroy(context);
+	Check(LiveDeviceCount() == 0, "ceiling context leaked its output device");
+	g_host_heights  = false;
+	g_host_channels = 2;
+}
+
+// Without the option, and with neuralx, an output with ceiling channels gets the 8-channel mix.
+void TestCeilingNeedsItsMode() {
+	g_host_channels = 8;
+	g_host_heights  = true;
+	{
+		std::lock_guard lock(g_device_mutex);
+		g_open_formats.clear();
+	}
+	const auto context = CreateContext(1, 2);
+	{
+		std::lock_guard lock(g_device_mutex);
+		Check(g_open_formats.size() == 1 &&
+		          g_open_formats[0] == Libs::Audio::AudioInternal::Format::Float8ChStd,
+		      "the 12-channel mix was used without its option");
+	}
+	AudioOut2::AudioOut2ContextDestroy(context);
+	g_host_heights  = false;
+	g_host_channels = 2;
+}
+
 void TestFloat12ChannelPortOutputsPcm() {
 	const auto context = CreateContext();
 	const auto param   = MakeParam(0x0c00);
@@ -1356,6 +1463,10 @@ void AudioOutClose(int handle) {
 	}
 }
 
+bool HeightsAvailable() {
+	return g_host_heights;
+}
+
 bool AudioOutHasDevice(int handle) {
 	std::lock_guard lock(g_device_mutex);
 	return std::find(g_device_backed_handles.begin(), g_device_backed_handles.end(), handle) !=
@@ -1436,8 +1547,10 @@ int main() {
 	if (spatial == "1" || spatial == "neuralx") {
 		TestSpatialDecoder(spatial == "neuralx");
 		TestSpatialOnFiveOne();
+		spatial == "1" ? TestCeilingDecoder() : TestCeilingNeedsItsMode();
 	} else {
 		TestObjectAmbisonicsOnSurroundHost();
+		TestCeilingNeedsItsMode();
 	}
 	TestObjectBusRouting();
 	TestBlockedPushOnlyHoldsItsContext();

@@ -166,6 +166,35 @@ inline void SleepMicro(uint32_t micros) {
 #define SDL_OpenAudioDevice         Fake::OpenAudioDevice
 #define SDL_CloseAudioDevice        Fake::CloseAudioDevice
 #include "libs/audio.cpp"
+
+// The 12-channel stream of an output with ceiling channels, as the tests see it.
+namespace {
+bool                 host_heights = false;
+int                  heights_open = 0;
+std::vector<uint8_t> heights_pcm;
+struct FakeHeights final: Libs::Audio::HeightsStream {
+	int queued = 0;
+	FakeHeights() { heights_open++; }
+	~FakeHeights() override { heights_open--; }
+	bool Put(const void* data, uint32_t bytes) override {
+		const auto* p = static_cast<const uint8_t*>(data);
+		heights_pcm.assign(p, p + bytes);
+		queued += static_cast<int>(bytes);
+		return true;
+	}
+	int                  Queued() override { return queued; }
+	void                 Clear() override { queued = 0; }
+	[[nodiscard]] double PeriodSeconds() const override { return 1024.0 / 48000.0; }
+};
+} // namespace
+namespace Libs::Audio {
+bool HeightsHost(bool) {
+	return host_heights;
+}
+std::unique_ptr<HeightsStream> OpenHeightsStream(uint32_t) {
+	return host_heights ? std::make_unique<FakeHeights>() : nullptr;
+}
+} // namespace Libs::Audio
 #undef Thread
 #undef SDL_InitSubSystem
 #undef SDL_QuitSubSystem
@@ -633,6 +662,40 @@ void TestSurroundGainsOnASurroundDevice() {
 	device_channels = 2;
 	Check(Libs::Audio::DetectedOutputChannels(true) == 2, "stereo device not detected once the ports closed");
 }
+void TestTwelveChannelsOnAnOutputWithACeiling() {
+	device_channels = 12; // SDL plays 8 of them at most.
+	host_heights    = true;
+	Check(Libs::Audio::DetectedOutputChannels(true) == 8, "an output with 12 channels is not taken as 7.1 by SDL");
+	{
+		Fixture f;
+		const std::array in {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f};
+		const auto       got = [] {
+			std::array<float, 12> out {};
+			Check(heights_pcm.size() == sizeof(out), "a 12-channel port did not queue 12 channels");
+			std::memcpy(out.data(), heights_pcm.data(), sizeof(out));
+			return out;
+		};
+		const auto guest = f.audio.AudioOutOpen(0, 1, 48000, Audio::Format::Float12Ch);
+		Audio::OutputParam output {guest, in.data(), nullptr};
+		f.audio.AudioOutOutputs(&output, 1, false);
+		Check(got() == std::array {1.0f, 2.0f, 3.0f, 4.0f, 7.0f, 8.0f, 5.0f, 6.0f, 9.0f, 10.0f, 11.0f, 12.0f},
+		      "a title's 12 channels are in the wrong order");
+		const auto mix = f.audio.AudioOutOpen(0, 1, 48000, Audio::Format::Float12ChStd);
+		output         = {mix, in.data(), nullptr};
+		f.audio.AudioOutOutputs(&output, 1, false);
+		Check(got() == in, "the 12-channel object mix was reordered");
+		Check(f.audio.AudioOutHasDevice(mix), "a 12-channel port has no device");
+		const auto seven = f.audio.AudioOutOpen(0, 1, 48000, Audio::Format::Float8ChStd);
+		output           = {seven, in.data(), nullptr};
+		f.audio.AudioOutOutputs(&output, 1, false);
+		Check(streams.back()->spec.channels == 8, "an 8-channel port left SDL");
+		Check(heights_open == 2, "wrong number of 12-channel streams");
+	}
+	Check(heights_open == 0, "a 12-channel stream leaked");
+	host_heights    = false;
+	device_channels = 2;
+	Check(Libs::Audio::DetectedOutputChannels(true) == 2, "stereo device not detected once the ports closed");
+}
 void TestHostChannelsAreHeldFromBeforeTheFirstStream() {
 	device_channels = 6;
 	Check(Libs::Audio::DetectedOutputChannels(true) == 6, "5.1 device not detected");
@@ -665,6 +728,7 @@ int main() {
 	TestZeroOutputFrequency();
 	TestChannelGains();
 	TestSurroundGainsOnASurroundDevice();
+	TestTwelveChannelsOnAnOutputWithACeiling();
 	TestHostChannelsAreHeldFromBeforeTheFirstStream();
 	Check(streams.empty(), "output stream leaked");
 	std::puts("AudioOutTimingTests: all cases passed");
