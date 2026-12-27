@@ -107,6 +107,10 @@ static int KYTY_SYSV_ABI RtcIsLeapYear(int year) {
 static int KYTY_SYSV_ABI RtcGetDayOfWeek(int year, int month, int day) {
 	PRINT_NAME();
 
+	// The month before the year, unlike in the other calls (PS5 12.40).
+	if (month <= 0 || month > 12) {
+		return RTC_ERROR_INVALID_MONTH;
+	}
 	const auto days = GetDaysInMonth(year, month);
 	if (days < 0) {
 		return days;
@@ -359,6 +363,11 @@ static int KYTY_SYSV_ABI RtcFormatRFC3339(char* date_time, const RtcTick* utc,
 	if (date_time == nullptr) {
 		return RTC_ERROR_INVALID_POINTER;
 	}
+	// A zone of a whole day ahead is refused (PS5 12.40). NOT CONFIRMED on a console (G348): that one of a day behind is too.
+	constexpr int DAY_MINUTES = 24 * 60;
+	if (time_zone_minutes >= DAY_MINUTES || time_zone_minutes <= -DAY_MINUTES) {
+		return RTC_ERROR_INVALID_VALUE;
+	}
 
 	RtcTick tick {};
 	if (utc == nullptr) {
@@ -482,9 +491,11 @@ static int KYTY_SYSV_ABI RtcGetTime_t(const RtcDateTime* time, int64_t* seconds)
 		return ret;
 	}
 
-	*seconds = (tick.tick < RTC_UNIX_EPOCH_TICKS
-	                ? 0
-	                : static_cast<int64_t>((tick.tick - RTC_UNIX_EPOCH_TICKS) / 1000000ull));
+	if (tick.tick < RTC_UNIX_EPOCH_TICKS) {
+		*seconds = 0; // and an error (PS5 12.40)
+		return RTC_ERROR_INVALID_YEAR;
+	}
+	*seconds = static_cast<int64_t>((tick.tick - RTC_UNIX_EPOCH_TICKS) / 1000000ull);
 
 	return OK;
 }
@@ -502,9 +513,11 @@ static int KYTY_SYSV_ABI RtcGetWin32FileTime(const RtcDateTime* time, uint64_t* 
 		return ret;
 	}
 
-	*win32_time = (tick.tick < RTC_WIN32_FILETIME_EPOCH_TICKS
-	                   ? 0
-	                   : (tick.tick - RTC_WIN32_FILETIME_EPOCH_TICKS) * 10ull);
+	if (tick.tick < RTC_WIN32_FILETIME_EPOCH_TICKS) {
+		*win32_time = 0; // and an error (PS5 12.40)
+		return RTC_ERROR_INVALID_YEAR;
+	}
+	*win32_time = (tick.tick - RTC_WIN32_FILETIME_EPOCH_TICKS) * 10ull;
 
 	return OK;
 }

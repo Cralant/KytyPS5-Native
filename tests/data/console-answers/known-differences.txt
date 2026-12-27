@@ -4,12 +4,6 @@
 #
 # row | gap | reason
 
-# ---- libSceRtc ----
-rtc-day-of-week-0-13-1 | G336 | the console looks at the month before the year
-rtc-time-t-1969 | G336 | a date before 1970 is OK with 0 here, an error with 0 there
-rtc-filetime-1600 | G336 | a date before 1601 is OK with 0 here, an error with 0 there
-rtc-format-zone-1440 | G336 | a zone of a whole day is refused there
-
 # ---- User and system service ----
 user-name-is-padded | G345 | the whole buffer is cleared behind the name there
 dialog-initialize-again | G345 | a second initialize is refused there

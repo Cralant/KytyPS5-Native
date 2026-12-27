@@ -72,6 +72,44 @@ TEST_F(Rtc, CalendarQueriesFollowTheGregorianCalendar) {
 	EXPECT_EQ(check_valid(&time), RTC_ERROR_INVALID_DAY);
 }
 
+// obSCEne's log of a PS5 (12.40), but for the zone of a day behind: NOT CONFIRMED on a console (G348).
+TEST_F(Rtc, RefusalsAtTheEdges) {
+	const auto day_of_week = Find<int(KYTY_SYSV_ABI*)(int, int, int)>("CyIK-i4XdgQ");
+	const auto get_time_t  = Find<int(KYTY_SYSV_ABI*)(const RtcDateTime*, int64_t*)>("BtqmpTRXHgk");
+	const auto get_win32   = Find<int(KYTY_SYSV_ABI*)(const RtcDateTime*, uint64_t*)>("jfRO0uTjtzA");
+	const auto format      = Find<int(KYTY_SYSV_ABI*)(char*, const uint64_t*, int)>("WJ3rqFwymew");
+	constexpr int INVALID_VALUE = static_cast<int>(0x80b50003u);
+	constexpr int INVALID_YEAR  = static_cast<int>(0x80b50008u);
+	constexpr int INVALID_MONTH = static_cast<int>(0x80b50009u);
+
+	EXPECT_EQ(day_of_week(0, 13, 1), INVALID_MONTH);
+	EXPECT_EQ(day_of_week(0, 1, 1), INVALID_YEAR);
+
+	RtcDateTime time {1969, 12, 31, 23, 59, 59, 0};
+	int64_t     seconds = 7;
+	EXPECT_EQ(get_time_t(&time, &seconds), INVALID_YEAR);
+	EXPECT_EQ(seconds, 0);
+	time = {1970, 1, 1, 0, 0, 1, 0};
+	EXPECT_EQ(get_time_t(&time, &seconds), 0);
+	EXPECT_EQ(seconds, 1);
+
+	time           = {1600, 1, 1, 0, 0, 0, 0};
+	uint64_t win32 = 7;
+	EXPECT_EQ(get_win32(&time, &win32), INVALID_YEAR);
+	EXPECT_EQ(win32, 0u);
+	time = {1601, 1, 1, 0, 0, 1, 0};
+	EXPECT_EQ(get_win32(&time, &win32), 0);
+	EXPECT_EQ(win32, 10000000u);
+
+	const uint64_t tick     = 0xe31da2ec20a614;
+	char           text[64] = "untouched";
+	EXPECT_EQ(format(text, &tick, 1440), INVALID_VALUE);
+	EXPECT_EQ(format(text, &tick, -1440), INVALID_VALUE);
+	EXPECT_STREQ(text, "untouched");
+	EXPECT_EQ(format(text, &tick, 540), 0);
+	EXPECT_STREQ(text, "2026-10-12T21:34:56.78+09:00");
+}
+
 constexpr uint64_t UNTOUCHED = 0xcccccccccccccccc;
 
 // The values here are a PS5's (12.40, obSCEne's log, MIT) where nothing else is said.
