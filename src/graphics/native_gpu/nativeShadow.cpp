@@ -5394,7 +5394,8 @@ public:
 	bool DmabufPieces(uint64_t vaddr, uint64_t size, std::vector<NativeDmabufPiece>& out) {
 #if KYTY_GEM_BACKING_SUPPORTED
 		std::vector<GemBacking::DmabufPiece> pieces;
-		if (m_gem == nullptr || !m_gem->DmabufPieces(vaddr, size, pieces)) {
+		auto* const gem = LibKernel::Memory::GetGemBacking(); // m_gem from Init on, the same one
+		if (gem == nullptr || !gem->DmabufPieces(vaddr, size, pieces)) {
 			return false;
 		}
 		out.clear();
@@ -14237,7 +14238,8 @@ bool ShadowSetGfxInFence(int sync_file) {
 
 bool ShadowDmabufPieces(uint64_t vaddr, uint64_t size, std::vector<NativeDmabufPiece>& out) {
 	static const bool on = !EnvOn("KYTY_NATIVE_GPU_NO_ZERO_COPY");
-	return on && PrimaryRendering() && Shadow::Instance().DmabufPieces(vaddr, size, out);
+	// (With NativeOnly also before the native path has started and after it has ended: the buffers are there all the time.)
+	return on && (NativeOnly() || PrimaryRendering()) && Shadow::Instance().DmabufPieces(vaddr, size, out);
 }
 
 bool ShadowDisplayWithoutDcc(uint64_t addr, uint64_t size) {

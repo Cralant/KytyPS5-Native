@@ -21,13 +21,6 @@
 
 namespace Libs::Graphics {
 
-// KYTY_PRESENT_DIRECT_DETILE=1 (off unless set; only with KYTY_NATIVE_GPU_PRIMARY, and only for flips whose frame the
-// native GPU rendered): in native primary mode a flip's display buffer is detiled straight
-// from guest memory into the presenter's frame image (TextureCache::DetileVideoOut, Presenter::PrepareFrame). Unset,
-// it goes through a contiguous mirror copy and a texture-cache image first, two more full-screen passes on the
-// graphics queue. With it set, imported native buffers also get storage-buffer usage, so the detile can read them.
-bool PresentDirectDetile();
-
 struct GraphicContext;
 class CommandScheduler;
 class TextureCache;
@@ -84,11 +77,6 @@ public:
 	[[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept { return &m_bda_pagetable_buffer; }
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
-	// For TextureCache::DetileVideoOut (KYTY_PRESENT_DIRECT_DETILE): the source of an image read in place where it
-	// can be: in native primary mode, when [vaddr, vaddr + size) is one piece of one exported buffer, that buffer
-	// (imported once, as ObtainNativeImageSource does) and the image's offset in it, with nothing recorded; else
-	// what ObtainBufferForImage returns. A null buffer when there is no source.
-	[[nodiscard]] std::pair<vk::Buffer, uint64_t> ObtainImageSourceInPlace(uint64_t vaddr, uint64_t size);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
 	                bool src_gds);

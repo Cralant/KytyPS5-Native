@@ -726,6 +726,11 @@ bool GuestGpu::Process(Submission& submission) {
 			break;
 		}
 		case SubmissionType::SuspendPoint:
+			// What waits to be freed behind the GPU: only the Vulkan renderer's draws and dispatches look for it otherwise,
+			// and natively there are none.
+			if (NativeGpu::NativeOwnsGraphics()) {
+				m_renderer.GetCommandScheduler().PopPendingOperations();
+			}
 			// Age caches at the frame boundary, not once per command list.
 			m_renderer.RunGarbageCollector();
 			if (NativeGpu::PrimaryRendering()) {

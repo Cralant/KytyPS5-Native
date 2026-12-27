@@ -209,7 +209,7 @@ void ShadowDisplayNoImport(uint64_t addr, const char* why);
 // kReleaseAfter flips; an import that fails later brings it back (zeros) before the copy pass comes back.
 bool DccImportFreesPlain();
 // KYTY_PRESENT_DCC_IMPORT=3: the inodes of the exported buffers a plain copy given back lay in, since the last call.
-// The presenter drops its imports of them (TextureCache::ForgetDmabufs): an import keeps the buffer alive.
+// The presenter drops its imports of them (DisplaySource::Forget): an import keeps the buffer alive.
 void ShadowTakeReleasedDmabufs(std::vector<uint64_t>& out);
 // GEM backing's block size (16 MiB unless KYTY_NATIVE_GPU_BLOCK_MIB).
 uint64_t ShadowGemBlockSize();

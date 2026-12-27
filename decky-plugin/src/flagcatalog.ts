@@ -228,8 +228,8 @@ export const FLAG_TABS: FlagTab[] = [
           f("KYTY_NATIVE_GPU_EXPORT_EXPLICIT_SYNC", "Explicit sync on display buffers", "Off", "Buffers the presenter imports skip the kernel's implicit fences. Ignored with flip ahead; risk of a torn or stale image. Not measured"),
           f("KYTY_VO_KEEP_DCC", "Keep compression on re-registered buffers", "Off", "A video-out buffer registered again keeps its DCC state"),
           {
-            ...f("KYTY_PRESENT_DIRECT_DETILE", "Direct detile into the frame", "Off", "Native mode: the game's display buffer is detiled straight into the presented frame, 3 full-screen passes a frame instead of 5 (no mirror copy, no texture-cache image): 17.24 -> 17.08 ms a frame in the title measured (3+3 runs), same picture; checked on 7 titles. Titles with other layouts or a colour conversion keep the old path", [
-              ["1", "On"],
+            ...f("KYTY_PRESENT_DIRECT_DETILE", "Direct detile into the frame", "On", "Native mode (on by default since 2026-12-27): the game's display buffer is detiled straight into the presented frame, 3 full-screen passes a frame instead of 5 (no mirror copy, no texture-cache image): 17.24 -> 17.08 ms a frame in the title measured (3+3 runs), same picture; checked on 7 titles. Titles with other layouts or a colour conversion keep the old path", [
+              ["0", "Off"],
             ]),
             needs: "present_direct_detile",
           },

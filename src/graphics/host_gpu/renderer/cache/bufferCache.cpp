@@ -73,14 +73,6 @@ std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandSched
 
 } // namespace
 
-bool PresentDirectDetile() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_PRESENT_DIRECT_DETILE");
-		return v != nullptr && v[0] == '1' && v[1] == '\0' && LeanCaches(); // native primary mode only
-	}();
-	return on;
-}
-
 void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source,
                                   uint64_t size) {
 	auto* bytes = static_cast<const uint8_t*>(source);
@@ -668,9 +660,6 @@ vk::Buffer BufferCache::ImportDmabuf(int piece_fd, uint64_t bo_size) {
 	info.pNext       = &external;
 	info.size        = bo_size;
 	info.usage       = vk::BufferUsageFlagBits::eTransferSrc;
-	if (PresentDirectDetile()) {
-		info.usage |= vk::BufferUsageFlagBits::eStorageBuffer; // read in place by the detile shader
-	}
 	info.sharingMode = vk::SharingMode::eExclusive;
 	const auto created = device.createBuffer(info);
 	if (created.result != vk::Result::eSuccess) {
@@ -715,24 +704,6 @@ vk::Buffer BufferCache::ImportDmabuf(int piece_fd, uint64_t bo_size) {
 	(void)bo_size;
 	return nullptr;
 #endif
-}
-
-std::pair<vk::Buffer, uint64_t> BufferCache::ObtainImageSourceInPlace(uint64_t vaddr, uint64_t size) {
-	if (!GuestRange {vaddr, size}.Valid()) {
-		EXIT("BufferCache: invalid image source\n");
-	}
-#if defined(__linux__)
-	if (LeanCaches() && m_graphics.dma_buf_import_enabled) {
-		std::vector<NativeGpu::NativeDmabufPiece> pieces;
-		if (NativeGpu::ShadowDmabufPieces(vaddr, size, pieces) && pieces.size() == 1 && pieces[0].len >= size) {
-			if (const vk::Buffer buffer = ImportDmabuf(pieces[0].fd, pieces[0].bo_size); buffer) {
-				return {buffer, pieces[0].bo_offset};
-			}
-		}
-	}
-#endif
-	const auto [buffer, offset] = ObtainBufferForImage(vaddr, size);
-	return {buffer != nullptr ? buffer->Handle() : vk::Buffer {}, offset};
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {

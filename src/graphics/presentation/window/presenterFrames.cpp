@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window/frameGenSetting.h"
 #include "graphics/presentation/window/windowInternal.h"
@@ -299,7 +300,7 @@ void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source) {
 	}
 }
 
-void Presenter::Frame::UploadFrom(CommandBuffer& command_buffer, const TextureCache::VideoOutUpload& upload) {
+void Presenter::Frame::UploadFrom(CommandBuffer& command_buffer, const DisplayUpload& upload) {
 	command_buffer.EndRendering();
 	auto                     command = command_buffer.Handle();
 	vk::BufferMemoryBarrier2 source {};
@@ -325,6 +326,20 @@ void Presenter::Frame::UploadFrom(CommandBuffer& command_buffer, const TextureCa
 	source.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
 	source.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
 	command.pipelineBarrier2(dependency);
+}
+
+void Presenter::Frame::ConvertFrom(CommandBuffer& command_buffer, Frame& source) {
+	command_buffer.EndRendering();
+	auto command = command_buffer.Handle();
+	source.Transit(command, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
+	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
+	vk::ImageBlit blit {};
+	blit.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	blit.dstSubresource = blit.srcSubresource;
+	blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(source.image.extent.width), static_cast<int32_t>(source.image.extent.height), 1};
+	blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(image.extent.width), static_cast<int32_t>(image.extent.height), 1};
+	command.blitImage(source.image.image, vk::ImageLayout::eTransferSrcOptimal, image.image, vk::ImageLayout::eTransferDstOptimal, blit,
+	                  vk::Filter::eNearest);
 }
 
 void Presenter::Frame::CopyFromTiled(CommandBuffer& command_buffer, vk::Image source, vk::Extent2D extent, bool fresh) {
