@@ -83,6 +83,8 @@ enum class HeadsetState { Absent, NotWorn, Worn };
 [[nodiscard]] bool OpenXrConnected();
 // The player's switch (Kyty's menu): off, the title sees no headset, as when it is unplugged.
 void               OpenXrSwitch(bool on);
+// The title has left the headset: an app shows nothing until the next picture.
+void               OpenXrShowNothing();
 [[nodiscard]] bool OpenXrSwitchedOn();
 
 // What a title draws a picture for: where the head was said to be, and through which optics.
@@ -179,7 +181,7 @@ void OpenXrPictureHead(const std::optional<HeadReading>& head, std::shared_ptr<c
 
 // Shakes the headset's controllers (0 to 1, left and right). Motors: as a title set them, until it sets them again. Sound: what
 // a title plays on a pad's actuators, for the next moment only.
-void OpenXrVibrateMotors(float left, float right);
+void OpenXrVibrateHand(int hand, float strength); // 0 left, 1 right
 void OpenXrVibrateSound(float left, float right);
 
 } // namespace Libs::Vr

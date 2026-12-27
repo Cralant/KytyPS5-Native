@@ -2104,12 +2104,48 @@ uint8_t StickDeadZone() {
 	return zone;
 }
 
+static std::atomic<uint32_t> g_headset_held {0}; // HoldHeadsetPads
+
+void HoldHeadsetPads(uint32_t who, bool on) {
+	if (on) {
+		g_headset_held |= who;
+	} else {
+		g_headset_held &= ~who;
+	}
+}
+
+// Controller `hand` of the headset (0 left, 1 right) as a title may see it.
+Vr::VrControllerInput HeadsetController(int hand) {
+	static std::atomic<uint32_t> waiting[2] {}; // what was pressed under the menu and was not let go since
+	auto                         in      = Vr::OpenXrGetController(hand);
+	constexpr float              PRESSED = 0.1f;
+	constexpr uint32_t           PRIMARY = 1u << 16u, SECONDARY = 1u << 17u, CLICK = 1u << 18u, MENU = 1u << 19u, TRIGGER = 1u << 20u, SQUEEZE = 1u << 21u;
+	const uint32_t               down = in.buttons | (in.primary ? PRIMARY : 0u) | (in.secondary ? SECONDARY : 0u) | (in.stick_click ? CLICK : 0u) | (in.menu ? MENU : 0u) |
+	                      (in.trigger > PRESSED ? TRIGGER : 0u) | (in.squeeze > PRESSED ? SQUEEZE : 0u);
+	const bool                   held = g_headset_held != 0;
+	const uint32_t               off  = held ? down : waiting[hand] & down;
+	waiting[hand]                     = off;
+	if (held) {
+		in.stick_x = in.stick_y = 0.0f;
+	}
+	in.buttons &= ~off;
+	in.primary     = in.primary && (off & PRIMARY) == 0;
+	in.secondary   = in.secondary && (off & SECONDARY) == 0;
+	in.stick_click = in.stick_click && (off & CLICK) == 0;
+	in.menu        = in.menu && (off & MENU) == 0;
+	in.trigger     = (off & TRIGGER) != 0 || held ? 0.0f : in.trigger;
+	in.squeeze     = (off & SQUEEZE) != 0 || held ? 0.0f : in.squeeze;
+	return in;
+}
+
 // The headset's controllers, for player 1's own pad port. Not connected for other ports and for a title that takes them as Sense controllers.
 static HeadsetPad HeadsetPadFor(int handle) {
 	if (handle != PAD_HANDLE || PadVrPortsOpen()) {
 		return {};
 	}
-	return HeadsetAsPad(Vr::OpenXrGetController(0), Vr::OpenXrGetController(1));
+	auto pad = HeadsetAsPad(HeadsetController(0), HeadsetController(1));
+	pad.time = LibKernel::KernelGetProcessTime();
+	return pad;
 }
 
 int KYTY_SYSV_ABI PadGetControllerInformation(int handle, PadControllerInformation* info) {
@@ -2213,6 +2249,9 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 	for (int i = 0; i < ret_num; i++) {
 		pad_fill_data(&data[i], states[i], connected, connected_count);
 		AddHeadsetPad(data[i], headset);
+		if (i + 1 < ret_num) {
+			data[i].timestamp = states[i].time; // (the older samples keep theirs)
+		}
 	}
 
 	return ret_num;
@@ -2234,9 +2273,15 @@ int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 	     "\t small_motor = %d\n",
 	     static_cast<int>(param->large_motor), static_cast<int>(param->small_motor));
 
+	// A Sense controller of the headset shakes itself; without one player 1's pad stands in for the pair (padVr.cpp).
+	if (const int hand = PadVrHand(handle); hand >= 0 && Vr::OpenXrGetController(hand).connected) {
+		Vr::OpenXrVibrateHand(hand, static_cast<float>(std::max(param->large_motor, param->small_motor)) / 255.0f);
+		return OK;
+	}
 	PlayerForHandle(handle)->SetVibration(param->large_motor, param->small_motor);
-	if (handle == PAD_HANDLE) {
-		Vr::OpenXrVibrateMotors(static_cast<float>(param->large_motor) / 255.0f, static_cast<float>(param->small_motor) / 255.0f);
+	if (handle == PAD_HANDLE && !PadVrPortsOpen()) { // the headset's two controllers are this pad
+		Vr::OpenXrVibrateHand(0, static_cast<float>(param->large_motor) / 255.0f);
+		Vr::OpenXrVibrateHand(1, static_cast<float>(param->small_motor) / 255.0f);
 	}
 
 	return OK;

@@ -429,7 +429,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 	if (frames == 0) {
 		return 0;
 	}
-	if (!stream->speaker && Vr::OpenXrGetController(1).connected) {
+	if (!stream->speaker && controller == Controller::GetActiveControllerId() && (Vr::OpenXrGetController(0).connected || Vr::OpenXrGetController(1).connected)) {
 		// The headset's controllers have motors, no actuators for sound: they get how loud it is.
 		double sum[2] = {};
 		for (uint32_t frame = 0; frame < frames; frame++) {

@@ -28,6 +28,7 @@ constexpr uint32_t MEMORY_ALIGNMENT = 0x10000;
 // Device types: the headset, then the right and the left controller.
 constexpr int32_t  DEVICE_TYPE_HMD                = 0;
 constexpr int32_t  DEVICE_TYPE_VR_CONTROLLER_LEFT = 2;
+constexpr uint32_t STATUS_NOT_TRACKING            = 0; // (inferred: what a device that is not registered gets)
 constexpr uint32_t STATUS_TRACKING                = 1;
 constexpr uint32_t QUALITY_FULL                   = 9;
 constexpr uint8_t  MOTION_SENSOR_DATA_VALID       = 3; // Velocity and acceleration.
@@ -238,10 +239,18 @@ static int32_t KYTY_SYSV_ABI GetResult(const SceVrTracker2GetResultParam* param,
 	result->positionQuality            = QUALITY_FULL;
 	result->orientationQuality         = QUALITY_FULL;
 	result->motionSensorDataValidFlags = MOTION_SENSOR_DATA_VALID;
+	// A headset that is there and does not see the device: connected, without a place. (No headset: the virtual one is always seen.)
+	const auto unseen = [&](const Vr::VrPose& pose) {
+		if (!pose.valid && Vr::OpenXrConnected()) {
+			result->status          = STATUS_NOT_TRACKING;
+			result->positionQuality = result->orientationQuality = 0;
+		}
+	};
 	const auto origin                  = OriginInCoordinateSystem();
 	if (type == DEVICE_TYPE_HMD) {
 		const auto head = Vr::OpenXrReadHead();
 		const auto pose = Vr::Compose(origin, head.pose);
+		unseen(head.pose);
 		Hmd2::KeepHead(param->flipArg, head);
 		Hmd2::TraceFrame("Head", param->flipArg, head.state);
 		auto&      hmd  = result->hmdInfo;
@@ -255,6 +264,7 @@ static int32_t KYTY_SYSV_ABI GetResult(const SceVrTracker2GetResultParam* param,
 	}
 	auto&      controller = result->vrControllerInfo;
 	const auto input      = Vr::OpenXrGetController(type == DEVICE_TYPE_VR_CONTROLLER_LEFT ? 0 : 1);
+	unseen(input.pose);
 	SetPose(controller.devicePose, Vr::Compose(origin, input.pose));
 	controller.lastValidVisionTimestamp = result->timestamp;
 	controller.lastValidSensorTimestamp = result->timestamp;

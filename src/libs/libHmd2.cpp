@@ -192,6 +192,11 @@ ReprojectionState* GetReprojectionState() {
 	return g_reprojection_state.load(std::memory_order_acquire);
 }
 
+bool InVrMode() {
+	const auto* state = GetReprojectionState();
+	return state != nullptr && state->output_mode.load() != 0;
+}
+
 static Graphics::SizeAlign ReprojectionDisplaySize() {
 	// The host display target is one uncompressed tiled 10-bit panel surface.
 	Graphics::TileSizeAlign size {};
@@ -311,7 +316,7 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionEnableVrMode(uint64_t output_mode) 
 	if (output_mode != OUTPUT_MODE_89_91HZ && output_mode != OUTPUT_MODE_119_88HZ) {
 		return VideoOut::VIDEO_OUT_ERROR_INVALID_VALUE;
 	}
-	if (!Config::VrEnabled()) {
+	if (Vr::OpenXrHeadsetState() == Vr::HeadsetState::Absent) { // (as sceHmd2GetDeviceInformation says)
 		return VideoOut::VIDEO_OUT_ERROR_NO_DEVICE;
 	}
 	uint64_t expected = 0;
@@ -332,6 +337,7 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionDisableVrMode() {
 	}
 	if (state->output_mode.exchange(0) != 0) {
 		std::fprintf(stderr, "Hmd2: VR mode off\n");
+		Vr::OpenXrShowNothing();
 	}
 	return OK;
 }

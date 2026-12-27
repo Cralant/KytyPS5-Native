@@ -4,6 +4,7 @@
 #include "libs/audioMix.h"
 
 #include <SDL3/SDL_audio.h>
+#include <SDL3/SDL_timer.h>
 #include <algorithm>
 #include <atomic>
 #include <functional>
@@ -38,7 +39,7 @@ inline void SDLCALL OnMix(void* stream, const SDL_AudioSpec* spec, float* buffer
 		if (!s.listener) {
 			return;
 		}
-		s.mixer.Add(stream, buffer, static_cast<size_t>(bytes) / sizeof(float) / static_cast<size_t>(std::max(spec->channels, 1)), spec->channels, spec->freq,
+		s.mixer.Add(stream, buffer, static_cast<size_t>(bytes) / sizeof(float) / static_cast<size_t>(std::max(spec->channels, 1)), spec->channels, spec->freq, SDL_GetTicksNS() / 1000u,
 		            [&](std::span<const float> stereo, int rate) { s.elsewhere = s.listener(stereo, rate); });
 	}
 	if (s.elsewhere && !s.both) {

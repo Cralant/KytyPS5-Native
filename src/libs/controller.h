@@ -213,6 +213,9 @@ int KYTY_SYSV_ABI PadIsRemoteController(int handle, bool* is_remote);
 int KYTY_SYSV_ABI PadReadState(int handle, PadData* data);
 // Whether the title opened a Sense controller's port (padVr.cpp): then it gets the headset's controllers there and not as a pad.
 [[nodiscard]] bool PadVrPortsOpen();
+// Kyty's menu or a dialog of the system has the pads (`who`: a bit for each). The headset's controllers do not come as events that
+// can be kept from the title: they are read at rest then, and what is still pressed afterwards counts once it has been let go.
+void HoldHeadsetPads(uint32_t who, bool on);
 int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num);
 int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param);
 int KYTY_SYSV_ABI PadSetTriggerEffect(int handle, const PadTriggerEffectParam* param);

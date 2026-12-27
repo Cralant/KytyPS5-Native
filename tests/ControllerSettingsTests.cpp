@@ -138,10 +138,14 @@ bool GetBooleanProperty(SDL_PropertiesID pad, const char* name, bool) {
 
 namespace Libs::Vr {
 // No headset runtime: each Sense controller reads the first player.
-VrControllerInput OpenXrGetController(int) {
-	return {};
+VrControllerInput headset_hands[2];
+float             headset_shake[2] {};
+VrControllerInput OpenXrGetController(int hand) {
+	return headset_hands[hand];
 }
-void OpenXrVibrateMotors(float, float) {}
+void OpenXrVibrateHand(int hand, float strength) {
+	headset_shake[hand] = strength;
+}
 } // namespace Libs::Vr
 
 namespace Libs::Controller::DualSenseHaptics {
@@ -1461,7 +1465,38 @@ static void TestLightBarRecorded(const char* path) {
 	Check(sets == 4 && resets == 3, "a light bar change was not recorded once, as an L line");
 }
 
+// The headset's controllers as player 1's pad: at rest while the menu has the pads, and what was held through it counts once let go.
+static void HeadsetControllersUnderTheMenu() {
+	using namespace Libs;
+	using namespace Libs::Controller;
+	auto& left = Vr::headset_hands[0];
+	auto& right = Vr::headset_hands[1];
+	left.connected = right.connected = true;
+	right.buttons  = Vr::VR_BUTTON_A;
+	right.trigger  = 1.0f;
+	left.stick_x   = 1.0f;
+	auto pad = HeadsetPadFor(PAD_HANDLE);
+	Check(pad.connected && pad.buttons == (PAD_BUTTON_CROSS | PAD_BUTTON_R2) && pad.r2 == 255 && pad.left_x == 255, "headset controllers reach the title");
+	HoldHeadsetPads(1, true);
+	HoldHeadsetPads(2, true);
+	pad = HeadsetPadFor(PAD_HANDLE);
+	Check(pad.connected && pad.buttons == 0 && pad.r2 == 0 && pad.left_x == 128, "headset controllers are at rest under the menu");
+	HoldHeadsetPads(1, false);
+	Check(HeadsetPadFor(PAD_HANDLE).buttons == 0, "a dialog still has them");
+	HoldHeadsetPads(2, false);
+	pad = HeadsetPadFor(PAD_HANDLE);
+	Check(pad.buttons == 0 && pad.r2 == 0 && pad.left_x == 255, "what was held through the menu waits, the stick is back");
+	right.buttons = 0;
+	right.trigger = 0.0f;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	right.buttons = Vr::VR_BUTTON_A;
+	Check(HeadsetPadFor(PAD_HANDLE).buttons == PAD_BUTTON_CROSS, "pressed again it counts");
+	Check(!HeadsetPadFor(PAD_HANDLE + 1).connected, "other players' pads are their own");
+	Vr::headset_hands[0] = Vr::headset_hands[1] = {};
+}
+
 int main() {
+	HeadsetControllersUnderTheMenu();
 	const std::string record = "/tmp/pad_players_tests_record." + std::to_string(getpid());
 	unsetenv("KYTY_PAD_PLAYERS");
 	setenv("HOME", "/nonexistent", 1); // no Steam of the build host's

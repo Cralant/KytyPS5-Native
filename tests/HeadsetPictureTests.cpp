@@ -190,6 +190,14 @@ void HeadsetAsAPad() {
 	PadData untouched {};
 	AddHeadsetPad(untouched, {});
 	CHECK(!untouched.connected && untouched.left_stick_x == 0);
+	// The touch pad's button comes with a finger, and the time is that of the reading when the machine's own pad has none.
+	Libs::Controller::PadData    touched {};
+	Libs::Controller::HeadsetPad view;
+	view.connected = true;
+	view.buttons   = Libs::Controller::PAD_BUTTON_TOUCH_PAD;
+	view.time      = 5000;
+	Libs::Controller::AddHeadsetPad(touched, view);
+	CHECK(touched.touch_data.touch_num == 1 && touched.touch_data.touch[0].x < 960 && touched.timestamp == 5000);
 }
 
 void Optics() {
@@ -299,24 +307,46 @@ void Mix() {
 	std::vector<std::vector<float>> out;
 	int                             last_rate = 0;
 	const auto                      done      = [&](std::span<const float> s, int rate) { out.emplace_back(s.begin(), s.end()); last_rate = rate; };
-	const int                       a = 0, b = 0;
+	const int                       a = 0, b = 0, c = 0;
+	uint64_t                        at = 1000000; // us
 	const std::vector<float>        stereo {0.25f, -0.25f, 0.5f, -0.5f};
 	std::vector<float>              eight(16, 0.0f);
 	eight[0] = 0.25f, eight[2] = 0.2f, eight[3] = 1.0f, eight[5] = 0.1f; // front left, centre, LFE, back right of the first sample
-	mixer.Add(&a, stereo.data(), 2, 2, 48000, done);
-	mixer.Add(&b, eight.data(), 2, 8, 48000, done);
+	mixer.Add(&a, stereo.data(), 2, 2, 48000, at, done);
+	mixer.Add(&b, eight.data(), 2, 8, 48000, at, done);
 	CHECK(out.empty()); // the period is not over
-	mixer.Add(&a, stereo.data(), 2, 2, 48000, done);
+	mixer.Add(&a, stereo.data(), 2, 2, 48000, at, done);
 	CHECK(out.size() == 1 && out[0].size() == 4 && last_rate == 48000);
 	const auto near = [](float x, float y) { return std::abs(x - y) < 1e-4f; };
 	CHECK(near(out[0][0], 0.5f + 0.2f * 0.70711f) && near(out[0][1], -0.25f + 0.3f * 0.70711f) && near(out[0][2], 0.5f) && near(out[0][3], -0.5f));
-	mixer.Add(&b, stereo.data(), 2, 2, 44100, done); // another rate: a new period
+	mixer.Add(&b, stereo.data(), 2, 2, 44100, at, done); // another rate: a new period
 	CHECK(out.size() == 2 && near(out[1][0], 0.25f));
 	const std::vector<float> loud {0.9f, 0.9f}, mono {0.9f};
 	mixer.Clear();
-	mixer.Add(&a, loud.data(), 1, 2, 48000, done);
-	mixer.Add(&b, mono.data(), 1, 1, 48000, done);
-	mixer.Add(&a, loud.data(), 1, 2, 48000, done);
+	// A stream that opens beside another is asked first: its first period belongs with the other's next one, not with the last.
+	const auto few = out.size();
+	std::vector<float> ones(960, 0.25f), twos(960, 0.5f);
+	mixer.Add(&a, ones.data(), 480, 2, 48000, at, done);
+	at += 10000;
+	mixer.Add(&c, twos.data(), 480, 2, 48000, at, done);
+	mixer.Add(&a, ones.data(), 480, 2, 48000, at + 50, done);
+	CHECK(out.size() == few + 1 && near(out.back()[0], 0.25f));
+	at += 10000;
+	mixer.Add(&c, twos.data(), 480, 2, 48000, at, done);
+	CHECK(out.size() == few + 2 && near(out.back()[0], 0.75f));
+	at += 5000000; // what a stream left behind when it closed is not played seconds later
+	mixer.Add(&a, ones.data(), 480, 2, 48000, at, done);
+	CHECK(out.size() == few + 2);
+	mixer.Clear();
+	const std::vector<float> lfe {0.0f, 0.0f, 1.0f, 0.2f, 0.4f}; // 4.1: the third is the LFE
+	mixer.Add(&a, lfe.data(), 1, 5, 48000, at, done);
+	mixer.Add(&a, lfe.data(), 1, 5, 48000, at, done);
+	CHECK(near(out.back()[0], 0.2f * 0.70711f) && near(out.back()[1], 0.4f * 0.70711f));
+	mixer.Clear();
+	out.resize(2);
+	mixer.Add(&a, loud.data(), 1, 2, 48000, at, done);
+	mixer.Add(&b, mono.data(), 1, 1, 48000, at, done);
+	mixer.Add(&a, loud.data(), 1, 2, 48000, at, done);
 	CHECK(out.size() == 3 && out[2].size() == 2 && near(out[2][0], 1.0f) && near(out[2][1], 1.0f)); // held at full scale
 }
 

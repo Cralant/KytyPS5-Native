@@ -33,6 +33,8 @@ struct ReprojectionState {
 };
 
 [[nodiscard]] ReprojectionState* GetReprojectionState();
+// Between sceHmd2ReprojectionEnableVrMode and DisableVrMode: only then does the headset's port take the TV's place.
+[[nodiscard]] bool InVrMode();
 
 struct SceFVector3 {
 	float x;

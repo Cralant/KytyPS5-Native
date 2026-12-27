@@ -18,6 +18,7 @@ struct HeadsetPad {
 	uint32_t buttons   = 0;
 	uint8_t  left_x = 128, left_y = 128, right_x = 128, right_y = 128;
 	uint8_t  l2 = 0, r2 = 0;
+	uint64_t time = 0; // process time in us, when it was read
 };
 
 [[nodiscard]] inline HeadsetPad HeadsetAsPad(const Vr::VrControllerInput& left, const Vr::VrControllerInput& right) {
@@ -73,6 +74,12 @@ inline void AddHeadsetPad(PadData& data, const HeadsetPad& pad) {
 	further(data.right_stick_y, pad.right_y);
 	data.analog_buttons_l2 = std::max(data.analog_buttons_l2, pad.l2);
 	data.analog_buttons_r2 = std::max(data.analog_buttons_r2, pad.r2);
+	// A press of the touch pad comes with a finger on it, on the left half as for the other stand-ins.
+	if ((pad.buttons & PAD_BUTTON_TOUCH_PAD) != 0 && data.touch_data.touch_num == 0) {
+		data.touch_data.touch_num = 1;
+		data.touch_data.touch[0]  = {.x = 480, .y = 540, .id = 0x7f, .reserve = {}};
+	}
+	data.timestamp         = std::max<uint64_t>(data.timestamp, pad.time); // (without a pad on the machine its time stands still)
 	data.connected         = true;
 	data.connected_count   = std::max<uint8_t>(data.connected_count, 1);
 }

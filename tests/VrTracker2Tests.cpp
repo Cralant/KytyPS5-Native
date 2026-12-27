@@ -31,6 +31,10 @@ VrOptics OpenXrGetOptics() {
 VrControllerInput OpenXrGetController(int) {
 	return {};
 }
+bool headset_there = false;
+bool OpenXrConnected() {
+	return headset_there;
+}
 } // namespace Libs::Vr
 
 // The headset library's side: the head of each picture is kept under the flip argument the title asked with.
@@ -206,6 +210,14 @@ TEST(VrTracker2, AnUnregisteredDeviceIsNotConnectedUntilItIsRegisteredAgain) {
 	EXPECT_EQ(remove(7), ERROR_ARGUMENT_INVALID);
 	ASSERT_EQ(add(0, 7), 0);
 	EXPECT_EQ(answer(7), there);
+	// A headset that is there and has no place for the head: no longer "tracking, full quality".
+	const auto before       = Libs::Vr::head_pose;
+	Libs::Vr::head_pose     = {};
+	const int seen          = answer(7);
+	Libs::Vr::headset_there = true;
+	EXPECT_LT(answer(7), seen);
+	Libs::Vr::headset_there = false;
+	Libs::Vr::head_pose     = before;
 }
 
 } // namespace

@@ -11,9 +11,11 @@
 #include "graphics/presentation/headsetLinkHost.h"
 #include "graphics/presentation/vrInput.h"
 #include "libs/audioHeadphones.h"
+#include "libs/controller.h"
 #include "libs/audioTap.h"
 #include "libs/hmd2.h"
 #include "libs/hmd2Picture.h"
+#include "libs/padPorts.h"
 
 #define XR_USE_GRAPHICS_API_VULKAN
 #include <algorithm>
@@ -127,9 +129,11 @@ struct State {
 	VrOptics          optics;
 	VrPose            origin_in_stage;
 	uint64_t          state = 0; // The link's State::sequence of `head`.
+	uint64_t          state_ms = 0; // When the link's last State came (NowMs).
 	bool              worn  = false; // The link: as the app says.
 	struct {
 		float    motors[2] {};
+		uint64_t motors_until[2] {}; // ms; a pad's rumble ends by itself too when a title never ends it
 		float    sound[2] {};
 		uint64_t sound_until = 0; // ms
 	} shake;
@@ -141,10 +145,21 @@ struct State {
 	std::unique_ptr<Link::Host> link;
 	std::atomic_bool            link_open {false};
 	std::condition_variable     queued; // a new `latest` or `wanted`, under `mutex`
+	bool                        blank = false; // tell the app to show nothing, under `mutex`
 	vk::Extent2D                wanted; // the size the title's pictures need, when the images are too small
 };
 
 State g;
+
+uint64_t NowMs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// Under input_mutex. An app whose headset has stopped still takes pictures: without a State for a second the headset
+// counts as taken off and its controllers as put down.
+bool HeadsetTalksLocked() {
+	return g.link == nullptr || NowMs() - g.state_ms < 1000;
+}
 
 bool Ok(XrResult result, const char* what) {
 	if (XR_SUCCEEDED(result)) {
@@ -472,6 +487,12 @@ void PollInput(XrTime time) {
 			out.connected =
 			    get(GRIP, xrGetActionStatePose, XrActionStatePose {XR_TYPE_ACTION_STATE_POSE})
 			        .isActive == XR_TRUE;
+			const auto put = [&](bool down, uint32_t button) { out.buttons |= down ? button : 0u; };
+			put(out.primary, hand == 0 ? VR_BUTTON_X : VR_BUTTON_A);
+			put(out.secondary, hand == 0 ? VR_BUTTON_Y : VR_BUTTON_B);
+			put(out.menu, VR_BUTTON_MENU);
+			put(out.squeeze > 0.5f, VR_BUTTON_BUMPER);
+			put(out.stick_click, VR_BUTTON_STICK);
 		}
 	}
 	std::lock_guard lock(g.input_mutex);
@@ -701,6 +722,7 @@ void GotState(const Link::State& s) {
 	const float     left[4]  = {o.out, o.in, o.top, o.bottom};
 	const float     right[4] = {o.in, o.out, o.top, o.bottom};
 	std::lock_guard lock(g.input_mutex);
+	g.state_ms        = NowMs();
 	g.head            = pose(s.head);
 	g.origin_in_stage = pose(s.origin_in_stage);
 	g.gaze            = {s.gaze_valid != 0, {s.gaze[0], s.gaze[1], s.gaze[2]}};
@@ -726,20 +748,21 @@ void GotState(const Link::State& s) {
 	g.input[1].primary   = down(Link::HAND_A);
 	g.input[1].secondary = down(Link::HAND_B);
 	g.input[0].menu      = down(Link::HAND_MENU);
+	Controller::g_headset_vibration_port.store(g.input[0].connected || g.input[1].connected, std::memory_order_relaxed);
 	(void)CombineEyes(left, right, o.eye_offset_m * 2.0f, g.optics);
-}
-
-uint64_t NowMs() {
-	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 // How the controllers shake now, in 16 steps, so that nearby values are not sent.
 Link::Vibrate Shake() {
+	const float     strength = Controller::GetSettingScale(Controller::Setting::VibrationIntensity); // (the sound has it in it already)
 	std::lock_guard lock(g.input_mutex);
 	const auto&     k     = g.shake;
-	const bool      sound = NowMs() < k.sound_until;
-	const auto      step  = [](float v) { return std::round(std::clamp(v, 0.0f, 1.0f) * 16.0f) / 16.0f; };
-	return {step(std::max(k.motors[0], sound ? k.sound[0] : 0.0f)), step(std::max(k.motors[1], sound ? k.sound[1] : 0.0f))};
+	const uint64_t  now   = NowMs();
+	const auto      side  = [&](int i) {
+        const float v = std::max(now < k.motors_until[i] ? k.motors[i] * strength : 0.0f, now < k.sound_until ? k.sound[i] : 0.0f);
+        return std::round(std::clamp(v, 0.0f, 1.0f) * 16.0f) / 16.0f;
+	};
+	return HeadsetTalksLocked() ? Link::Vibrate {side(0), side(1)} : Link::Vibrate {};
 }
 
 // Images large enough for what the title shows. Commands recorded before may still write the ones there.
@@ -861,11 +884,13 @@ void LinkMain() {
 			std::lock_guard lock(g.mutex);
 			g.latest  = -1;
 			g.held    = -1;
+			g.blank   = false;
 			g.running = true;
 		}
 		Log::WriteToConsoleAndLog(fmt::format("headset link: '{}' connected, shows {}x{} an eye, {:.2f} bits a pixel and at most {} bytes a picture\n", hello.name, hello.eye_width,
 		                                      hello.eye_height, hello.bits_per_pixel, hello.picture_bytes));
 		std::atomic_bool there {true};
+		bool             pause = false;
 		std::thread      listener([&] {
             g.link->Listen(GotState);
             there = false;
@@ -875,6 +900,7 @@ void LinkMain() {
 			sound.emplace();
 		}
 		uint64_t      sent = 0, number = 0;
+		uint64_t      shaken_ms = 0;
 		Link::Vibrate shaken;
 		float    sum = 0.0f, most = 0.0f;
 		while (there && g.link_open) {
@@ -884,7 +910,8 @@ void LinkMain() {
 				too_small = g.wanted.width != 0;
 			}
 			if (too_small && !LinkImages(slots)) {
-				Log::WriteToConsoleAndLog("headset link: no images for the title's pictures; the headset app is not used\n");
+				Log::WriteToConsoleAndLog("headset link: no memory for the title's pictures; tried again in 5 s\n");
+				pause = true;
 				break;
 			}
 			if (sound) { // (a title that asks is told headphones)
@@ -893,13 +920,29 @@ void LinkMain() {
 					Audio::Headphones::SetHeadset(worn);
 				}
 			}
-			if (const auto shake = Shake(); shake.left != shaken.left || shake.right != shaken.right) {
-				shaken = shake;
+			// At each change, and twice a second as a sign of life: the app stops shaking and looks for the emulator without it.
+			if (const auto shake = Shake(); shake.left != shaken.left || shake.right != shaken.right || NowMs() - shaken_ms > 500) {
+				shaken    = shake;
+				shaken_ms = NowMs();
 				if (!g.link->SendVibrate(shake)) {
 					break;
 				}
 			}
-			const int index = g.link->WaitReceived(number) ? HoldLatest(sent) : -1;
+			const bool ready = g.link->WaitReceived(number);
+			bool       blank = false;
+			if (ready) {
+				std::lock_guard lock(g.mutex);
+				blank = std::exchange(g.blank, false);
+			}
+			if (blank) {
+				Link::Picture nothing;
+				nothing.number = ++number;
+				if (!g.link->Send(0, nothing, {}, 0)) {
+					break;
+				}
+				continue;
+			}
+			const int index = ready ? HoldLatest(sent) : -1;
 			if (index < 0) {
 				continue;
 			}
@@ -944,10 +987,14 @@ void LinkMain() {
 			g.worn    = false;
 			g.input[0] = {};
 			g.input[1] = {};
+			Controller::g_headset_vibration_port.store(false, std::memory_order_relaxed);
 			g.head    = {};
 			g.gaze    = {};
 		}
 		Log::WriteToConsoleAndLog(fmt::format("headset link: the app is gone after {} pictures\n", number));
+		for (int i = 0; i < 50 && pause && g.link_open; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
 	}
 }
 
@@ -1174,10 +1221,10 @@ void OpenXrPictureHead(const std::optional<HeadReading>& head, std::shared_ptr<c
 	g.picture_tables = std::move(tables);
 }
 
-void OpenXrVibrateMotors(float left, float right) {
+void OpenXrVibrateHand(int hand, float strength) {
 	std::lock_guard lock(g.input_mutex);
-	g.shake.motors[0] = left;
-	g.shake.motors[1] = right;
+	g.shake.motors[hand]       = strength;
+	g.shake.motors_until[hand] = NowMs() + 65500; // (RUMBLE_DURATION_MS of controller.cpp)
 }
 
 void OpenXrVibrateSound(float left, float right) {
@@ -1192,6 +1239,9 @@ static std::atomic_bool g_switched_on {true};
 void OpenXrSwitch(bool on) {
 	if (g_switched_on.exchange(on) != on) {
 		Log::WriteToConsoleAndLog(fmt::format("headset: switched {}\n", on ? "on" : "off"));
+		if (!on) {
+			OpenXrShowNothing();
+		}
 	}
 }
 
@@ -1208,13 +1258,14 @@ HeadsetState OpenXrHeadsetState() {
 		return HeadsetState::Absent;
 	}
 	if (g.link == nullptr) {
-		return HeadsetState::Worn; // a runtime here, or none: the virtual headset of --vr
+		// The link was asked for and could not start: no app can come. Else a runtime here, or none: the virtual headset of --vr.
+		return LinkPort() != 0 ? HeadsetState::Absent : HeadsetState::Worn;
 	}
 	if (!g.running) {
 		return HeadsetState::Absent;
 	}
 	std::lock_guard lock(g.input_mutex);
-	return g.worn ? HeadsetState::Worn : HeadsetState::NotWorn;
+	return g.worn && HeadsetTalksLocked() ? HeadsetState::Worn : HeadsetState::NotWorn;
 }
 
 bool OpenXrSpreadsOut() {
@@ -1272,7 +1323,7 @@ VrControllerInput OpenXrGetController(int hand) {
 		return {};
 	}
 	std::lock_guard lock(g.input_mutex);
-	return g.input[hand];
+	return HeadsetTalksLocked() ? g.input[hand] : VrControllerInput {};
 }
 
 // The next picture for the headset thread; without a source it is black.
@@ -1378,6 +1429,18 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 
 void OpenXrQueueEyeSource(CommandBuffer& command, const VulkanImage& source, bool flat) {
 	QueuePicture(command, &source, flat);
+}
+
+void OpenXrShowNothing() {
+	if (g.link == nullptr) {
+		return;
+	}
+	{
+		std::lock_guard lock(g.mutex);
+		g.latest = -1; // (what is queued already is not sent any more)
+		g.blank  = true;
+	}
+	g.queued.notify_all();
 }
 
 void OpenXrQueueBlack(CommandBuffer& command) {

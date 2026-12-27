@@ -144,6 +144,7 @@ public:
 			setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &patience, sizeof(patience));
 			setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
 			Header header;
+			header.magic = 0;
 			if (ReadAll(fd, &header, sizeof(header)) && header.magic == MAGIC && header.version == VERSION && header.kind == Kind::Hello &&
 			    header.size == sizeof(Hello) && ReadAll(fd, &hello, sizeof(hello)) && hello.bits_per_pixel >= 0.1f && hello.bits_per_pixel <= 8.0f &&
 			    hello.picture_bytes >= 16384 && hello.picture_bytes <= MAX_MESSAGE / 2) {
@@ -156,6 +157,15 @@ public:
 				m_received = 0;
 				return true;
 			}
+			// Both ends say it: ours in the log, the app when it reads our version.
+			const uint32_t theirs = header.magic == MAGIC ? header.version : 0u;
+			if (theirs != m_refused) {
+				m_refused = theirs;
+				std::fprintf(stderr, "headset link: an app was refused: %s (version %u, this is %u)\n",
+				             theirs == VERSION ? "its greeting is wrong" : theirs != 0 ? "another version of the link" : "it does not speak the link", theirs, unsigned {VERSION});
+			}
+			const Header ours;
+			(void)send(fd, &ours, sizeof(ours), MSG_NOSIGNAL);
 			close(fd);
 		}
 		return false;
@@ -297,7 +307,7 @@ public:
 		m_bits.resize(std::max(m_bits.size(), size_t {bytes} + 65536));
 		const auto                  start = std::chrono::steady_clock::now();
 		pyrowave_scaled_encode_info from {};
-		if (m_codec.image_get_image_view(m_slots[slot].shared, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_SAMPLED_BIT, &from.view) != PYROWAVE_SUCCESS) {
+		if (bytes != 0 && m_codec.image_get_image_view(m_slots[slot].shared, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_SAMPLED_BIT, &from.view) != PYROWAVE_SUCCESS) {
 			return false;
 		}
 		from.input_color_space         = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR; // the same on both sides: only to Y'CbCr, BT.709
@@ -346,6 +356,7 @@ public:
 		while (message.msg_iovlen != 0) {
 			auto n = sendmsg(m_fd, &message, MSG_NOSIGNAL);
 			if (n <= 0) {
+				shutdown(m_fd, SHUT_RDWR); // (half a message may be on its way: nothing may follow it)
 				return false;
 			}
 			while (message.msg_iovlen != 0 && static_cast<size_t>(n) >= message.msg_iov->iov_len) {
@@ -393,6 +404,7 @@ private:
 	std::mutex                m_mutex; // m_fd's changes, m_received
 	std::condition_variable   m_got;
 	std::mutex                m_sending; // a message goes out whole
+	uint32_t                  m_refused = ~0u; // the version refused last, said once
 	uint64_t                  m_received = 0; // the last picture the app has
 	int                       m_fd = -1;
 };

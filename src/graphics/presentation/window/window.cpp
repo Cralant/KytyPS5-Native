@@ -499,6 +499,7 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 // holds the pads. Closed: the sticks and triggers as they are now, so a stick released while the menu was open does not
 // stay pushed in the game. Buttons held across the close are not pressed for the game; their releases reach it as before.
 static void SyncPadsForMenu(bool opened, double time_s) {
+	Controller::HoldHeadsetPads(1u, opened);
 	if (opened) {
 		Controller::ResetInputState();
 	}

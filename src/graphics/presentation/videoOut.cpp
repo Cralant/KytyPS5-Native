@@ -925,6 +925,10 @@ static uint32_t EopFlipContext(uint64_t request_id) {
 // Set once the headset port shows eye images. The window then shows them instead of the main port,
 // so the picture is visible without a headset.
 static std::atomic<bool> g_headset_mirror {false};
+// The TV shows the headset's picture and the main port's flips are hidden. Only in VR mode: a title may leave it and keep the port.
+static bool HeadsetOnTv() {
+	return g_headset_mirror.load(std::memory_order_relaxed) && Hmd2::InVrMode();
+}
 
 // Display buffers that stop being shown directly: their pixmaps go, and their carves stop being
 // registered display buffers (the VRAM BO and the guest mapping stay; GemBacking reuses a carve when
@@ -2247,15 +2251,16 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		m_presenter.SetFrameGuides(*frame, Picture::LedgerGuides(ledger, today));
 		Graphics::NativeGpu::ShadowFlipStats(
 		    std::chrono::duration<double>(std::chrono::steady_clock::now() - prepare_t0).count());
-		if (headset) {
-			g_headset_mirror = true;
-		}
 	}
 
 	Common::LockGuard lock(m_mutex);
 	auto prepared = std::find_if(m_requests.begin(), m_requests.end(),
 	                             [request_id](const auto& r) { return r.id == request_id; });
-	if (prepared == m_requests.end()) {
+	if (prepared != m_requests.end()) {
+		if (headset && !special && !black) {
+			g_headset_mirror = true; // (not for a flip Cancel has taken out: the port is closing and clears this after Cancel)
+		}
+	} else {
 		prepared = std::find_if(m_cancelled_requests.begin(), m_cancelled_requests.end(),
 		                        [request_id](const auto& r) { return r.id == request_id; });
 	}
@@ -2311,7 +2316,7 @@ bool FlipQueue::PrepareAhead(uint32_t ctx, Graphics::CommandBuffer& buffer) {
 		video_out_format    = group.attribute.pixel_format;
 		premultiplied_alpha = (group.attribute.option & VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_ALPHA_PREMULTIPLIED) != 0;
 		alone = alone && cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN && cfg->master == nullptr && cfg->slave_count == 0 &&
-		        !g_headset_mirror.load(std::memory_order_relaxed);
+		        !HeadsetOnTv();
 	}
 	// The copy is only right ahead of the frame when the GPU makes it: the plain copy's pass in the same command
 	// buffer, and the surface read in place.
@@ -2664,7 +2669,7 @@ bool FlipQueue::Flip(bool vrr, double now) {
 	bool                  presented = FlipGroup(vrr, now, nullptr, &first);
 	// A title with a headset flips the main port and the headset's for every frame. One of them a vblank made that two
 	// vblanks a frame.
-	if (first != nullptr && g_headset_mirror.load(std::memory_order_relaxed)) {
+	if (first != nullptr && HeadsetOnTv()) {
 		const VideoOutConfig* second = nullptr;
 		presented                    = FlipGroup(vrr, now, first, &second) || presented;
 	}
@@ -2701,7 +2706,8 @@ bool FlipQueue::FlipGroup(bool vrr, double now, const VideoOutConfig* except, co
 	const auto timing = vrr ? VrrTimingNow() : Vrr::Timing {};
 	std::array<Graphics::Presenter::Layer, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> layers {};
 	size_t                      layer_count = 0;
-	Graphics::Presenter::Frame* hidden      = nullptr; // The main port behind the headset image.
+	Graphics::Presenter::Frame* hidden      = nullptr; // The main port behind the headset image, or a headset port that shows none.
+	const bool                  on_tv       = HeadsetOnTv();
 	for (size_t i = 0; i < count; i++) {
 		auto&             r = requests[i];
 		Common::LockGuard lock(r.cfg->mutex);
@@ -2709,8 +2715,7 @@ bool FlipQueue::FlipGroup(bool vrr, double now, const VideoOutConfig* except, co
 		if (r.id == group) {
 			due &= vrr ? IsFlipDueLocked(*r.cfg, now, timing) : IsFlipDueLocked(*r.cfg);
 		}
-		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
-		    g_headset_mirror.load(std::memory_order_relaxed)) {
+		if ((r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN && on_tv) || (r.cfg->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN && !on_tv)) {
 			hidden = r.frame;
 		} else if (!r.shown) {
 			const bool headset    = r.cfg->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
@@ -2821,7 +2826,7 @@ void FlipQueue::ShowEarly() {
 			if (only == nullptr) break;
 		}
 	}
-	if (only == nullptr || g_headset_mirror.load(std::memory_order_relaxed)) {
+	if (only == nullptr || HeadsetOnTv()) {
 		m_mutex.Unlock();
 		return;
 	}
@@ -2925,7 +2930,7 @@ bool FlipQueue::TryDirect(uint64_t request_id, bool complete_follows) {
 	// port, no flip master or slave, no headset image or other port composed over it, no colour change.
 	if (slot.pixmap == 0 || !cfg->buffers[r.index].Occupied() || cfg->buffers[r.index].data_address != slot.address ||
 	    cfg->bus != VIDEO_OUT_BUS_TYPE_MAIN || cfg->master != nullptr || cfg->slave_count != 0 || r.group != r.id ||
-	    g_headset_mirror.load(std::memory_order_relaxed) || !m_side_shown.empty() || cfg->gamma != 1.0f || Graphics::PostFx::Active() ||
+	    HeadsetOnTv() || !m_side_shown.empty() || cfg->gamma != 1.0f || Graphics::PostFx::Active() ||
 	    (cfg->output_mode != VIDEO_OUT_OUTPUT_MODE_DEFAULT && cfg->output_mode != VIDEO_OUT_OUTPUT_MODE_119_88HZ) ||
 	    !m_direct->WindowIs(slot.width, slot.height)) {
 		return false;

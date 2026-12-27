@@ -429,6 +429,7 @@ void RefreshVisibility() {
 		multiline          = (snapshot.ime.option & Ime::OPTION_MULTILINE) != 0;
 	}
 	const bool was_controller = std::exchange(g_controller_captured, capture_controller);
+	Controller::HoldHeadsetPads(2u, capture_controller);
 	if (capture_controller || was_controller) {
 		Controller::ResetInputState();
 	}
@@ -735,6 +736,7 @@ void ShutdownSystemOverlayInput() {
 		std::scoped_lock lock(g_visibility_mutex);
 		g_input_lifecycle_active = false;
 		g_session                = {};
+		Controller::HoldHeadsetPads(2u, false);
 		if (std::exchange(g_controller_captured, false)) {
 			Controller::ResetInputState();
 		}
