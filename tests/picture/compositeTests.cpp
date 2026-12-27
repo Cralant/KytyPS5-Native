@@ -24,19 +24,18 @@ using namespace PictureTests;
 
 PICTURE_TEST(RenderSizeFollowsWhatLasts) {
 	RenderSizeFollower f;
-	const auto         frames = [&f](int n, int seen, int highest = 0, bool whole = true) {
+	const auto         frames = [&f](int n, int seen, bool whole = true) {
 		std::optional<int> to;
 		for (int i = 0; i < n; i++) {
 			CHECK(!to);
-			to = f.Live(seen, 10, highest, whole);
+			to = f.Live(seen, 10, whole);
 		}
 		return to;
 	};
 	CHECK(!frames(29, 15) && frames(1, 15) == 15);
 	CHECK(!frames(29, 15) && !frames(1, 14) && !frames(28, 14) && frames(1, 14) == 14); // another size begins a new row
 	CHECK(!frames(29, 15) && !frames(1, 10) && !frames(29, 15) && frames(1, 15) == 15); // the present one ends it
-	CHECK(!frames(40, 15, 16) && frames(30, 15, 15) == 15);                             // not above what the upscaler writes
-	CHECK(!frames(40, 0) && !frames(40, -1) && !frames(40, 15, 0, false));
+	CHECK(!frames(40, 0) && !frames(40, -1) && !frames(40, 15, false));
 }
 
 PICTURE_TEST(RenderSizeRefusedIsToldLate) {

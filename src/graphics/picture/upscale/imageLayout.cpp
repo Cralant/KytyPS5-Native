@@ -100,12 +100,11 @@ private:
 		Place(r, size, unfitted, format);
 	}
 	Size FixedOutput(Size largest) {
-		Size size = facts_.target.w != 0 && facts_.target.w < facts_.output.w ? facts_.target : largest;
-		if (facts_.before_last_pass && facts_.output_lines < 2160) {
-			if (facts_.output_lines >= facts_.fixed_render.h) return AtLines(facts_.output, facts_.output_lines);
-			out_.note = OutputNote::KeptForRender;
-		}
-		return size;
+		if (!facts_.before_last_pass) return facts_.target.w != 0 && facts_.target.w < facts_.output.w ? facts_.target : largest;
+		if (facts_.output_lines >= 2160) return largest;
+		if (facts_.output_lines >= facts_.fixed_render.h) return AtLines(facts_.output, facts_.output_lines);
+		out_.note = OutputNote::KeptForRender; // (not the target: that is the size asked for)
+		return largest;
 	}
 
 	void Place(Role r, Size size, Size unfitted, uint32_t format) {
