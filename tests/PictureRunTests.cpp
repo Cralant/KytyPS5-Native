@@ -1544,6 +1544,13 @@ PICTURE_TEST(RunPacketsWithoutTheGuard) {
 // The menu says of an upscaler what a start would say, and of frame generation whether it would wait: whatever memory there is, with nothing running and beside both of
 // them. It reads no file for that; a thread does, as long as the menu asks.
 PICTURE_TEST(RunMenuJudgesAsTheStart) {
+	// The menu of a test before looks once a second, for three more after it was asked last.
+	int before_us = -1;
+	for (int i = 0; i < 10 && before_us != g_looks; i++) {
+		before_us = g_looks;
+		std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+	}
+	CHECK(before_us == g_looks);
 	const Env k1440 = {{"KYTY_UPSCALER_PROFILE", std::string(KYTY_TITLE_PROFILES) + "/PPSA01341-01.007.000-d499226cdc4b.json"},
 	                   {"KYTY_RENDER_PRESET_PATCH", ""}, {"KYTY_UPSCALE_PRESET", ""}};
 	auto&     run   = NewRun(k1440, "PPSA01341");
