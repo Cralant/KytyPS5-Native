@@ -25,7 +25,6 @@ target_include_directories(common
 	PUBLIC ${KYTY_SOURCE_DIR}
 	PRIVATE
 		${CMAKE_CURRENT_BINARY_DIR}
-		${KYTY_THIRD_PARTY_DIR}/cpuinfo/include
 )
 
 target_link_libraries(common
@@ -33,7 +32,6 @@ target_link_libraries(common
 		fmt::fmt
 		Tracy::TracyClient
 	PRIVATE
-		cpuinfo
 		kyty_git_version
 		spdlog::spdlog
 		ZArchive::zarchive
