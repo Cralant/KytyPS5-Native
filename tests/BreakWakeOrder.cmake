@@ -1,17 +1,26 @@
-# syncOnAddress.cpp with the order of a wait broken: it looks at the value before it is in the queue, not after. For the target
-# sync_on_address_broken_order, which must see wakes lost. Fails when the two places are not found as they are here.
+# syncOnAddress.cpp with the order of a wait broken, for the targets sync_on_address_broken_*, which must see wakes lost.
+# BREAK=order: it looks at the value before it is in the queue, not after.
+# BREAK=count: it is in the queue by then, but is added to the count of all waits only after the look.
+# Fails when the places are not found as they are here.
 file(READ "${IN}" source)
 set(look "\tconst bool differs = ReadValue(address) != expected\;\n")
 set(queue "\t{\n\t\tconst QueueLock lock(queue)\;\n\t\twaiter.outer = t_waiting\;\n")
-string(REPLACE "\;" ";" look "${look}")
-string(REPLACE "\;" ";" queue "${queue}")
-foreach(part IN ITEMS look queue)
+set(count "\t\tg_all_waits.count.fetch_add(1, std::memory_order_seq_cst)\;\n")
+foreach(part IN ITEMS look queue count)
+	string(REPLACE "\;" ";" ${part} "${${part}}")
 	string(FIND "${source}" "${${part}}" first)
 	string(FIND "${source}" "${${part}}" last REVERSE)
 	if(first EQUAL -1 OR NOT first EQUAL last)
 		message(FATAL_ERROR "BreakWakeOrder.cmake: ${IN} has changed, the order to break is not found (${part})")
 	endif()
 endforeach()
-string(REPLACE "${look}" "" source "${source}")
-string(REPLACE "${queue}" "${look}${queue}" source "${source}")
+if(BREAK STREQUAL "order")
+	string(REPLACE "${look}" "" source "${source}")
+	string(REPLACE "${queue}" "${look}${queue}" source "${source}")
+elseif(BREAK STREQUAL "count")
+	string(REPLACE "${count}" "" source "${source}")
+	string(REPLACE "${look}" "${look}${count}" source "${source}")
+else()
+	message(FATAL_ERROR "BreakWakeOrder.cmake: BREAK is order or count")
+endif()
 file(WRITE "${OUT}" "${source}")

@@ -187,13 +187,78 @@ void Clock(int rounds) {
 	            sum == 0 ? " " : "");
 }
 
+// Threads that wait on addresses of their own while something else is measured: one that sleeps all the time, or pairs that
+// hand each other the turn without a pause (each hand-over is a wait that begins and ends).
+class Waiting {
+public:
+	explicit Waiting(int pairs): m_words(static_cast<size_t>(std::max(pairs, 1)) * 2 * 64) {
+		if (pairs == 0) {
+			m_threads.emplace_back([this] {
+				while (!m_stop) {
+					(void)SyncOnAddress::Wait32(&m_words[0], 0, nullptr);
+				}
+			});
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		}
+		for (int i = 0; i < pairs * 2; i++) {
+			m_threads.emplace_back([this, i] {
+				uint32_t* const mine  = &m_words[static_cast<size_t>(i) * 64];
+				uint32_t* const other = &m_words[static_cast<size_t>(i ^ 1) * 64];
+				uint64_t        turns = 0;
+				if ((i & 1) == 0) {
+					Give(mine);
+				}
+				while (!m_stop) {
+					while (__atomic_exchange_n(mine, 0, __ATOMIC_ACQ_REL) == 0 && !m_stop) {
+						(void)SyncOnAddress::Wait32(mine, 0, nullptr);
+					}
+					Give(other);
+					turns++;
+				}
+				m_turns += turns;
+			});
+		}
+	}
+	~Waiting() { (void)Stop(); }
+	// The number of hand-overs of all pairs.
+	uint64_t Stop() {
+		m_stop = true;
+		for (size_t i = 0; i < m_words.size(); i += 64) {
+			Give(&m_words[i]);
+		}
+		for (auto& thread: m_threads) {
+			thread.join();
+		}
+		m_threads.clear();
+		return m_turns;
+	}
+
+private:
+	static void Give(uint32_t* word) {
+		__atomic_store_n(word, 1, __ATOMIC_RELEASE);
+		(void)SyncOnAddress::Wake(word, 1);
+	}
+	std::vector<uint32_t>    m_words;
+	std::atomic<bool>        m_stop {false};
+	std::atomic<uint64_t>    m_turns {0};
+	std::vector<std::thread> m_threads;
+};
+
 // The wake of a label nobody waits on, step by step: the label's store, with the full fence behind it, with the whole wake.
-// One label again and again, and 64 of many after other work has used the caches (the labels themselves are in the cache).
+// One label again and again; then groups of labels after other work has used the caches. Those are picked at random out of
+// many, so that no prefetch guesses what belongs to the next one; the labels themselves are in the cache.
 void LabelWakes(int rounds) {
 	enum class Step { Store, Fence, Wake };
-	std::vector<uint64_t> labels(8192);
+	std::vector<uint64_t> labels(65536);
+	std::vector<uint32_t> order(labels.size());
 	std::vector<uint8_t>  other(16u << 20u);
-	const auto            store = [&](size_t at, uint64_t value, Step step) {
+	uint32_t              random = 1;
+	for (uint32_t i = 0; i < order.size(); i++) {
+		random = random * 1664525u + 1013904223u;
+		order[i] = i;
+		std::swap(order[i], order[(random >> 8u) % (i + 1)]);
+	}
+	const auto store = [&](size_t at, uint64_t value, Step step) {
 		__atomic_store_n(&labels[at], value, __ATOMIC_RELEASE);
 		if (step == Step::Fence) {
 			std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -211,7 +276,7 @@ void LabelWakes(int rounds) {
 		});
 	};
 	size_t     at   = 0;
-	const auto cold = [&](Step step) {
+	const auto cold = [&](size_t group, Step step) {
 		return Middle([&] {
 			const int batches = std::max(rounds / 5000, 100);
 			double    ns      = 0;
@@ -219,22 +284,48 @@ void LabelWakes(int rounds) {
 				for (size_t i = 0; i < other.size(); i += 64) {
 					other[i]++;
 				}
-				const size_t from = at;
-				for (int i = 0; i < 64; i++, at = (at + 37) % labels.size()) {
-					labels[at]++;
+				for (size_t i = 0; i < group; i++) {
+					labels[order[(at + i) % order.size()]]++;
 				}
-				at                 = from;
 				const double start = Now();
-				for (int i = 0; i < 64; i++, at = (at + 37) % labels.size()) {
-					store(at, static_cast<uint64_t>(b), step);
+				for (size_t i = 0; i < group; i++) {
+					store(order[(at + i) % order.size()], static_cast<uint64_t>(b), step);
 				}
 				ns += Now() - start;
+				at += group;
 			}
-			return ns / batches / 64;
+			return ns / batches / static_cast<double>(group);
 		});
 	};
-	std::printf("  one label: store %.2f ns, store and fence %.2f, store and wake %.2f\n", same(Step::Store), same(Step::Fence), same(Step::Wake));
-	std::printf("  64 labels after other work: store %.2f ns, store and fence %.2f, store and wake %.2f\n", cold(Step::Store), cold(Step::Fence), cold(Step::Wake));
+	const auto all = [&](const char* when) {
+		std::printf("  %s, one label: store %.2f ns, store and fence %.2f, store and wake %.2f\n", when, same(Step::Store), same(Step::Fence), same(Step::Wake));
+		for (const size_t group: {64, 8, 1}) { // (the time of a clock read is in it: a lot for a group of 1)
+			std::printf("  %s, %zu labels after other work: store %.1f ns, store and fence %.1f, store and wake %.1f\n", when, group,
+			            cold(group, Step::Store), cold(group, Step::Fence), cold(group, Step::Wake));
+		}
+	};
+	all("nobody waits");
+	{
+		const Waiting one(0);
+		all("a thread waits elsewhere");
+	}
+	{
+		const Waiting four(4);
+		all("four pairs wait and wake");
+	}
+	for (const int pairs: {1, 2, 4}) {
+		std::vector<double> cpus;
+		const double        ns = Middle([&] {
+			const double cpu = CpuNow(), start = Now();
+			Waiting      waiting(pairs);
+			std::this_thread::sleep_for(std::chrono::milliseconds(300));
+			const double turns = static_cast<double>(std::max<uint64_t>(waiting.Stop(), 1));
+			cpus.push_back((CpuNow() - cpu) / turns);
+			return (Now() - start) * pairs / turns;
+		});
+		std::sort(cpus.begin(), cpus.end());
+		std::printf("  %d pairs hand each other the turn: %.0f ns a turn, CPU time %.0f\n", pairs, ns, cpus[3]);
+	}
 }
 
 struct Part {

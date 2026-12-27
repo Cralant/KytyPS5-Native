@@ -476,8 +476,9 @@ void TestWakeCountsBelowOne() {
   }
 }
 
-// Threads in pairs: one waits for the other's store, answers, and waits again at once, while the other stores and wakes as
-// soon as it has the answer. So the store and the wake come at every moment of the wait's way to sleep. Returns how often a wait
+// Threads in pairs: one waits for the other's store, answers, and waits again at once, while the other stores and wakes when
+// it has the answer, each round a little later than the one before, up to some microseconds, and from the start again. So the
+// store and the wake come at every moment of the wait's way to sleep, its last look at the value included. Returns how often a wait
 // ran into its timeout although the value had changed: a wake was lost. It stops at the tenth.
 int CountLostWakes(int pairs, int rounds) {
   using Libs::LibKernel::SyncOnAddress::WakeStoredWord;
@@ -505,6 +506,8 @@ int CountLostWakes(int pairs, int rounds) {
     threads.emplace_back([&, p] {
       auto &pair = all[p];
       for (uint32_t i = 1; i <= static_cast<uint32_t>(rounds) && lost.load() < 10; i++) {
+        for (volatile uint32_t later = i % 2000; later != 0; later = later - 1) {
+        }
         Store(&pair.word, i);
         if ((i & 1u) != 0) {
           (void)Wake(&pair.word, INT_MAX);
@@ -531,10 +534,10 @@ void TestNoWakeIsLost() {
 
 int main(int /*argc*/, char **argv) {
 #if defined(KYTY_TEST_BROKEN_WAKE_ORDER)
-  // Built over a wait that looks at the value before it is in the queue (target sync_on_address_broken_order).
+  // Built over a wait that looks at the value too early (targets sync_on_address_broken_order and _count).
   alarm(120);
   const int lost = CountLostWakes(1, 1000000);
-  std::printf("a wait that looks first: %d wakes lost\n", lost);
+  std::printf("a wait that looks too early: %d wakes lost\n", lost);
   return lost != 0 ? 0 : 1;
 #endif
 #if defined(__linux__)
