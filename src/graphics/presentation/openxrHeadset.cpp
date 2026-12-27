@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/presentation/headsetLayout.h"
+#include "graphics/presentation/headsetLinkHost.h"
 #include "graphics/presentation/vrInput.h"
 #include "libs/hmd2.h"
 
@@ -16,11 +17,13 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <memory>
 #include <mutex>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
@@ -62,6 +65,8 @@ struct Staging {
 	uint64_t    tick = 0;
 	VrPose head; // The head pose the game last read, so the picture can be placed in the world.
 	VrOptics optics; // The optics it last read: the field of view it drew the picture for.
+	uint64_t state = 0; // The link's State::sequence of that head pose.
+	EyeRect  flat;      // The link: where a flat picture is in the image; empty for both eyes.
 };
 
 struct State {
@@ -113,6 +118,13 @@ struct State {
 	VrOptics          optics;
 	VrOptics          last_optics_read;
 	VrPose            origin_in_stage;
+	uint64_t          state           = 0; // The link's State::sequence of `head`,
+	uint64_t          last_state_read = 0; // and of `last_head_read`.
+
+	// With KYTY_VR_LINK the headset is on another machine and `thread` is LinkMain; `running` holds while an app is there.
+	std::unique_ptr<Link::Host> link;
+	std::atomic_bool            link_open {false};
+	std::condition_variable     queued; // a new `latest`, under `mutex`
 };
 
 State g;
@@ -641,10 +653,136 @@ void ThreadMain() {
 	}
 }
 
+// Holds the newest picture that was not sent yet; -1 when none came within a while.
+int HoldLatest(uint64_t sent) {
+	std::unique_lock lock(g.mutex);
+	const auto       fresh = [&] { return g.latest >= 0 && g.staging[g.latest].tick != sent; };
+	if (!g.queued.wait_for(lock, std::chrono::milliseconds(100), [&] { return !g.running || fresh(); }) || !g.running) {
+		return -1;
+	}
+	g.held = g.latest;
+	return g.held;
+}
+
+// Waits until the GPU has done everything up to `tick`. False when it does not get there: the title may be ending.
+bool WaitForTick(uint64_t tick) {
+	for (int i = 0; i < 20000 && g.link_open; i++) {
+		g.semaphore->Refresh();
+		if (g.semaphore->IsFree(tick)) {
+			return true;
+		}
+		std::this_thread::sleep_for(std::chrono::microseconds(100));
+	}
+	return false;
+}
+
+void GotState(const Link::State& s) {
+	const auto pose = [](const Link::Pose& p) {
+		return VrPose {p.valid != 0, {p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]}, {p.position[0], p.position[1], p.position[2]}};
+	};
+	const auto&     o        = s.optics;
+	const float     left[4]  = {o.out, o.in, o.top, o.bottom};
+	const float     right[4] = {o.in, o.out, o.top, o.bottom};
+	std::lock_guard lock(g.input_mutex);
+	g.head            = pose(s.head);
+	g.origin_in_stage = pose(s.origin_in_stage);
+	g.gaze            = {s.gaze_valid != 0, {s.gaze[0], s.gaze[1], s.gaze[2]}};
+	g.state           = s.sequence;
+	(void)CombineEyes(left, right, o.eye_offset_m * 2.0f, g.optics);
+}
+
+// The headset of an app on another machine: its state comes in on a thread of its own, the pictures go out here, always
+// the newest. Between two apps the title sees no headset tracking, as without a runtime.
+void LinkMain() {
+	VulkanImage* const slots[Link::Host::SLOTS] = {&g.staging[0].image, &g.staging[1].image, &g.staging[2].image};
+	static_assert(Link::Host::SLOTS == STAGING_COUNT);
+	while (g.link_open) {
+		Link::Hello hello;
+		if (!g.link->Accept(hello, g.link_open)) {
+			break;
+		}
+		// Commands recorded for the last app may still write its images.
+		uint64_t last = 0;
+		{
+			std::lock_guard lock(g.mutex);
+			for (const auto& slot: g.staging) {
+				last = std::max(last, slot.tick);
+			}
+		}
+		if ((last != 0 && !WaitForTick(last)) || !g.link->MakeImages(hello.eye_width * 2, hello.eye_height, hello.picture_bytes, slots)) {
+			Log::WriteToConsoleAndLog("headset link: no images for the headset app; it is not used\n");
+			g.link->Hang();
+			continue;
+		}
+		{
+			std::lock_guard lock(g.mutex);
+			g.eye     = {hello.eye_width, hello.eye_height};
+			g.latest  = -1;
+			g.held    = -1;
+			g.running = true;
+		}
+		Log::WriteToConsoleAndLog(fmt::format("headset link: '{}' connected, {}x{} an eye, {} bytes a picture\n", hello.name, hello.eye_width,
+		                                      hello.eye_height, hello.picture_bytes));
+		std::atomic_bool there {true};
+		std::thread      listener([&] {
+            g.link->Listen(GotState);
+            there = false;
+        });
+		uint64_t sent = 0, number = 0;
+		float    sum = 0.0f, most = 0.0f;
+		while (there && g.link_open) {
+			const int index = g.link->WaitReceived(number) ? HoldLatest(sent) : -1;
+			if (index < 0) {
+				continue;
+			}
+			const auto&   slot = g.staging[index];
+			const auto&   h    = slot.head;
+			const auto&   o    = slot.optics;
+			Link::Picture picture;
+			picture.number = ++number;
+			picture.state  = slot.state;
+			picture.head   = {h.valid ? 1u : 0u, {h.orientation[0], h.orientation[1], h.orientation[2], h.orientation[3]}, {h.position[0], h.position[1], h.position[2]}};
+			picture.optics = {o.out, o.in, o.top, o.bottom, o.eye_offset_m};
+			picture.flat_width  = static_cast<uint32_t>(slot.flat.x1);
+			picture.flat_height = static_cast<uint32_t>(slot.flat.y1);
+			const bool ok  = WaitForTick(slot.tick) && g.link->Send(index, picture);
+			sent           = slot.tick;
+			sum += picture.encode_ms;
+			most = std::max(most, picture.encode_ms);
+			if (number % 3600 == 0) {
+				LOGF("headset link: %llu pictures sent, coding takes %.2f ms on average, %.2f at most\n", static_cast<unsigned long long>(number),
+				     static_cast<double>(sum / 3600.0f), static_cast<double>(most));
+				sum = most = 0.0f;
+			}
+			std::lock_guard lock(g.mutex);
+			g.held = -1;
+			if (!ok) {
+				break;
+			}
+		}
+		g.link->Hang();
+		listener.join();
+		{
+			std::scoped_lock lock(g.mutex, g.input_mutex);
+			g.running = false;
+			g.head    = {};
+			g.gaze    = {};
+		}
+		Log::WriteToConsoleAndLog(fmt::format("headset link: the app is gone after {} pictures\n", number));
+	}
+}
+
+// KYTY_VR_LINK=<port>, or 1 for the usual port. 0 without it.
+uint16_t LinkPort() {
+	const char* env  = std::getenv("KYTY_VR_LINK");
+	const int   port = env != nullptr ? std::atoi(env) : 0;
+	return port == 1 ? Link::DEFAULT_PORT : port >= 1024 && port <= 65535 ? static_cast<uint16_t>(port) : uint16_t {0};
+}
+
 } // namespace
 
 void OpenXrInit() {
-	if (!Config::VrEnabled()) {
+	if (!Config::VrEnabled() || LinkPort() != 0) {
 		return;
 	}
 	if (const char* env = std::getenv("KYTY_OPENXR");
@@ -738,6 +876,19 @@ bool OpenXrPhysicalDevice(vk::Instance instance, vk::PhysicalDevice& out) {
 }
 
 void OpenXrStartSession(GraphicContext& graphics) {
+	if (const auto port = LinkPort(); Config::VrEnabled() && port != 0) {
+		std::string why;
+		g.link = Link::Host::Open(graphics, port, why);
+		if (g.link == nullptr) {
+			Log::WriteToConsoleAndLog(fmt::format("headset link: off: {}\n", why));
+			return;
+		}
+		Log::WriteToConsoleAndLog(fmt::format("headset link: waiting for a headset app on 127.0.0.1:{}\n", port));
+		g.graphics  = &graphics;
+		g.link_open = true;
+		g.thread    = std::thread(LinkMain);
+		return;
+	}
 	if (g.instance == XR_NULL_HANDLE) {
 		return;
 	}
@@ -793,6 +944,21 @@ void OpenXrStartSession(GraphicContext& graphics) {
 }
 
 void OpenXrShutdown() {
+	if (g.link != nullptr) {
+		g.link_open = false;
+		g.running   = false;
+		g.link->Hang();
+		g.queued.notify_all();
+		g.thread.join();
+		{
+			Common::LockGuard queue_lock(g.graphics->queue_mutex);
+			(void)g.graphics->device.waitIdle();
+		}
+		g.link->Close({&g.staging[0].image, &g.staging[1].image, &g.staging[2].image});
+		g.link.reset();
+		g.graphics = nullptr;
+		return;
+	}
 	g.running = false;
 	if (g.thread.joinable()) {
 		g.thread.join();
@@ -821,7 +987,8 @@ VrPose OpenXrGetHeadPose() {
 	}
 	std::lock_guard lock(g.input_mutex);
 	if (g.head.valid) {
-		g.last_head_read = g.head;
+		g.last_head_read  = g.head;
+		g.last_state_read = g.state;
 	}
 	return g.head;
 }
@@ -887,7 +1054,10 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 		return;
 	}
 	std::lock_guard lock(g.mutex);
-	int             index = 0;
+	if (!g.running) { // (the link's app may have gone in between)
+		return;
+	}
+	int index = 0;
 	while (index == g.held || index == g.latest) {
 		index++;
 	}
@@ -909,6 +1079,7 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 		Barrier(vk_command, slot.image.image, vk::ImageLayout::eTransferDstOptimal,
 		        vk::ImageLayout::eTransferDstOptimal, 1, TRANSFER_WRITE, TRANSFER_WRITE);
 	}
+	slot.flat = {};
 	if (source != nullptr) {
 		vk::ImageBlit blit {};
 		blit.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
@@ -919,23 +1090,47 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 		                                    static_cast<int32_t>(slot.image.extent.height), 1};
 		std::array<vk::ImageBlit, 2> blits {blit, blit};
 		const EyeTangents            fov {optics.out, optics.in, optics.top, optics.bottom};
-		for (int eye = 0; flat && eye < 2; eye++) {
+		slot.flat = flat && g.link != nullptr ? FitFlatPicture(source->extent.width, source->extent.height, slot.image.extent.width, slot.image.extent.height) : EyeRect {};
+		if (slot.flat.x1 != 0) {
+			blits[0].dstOffsets[1] = vk::Offset3D {slot.flat.x1, slot.flat.y1, 1};
+		}
+		for (int eye = 0; flat && g.link == nullptr && eye < 2; eye++) {
 			const auto r = FlatPictureRect(eye, source->extent.width, source->extent.height, slot.image.extent.width / 2,
 			                               slot.image.extent.height, fov, optics.eye_offset_m);
 			blits[eye].dstOffsets[0] = vk::Offset3D {r.x0, r.y0, 0};
 			blits[eye].dstOffsets[1] = vk::Offset3D {r.x1, r.y1, 1};
 		}
 		vk_command.blitImage(source->image, vk::ImageLayout::eTransferSrcOptimal, slot.image.image,
-		                     vk::ImageLayout::eTransferDstOptimal, flat ? 2 : 1, blits.data(), vk::Filter::eLinear);
+		                     vk::ImageLayout::eTransferDstOptimal, flat && g.link == nullptr ? 2 : 1, blits.data(), vk::Filter::eLinear);
 	}
-	Barrier(vk_command, slot.image.image, vk::ImageLayout::eTransferDstOptimal,
-	        vk::ImageLayout::eTransferSrcOptimal, 1, TRANSFER_WRITE, TRANSFER_READ);
+	if (g.link != nullptr) { // handed over to the codec's device
+		vk::ImageMemoryBarrier2 give {};
+		give.srcStageMask        = TRANSFER_WRITE.stage;
+		give.srcAccessMask       = TRANSFER_WRITE.access;
+		give.oldLayout           = vk::ImageLayout::eTransferDstOptimal;
+		give.newLayout           = vk::ImageLayout::eGeneral;
+		give.srcQueueFamilyIndex = g.graphics->queue_family;
+		give.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+		give.image               = slot.image.image;
+		give.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		vk::DependencyInfo dependency {};
+		dependency.imageMemoryBarrierCount = 1;
+		dependency.pImageMemoryBarriers    = &give;
+		vk_command.pipelineBarrier2(dependency);
+	} else {
+		Barrier(vk_command, slot.image.image, vk::ImageLayout::eTransferDstOptimal,
+		        vk::ImageLayout::eTransferSrcOptimal, 1, TRANSFER_WRITE, TRANSFER_READ);
+	}
 	auto& scheduler = command.GetContext().GetCommandScheduler();
 	slot.tick       = scheduler.CurrentTick();
 	g.semaphore     = &scheduler.GetMasterSemaphore();
 	g.latest        = index;
-	std::lock_guard input_lock(g.input_mutex);
-	slot.head = g.last_head_read;
+	{
+		std::lock_guard input_lock(g.input_mutex);
+		slot.head  = g.last_head_read;
+		slot.state = g.last_state_read;
+	}
+	g.queued.notify_all();
 }
 
 void OpenXrQueueEyeSource(CommandBuffer& command, const VulkanImage& source, bool flat) {

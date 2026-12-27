@@ -131,6 +131,16 @@ void FlatRect() {
 }
 
 // What a title learns of the headset.
+// The part of an image a flat picture gets for an app that hangs it in the room: its shape kept, as large as it goes.
+void FlatFit() {
+	using namespace Libs::Vr;
+	const auto wide = FitFlatPicture(3840, 2160, 3456, 1728);
+	CHECK(wide.x0 == 0 && wide.y0 == 0 && wide.x1 == 3072 && wide.y1 == 1728);
+	const auto low = FitFlatPicture(3840, 1080, 3456, 1728);
+	CHECK(low.x1 == 3456 && low.y1 == 972);
+	CHECK(FitFlatPicture(0, 2160, 3456, 1728).x1 == 0);
+}
+
 void Optics() {
 	using namespace Libs::Vr;
 	VrOptics o;
@@ -228,6 +238,7 @@ int main() {
 	Pictures();
 	Flips();
 	FlatRect();
+	FlatFit();
 	Optics();
 	Spread();
 	std::printf(g_failed == 0 ? "headset picture tests passed\n" : "headset picture tests: %d failed\n", g_failed);

@@ -1,0 +1,87 @@
+#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_HEADSETLINK_H_
+#define EMULATOR_SRC_GRAPHICS_PRESENTATION_HEADSETLINK_H_
+
+#include <cstdint>
+
+// What goes over the wire between the emulator and a headset app elsewhere (tools/headset-app). A byte stream; the
+// emulator listens, the app connects. Every message is a Header and then `size` bytes. Both ends are little endian.
+// The app says Hello once, then sends a State for each picture the headset shows; the emulator sends a Picture for each
+// headset flip of the title, but not before the app has said Received for the one before, so that none wait on the way.
+// A title shows either both eyes (3D) or one flat picture (its menus and films); each Picture says which it is.
+// No graphics or emulator types: the app builds with this file alone.
+namespace Libs::Vr::Link {
+
+inline constexpr uint32_t MAGIC        = 0x4c56594bu; // "KYVL"
+inline constexpr uint16_t VERSION      = 2;
+inline constexpr uint32_t MAX_MESSAGE  = 32u * 1024u * 1024u;
+inline constexpr uint32_t MAX_EYE_SIZE = 4096;
+inline constexpr uint16_t DEFAULT_PORT = 5290;
+
+enum class Kind : uint16_t { Hello = 1, State = 2, Picture = 3, Received = 4 };
+
+struct Header {
+	uint32_t magic   = MAGIC;
+	uint16_t version = VERSION;
+	Kind     kind    = Kind::Hello;
+	uint32_t size    = 0;
+};
+static_assert(sizeof(Header) == 12);
+
+// A pose in metres, right-handed, +y up, -z forward.
+struct Pose {
+	uint32_t valid          = 0;
+	float    orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // x, y, z, w
+	float    position[3]    = {0.0f, 0.0f, 0.0f};
+};
+
+// Tangents of one eye's field of view, all positive, "out" towards the temple; the other eye mirrors it.
+struct Optics {
+	float out = 0.0f, in = 0.0f, top = 0.0f, bottom = 0.0f, eye_offset_m = 0.0f;
+};
+
+// App to emulator, first.
+struct Hello {
+	uint32_t eye_width     = 0; // the size of an eye's picture the app wants
+	uint32_t eye_height    = 0;
+	uint32_t picture_bytes = 0; // the most bytes a coded picture may have
+	float    refresh_hz    = 0.0f;
+	char     name[64]      = {};
+};
+static_assert(sizeof(Hello) == 80);
+
+// App to emulator, for each picture the headset shows.
+struct State {
+	uint64_t sequence = 0; // from 1; a Picture names the State it was drawn for
+	Pose     head;         // where the head will be when the picture is shown
+	Pose     origin_in_stage;
+	uint32_t gaze_valid = 0;
+	float    gaze[3]    = {0.0f, 0.0f, -1.0f}; // a direction in head space
+	Optics   optics;                          // zero until measured
+	uint32_t reserved = 0;
+};
+static_assert(sizeof(State) == 112);
+
+// App to emulator, as soon as a Picture is there: its number.
+struct Received {
+	uint64_t number = 0;
+};
+
+// Emulator to app; the coded picture follows (PyroWave, 4:2:0, BT.709 full range, the title's display-encoded pixels).
+// It holds both eyes side by side, or, with a flat size, one picture for both eyes in its upper left corner, which the
+// app hangs in the room. No bytes: show black.
+struct Picture {
+	uint64_t number     = 0;
+	uint64_t state      = 0; // State::sequence of the head pose
+	uint32_t width      = 0; // of both eyes together
+	uint32_t height     = 0;
+	Pose     head;           // what the title drew the picture for
+	Optics   optics;
+	float    encode_ms   = 0.0f; // from the title's picture being ready to the coded one
+	uint32_t flat_width  = 0; // not 0: a flat picture of this size
+	uint32_t flat_height = 0;
+};
+static_assert(sizeof(Picture) == 88);
+
+} // namespace Libs::Vr::Link
+
+#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_HEADSETLINK_H_
