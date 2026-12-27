@@ -274,9 +274,6 @@ void ShadowYieldGfxRing();
 // that follows takes the BC-250 down. Once; `why` goes to the log.
 void ShadowStopGpu(const char* why);
 
-// True in primary mode with native async compute: Kyty then skips its own dispatches of ACBs too.
-bool NativeAsyncCompute();
-
 // Whether the native path runs, so that a flip's display surface in guest memory is its GPU work's result. False before the
 // first command buffer and after the path has ended (exit, exec, a GPU failure).
 bool ShadowShowsNativeFrames();

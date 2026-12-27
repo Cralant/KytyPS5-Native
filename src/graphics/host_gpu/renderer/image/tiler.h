@@ -85,10 +85,6 @@ private:
 	};
 
 	[[nodiscard]] StorageBinding  BindStorage(Result buffer, uint64_t size) const;
-	[[nodiscard]] static uint32_t ConversionRows(uint64_t offset, uint64_t row_stride,
-	                                             uint64_t active, uint32_t remaining,
-	                                             uint64_t alignment, uint64_t max_range,
-	                                             uint32_t max_groups) noexcept;
 	[[nodiscard]] Tiling Prepare(bool tile, uint64_t tiled_capacity, uint64_t linear_capacity,
 	                             const ImageInfo& info, uint32_t levels, uint64_t source_offset,
 	                             uint64_t target_offset);

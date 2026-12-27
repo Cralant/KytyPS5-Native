@@ -24,7 +24,7 @@
 
 // PM4 translator for the BC-250 native GPU backend. Turns one guest DCB (a PS5 draw command
 // buffer, as Kyty's AGC driver submits it) into a self-contained indirect buffer (IB) for the
-// amdgpu gfx ring, so it can run next to Kyty's Vulkan path in shadow mode.
+// amdgpu gfx ring.
 //
 // The translator is pure data manipulation with no hardware or platform dependency, so it builds
 // and is unit-tested everywhere. The submitter (nativeSubmit.h) and the hook (nativeShadow.*) use

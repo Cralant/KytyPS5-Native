@@ -58,7 +58,7 @@ rename it, run `--add-shortcuts` (and `--install-desktop`) again.
 | **Member of the group `render`** | yes | `/dev/kfd` and the GPU helper's socket belong to it. `--install-helper` adds you. Log out and back in afterwards. |
 | **The GPU helper `kyty-lodhw`** | recommended | A small service running as root: [below](#the-gpu-helper-kyty-lodhw). `--install-helper` installs it. |
 | **zswap's shrinker off** | recommended, with zswap | With it on, zswap writes cold pages to the swap device in the background, and the emulator's threads wait on the disk for them while a game streams. `--install-helper` turns it off (`/etc/tmpfiles.d/kytyps5-zswap.conf`, now and at every boot; `--install-helper --remove` takes it away). |
-| **Mesa RADV** | yes | Vulkan for presentation and fallback: the distribution's, or linux-cachyos-bc250's `mesa-git`. |
+| **Mesa RADV** | yes | Vulkan for presentation, the upscalers and frame generation: the distribution's, or linux-cachyos-bc250's `mesa-git`. |
 | **A GPU clock governor** | recommended | [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor) (`cyan-skillfish-governor-smu` in the BC-250 repository; on SteamOS through [bc250-steamos](https://github.com/keyboardspecialist/bc250-steamos)). Without one the GPU stays near 1500 MHz. |
 | **`python3`, `xprop`, systemd** | yes | The game runner and `--add-shortcuts` are scripts. `xprop` (`xorg-xprop`, `x11-utils`) is needed for games started from Steam. Pillow (`python-pillow`) converts a game's `.dds` pictures for Steam. SteamOS, CachyOS and Bazzite have them. |
 | **FUSE** | for the AppImage | SteamOS, CachyOS and Bazzite have it. Without it: `./KytyPS5-Native-x86_64.AppImage --appimage-extract` and run `squashfs-root/AppRun` instead. |
@@ -557,8 +557,8 @@ PS5 games natively on the PS5 chip under Linux.
 
 A fork of [KytyPS5](https://github.com/KytyPS5/KytyPS5) that runs PS5 games GPU work natively on the
 AMD BC-250. The BC-250 has the PS5's APU ("Oberon", GPU gfx1013), so the title's command buffers
-run on the hardware after a light translation, and its shaders run with small patches. Vulkan stays for
-presentation and as a fallback. It will likely run on a PS5 under Linux too.
+run on the hardware after a light translation, and its shaders run with small patches. Vulkan is used for
+presentation only. It will likely run on a PS5 under Linux too.
 
 > [!IMPORTANT]
 > Not affiliated with Sony Interactive Entertainment or PlayStation. No games or system software are

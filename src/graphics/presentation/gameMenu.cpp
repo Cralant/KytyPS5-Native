@@ -5660,7 +5660,7 @@ void DrawGameMenu(vk::Extent2D extent) {
 	ImGui::Begin("##KytyGameMenu", nullptr, flags);
 	ImGui::TextUnformatted("KytyPS5-Native");
 	ImGui::SameLine();
-	ImGui::TextDisabled("%s", NativeGpu::PrimaryRendering() ? "native PS5 GPU path" : "Vulkan path");
+	ImGui::TextDisabled("%s", "native PS5 GPU path");
 	ImGui::Separator();
 	float       row_height = 44.0f * scale; // the patch list uses smaller rows
 	bool        follow_selected = false;    // in a scrolled region (the Upscaling page with graphics settings)

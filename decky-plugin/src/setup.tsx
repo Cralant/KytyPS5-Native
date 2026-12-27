@@ -81,7 +81,7 @@ export function kytyFrom(state: State): string {
 }
 
 export function modeText(state: State): string {
-  return !state.ps5_apu ? "Vulkan path (native mode needs the PS5's APU)" : state.helper ? "Native mode, root helper running" : "Root helper not running";
+  return !state.ps5_apu ? "No PS5 chip here: Kyty needs a BC-250 or a PS5 running Linux" : state.helper ? "Native mode, root helper running" : "Root helper not running";
 }
 
 // What the side panel points out: [what, why], in the order to do them.

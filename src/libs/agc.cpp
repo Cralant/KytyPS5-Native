@@ -6287,8 +6287,7 @@ static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords, uint32_t queue = 
 		});
 		return;
 	}
-	// BC-250 native GPU shadow path: translate and submit this DCB to the amdgpu gfx ring next to
-	// the Vulkan path. No-op unless KYTY_NATIVE_GPU_SHADOW and KYTY_NATIVE_GPU_GEM are both set.
+	// The DCB goes to amdgpu here (synchronous submission, KYTY_NATIVE_GPU_ASYNC=0), then to the command processor.
 	Libs::Graphics::NativeGpu::ShadowSubmitDcb(dcb, size_in_dwords);
 	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords});
 }

@@ -349,20 +349,6 @@ TileManager::StorageBinding TileManager::BindStorage(Result buffer, uint64_t siz
 	return {{buffer.buffer, descriptor_offset, range}, static_cast<uint32_t>(base)};
 }
 
-uint32_t TileManager::ConversionRows(uint64_t offset, uint64_t row_stride, uint64_t active,
-                                     uint32_t remaining, uint64_t alignment, uint64_t max_range,
-                                     uint32_t max_groups) noexcept {
-	if (row_stride == 0 || active == 0 || remaining == 0 || alignment == 0 || max_groups == 0) {
-		return 0;
-	}
-	const auto prefix = offset % alignment;
-	if (prefix >= max_range || active > max_range - prefix) {
-		return 0;
-	}
-	const auto descriptor_rows = 1 + (max_range - prefix - active) / row_stride;
-	return static_cast<uint32_t>(std::min<uint64_t>({remaining, descriptor_rows, max_groups}));
-}
-
 void TileManager::TransformColor(Result input, Result output, ColorTransform transform,
                                  bool to_host) {
 	uint32_t element_bytes = 0;

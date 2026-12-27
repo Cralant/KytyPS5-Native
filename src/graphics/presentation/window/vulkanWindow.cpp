@@ -782,7 +782,6 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL VulkanDebugMessengerCallback(
 	fmt::text_style severity_style = Log::Color::Default;
 	bool            skip           = false;
 	bool            error          = false;
-	bool            debug_printf   = false;
 	switch (message_severity) {
 		case vk::DebugUtilsMessageSeverityFlagBitsEXT::eVerbose:
 			severity_str   = "V";
@@ -817,13 +816,6 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL VulkanDebugMessengerCallback(
 	if (!skip) {
 		LOGF_COLOR(severity_style, "[Vulkan][%s][%u]: %s\n", severity_str,
 		           static_cast<uint32_t>(message_types), callback_data->pMessage);
-	}
-
-	if (debug_printf) {
-		auto strs = Common::Split(std::string(callback_data->pMessage), '|');
-		if (!strs.empty()) {
-			LOGF_COLOR(severity_style, "%s\n", strs[strs.size() - 1].c_str());
-		}
 	}
 
 	return VK_FALSE;

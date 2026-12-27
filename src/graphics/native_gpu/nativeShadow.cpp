@@ -2924,7 +2924,7 @@ public:
 		if (!m_initialized) {
 			InitOnceLocked();
 		}
-		if (!m_enabled || m_disabled || (acb && m_acb_mode == AcbMode::Off)) {
+		if (!m_enabled || m_disabled) {
 			return false;
 		}
 		// KYTY_NATIVE_GPU_SCAN_SHADOW: the buffer as the title submitted it (a chunk of TranslateChunks has `source`: its
@@ -3317,10 +3317,6 @@ public:
 			std::fprintf(stderr, "native shadow: DATA WRITE %s %llu: 0x%llx, %u dwords\n", kind,
 			             static_cast<unsigned long long>(frame), static_cast<unsigned long long>(a), n);
 		}
-		if (acb && SkipAcb(frame, result)) {
-			return false;
-		}
-
 		// A wait the GPU runs past (guest waits become barriers) is only safe when the label's writer
 		// was submitted before it. Report writers that come later: their work runs after the waiter here.
 		if (m_check_order) {
@@ -5388,8 +5384,6 @@ public:
 		}
 	}
 
-	bool NativeAcb() const { return Active() && AcbsAreNative(); }
-	bool AcbsAreNative() const { return m_acb_mode == AcbMode::On; } // (also once the native path has ended)
 
 	bool DmabufPieces(uint64_t vaddr, uint64_t size, std::vector<NativeDmabufPiece>& out) {
 #if KYTY_GEM_BACKING_SUPPORTED
@@ -5856,7 +5850,7 @@ public:
 	// not translated (the native path is off), Kyty runs the buffer.
 	bool TranslateAcb(std::span<const uint32_t> acb, AcbTranslation* out) {
 #if KYTY_GEM_BACKING_SUPPORTED
-		if (!m_active.load(std::memory_order_acquire) || m_acb_mode == AcbMode::Off) {
+		if (!m_active.load(std::memory_order_acquire)) {
 			return false;
 		}
 		if (const bool collect = m_gem == nullptr || !m_gem->MapComplete(); collect != m_acb_collect_refs) {
@@ -8791,33 +8785,6 @@ private:
 #endif
 	}
 
-	// KYTY_NATIVE_GPU_ACB: "1" runs async compute buffers natively (and Kyty skips their dispatches),
-	// "dry" only translates them and reports what the translator lacks.
-	enum class AcbMode { Off, Dry, On };
-
-	// Dry mode: count and report, never submit. Returns true when the ACB is done with.
-	bool SkipAcb(uint64_t n, const Pm4TranslateResult& result) {
-		if (m_acb_mode != AcbMode::Dry) {
-			return false;
-		}
-		if (result.ok) {
-			m_acbs_completed++;
-		} else {
-			m_acbs_refused++;
-			for (uint32_t op: result.unknown_ops) {
-				if (m_unknown_acb_ops.insert(op).second) {
-					std::fprintf(stderr, "native shadow: acb dry run: untranslatable packet op 0x%02x (first in acb %llu)\n",
-					             op, static_cast<unsigned long long>(n));
-				}
-			}
-		}
-		if (n < 3 || n % 600 == 0) {
-			std::fprintf(stderr, "native shadow: acb dry run: acb %llu %s, %u dispatches; %llu ok, %llu refused so far\n",
-			             static_cast<unsigned long long>(n), result.ok ? "ok" : "refused", result.stats.dispatches,
-			             static_cast<unsigned long long>(m_acbs_completed), static_cast<unsigned long long>(m_acbs_refused));
-		}
-		return true;
-	}
 
 	// Watchdog (KYTY_NATIVE_GPU_WATCHDOG=1): every 2 s it checks whether the shadow path is stuck inside a
 	// submission (which stage, for how long) or whether the game has stopped submitting DCBs at all, so an
@@ -9609,8 +9576,7 @@ private:
 		}
 		if (!EnvOn("KYTY_NATIVE_GPU_GEM")) {
 			std::fprintf(stderr,
-			             "native shadow: KYTY_NATIVE_GPU_SHADOW set but KYTY_NATIVE_GPU_GEM is not; "
-			             "native path needs GEM-backed guest memory. Staying off.\n");
+			             "native shadow: the title's memory is not in GPU buffers (KYTY_NATIVE_GPU_GEM)\n");
 			m_start_error = "KYTY_NATIVE_GPU_GEM is off";
 			return;
 		}
@@ -9814,7 +9780,6 @@ private:
 			std::fprintf(stderr, "native shadow: looking for references to [0x%llx, +0x%llx)\n",
 			             static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size));
 		}
-		m_acb_mode = AcbMode::On;
 		std::fprintf(stderr, "native shadow: async compute buffers run natively%s\n",
 		             EnvOn("KYTY_NATIVE_GPU_ACB_RINGS") ? ", on compute rings when native labels are on" : " on the gfx ring");
 		if (const char* depth = std::getenv("KYTY_NATIVE_GPU_DEPTH"); depth != nullptr) {
@@ -10286,11 +10251,8 @@ private:
 	std::atomic<uint64_t> m_lod_reports {0}; // LOD reports made, for the ACB thread to start a new window
 	LodBankScan           m_acb_lod_left;    // what it has handed over since the last report (m_mutex)
 	std::unique_ptr<Pm4Translator> m_agr_translator; // the AGR queue's DCBs (kGuestAgrQueue; CreateAgrTranslatorLocked)
-	AcbMode       m_acb_mode = AcbMode::Off;
 	uint64_t      m_acbs           = 0;
 	uint64_t      m_acbs_completed = 0;
-	uint64_t      m_acbs_refused   = 0;
-	std::set<uint32_t> m_unknown_acb_ops;
 	uint32_t      m_acb_dummy_writes = 0;
 	uint64_t      m_promoted_by[6]   = {};
 	uint64_t      m_event_type_hist[64]  = {}; // EVENT_WRITE/RELEASE_MEM EVENT_TYPE counts, all frames
@@ -14633,10 +14595,6 @@ void ShadowStopGpu(const char* why) {
 	Shadow::Instance().StopGpu(why);
 }
 
-bool NativeAsyncCompute() {
-	return PrimaryRendering() && Shadow::Instance().NativeAcb();
-}
-
 namespace {
 
 
@@ -15531,9 +15489,8 @@ uint32_t ColorFormatBytes(uint32_t info) {
 	}
 }
 
-// For each color target bound since the last dump: guest memory as the native path left it, then
-// after Kyty's Vulkan copy is written back over it. Differing targets are written out; a summary of
-// all of them goes to flip_<n>.rts.txt, so the first target whose contents diverge can be found.
+// Each color target bound since the last dump as the native path left it in guest memory, and a list of them in
+// flip_<n>.rts.txt.
 void DumpRenderTargets(const char* dir, unsigned long long flip) {
 	auto       targets = Shadow::Instance().TakeFrameTargets();
 	char       path[512];
