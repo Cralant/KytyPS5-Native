@@ -298,6 +298,9 @@ file-seek-bad | oib76F-12fk sceKernelLseek | -1 0 0 | 0x80020009 |  | 4187
 
 group kernel-memory
 memory-unmap-null | cQke9UuBQOk sceKernelMunmap | null 0x10000 | 0x80020016 |  | 3642
+memory-allocate | rTXw65xmLIA sceKernelAllocateDirectMemory | 0 0x10000000 0x200000 0 0 &where | 0 |  | setup
+# (the type is that of the probe's own memory)
+memory-query-larger-buffer | BHouLQzh0X0 sceKernelDirectMemoryQuery | 0 1 out:64*aa 64 | 0 | 2=00000000000000000000200000000000........00000000 | 7818
 memory-query-past-the-end | BHouLQzh0X0 sceKernelDirectMemoryQuery | 0x317800000 0 out:64 64 | 0x8002000d | 2=any | 7828
 memory-protection-unmapped | WFcfL2lzido sceKernelQueryMemoryProtection | 0xdeadbeef000 out:8*aa out:8*bb out:4 | 0x8002000d | 1=kept 2=kept 3=kept | 8431
 

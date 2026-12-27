@@ -3482,13 +3482,15 @@ int KYTY_SYSV_ABI KernelDirectMemoryQuery(int64_t offset, int flags, void* info,
 	     "\t info_size = 0x%016" PRIx64 "\n",
 	     offset, flags, info_size);
 
+	// A PS5 (12.40) takes a larger buffer as well and fills these 24 bytes of it.
 	struct QueryInfo {
 		int64_t start;
 		int64_t end;
 		int     memory_type;
+		int     reserved;
 	};
 
-	if (offset < 0 || (flags != 0 && flags != 1) || info_size != sizeof(QueryInfo) ||
+	if (offset < 0 || (flags != 0 && flags != 1) || info_size < sizeof(QueryInfo) ||
 	    info == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
@@ -3525,6 +3527,7 @@ int KYTY_SYSV_ABI KernelDirectMemoryQuery(int64_t offset, int flags, void* info,
 			query_info->start       = static_cast<int64_t>(PhysicalMemory::Size());
 			query_info->end         = static_cast<int64_t>(PhysicalMemory::Size());
 			query_info->memory_type = 0;
+			query_info->reserved    = 0;
 			LOGF_COLOR(Log::Color::Green, "\t terminal    = true\n\t[Ok]\n");
 			return OK;
 		}
@@ -3536,6 +3539,7 @@ int KYTY_SYSV_ABI KernelDirectMemoryQuery(int64_t offset, int flags, void* info,
 	query_info->start       = static_cast<int64_t>(block.start_addr);
 	query_info->end         = static_cast<int64_t>(block.start_addr + block.size);
 	query_info->memory_type = block.memory_type;
+	query_info->reserved    = 0;
 
 	LOGF_COLOR(Log::Color::Green,
 	           "\t start       = %016" PRIx64 "\n"
