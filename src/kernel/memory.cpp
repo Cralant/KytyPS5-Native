@@ -1,4 +1,5 @@
 #include "common/liveFlags.h"
+#include "kernel/consoleRules.h"
 #include "kernel/memory.h"
 #include "kernel/memoryBudget.h"
 
@@ -2902,8 +2903,8 @@ static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags
 	const uint64_t map_alignment =
 	    alignment_shift != 0 ? uint64_t {1} << alignment_shift : PAGE_SIZE;
 
-	// NOT CONFIRMED on a console (G348): assumed that a protection without an access bit (0x100 alone) is taken and maps memory
-	// nobody can touch.
+	// A protection without an access bit (0x100 alone) is taken, and a query gives it back (a PS5 Pro 11.60, our own probe). That nobody can touch
+	// the memory was not tried there.
 	VirtualMemory::Mode mode = VirtualMemory::Mode::NoAccess;
 	if (!DecodeMemoryProtection(prot, &mode)) {
 		char line[128];
@@ -5009,6 +5010,16 @@ static void RetypeMemory(uint64_t vaddr, uint64_t size, int type) {
 
 constexpr uint32_t MEMORY_TYPES = 21;
 
+// Whether [start, end) has mapped memory that no type can be given to: all but direct and pooled memory.
+static bool HoldsMemoryWithoutType(uint64_t start, uint64_t end) {
+	std::vector<VirtualRanges::Range> ranges;
+	std::lock_guard                   state(g_memory_state_mutex);
+	g_virtual_ranges->QueryFragments(start, end - start, &ranges);
+	return std::ranges::any_of(ranges, [](const auto& r) {
+		return IsCommittedRangeType(r.type) && r.type != VirtualRangeType::Direct && r.type != VirtualRangeType::Pooled;
+	});
+}
+
 int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int prot) {
 	PRINT_NAME();
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
@@ -5044,15 +5055,8 @@ int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int
 	if (start == end) {
 		return OK;
 	}
-	{
-		std::vector<VirtualRanges::Range> ranges;
-		std::lock_guard                   state(g_memory_state_mutex);
-		g_virtual_ranges->QueryFragments(start, end - start, &ranges);
-		for (const auto& r: ranges) {
-			if (IsCommittedRangeType(r.type) && r.type != VirtualRangeType::Direct && r.type != VirtualRangeType::Pooled) {
-				return KERNEL_ERROR_EOPNOTSUPP;
-			}
-		}
+	if (HoldsMemoryWithoutType(start, end)) {
+		return KERNEL_ERROR_EOPNOTSUPP;
 	}
 	if (const int result = ProtectMemory(addr, len, prot); result != OK) {
 		return result;
@@ -5226,9 +5230,15 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 				result = ProtectMemory(entry->start, entry->length, entry->protection);
 				break;
 			case MAP_OP_TYPE_PROTECT:
-				// (sceKernelMtypeprotect refuses flexible memory; here only its protection is taken, as before)
 				if (static_cast<uint32_t>(entry->type) >= MEMORY_TYPES) {
 					result = KERNEL_ERROR_EINVAL;
+					break;
+				}
+				// A console refuses flexible memory, as sceKernelMtypeprotect does (a PS5 Pro 11.60, our own probe).
+				if (const auto start = reinterpret_cast<uint64_t>(entry->start);
+				    HoldsMemoryWithoutType(start & ~uint64_t {0x3fff}, (start + entry->length + 0x3fff) & ~uint64_t {0x3fff}) &&
+				    ConsoleRuleApplies(ConsoleRule::BatchRetypeFlexible)) {
+					result = KERNEL_ERROR_EOPNOTSUPP;
 					break;
 				}
 				result = ProtectMemory(entry->start, entry->length, entry->protection);

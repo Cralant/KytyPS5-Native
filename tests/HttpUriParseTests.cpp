@@ -265,8 +265,8 @@ void TestSmallPool(HttpUriParse parse) {
   CHECK(parse(&out, url, pool.data(), &required, 25) == 0 && required == 25);
 }
 
-// NOT CONFIRMED on a console (G348): this pins what Kyty does with a buffer that
-// is too small.
+// The answers for a buffer that is too small are those of a PS5 Pro 11.60 (our
+// own probe).
 void TestEscape(HttpUriEscape escape) {
   std::array<char, 64> out{};
   size_t required = 0;

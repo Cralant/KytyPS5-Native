@@ -29,3 +29,29 @@ event-one-first | G331 | events are reported in the order they were triggered th
 
 # ---- Command buffers ----
 command-write-address-record | G328 | on purpose: we keep the commands in a list of our own, the buffer only shows how full it is
+
+# ---- Our own probe on a PS5 Pro (ps5-pro-probe.txt) ----
+probe-gone-mutex-trylock | G330 | a destroyed mutex is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-gone-mutex-unlock | G330 | a destroyed mutex is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-gone-mutex-lock | G330 | a destroyed mutex is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-gone-mutex-destroy-again | G330 | a destroyed mutex is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-gone-condition-signal | G330 | a destroyed condition is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-gone-condition-destroy-again | G330 | a destroyed condition is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-gone-rwlock-tryrdlock | G330 | a destroyed lock is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-gone-rwlock-destroy-again | G330 | a destroyed lock is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-static-mutex-destroy | G419 | a static mutex nobody used: 0 there, EINVAL here; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-writer-trywrlock | G331 | EBUSY there, EDEADLK here; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-writer-tryrdlock | G331 | EBUSY there, succeeds here; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-writer-timedwrlock | G331 | ETIMEDOUT after the wait there, EDEADLK at once here; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-writer-timedrdlock | G331 | ETIMEDOUT after the wait there, succeeds here; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-writer-unlock-again | G331 | EPERM there; here it gives back the read lock of the row before; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-reader-trywrlock | G331 | EBUSY there, EDEADLK here; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-reader-timedwrlock | G419 | ETIMEDOUT after the wait there, EDEADLK at once here; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-adaptive-trylock | G331 | EINVAL there for an adaptive mutex, EBUSY here; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-attr-thread-stack-default | G331 | on purpose: part of our own code runs on a title's stack, 64 KiB would be too small
+probe-attr-thread-guard-default | G417 | 0x4000 there, 0x1000 here
+probe-event-all | G331 | events in the order they were triggered there, in the order they were added here; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-event-one-first | G331 | events in the order they were triggered there, in the order they were added here; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-event-one-second | G419 | the flags come without EV_ADD there, with it here; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-event-one-third | G331 | events in the order they were triggered there, in the order they were added here; right with KYTY_KERNEL_CONSOLE_RULES=1
+probe-uri-unescape | G416 | sceHttpUriUnescape is not there

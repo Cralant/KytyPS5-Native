@@ -569,8 +569,8 @@ static int KYTY_SYSV_ABI HttpUriEscape(char* out, size_t* require, size_t prepar
 	}
 
 	for (const auto* p = reinterpret_cast<const unsigned char*>(in); *p != 0; p++) {
-		// NOT CONFIRMED on a console (G348): that a buffer that is too small gets the characters that fit, without an end, and the size stays
-		// the caller's.
+		// A buffer that is too small gets the characters that fit, without an end, and the size stays the caller's
+		// (a PS5 Pro 11.60, our own probe).
 		if (!fits && static_cast<size_t>(dst - out) + (is_unreserved(*p) ? 1 : 3) > prepare) {
 			return HTTP_ERROR_OUT_OF_MEMORY;
 		}

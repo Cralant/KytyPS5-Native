@@ -130,7 +130,11 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 		auto& event = *it;
 		bool  erase = false;
 		while (event.triggered) {
-			ev[ret++] = event.event;
+			ev[ret] = event.event;
+			if (ConsoleRulesOn()) { // EV_ADD is an order, not a state, and does not come back (a PS5 Pro 11.60, our own probe)
+				ev[ret].flags &= static_cast<uint16_t>(~EV_ADD);
+			}
+			ret++;
 			if (event.event.filter == KERNEL_EVFILT_GRAPHICS && ::Libs::Graphics::NativeGpu::WwatchArmed()) {
 				::Libs::Graphics::NativeGpu::WwatchPick(event.event.ident, static_cast<uint64_t>(event.event.data),
 				                                        static_cast<uint32_t>(event.event.fflags));
