@@ -4,6 +4,7 @@
 #include "kernel/longWait.h"
 
 #include "common/assert.h"
+#include "common/cancelWait.h"
 #include "common/common.h"
 #include "common/deviceThread.h"
 #include "common/processLimits.h"
@@ -17,6 +18,7 @@
 #include "common/timer.h"
 #include "kernel/memory.h"
 #include "kernel/syncOnAddress.h"
+#include "kernel/waitSlot.h"
 #include "libs/errno.h"
 #include "libs/hostZone.h"
 #include "libs/libs.h"
@@ -320,12 +322,28 @@ uint64_t KernelGuestTscMultiplier() {
 	return multiplier;
 }
 
+// The guest's clock in one number, for some titles read it several hundred thousand times a second: 0, it is the host's TSC;
+// else host TSC * number >> 32. It follows from the command line and is the same whoever works it out, so the first to need it
+// does, and nobody reads the clock with it missing: a reading at the wrong rate would put the clock back later.
+static constexpr uint64_t                TSC_SCALE_UNKNOWN = UINT64_MAX; // (a real one is 2^32 at a host rate of 1.6 GHz)
+static constinit std::atomic<uint64_t>   g_tsc_scale {TSC_SCALE_UNKNOWN};
+
+[[gnu::noinline, gnu::cold]] static uint64_t FindTscScale() {
+	const uint64_t scale = Config::GuestTscEnabled() ? KernelGuestTscMultiplier() : 0;
+	g_tsc_scale.store(scale, std::memory_order_relaxed);
+	return scale;
+}
+
 static uint64_t KernelReadTscNative() {
-	if (!Config::GuestTscEnabled()) {
+	uint64_t scale = g_tsc_scale.load(std::memory_order_relaxed);
+	if (scale == 0) [[likely]] {
 		return KernelHostTsc();
 	}
-	return static_cast<uint64_t>(
-	    (static_cast<unsigned __int128>(KernelHostTsc()) * KernelGuestTscMultiplier()) >> 32u);
+	if (scale == TSC_SCALE_UNKNOWN) [[unlikely]] {
+		scale = FindTscScale();
+	}
+	const uint64_t tsc = KernelHostTsc();
+	return scale == 0 ? tsc : static_cast<uint64_t>((static_cast<unsigned __int128>(tsc) * scale) >> 32u);
 }
 
 static uint64_t KernelGetTscFrequencyNative() {
@@ -2104,8 +2122,12 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 			waiter.starving = true;
 			mutex->starving.fetch_add(1, std::memory_order_seq_cst);
 		}
-		waiter.cv.wait_until(lock, std::min(deadline, now +
-		    std::chrono::microseconds(SignalApcPollMicros())));
+		if (timeout_us == nullptr) {
+			EndlessSleep(waiter.cv, lock);
+		} else {
+			waiter.cv.wait_until(lock, std::min(deadline, now +
+			    std::chrono::microseconds(SignalApcPollMicros())));
+		}
 		if (mutex->owner.load(std::memory_order_relaxed) != nullptr) {
 			lock.unlock();
 			KernelPollPendingSignalsForCurrentThread();
@@ -2197,6 +2219,28 @@ static int NativeMutexLockRecurse(PthreadMutexPrivate* mutex, uint32_t recurse) 
 		mutex->count = std::max<uint32_t>(recurse, 1);
 	}
 	return result;
+}
+
+// A thread in a wait on a condition, for the case that it is canceled there.
+struct CondWaitState {
+	PthreadCondPrivate*  cond;
+	PthreadMutexPrivate* mutex;
+	Pthread              thread;
+	uint64_t             sequence; // the thread's, from before the wait
+	uint32_t             recurse;
+};
+
+// Its place in the queue goes; a signal that had chosen it goes to the next; and it comes back with the title's mutex held, as
+// from any wait: its cleanup counts on that.
+static void CondWaitCanceled(void* arg) {
+	const auto state = *static_cast<CondWaitState*>(arg);
+	if (state.thread->cond_sequence != state.sequence) {
+		CondWakeWaiter(state.cond, nullptr);
+	} else {
+		CondRemoveWaiter(state.cond, state.thread);
+	}
+	state.cond->m.unlock();
+	NativeMutexLockRecurse(state.mutex, state.recurse);
 }
 
 static bool NativeCondDeadlineFromAbs(KernelClockid clock_id, const KernelTimespec* abstime,
@@ -3264,9 +3308,11 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 				                       ? remaining
 				                       : std::chrono::steady_clock::duration(
 				                             std::chrono::microseconds(SignalApcPollMicros())));
+				const Common::NoCancel no_cancel; // (no cancellation point in FreeBSD's library)
 				rwlock->cv.wait_for(lock, poll);
 			} else {
-				rwlock->cv.wait_for(lock, std::chrono::microseconds(SignalApcPollMicros()));
+				const Common::NoCancel no_cancel;
+				EndlessSleep(rwlock->cv, lock);
 			}
 		}
 
@@ -3765,6 +3811,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(usec);
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
+	CondWaitState state {cond_value, mutex_value, thread, thread_sequence, recurse};
 
 	if (usec == 0) {
 		result = ETIMEDOUT;
@@ -3780,7 +3827,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 			                            ? remaining
 			                            : std::chrono::steady_clock::duration(
 			                                  std::chrono::microseconds(SignalApcPollMicros())));
-			thread->cond_cv.wait_for(cond_lock, poll);
+			Common::SleepOrCancel([&] { thread->cond_cv.wait_for(cond_lock, poll); }, CondWaitCanceled, &state);
 
 			if (!ready()) {
 				cond_lock.unlock();
@@ -3859,6 +3906,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 	}
 
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
+	CondWaitState state {cond_value, mutex_value, thread, thread_sequence, recurse};
 
 	while (!ready()) {
 		const auto now = std::chrono::steady_clock::now();
@@ -3871,7 +3919,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 		                            ? remaining
 		                            : std::chrono::steady_clock::duration(
 		                                  std::chrono::microseconds(SignalApcPollMicros())));
-		thread->cond_cv.wait_for(cond_lock, poll);
+		Common::SleepOrCancel([&] { thread->cond_cv.wait_for(cond_lock, poll); }, CondWaitCanceled, &state);
 
 		if (!ready()) {
 			cond_lock.unlock();
@@ -3941,9 +3989,10 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 	}
 
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
+	CondWaitState state {cond_value, mutex_value, thread, thread_sequence, recurse};
 
 	while (!ready()) {
-		thread->cond_cv.wait_for(cond_lock, std::chrono::microseconds(SignalApcPollMicros()));
+		Common::SleepOrCancel([&] { EndlessSleep(thread->cond_cv, cond_lock); }, CondWaitCanceled, &state);
 		if (!ready()) {
 			cond_lock.unlock();
 			KernelPollPendingSignalsForCurrentThread();
@@ -4290,7 +4339,10 @@ int KYTY_SYSV_ABI PthreadJoin(Pthread thread, void** value) {
 	const auto native_thread = thread->p;
 	native_lock.Unlock();
 
-	int result = pthread_join(native_thread, value);
+	// Canceled here, the thread leaves the other one to be joined by somebody else.
+	int result = 0;
+	Common::SleepOrCancel([&] { result = pthread_join(native_thread, value); }, [](void* arg) { static_cast<std::mutex*>(arg)->unlock(); },
+	                      &thread->join_mutex);
 
 	if (PRINT_NAME_ENABLED) {
 		LOGF("\tthread join: %s, %d\n", thread->name.c_str(), result);
@@ -5017,8 +5069,11 @@ int KYTY_SYSV_ABI pthread_once(void* once_control, void(KYTY_SYSV_ABI* init_rout
 				case PTHREAD_ONCE_WAIT:
 					once->state = PTHREAD_ONCE_WAIT;
 					while (once->state == PTHREAD_ONCE_WAIT) {
-						g_pthread_once_cv.wait_for(
-						    lock, std::chrono::microseconds(LibKernel::SignalApcPollMicros()));
+						{
+							const Common::NoCancel no_cancel;
+							g_pthread_once_cv.wait_for(
+							    lock, std::chrono::microseconds(LibKernel::SignalApcPollMicros()));
+						}
 						if (once->state == PTHREAD_ONCE_WAIT) {
 							lock.unlock();
 							LibKernel::KernelPollPendingSignalsForCurrentThread();
@@ -5032,7 +5087,17 @@ int KYTY_SYSV_ABI pthread_once(void* once_control, void(KYTY_SYSV_ABI* init_rout
 	}
 
 run_init:
-	init_routine();
+	// pthread_once is no cancellation point, but the routine may have some: canceled there, it counts as not run.
+	Common::SleepOrCancel(
+	    [&] { init_routine(); },
+	    [](void* arg) {
+		    {
+			    std::lock_guard lock(g_pthread_once_mutex);
+			    static_cast<PthreadOnce*>(arg)->state = PTHREAD_ONCE_NEEDS_INIT;
+		    }
+		    g_pthread_once_cv.notify_all();
+	    },
+	    once);
 
 	{
 		std::lock_guard lock(g_pthread_once_mutex);

@@ -515,6 +515,62 @@ void WaitLeftByExit() {
 	next.join();
 }
 
+// ---- The clock ----
+
+// What sceKernelReadTsc has to answer for a reading of the host's TSC.
+uint64_t GuestTsc(uint64_t host, uint64_t scale) {
+	return scale == 0 ? host : static_cast<uint64_t>((static_cast<unsigned __int128>(host) * scale) >> 32u);
+}
+
+// Eight threads that read the clock first of all, then on: every reading lies between two of the host's TSC, at the title's
+// rate from the first one, and none goes back.
+void ClockReads() {
+	const bool               scaled = std::getenv("KYTY_TEST_GUEST_TSC") != nullptr;
+	constexpr int            READS  = 1000000;
+	std::atomic<int>         ready {0};
+	std::vector<std::thread> threads;
+	struct First {
+		uint64_t before, read, after;
+	} first[8] {};
+	for (int t = 0; t < 8; t++) {
+		threads.emplace_back([&, t] {
+			ready++;
+			while (ready.load() != 8) {
+			}
+			first[t].before = __builtin_ia32_rdtsc();
+			first[t].read   = KernelReadTsc();
+			first[t].after  = __builtin_ia32_rdtsc();
+			const uint64_t scale = scaled ? KernelGuestTscMultiplier() : 0;
+			uint64_t       last  = first[t].read;
+			for (int i = 0; i < READS; i++) {
+				const uint64_t before = GuestTsc(__builtin_ia32_rdtsc(), scale);
+				const uint64_t read   = KernelReadTsc();
+				const uint64_t after  = GuestTsc(__builtin_ia32_rdtsc(), scale);
+				if (read < before || read > after) {
+					Fail("the host's clock at the title's rate", static_cast<long long>(read - before));
+				}
+				Check(read >= last, "never backwards");
+				last = read;
+			}
+		});
+	}
+	for (auto& thread: threads) {
+		thread.join();
+	}
+	const uint64_t scale = scaled ? KernelGuestTscMultiplier() : 0;
+	for (const auto& f: first) {
+		Check(f.read >= GuestTsc(f.before, scale) && f.read <= GuestTsc(f.after, scale), "the first reading is at the title's rate too");
+	}
+	const uint64_t tsc   = KernelReadTsc();
+	const auto     start = std::chrono::steady_clock::now();
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+	const double rate    = static_cast<double>(KernelReadTsc() - tsc) / seconds;
+	const double want    = static_cast<double>(KernelGetTscFrequency());
+	Check(rate > want * 0.97 && rate < want * 1.03, "at the frequency the title is told");
+	Check(!scaled || want == 1.6e9, "1.6 GHz with --guest-tsc");
+}
+
 // ---- Calls on unused, destroyed or bad pthread objects ----
 
 void CondUnusedDestroy() {
@@ -1059,6 +1115,8 @@ const Case kCases[] = {
     {"wait_left_by_exit", WaitLeftByExit, nullptr},
     {"umtx_differs", UmtxDiffers, nullptr},
     {"umtx_wake_counts", UmtxWakeCounts, nullptr},
+    {"clock_reads", ClockReads, nullptr},
+    {"clock_reads_guest_tsc", ClockReads, "KYTY_TEST_GUEST_TSC=1"},
     {"cond_unused_destroy", CondUnusedDestroy, nullptr},
     {"rwlock_first_use_trywrlock", RwlockFirstUseTrywrlock, nullptr},
     {"mutexattr_bad", MutexattrBad, nullptr},
@@ -1094,7 +1152,8 @@ int RunChild(const Case& c) {
 	Common::Subsystems subsystems;
 	subsystems.Initialize<Config::Lifecycle>();
 	Config::ConfigOptions options;
-	options.printf_direction = Config::LogDirection::Silent;
+	options.printf_direction  = Config::LogDirection::Silent;
+	options.guest_tsc_enabled = std::getenv("KYTY_TEST_GUEST_TSC") != nullptr;
 	Config::Load(options);
 	subsystems.Initialize<Log::Lifecycle>();
 	subsystems.Initialize<PthreadLifecycle>();

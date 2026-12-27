@@ -476,9 +476,70 @@ void TestWakeCountsBelowOne() {
   }
 }
 
+// Threads in pairs: one waits for the other's store, answers, and waits again at once, while the other stores and wakes when
+// it has the answer, each round a little later than the one before, up to some microseconds, and from the start again. So the
+// store and the wake come at every moment of the wait's way to sleep, its last look at the value included. Returns how often a wait
+// ran into its timeout although the value had changed: a wake was lost. It stops at the tenth.
+int CountLostWakes(int pairs, int rounds) {
+  using Libs::LibKernel::SyncOnAddress::WakeStoredWord;
+  struct alignas(64) Pair {
+    uint32_t word = 0;
+    alignas(64) std::atomic<uint32_t> answer{0};
+  };
+  std::vector<Pair> all(pairs);
+  std::atomic<int> lost{0};
+  std::vector<std::thread> threads;
+  for (int p = 0; p < pairs; p++) {
+    threads.emplace_back([&, p] {
+      auto &pair = all[p];
+      for (uint32_t i = 0; i < static_cast<uint32_t>(rounds) && lost.load() < 10; i++) {
+        while (std::atomic_ref<uint32_t>(pair.word).load(std::memory_order_acquire) == i) {
+          uint32_t timeout = 100000;
+          if (Wait32(&pair.word, i, &timeout) == Libs::LibKernel::KERNEL_ERROR_ETIMEDOUT &&
+              std::atomic_ref<uint32_t>(pair.word).load(std::memory_order_acquire) != i) {
+            lost++;
+          }
+        }
+        pair.answer.store(i + 1, std::memory_order_release);
+      }
+    });
+    threads.emplace_back([&, p] {
+      auto &pair = all[p];
+      for (uint32_t i = 1; i <= static_cast<uint32_t>(rounds) && lost.load() < 10; i++) {
+        for (volatile uint32_t later = i % 2000; later != 0; later = later - 1) {
+        }
+        Store(&pair.word, i);
+        if ((i & 1u) != 0) {
+          (void)Wake(&pair.word, INT_MAX);
+        } else {
+          WakeStoredWord(&pair.word);
+        }
+        while (pair.answer.load(std::memory_order_acquire) != i && lost.load() < 10) {
+        }
+      }
+    });
+  }
+  for (auto &thread : threads) {
+    thread.join();
+  }
+  return lost.load();
+}
+
+void TestNoWakeIsLost() {
+  Check(CountLostWakes(1, 400000) == 0, "one pair: no wake is lost");
+  Check(CountLostWakes(4, 100000) == 0, "four pairs: no wake is lost");
+}
+
 } // namespace
 
-int main() {
+int main(int /*argc*/, char **argv) {
+#if defined(KYTY_TEST_BROKEN_WAKE_ORDER)
+  // Built over a wait that looks at the value too early (targets sync_on_address_broken_order and _count).
+  alarm(120);
+  const int lost = CountLostWakes(1, 1000000);
+  std::printf("a wait that looks too early: %d wakes lost\n", lost);
+  return lost != 0 ? 0 : 1;
+#endif
 #if defined(__linux__)
   alarm(60); // a lost wake ends the test, not the build's patience
 #endif
@@ -489,6 +550,7 @@ int main() {
   TestMisalignedWaits();
   TestBytesOfOneWord();
   TestUpperHalfIsNotMissed();
+  TestNoWakeIsLost();
   TestStoredWord();
   TestWakeCountsWaiters();
   TestValueChangeAndWake();
@@ -497,6 +559,18 @@ int main() {
   TestAddressesAreIsolated();
   TestCompareRegisterWakeRace();
   TestWakeCountsBelowOne();
+#if defined(__linux__)
+  // Once more with the switch that changes the sleep off.
+  if (std::getenv("KYTY_WAIT_NO_TIMER") == nullptr) {
+    std::printf("SyncOnAddressTests: passed, again with KYTY_WAIT_NO_TIMER=0\n");
+    std::fflush(stdout);
+    setenv("KYTY_WAIT_NO_TIMER", "0", 1);
+    execv("/proc/self/exe", argv);
+    std::perror("SyncOnAddressTests: execv");
+    return 1;
+  }
+#endif
+  (void)argv;
   std::printf("SyncOnAddressTests: all passed\n");
   return 0;
 }

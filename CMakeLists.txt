@@ -910,6 +910,12 @@ add_kyty_full_emulator_test(semaphore_tests
 # libkernel's answers where a console's were measured. Each case is a child process.
 if(NOT WIN32)
 	add_kyty_full_emulator_test(kernel_console_rules_tests "${KYTY_TESTS_DIR}/KernelConsoleRulesTests.cpp")
+	# Guest waits without a timeout: what ends them, what a signal and a cancel do. Each case is a child process.
+	add_kyty_full_emulator_test(endless_wait_tests "${KYTY_TESTS_DIR}/EndlessWaitTests.cpp")
+	# Guest threads canceled in a wait. Each case is a child process.
+	add_kyty_full_emulator_test(cancel_wait_tests "${KYTY_TESTS_DIR}/CancelWaitTests.cpp")
+	# What KYTY_WAIT_NO_TIMER saves, and what a clock read and a label's wake cost: run by hand.
+	add_kyty_full_emulator_test(kernel_savings_bench "${KYTY_TESTS_DIR}/KernelSavingsBench.cpp")
 	# The cost of the kernel objects' calls: run by hand.
 	add_kyty_full_emulator_test(kernel_sync_bench "${KYTY_TESTS_DIR}/KernelSyncBench.cpp")
 endif()
@@ -923,6 +929,23 @@ add_executable(sync_on_address_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(sync_on_address_tests common)
 target_include_directories(sync_on_address_tests PRIVATE ${inc_headers})
+# The same with a wait that looks at the value before it is in the queue, or before it is in the count of all waits: each passes
+# when it sees wakes lost. Run by hand.
+if(NOT WIN32)
+	foreach(kyty_break order count)
+		set(kyty_broken "${CMAKE_CURRENT_BINARY_DIR}/syncOnAddressBroken_${kyty_break}.cpp")
+		add_custom_command(OUTPUT "${kyty_broken}"
+			COMMAND "${CMAKE_COMMAND}" "-DBREAK=${kyty_break}" "-DIN=${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp"
+				"-DOUT=${kyty_broken}" -P "${KYTY_TESTS_DIR}/BreakWakeOrder.cmake"
+			DEPENDS "${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp" "${KYTY_TESTS_DIR}/BreakWakeOrder.cmake")
+		add_executable(sync_on_address_broken_${kyty_break} EXCLUDE_FROM_ALL
+			"${KYTY_TESTS_DIR}/SyncOnAddressTests.cpp"
+			"${kyty_broken}")
+		target_compile_definitions(sync_on_address_broken_${kyty_break} PRIVATE KYTY_TEST_BROKEN_WAKE_ORDER)
+		target_link_libraries(sync_on_address_broken_${kyty_break} common)
+		target_include_directories(sync_on_address_broken_${kyty_break} PRIVATE ${inc_headers})
+	endforeach()
+endif()
 
 # The guest dispatch signal block that pthread.cpp holds with a thread's native_mutex (POSIX hosts only).
 if(NOT WIN32)
@@ -1085,6 +1108,8 @@ if(BUILD_TESTING)
 	add_test(NAME event_flag COMMAND $<TARGET_FILE:event_flag_tests>)
 	if(TARGET kernel_console_rules_tests)
 		add_test(NAME kernel_console_rules COMMAND $<TARGET_FILE:kernel_console_rules_tests>)
+		add_test(NAME endless_wait COMMAND $<TARGET_FILE:endless_wait_tests>)
+		add_test(NAME cancel_wait COMMAND $<TARGET_FILE:cancel_wait_tests>)
 	endif()
 	add_test(NAME sync_on_address COMMAND $<TARGET_FILE:sync_on_address_tests>)
 	if(TARGET guest_signal_dispatch_block_tests)

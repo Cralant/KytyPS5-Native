@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
@@ -18,9 +20,6 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #define KYTY_WAIT_SLOT_FUTEX 1
-#else
-#include <condition_variable>
-#include <mutex>
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -108,6 +107,21 @@ public:
 		return m_cv.wait_for(lock, std::chrono::microseconds(micros), [this] { return Released(); });
 #endif
 	}
+
+#ifdef KYTY_WAIT_SLOT_FUTEX
+	// Sleeps until released, with no timer behind it; false when it ended for another reason. A host signal whose handler
+	// asks for it (SA_RESTART, as the guest signals' does) runs its handler and the kernel goes back to the sleep, after it
+	// has looked at the word again: a release that came meanwhile ends it.
+	[[nodiscard]] bool SleepWithoutTimer() {
+		uint32_t expected = WAITING;
+		if (!m_state.compare_exchange_strong(expected, SLEEPING, std::memory_order_acquire)) {
+			return true;
+		}
+		syscall(SYS_futex, reinterpret_cast<uint32_t*>(&m_state), FUTEX_WAIT_PRIVATE, SLEEPING, nullptr, nullptr, 0);
+		expected = SLEEPING;
+		return !m_state.compare_exchange_strong(expected, WAITING, std::memory_order_acquire);
+	}
+#endif
 
 	// KYTY_WAIT_SPIN_US, 0 (no spin) when unset. Live (common/liveFlags.h): it can be changed while a game runs.
 	static uint32_t SpinMicros() {
@@ -215,6 +229,30 @@ private:
 
 void KernelPollPendingSignalsForCurrentThread();
 
+// One sleep of a wait without a timeout (Common::GuestWaitWithoutTimer); true when released.
+[[nodiscard]] inline bool EndlessSleep(WaitSlot* slot) {
+#ifdef KYTY_WAIT_SLOT_FUTEX
+	if (Common::GuestWaitWithoutTimer()) {
+		return slot->SleepWithoutTimer();
+	}
+#endif
+	return slot->Sleep(Common::GuestWaitSliceMicros());
+}
+
+// The same on a condition variable: until it is notified, or the slice is over, or for no reason (the caller looks at its
+// condition and comes back).
+inline void EndlessSleep(std::condition_variable& cv, std::unique_lock<std::mutex>& lock) {
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+	if (Common::GuestWaitWithoutTimer()) {
+		// Not cv.wait(): that is a function in libstdc++, and a guest thread canceled in the wait is unwound from here, as it
+		// is from wait_for(), which is inline.
+		pthread_cond_wait(cv.native_handle(), lock.mutex()->native_handle());
+		return;
+	}
+#endif
+	cv.wait_for(lock, std::chrono::microseconds(Common::GuestWaitSliceMicros()));
+}
+
 // Microseconds since `start`, saturated.
 inline uint32_t WaitElapsedMicros(std::chrono::steady_clock::time_point start) {
 	const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
@@ -235,15 +273,17 @@ inline bool WaitForRelease(WaitSlot* slot, bool infinitely, uint32_t micros, std
 		return true;
 	}
 	for (;;) {
-		uint32_t slice = SIGNAL_POLL_MICROS;
-		if (!infinitely) {
+		bool released = false;
+		if (infinitely) {
+			released = EndlessSleep(slot);
+		} else {
 			const uint32_t elapsed = WaitElapsedMicros(start);
 			if (elapsed >= micros) {
 				return slot->Released();
 			}
-			slice = std::min(slice, micros - elapsed);
+			released = slot->Sleep(std::min(SIGNAL_POLL_MICROS, micros - elapsed));
 		}
-		if (slot->Sleep(slice)) {
+		if (released) {
 			return true;
 		}
 		KernelPollPendingSignalsForCurrentThread();

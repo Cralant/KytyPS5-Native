@@ -6,6 +6,7 @@
 #include "kernel/waitSlot.h"
 
 #include "common/assert.h"
+#include "common/cancelWait.h"
 #include "common/dipRecorder.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -503,9 +504,6 @@ namespace {
 
 constexpr uint16_t POSIX_SEM_MAGIC        = 0x09fa;
 constexpr int      POSIX_SEM_VALUE_MAX    = 0x7fffffff;
-inline uint32_t SignalApcPollMicros() { // a wait's slice, Common::GuestWaitSliceMicros (read at first use)
-	return Common::GuestWaitSliceMicros();
-}
 
 struct PosixSemGuest {
 	uint16_t          magic;
@@ -524,8 +522,12 @@ public:
 		SyncGuest(flags);
 	}
 
+	// A cancellation point, also when it does not have to wait (as in FreeBSD 11's sem_new.c).
 	int Wait(uint32_t* micros) {
-		Common::LockGuard lock(m_mutex);
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+		pthread_testcancel();
+#endif
+		std::unique_lock lock(m_mutex);
 
 		uint32_t      elapsed    = 0;
 		const bool    timed_wait = (micros != nullptr);
@@ -540,15 +542,19 @@ public:
 			m_waiters++;
 			SyncGuest();
 
-			if (timed_wait) {
-				m_cond_var.WaitFor(&m_mutex, *micros - elapsed);
-			} else {
-				m_cond_var.WaitFor(&m_mutex, SignalApcPollMicros());
-			}
+			Common::SleepOrCancel(
+			    [&] {
+				    if (timed_wait) {
+					    m_cond_var.wait_for(lock, std::chrono::microseconds(*micros - elapsed));
+				    } else {
+					    LibKernel::EndlessSleep(m_cond_var, lock);
+				    }
+			    },
+			    WaitCanceled, this);
 
-			m_mutex.Unlock();
+			lock.unlock();
 			LibKernel::KernelPollPendingSignalsForCurrentThread();
-			m_mutex.Lock();
+			lock.lock();
 
 			m_waiters--;
 			elapsed = static_cast<uint32_t>(timer.GetTimeS() * 1000000.0);
@@ -561,7 +567,7 @@ public:
 	}
 
 	int TryWait() {
-		Common::LockGuard lock(m_mutex);
+		std::lock_guard lock(m_mutex);
 
 		if (m_count <= 0) {
 			SyncGuest();
@@ -575,7 +581,7 @@ public:
 	}
 
 	int Post() {
-		Common::LockGuard lock(m_mutex);
+		std::lock_guard lock(m_mutex);
 
 		if (m_count == POSIX_SEM_VALUE_MAX) {
 			return POSIX_EOVERFLOW;
@@ -583,18 +589,28 @@ public:
 
 		m_count++;
 		SyncGuest();
-		m_cond_var.Signal();
+		m_cond_var.notify_one();
 
 		return OK;
 	}
 
 	int GetValue() {
-		Common::LockGuard lock(m_mutex);
+		std::lock_guard lock(m_mutex);
 
 		return m_count;
 	}
 
 private:
+	static void WaitCanceled(void* arg) {
+		auto* sem = static_cast<PosixSemPrivate*>(arg);
+		sem->m_waiters--;
+		sem->SyncGuest();
+		if (sem->m_count > 0) {
+			sem->m_cond_var.notify_one(); // a post that came together with the cancel is another waiter's
+		}
+		sem->m_mutex.unlock();
+	}
+
 	void SyncGuest(uint32_t flags = std::numeric_limits<uint32_t>::max()) {
 		if (m_guest != nullptr) {
 			m_guest->magic       = POSIX_SEM_MAGIC;
@@ -607,11 +623,11 @@ private:
 		}
 	}
 
-	Common::Mutex   m_mutex;
-	Common::CondVar m_cond_var;
-	PosixSemGuest*  m_guest   = nullptr;
-	int             m_count   = 0;
-	uint32_t        m_waiters = 0;
+	std::mutex              m_mutex;
+	std::condition_variable m_cond_var;
+	PosixSemGuest*          m_guest   = nullptr;
+	int                     m_count   = 0;
+	uint32_t                m_waiters = 0;
 };
 
 Common::Mutex                                        g_posix_sem_mutex;

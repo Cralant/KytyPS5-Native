@@ -72,6 +72,14 @@ struct Waiter {
 // The calling thread's innermost wait. Changed with the guest signal held off, or while the node is still there.
 constinit thread_local Waiter* t_waiting = nullptr;
 
+// The waits in all queues together, counted like those of each (Queue::waits) and at the same moments. Nearly every label the
+// GPU writes is woken for while nobody waits anywhere, and labels lie all over: the count of a label's own queue is then
+// seldom in the cache, this one stays there from label to label.
+struct alignas(64) AllWaits {
+	std::atomic<uint32_t> count {0};
+};
+AllWaits g_all_waits;
+
 // Bound: a fixed number of queues, shared by the addresses that hash to them; a waiter lives on its thread's stack.
 struct alignas(64) Queue {
 	// The waits in the queue, each from before it looks at the value the last time: a wake that finds 0 has nothing to do.
@@ -88,12 +96,14 @@ struct alignas(64) Queue {
 		waiter->number                            = ++number;
 		waiter->queued                            = true;
 		waits.fetch_add(1, std::memory_order_seq_cst);
+		g_all_waits.count.fetch_add(1, std::memory_order_seq_cst);
 	}
 	void Remove(Waiter* waiter) {
 		(waiter->previous != nullptr ? waiter->previous->next : first) = waiter->next;
 		(waiter->next != nullptr ? waiter->next->previous : last)      = waiter->previous;
 		waiter->queued                                                 = false;
 		waits.fetch_sub(1, std::memory_order_release);
+		g_all_waits.count.fetch_sub(1, std::memory_order_release);
 	}
 };
 
@@ -123,8 +133,11 @@ private:
 // Releases up to `count` waits whose address is in [first, end), which is within one granule, and whose number is not above
 // `last`.
 int Release(uintptr_t first, uintptr_t end, int32_t count, uint64_t last = UINT64_MAX) {
-	Queue& queue = QueueOf(first);
 	std::atomic_thread_fence(std::memory_order_seq_cst);
+	if (g_all_waits.count.load(std::memory_order_relaxed) == 0) {
+		return 0;
+	}
+	Queue& queue = QueueOf(first);
 	if (queue.waits.load(std::memory_order_relaxed) == 0) {
 		return 0;
 	}
@@ -147,16 +160,18 @@ int Release(uintptr_t first, uintptr_t end, int32_t count, uint64_t last = UINT6
 // True when released, false at the deadline.
 bool SleepUntil(WaitSlot* slot, const WaitDeadline& deadline, signal_poll_func_t signal_poll) {
 	for (;;) {
-		uint32_t slice = Common::GuestWaitSliceMicros();
+		bool released = false;
 		if (deadline.finite) {
 			const auto now = Clock::now();
 			if (now >= deadline.end) {
 				return slot->Released();
 			}
 			const auto left = std::chrono::ceil<std::chrono::microseconds>(deadline.end - now).count();
-			slice           = static_cast<uint32_t>(std::min<int64_t>(left, slice));
+			released        = slot->Sleep(static_cast<uint32_t>(std::min<int64_t>(left, Common::GuestWaitSliceMicros())));
+		} else {
+			released = EndlessSleep(slot);
 		}
-		if (slot->Sleep(slice)) {
+		if (released) {
 			return true;
 		}
 		PollSignals(signal_poll);
