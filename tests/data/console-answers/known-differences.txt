@@ -67,18 +67,6 @@ priority-max-policy-99 | G345 | an unknown policy is refused there
 priority-min-policy-99 | G345 | an unknown policy is refused there
 
 # ---- System modules ----
-module-0008 | G344 | the console does not know this module; every number is accepted here
-module-0033 | G344 | the console does not know this module; every number is accepted here
-module-0097 | G344 | the console does not know this module; every number is accepted here
-module-003b | G344 | the console does not know this module; every number is accepted here
-module-011b | G344 | the console does not know this module; every number is accepted here
-module-loaded-0 | G344 | the console does not know this module; every number is accepted here
-module-loaded-7fff | G344 | the console does not know this module; every number is accepted here
-module-0080-1-isloaded-before | G344 | the console does not know this module; every number is accepted here
-module-0080-2-load | G344 | the console does not know this module; every number is accepted here
-module-0080-3-isloaded-after-load | G344 | the console does not know this module; every number is accepted here
-module-0080-4-unload | G344 | the console does not know this module; every number is accepted here
-module-0080-5-isloaded-after-unload | G344 | the console does not know this module; every number is accepted here
 
 # ---- Command buffers ----
 command-write-address-record | G328 | on purpose: we keep the commands in a list of our own, the buffer only shows how full it is

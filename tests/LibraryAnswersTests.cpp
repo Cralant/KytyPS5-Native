@@ -24,6 +24,7 @@
 // Answers of the system libraries that are known from a console or from titles' own code, asked for through the exports.
 
 namespace Libs {
+void InitSysmodule_1(Loader::SymbolDatabase* symbols);
 void InitLibKernel_1(Loader::SymbolDatabase* symbols);
 void InitPad_1(Loader::SymbolDatabase* symbols);
 void InitSystemService_1(Loader::SymbolDatabase* symbols);
@@ -387,6 +388,33 @@ TEST_F(LibraryAnswers, BarrierKeepsThreadsInStep) {
 		go();
 		other.join();
 		ASSERT_EQ(destroyed, 1);
+	}
+}
+
+// obSCEne's logs of a PS5 (12.40): some numbers are no module, and all three calls refuse them. Loads are counted. A number it did
+// not ask for is accepted.
+TEST_F(LibraryAnswers, ModuleNumbers) {
+	Libs::InitSysmodule_1(&m_symbols);
+	const auto load      = Find<int(KYTY_SYSV_ABI*)(uint16_t)>("g8cM39EUZ6o");
+	const auto unload    = Find<int(KYTY_SYSV_ABI*)(uint16_t)>("eR2bZFAAU0Q");
+	const auto is_loaded = Find<int(KYTY_SYSV_ABI*)(uint16_t)>("fMP5NHUOaMk");
+	constexpr int UNKNOWN    = static_cast<int>(0x805a1000u);
+	constexpr int NOT_LOADED = static_cast<int>(0x805a1001u);
+
+	for (const uint16_t id: {0x0000, 0x0008, 0x000e, 0x0033, 0x0080, 0x0097, 0x011b, 0x7fff}) {
+		EXPECT_EQ(load(id), UNKNOWN) << id;
+		EXPECT_EQ(is_loaded(id), UNKNOWN) << id;
+		EXPECT_EQ(unload(id), UNKNOWN) << id;
+	}
+	for (const uint16_t id: {0x001b, 0x00b4, 0x7ffe}) {
+		EXPECT_EQ(is_loaded(id), NOT_LOADED) << id;
+		EXPECT_EQ(load(id), OK) << id;
+		EXPECT_EQ(load(id), OK) << id;
+		EXPECT_EQ(unload(id), OK) << id;
+		EXPECT_EQ(is_loaded(id), OK) << id;
+		EXPECT_EQ(unload(id), OK) << id;
+		EXPECT_EQ(is_loaded(id), NOT_LOADED) << id;
+		EXPECT_EQ(unload(id), NOT_LOADED) << id;
 	}
 }
 
