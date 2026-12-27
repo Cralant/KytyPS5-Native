@@ -25,11 +25,6 @@ bool TakesOutput(const TitleCaps& caps, int output, int render_h) {
 	return std::find(caps.outputs_kyty.begin(), caps.outputs_kyty.end(), output) != caps.outputs_kyty.end() && (render_h <= output || caps.output_caps_render);
 }
 
-int LinesOfOutput(const TitleCaps& caps, bool pssr, int output, int otherwise) {
-	const bool taken = output != 1080 || (!pssr && std::find(caps.outputs_kyty.begin(), caps.outputs_kyty.end(), 1080) != caps.outputs_kyty.end());
-	return taken ? Titles::TargetLines(true, output, otherwise) : otherwise;
-}
-
 int OptionRoom::NeedMiB(UpscalerKind upscaler, const Sizes& at) const {
 	if (upscaler == UpscalerKind::Game || !(caps_.profile || caps_.PssrOnly())) return 0;
 	return static_cast<int>(Memory::CountedAgain(UpscalerNeedMiB(upscaler, at.render_h, at.output_h, mem_.fit), mem_.took[static_cast<size_t>(upscaler)]));
@@ -40,7 +35,7 @@ int OptionRoom::ShortBy(UpscalerKind upscaler, int need) const {
 }
 
 Sizes OptionRoom::Applied(int output) const {
-	return {mem_.staged.render_h, caps_.output_live ? LinesOfOutput(caps_, want_.source == Source::Pssr, output, caps_.output_h) : mem_.staged.output_h};
+	return {mem_.staged.render_h, caps_.output_live ? Titles::TargetLines(true, output, caps_.output_h) : mem_.staged.output_h};
 }
 // What runs has its memory, whatever is left beside it, and keeps it unless it has to start again for larger images.
 bool OptionRoom::GoesOn(UpscalerKind upscaler, int output) const {
@@ -59,7 +54,7 @@ std::optional<int> OptionRoom::NeedWith(UpscalerKind upscaler, int output, int t
 	Sizes      at         = Applied(lines);
 	if (!this_start) {
 		if (!FixesSize(caps_) || want_.source == Source::Pssr || caps_.PssrOnly() || caps_.pass_output_h > 0) return std::nullopt;
-		at = {RowHeight(), LinesOfOutput(caps_, false, lines, caps_.output_h)};
+		at = {RowHeight(), Titles::TargetLines(true, lines, caps_.output_h)};
 	}
 	if (from > 0) at.render_h = from;
 	if (at.render_h <= 0 || (to > 0 && !TakesOutput(caps_, to, at.render_h))) return std::nullopt;

@@ -585,7 +585,7 @@
       "display_mirror_x": true,
       "upscale_composite": {
         "kind": "scene_ui_bicubic_v1",
-        "shader_hash": "2d23dad5f93f9b1c",
+        "shader_hash": "7246df104788f9d0",
         "scene": [
           0,
           0,
@@ -593,9 +593,26 @@
         ],
         "table_bytes": 16,
         "constants_bytes": 96,
-        "inverse_size": true
+        "inverse_size": true,
+        "hdr": {
+          "shader_hash": "2d23dad5f93f9b1c",
+          "scene_format": 71,
+          "display_referred": false,
+          "note": "The final 4K draw with HDR output (its code encodes for HDR10): the same scene and tables as the SDR one. Pass captures of 2026-12-12 (HDR) and 2026-12-27 (both)."
+        },
+        "effects_pass": {
+          "shader_hash": "d57d98c5c1ae34b3",
+          "scene": [
+            0,
+            8,
+            192
+          ],
+          "root_bytes": 24,
+          "table_bytes": 416,
+          "note": "The 4-vertex draw that puts the scene, the glow (+0xe0, half size) and the motion blur (+0x180) together, 11 passes after the TAA, in SDR and HDR alike; its target is the scene of the last pass. Read from its code and the captures of 2026-12-27: +0xc0 of the table is the TAA's output (1920x1080, format 71); the furthest thing it loads from it ends at 0x1a0; of the table of pointers it reads +0x0, +0x8 (that table) and +0x10 (samplers)."
+        }
       },
-      "upscale_composite_note": "shader_hash 2d23dad5f93f9b1c: the final 4K draw on dev ef8939d62 at fixed:1080 (pass capture 2026-12-12 13:41); discovery had 7246df104788f9d0"
+      "upscale_composite_note": "shader_hash 7246df104788f9d0: the final 4K draw with SDR output at a render size below 4K (pass capture of 2026-12-27 at 1920x1080; its scene descriptor is where the HDR one has it). Until 2026-12-27 this named the HDR one, so in SDR no last pass was ever seen."
     }
   }
 }

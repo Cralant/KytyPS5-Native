@@ -11,8 +11,10 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/native_gpu/gemBacking.h"
+#include "graphics/native_gpu/nativeOnly.h"
 #include "libs/dialog.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -1207,19 +1209,6 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
-bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
-	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
-		if (!Graphics::GuestGpu::IsGpuThread()) {
-			return false;
-		}
-		auto& buffers = GetGpuResources().GetBufferCache();
-		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
-			buffers.ReadMemory(vaddr, size);
-		}
-	}
-	return TryReadBacking(vaddr, data, size);
-}
-
 uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size) {
 	// Backed pages lie in committed ranges, so a fully backed buffer needs no range walk. Up to
 	// 16 MiB (1024 pages) the page walk costs about as much as the locked range walk.
@@ -1246,13 +1235,6 @@ void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 	}
 }
 
-void InvalidateMemory(uint64_t vaddr, uint64_t size) {
-	if (size == 0) {
-		return;
-	}
-	(void)GetGpuResources().InvalidateMemory(vaddr, size);
-}
-
 void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
 	EXIT_IF(resources != nullptr && g_gpu_resources != nullptr);
 	g_gpu_resources = resources;
@@ -1271,7 +1253,36 @@ bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noex
 		return true;
 	}
 #endif
-	return g_gpu_resources != nullptr && g_gpu_resources->HandleFault(access, fault_vaddr);
+	// A page mapped for the GPU is open to the title but for moments: a block being moved, a window or mapping being
+	// replaced by another thread. The access is retried; one that keeps faulting is a real error and gets the report.
+	if (g_gpu_resources == nullptr || !g_gpu_resources->IsMapped(fault_vaddr, 1)) {
+		return false;
+	}
+	using Clock = std::chrono::steady_clock;
+	constexpr uint32_t             kMaxRetries = 16;
+	constexpr auto                 kInARow     = std::chrono::milliseconds(100); // later ones are a new case
+	thread_local uint64_t          last_page   = 0;
+	thread_local uint32_t          retries     = 0;
+	thread_local Clock::time_point last_fault {};
+	const uint64_t                 page = fault_vaddr & ~uint64_t {0x3fff};
+	const auto                     now  = Clock::now();
+	retries    = page == last_page && now - last_fault < kInARow ? retries + 1 : 1;
+	last_page  = page;
+	last_fault = now;
+	if (retries > kMaxRetries) {
+		std::printf("Memory: a guest access to 0x%016" PRIx64 ", mapped for the GPU, faulted %u times in a row\n", fault_vaddr, retries);
+		std::fflush(stdout);
+		return false;
+	}
+	static std::atomic<uint32_t> logged {0};
+	if (retries == 1 && logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+		std::printf("Memory: a guest access to 0x%016" PRIx64 ", mapped for the GPU, faulted: retried\n", fault_vaddr);
+		std::fflush(stdout);
+	}
+	if (retries > 4) {
+		std::this_thread::sleep_for(std::chrono::microseconds(200)); // (what holds the page may need the CPU)
+	}
+	return true;
 }
 
 Libs::Graphics::NativeGpu::GemBacking* GetGemBacking() {
@@ -2891,10 +2902,13 @@ static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags
 	const uint64_t map_alignment =
 	    alignment_shift != 0 ? uint64_t {1} << alignment_shift : PAGE_SIZE;
 
-	VirtualMemory::Mode mode     = VirtualMemory::Mode::NoAccess;
-
+	// NOT CONFIRMED on a console (G348): assumed that a protection without an access bit (0x100 alone) is taken and maps memory
+	// nobody can touch.
+	VirtualMemory::Mode mode = VirtualMemory::Mode::NoAccess;
 	if (!DecodeMemoryProtection(prot, &mode)) {
-		EXIT("unknown prot: %d\n", prot);
+		char line[128];
+		std::snprintf(line, sizeof(line), "[kernel] flexible memory mapped with protection 0x%x, which names no access: nobody can touch it", static_cast<unsigned>(prot));
+		Common::Live::StatOnce("flexible-no-access", line);
 	}
 
 	// Guest threads may use a mapping that MAP_FIXED replaces: until the new one is in place,
@@ -3346,16 +3360,24 @@ static int UnmapMemory(uint64_t vaddr, size_t len) {
 	     "\t len   = 0x%016" PRIx64 "\n",
 	     vaddr, len);
 
-	constexpr uint64_t page_size = 0x4000;
-	if (len == 0 || (vaddr & (page_size - 1)) != 0 || len > UINT64_MAX - vaddr - (page_size - 1)) {
+	// Every page the range touches goes; pages with nothing on them are skipped, also when that is all of them.
+	constexpr uint64_t PAGE_MASK   = 0x3fff;
+	constexpr uint64_t ADDRESS_END = uint64_t {1} << 47u;
+	const uint64_t     start       = vaddr & ~PAGE_MASK;
+	if (len == 0 || start == 0 || vaddr >= ADDRESS_END || len > ADDRESS_END - vaddr) {
 		return KERNEL_ERROR_EINVAL;
 	}
-	len = (len + page_size - 1) & ~(page_size - 1);
+	const uint64_t                    end = (vaddr + len + PAGE_MASK) & ~PAGE_MASK;
 	std::vector<VirtualRanges::Range> ranges;
-	if (!g_virtual_ranges->QuerySpan(vaddr, len, &ranges)) {
-		return KERNEL_ERROR_EACCES;
+	if (g_virtual_ranges->QueryFragments(start, end - start, &ranges) != end - start || start != vaddr) {
+		static std::atomic<bool> told {false};
+		if (!told.exchange(true, std::memory_order_relaxed)) {
+			Common::Live::StatOnce("munmap-hole", "[kernel] the title unmaps a range with a hole or from inside a page: done, as on a console (refused before 2026-12-27)");
+		}
 	}
-	UnmapMemoryOwners(ranges, [] {});
+	if (!ranges.empty()) {
+		UnmapMemoryOwners(ranges, [] {});
+	}
 	return OK;
 }
 
@@ -3482,13 +3504,15 @@ int KYTY_SYSV_ABI KernelDirectMemoryQuery(int64_t offset, int flags, void* info,
 	     "\t info_size = 0x%016" PRIx64 "\n",
 	     offset, flags, info_size);
 
+	// A PS5 (12.40) takes a larger buffer as well and fills these 24 bytes of it.
 	struct QueryInfo {
 		int64_t start;
 		int64_t end;
 		int     memory_type;
+		int     reserved;
 	};
 
-	if (offset < 0 || (flags != 0 && flags != 1) || info_size != sizeof(QueryInfo) ||
+	if (offset < 0 || (flags != 0 && flags != 1) || info_size < sizeof(QueryInfo) ||
 	    info == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
@@ -3525,6 +3549,7 @@ int KYTY_SYSV_ABI KernelDirectMemoryQuery(int64_t offset, int flags, void* info,
 			query_info->start       = static_cast<int64_t>(PhysicalMemory::Size());
 			query_info->end         = static_cast<int64_t>(PhysicalMemory::Size());
 			query_info->memory_type = 0;
+			query_info->reserved    = 0;
 			LOGF_COLOR(Log::Color::Green, "\t terminal    = true\n\t[Ok]\n");
 			return OK;
 		}
@@ -3536,6 +3561,7 @@ int KYTY_SYSV_ABI KernelDirectMemoryQuery(int64_t offset, int flags, void* info,
 	query_info->start       = static_cast<int64_t>(block.start_addr);
 	query_info->end         = static_cast<int64_t>(block.start_addr + block.size);
 	query_info->memory_type = block.memory_type;
+	query_info->reserved    = 0;
 
 	LOGF_COLOR(Log::Color::Green,
 	           "\t start       = %016" PRIx64 "\n"
@@ -4981,6 +5007,8 @@ static void RetypeMemory(uint64_t vaddr, uint64_t size, int type) {
 #endif
 }
 
+constexpr uint32_t MEMORY_TYPES = 21;
+
 int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int prot) {
 	PRINT_NAME();
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
@@ -5003,7 +5031,7 @@ int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int
 	// The type and protection of direct memory in one call: types 0 to 20, no execute bit, type 10 only readable.
 	const auto     vaddr = reinterpret_cast<uint64_t>(addr);
 	const uint64_t last  = vaddr + len;
-	if (last < vaddr || ((last + 0x3fffu) & ~uint64_t {0x3fff}) < last || static_cast<uint32_t>(type) >= 21u ||
+	if (last < vaddr || ((last + 0x3fffu) & ~uint64_t {0x3fff}) < last || static_cast<uint32_t>(type) >= MEMORY_TYPES ||
 	    (prot & 0xfc08) != 0) {
 		return KERNEL_ERROR_EINVAL;
 	}
@@ -5195,8 +5223,21 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 				result = UnmapMemory(reinterpret_cast<uint64_t>(entry->start), entry->length);
 				break;
 			case MAP_OP_PROTECT:
-			case MAP_OP_TYPE_PROTECT:
 				result = ProtectMemory(entry->start, entry->length, entry->protection);
+				break;
+			case MAP_OP_TYPE_PROTECT:
+				// (sceKernelMtypeprotect refuses flexible memory; here only its protection is taken, as before)
+				if (static_cast<uint32_t>(entry->type) >= MEMORY_TYPES) {
+					result = KERNEL_ERROR_EINVAL;
+					break;
+				}
+				result = ProtectMemory(entry->start, entry->length, entry->protection);
+				if (result == OK) {
+					constexpr uint64_t PAGE_MASK = 0x3fff;
+					const auto         start     = reinterpret_cast<uint64_t>(entry->start);
+					const uint64_t     first     = start & ~PAGE_MASK;
+					RetypeMemory(first, ((start + entry->length + PAGE_MASK) & ~PAGE_MASK) - first, entry->type);
+				}
 				break;
 			case MAP_OP_MAP_FLEXIBLE:
 				result = MapFlexibleMemory(&entry->start, entry->length, entry->protection, flags,

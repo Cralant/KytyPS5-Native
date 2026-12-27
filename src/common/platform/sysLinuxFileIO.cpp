@@ -1,9 +1,5 @@
 #include "common/common.h"
 
-#if KYTY_PLATFORM != KYTY_PLATFORM_LINUX
-// #error "KYTY_PLATFORM != KYTY_PLATFORM_LINUX"
-#else
-
 #include "common/platform/sysFileIO.h"
 
 #include <cerrno>
@@ -17,15 +13,6 @@
 struct sys_file_t {
 	FILE* f;
 };
-
-// Darwin uses BSD timestamp member names.
-#if defined(__APPLE__)
-#define KYTY_STAT_ATIME_NS(st) ((st).st_atimespec.tv_nsec)
-#define KYTY_STAT_MTIME_NS(st) ((st).st_mtimespec.tv_nsec)
-#else
-#define KYTY_STAT_ATIME_NS(st) ((st).st_atim.tv_nsec)
-#define KYTY_STAT_MTIME_NS(st) ((st).st_mtim.tv_nsec)
-#endif
 
 static std::filesystem::path get_internal_name(const std::filesystem::path& name) {
 	return name.empty() || name.is_absolute() ? name : (std::filesystem::path(".") / name);
@@ -175,7 +162,7 @@ SysFileTimeStruct SysFileGetLastWriteTimeUtc(const std::filesystem::path& name) 
 	} else {
 		r.is_invalid = false;
 		r.time       = s.st_mtime;
-		r.nanos      = KYTY_STAT_MTIME_NS(s);
+		r.nanos      = s.st_mtim.tv_nsec;
 	}
 
 	return r;
@@ -195,9 +182,9 @@ void SysFileGetLastAccessAndWriteTimeUtc(const std::filesystem::path& name, SysF
 		a.is_invalid = false;
 		w.is_invalid = false;
 		a.time       = s.st_atime;
-		a.nanos      = KYTY_STAT_ATIME_NS(s);
+		a.nanos      = s.st_atim.tv_nsec;
 		w.time       = s.st_mtime;
-		w.nanos      = KYTY_STAT_MTIME_NS(s);
+		w.nanos      = s.st_mtim.tv_nsec;
 	}
 }
 
@@ -211,9 +198,9 @@ void SysFileGetLastAccessAndWriteTimeUtc(sys_file_t& f, SysFileTimeStruct& a,
 
 	if (ok) {
 		a.time  = s.st_atime;
-		a.nanos = KYTY_STAT_ATIME_NS(s);
+		a.nanos = s.st_atim.tv_nsec;
 		w.time  = s.st_mtime;
-		w.nanos = KYTY_STAT_MTIME_NS(s);
+		w.nanos = s.st_mtim.tv_nsec;
 	}
 }
 
@@ -257,5 +244,3 @@ bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::
 
 	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
 }
-
-#endif

@@ -10,13 +10,14 @@
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
-#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/native_gpu/frameLedgerStamp.h"
 #include "graphics/picture/control/cadenceSwitches.h"
 #include "graphics/picture/control/fallbackStore.h"
 #include "graphics/picture/control/fallbacks.h"
+#include "graphics/native_gpu/nativeOnly.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/gameMenu.h"
@@ -27,6 +28,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/vrr.h"
 #include "graphics/presentation/window/directPresent.h"
+#include "graphics/presentation/window/displaySource.h"
 #include "graphics/presentation/window/frameGenPresenter.h"
 #include "graphics/presentation/window/frameGenSetting.h"
 #include "graphics/presentation/window/handedQueue.h"
@@ -54,6 +56,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // IWYU pragma: no_include <intrin.h>
@@ -167,7 +170,8 @@ static void TellRoom(bool room) {
 struct Presenter::Impl {
 	explicit Impl(WindowContext& owner)
 	    : renderer(*owner.render_context), window(owner), swapchain(owner),
-	      present_scheduler(renderer, owner.graphic_ctx), frames(owner, present_scheduler) {
+	      present_scheduler(renderer, owner.graphic_ctx), frames(owner, present_scheduler),
+	      display(owner.graphic_ctx, renderer.GetCommandScheduler()) {
 		swapchain.Create();
 		frames.Initialize(swapchain.ImageCount(), swapchain.Format());
 		NoteSwapchain();
@@ -196,26 +200,6 @@ struct Presenter::Impl {
 		}
 	}
 
-	Image& ResolveSurface(const ImageInfo& info) {
-		TextureCache::ImageDesc desc {};
-		desc.info                  = info;
-		desc.view_info.format      = info.pixel_format;
-		desc.view_info.type        = vk::ImageViewType::e2D;
-		desc.view_info.aspect      = vk::ImageAspectFlagBits::eColor;
-		desc.view_info.base_level  = 0;
-		desc.view_info.level_count = 1;
-		desc.view_info.base_layer  = 0;
-		desc.view_info.layer_count = 1;
-		desc.view_info.usage       = vk::ImageUsageFlagBits::eTransferSrc;
-		desc.type                  = TextureCache::BindingType::VideoOut;
-
-		auto&      cache      = renderer.GetTextureCache();
-		const auto image_id   = cache.FindImage(desc);
-		auto&      image      = cache.GetImage(image_id);
-		image.usage.video_out = true;
-		cache.UpdateImage(image_id);
-		return image;
-	}
 	void Present();
 
 	// A swapchain image drawn before its vblank (RenderAhead), and what it shows.
@@ -268,6 +252,8 @@ struct Presenter::Impl {
 	Swapchain             swapchain;
 	CommandScheduler      present_scheduler;
 	FramePool             frames;
+	DisplaySource         display;
+	std::unique_ptr<Frame> display_convert; // the display buffer's own format, where the frame has another
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
 	std::deque<Ahead>     ahead; // oldest first; every frame in it is shown before those in `wanted`
@@ -1011,7 +997,7 @@ Swapchain::Status Swapchain::Present() {
 // (TileMode::kRenderTarget, 4 bytes a pixel, single dma-buf piece, no compression or colour transform) is imported as
 // a Vulkan image with the matching DRM format modifier (AMD GFX10 SW_64KB_R_X, PIPE_XOR_BITS 4, no DCC: the one
 // directPresent.cpp shows display buffers with) and copied into the frame in one pass: no detile into scratch and no
-// copy of the scratch. Anything not eligible, or an import that fails, takes the DIRECT_DETILE / texture-cache path.
+// copy of the scratch. Anything not eligible, or an import that fails, is read by DisplaySource.
 // Imports are cached per (dma-buf inode, offset, size, format): at most kMax, the least recently used one is evicted
 // and destroyed once the GPU is past its last use (scheduler deferral).
 static bool PresentTiledImport() {
@@ -1283,7 +1269,7 @@ public:
 	}
 
 	void Maybe(GraphicContext& ctx, CommandScheduler& scheduler, CommandBuffer& buffer, const ImageInfo& info, vk::Format format,
-	           const TextureCache::VideoOutUpload& upload) {
+	           const DisplayUpload& upload) {
 		std::lock_guard lock(m_mutex);
 		if (m_off || m_started >= kMaxCompares) return;
 		if (m_busy.load(std::memory_order_acquire)) {
@@ -1329,7 +1315,6 @@ public:
 			return Off("host buffers", 0);
 		}
 		const vk::Image raw = m_last_raw;
-		buffer.EndRendering();
 		auto                                   command = buffer.Handle();
 		std::array<vk::ImageMemoryBarrier2, 1> barriers {};
 		for (auto& barrier: barriers) {
@@ -1859,7 +1844,18 @@ static DccCompare& GetDccCompare() {
 
 Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(window)) {}
 
-Presenter::~Presenter() = default;
+static void FreeFrame(GraphicContext& graphics, Presenter::Frame& frame) {
+	graphics.device.destroyImageView(frame.view, nullptr);
+	frame.view = nullptr;
+	graphics.DeleteImage(frame.image);
+}
+
+Presenter::~Presenter() {
+	if (m_impl->display_convert != nullptr) {
+		m_impl->renderer.GetCommandScheduler().Finish();
+		FreeFrame(m_impl->window.graphic_ctx, *m_impl->display_convert);
+	}
+}
 
 Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo& info,
                                           uint64_t video_out_format, bool headset) {
@@ -1885,6 +1881,10 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	// (the sRGB views map to UNORM of the same layout; the frame generation's A2R10G10B10 swap needs the blit).
 	const bool same_bits = frame_format == info.pixel_format || info.pixel_format == vk::Format::eR8G8B8A8Srgb ||
 	                       info.pixel_format == vk::Format::eB8G8R8A8Srgb;
+	if (same_bits && m_impl->display_convert != nullptr) { // frame generation is off again
+		m_impl->renderer.GetCommandScheduler().DeferOperation(
+		    [&graphics = m_impl->window.graphic_ctx, old = std::move(m_impl->display_convert)]() mutable { FreeFrame(graphics, *old); });
+	}
 	// KYTY_PRESENT_DCC_IMPORT: the title's DCC display buffer through RADV's DCC import, one copy into the frame (=1);
 	// =2 imports only (control).
 	if (!headset && same_bits && PresentDccImport() != 0 && NativeGpu::ShadowShowsNativeFrames()) {
@@ -1897,10 +1897,10 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		if (source && PresentDccImport() == 1) {
 			uint32_t ts = PresentGpuTimes::kNone;
 			if (PresentGpuTimes::On()) {
-				buffer.EndRendering();
 				ts = PresentGpuTimes::Get().Begin(m_impl->window.graphic_ctx, buffer.Handle(), 0);
 			}
 			frame->Configure(m_impl->window.graphic_ctx, {info.extent.width, info.extent.height}, frame_format);
+			m_impl->display.Idle();
 			frame->CopyFromDcc(buffer, source, {info.extent.width, info.extent.height}, m_impl->window.graphic_ctx.queue_family);
 			PresentGpuTimes::Get().Mark(buffer.Handle(), ts, 1); // the one copy is reported as the "detile" part
 			PresentGpuTimes::Get().Mark(buffer.Handle(), ts, 2);
@@ -1913,7 +1913,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 			std::vector<uint64_t> released;
 			NativeGpu::ShadowTakeReleasedDmabufs(released);
 			if (!released.empty()) {
-				const uint64_t dropped = m_impl->renderer.GetTextureCache().ForgetDmabufs(released);
+				const uint64_t dropped = m_impl->display.Forget(released);
 				std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_IMPORT=3: %zu exported buffer(s) of a plain copy given back; %llu MiB of "
 				             "imports (and the mirror) dropped\n", released.size(), static_cast<unsigned long long>(dropped >> 20u));
 			}
@@ -1933,10 +1933,10 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		if (source) {
 			uint32_t ts = PresentGpuTimes::kNone;
 			if (PresentGpuTimes::On()) {
-				buffer.EndRendering();
 				ts = PresentGpuTimes::Get().Begin(m_impl->window.graphic_ctx, buffer.Handle(), 0);
 			}
 			frame->Configure(m_impl->window.graphic_ctx, {info.extent.width, info.extent.height}, frame_format);
+			m_impl->display.Idle();
 			frame->CopyFromTiled(buffer, source, {info.extent.width, info.extent.height}, fresh);
 			PresentGpuTimes::Get().Mark(buffer.Handle(), ts, 1); // the one copy is reported as the "detile" part
 			PresentGpuTimes::Get().Mark(buffer.Handle(), ts, 2);
@@ -1948,20 +1948,36 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 			return *frame;
 		}
 	}
-	// Only frames the native GPU rendered: elsewhere the texture-cache image holds what Kyty drew, not guest memory.
-	if (!headset && same_bits && PresentDirectDetile() && NativeGpu::ShadowShowsNativeFrames()) {
-		TextureCache::VideoOutUpload upload;
+	// The display buffer straight from guest memory (DisplaySource), also before the native path has started (a logo or film
+	// the CPU drew) and after it has ended.
+	{
+		DisplayUpload            upload;
 		static std::atomic<bool> told_on {false};
-		static std::atomic<bool> told_off {false};
 		uint32_t ts = PresentGpuTimes::kNone;
 		if (PresentGpuTimes::On()) {
-			buffer.EndRendering(); // a query reset is not allowed inside rendering; the detile ends it anyway
 			ts = PresentGpuTimes::Get().Begin(m_impl->window.graphic_ctx, buffer.Handle(), 0);
 		}
-		if (m_impl->renderer.GetTextureCache().DetileVideoOut(info, &upload)) {
+		if (m_impl->display.Detile(info, &upload)) {
 			PresentGpuTimes::Get().Mark(buffer.Handle(), ts, 1);
 			frame->Configure(m_impl->window.graphic_ctx, {info.extent.width, info.extent.height}, frame_format);
-			frame->UploadFrom(buffer, upload);
+			if (same_bits) {
+				frame->UploadFrom(buffer, upload);
+			} else {
+				auto& same = m_impl->display_convert;
+				if (same != nullptr && (same->image.extent.width != info.extent.width || same->image.extent.height != info.extent.height ||
+				                        same->image.format != info.pixel_format ||
+				                        (FrameGen::Enabled() && !(same->image.usage & vk::ImageUsageFlagBits::eStorage)))) {
+					// A change of mode: an earlier flip's copy may still read the old image.
+					m_impl->renderer.GetCommandScheduler().DeferOperation(
+					    [&graphics = m_impl->window.graphic_ctx, old = std::move(same)]() mutable { FreeFrame(graphics, *old); });
+				}
+				if (same == nullptr) {
+					same = std::make_unique<Frame>();
+				}
+				same->Configure(m_impl->window.graphic_ctx, {info.extent.width, info.extent.height}, info.pixel_format);
+				same->UploadFrom(buffer, upload);
+				frame->ConvertFrom(buffer, *same);
+			}
 			PresentGpuTimes::Get().Mark(buffer.Handle(), ts, 2);
 			// KYTY_PRESENT_DCC_COMPARE (test): the title's DCC buffer through RADV's DCC import against this plain copy.
 			if (PresentDccCompareEvery() != 0) {
@@ -1972,30 +1988,29 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 				                      copy_format, upload);
 			}
 			if (!told_on.exchange(true)) {
-				std::fprintf(stderr, "presenter: KYTY_PRESENT_DIRECT_DETILE: %ux%u display buffer (format %d, tile mode %d) "
-				             "detiled straight into the frame, %zu copies\n", info.extent.width, info.extent.height,
-				             static_cast<int>(info.pixel_format), static_cast<int>(info.tile_mode), upload.copies.size());
+				std::fprintf(stderr, "presenter: %ux%u display buffer (format %d, tile mode %d) "
+				             "detiled straight into the frame%s, %zu copies\n", info.extent.width, info.extent.height,
+				             static_cast<int>(info.pixel_format), static_cast<int>(info.tile_mode), same_bits ? "" : " (converted)",
+				             upload.copies.size());
+			}
+			if (headset) {
+				// The frame holds the raw display-encoded pixels the headset needs.
+				frame->Transit(buffer.Handle(), vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
+				Vr::OpenXrQueueEyeSource(buffer, frame->image);
 			}
 			return *frame;
 		}
-		if (!told_off.exchange(true)) {
-			std::fprintf(stderr, "presenter: KYTY_PRESENT_DIRECT_DETILE: %ux%u display buffer (format %d) takes the "
-			             "texture-cache path\n", info.extent.width, info.extent.height, static_cast<int>(info.pixel_format));
-		}
 	}
-	auto&             image = m_impl->ResolveSurface(info);
-	if (image.backing.format == vk::Format::eUndefined) {
-		EXIT("unsupported presentation source, image=%p\n", static_cast<const void*>(&image));
+	static std::atomic<uint32_t> told_off {0};
+	if (told_off.fetch_add(1, std::memory_order_relaxed) < 8) {
+		std::fprintf(stderr, "presenter: a %ux%u display buffer (format %d, tile mode %d) cannot be read (compressed, layered or not mapped): "
+		             "its flip is black\n", info.extent.width, info.extent.height, static_cast<int>(info.pixel_format),
+		             static_cast<int>(info.tile_mode));
 	}
-	frame->Configure(m_impl->window.graphic_ctx,
-	                 {image.backing.extent.width, image.backing.extent.height}, frame_format);
-	frame->CopyFrom(buffer, image);
-	if (headset) {
-		// The frame holds the raw display-encoded pixels the headset needs.
-		frame->Transit(buffer.Handle(), vk::ImageLayout::eTransferSrcOptimal,
-		               vk::AccessFlagBits2::eTransferRead);
-		Vr::OpenXrQueueEyeSource(buffer, frame->image);
-	}
+	frame->Configure(m_impl->window.graphic_ctx, {info.extent.width, info.extent.height}, frame_format);
+	vk::ClearColorValue black {};
+	black.float32[3] = 1.0f;
+	frame->Clear(buffer, black);
 	return *frame;
 }
 
@@ -2545,7 +2560,6 @@ void Presenter::ReadStamp(CommandBuffer& command, Frame& frame, uint64_t request
 		}
 		memory.cpu = static_cast<const uint8_t*>(mapped.value);
 	}
-	command.EndRendering();
 	auto cmd = command.Handle();
 	frame.Transit(cmd, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
 	std::vector<vk::BufferImageCopy> regions(squares.size());

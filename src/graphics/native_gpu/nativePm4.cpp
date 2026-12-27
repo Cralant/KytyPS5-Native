@@ -734,6 +734,7 @@ const char* RefuseWhyName(RefuseWhy why) {
 	    "COND_EXEC form",
 	    "ATOMIC_MEM form",
 	    "COPY_DATA form",
+	    "COND_WRITE form",
 	    "MEM_SEMAPHORE form",
 	    "run in place with ours around it",
 	    "packet check",
@@ -791,6 +792,25 @@ bool CpuAtomicMem(void* addr, uint32_t control, uint64_t src, uint64_t cmp) {
 		return CpuAtomic(static_cast<uint64_t*>(addr), op, src, cmp, loop);
 	}
 	return CpuAtomic(static_cast<uint32_t*>(addr), op, static_cast<uint32_t>(src), static_cast<uint32_t>(cmp), loop);
+}
+
+// COND_WRITE (9 dwords, libSceAgc's AgcCbCondWrite): control (FUNCTION bits 2:0, POLL_SPACE bit 4, WRITE_SPACE bits 9:8), poll
+// address, reference, mask, write address, data. Memory on both sides only: WRITE_SPACE 0 is a register, 2 scratch.
+bool CondWriteToMemory(std::span<const uint32_t> body) {
+	return body.size() == 8 && (body[0] & 0x10u) != 0u && ((body[0] >> 8u) & 0x3u) == 1u && (body[0] & 0x7u) != 7u &&
+	       (body[1] & 3u) == 0u && (body[1] | body[2]) != 0u && (body[5] & 3u) == 0u && (body[5] | body[6]) != 0u;
+}
+
+bool CpuCondWrite(std::span<const uint32_t> body) {
+	if (!CondWriteToMemory(body)) {
+		return false;
+	}
+	const auto at = [&](size_t i) { return reinterpret_cast<uint32_t*>(body[i] | (static_cast<uint64_t>(body[i + 1]) << 32u)); };
+	if (!WaitConditionMet(body[0] & 0x7u, __atomic_load_n(at(1), __ATOMIC_SEQ_CST) & body[4], body[3])) {
+		return false;
+	}
+	__atomic_store_n(at(5), body[7], __ATOMIC_SEQ_CST);
+	return true;
 }
 
 uint64_t SatisfyingValue(const WaitCond& w, uint64_t current) {
@@ -1340,6 +1360,41 @@ bool WaitCond::Met(uint64_t value) const {
 	return WaitConditionMet(function, value & mask, ref);
 }
 
+bool ReadMemoryWait(std::span<const uint32_t> packet, WaitCond* out) {
+	if (packet.size() < 7u || (packet[0] >> 30u) != 3u || (packet[1] & 0x10u) == 0u) { // MEM_SPACE: memory
+		return false;
+	}
+	const uint32_t op   = (packet[0] >> 8u) & 0xffu;
+	const uint32_t len  = PacketSizeDw(packet[0]);
+	const bool     wide = op == IT_WAIT_REG_MEM_64;
+	if (!(op == IT_WAIT_REG_MEM && len == 7u) && !(wide && len == 9u && packet.size() >= 9u)) {
+		return false;
+	}
+	const auto qword = [&](size_t i) { return packet[i] | (static_cast<uint64_t>(packet[i + 1]) << 32u); };
+	*out             = {};
+	out->addr        = (static_cast<uint64_t>(packet[3]) << 32u) | (packet[2] & (wide ? ~7u : ~3u));
+	out->ref         = wide ? qword(4) : packet[4];
+	out->mask        = wide ? qword(6) : packet[5];
+	out->function    = packet[1] & 7u;
+	out->wide        = wide;
+	out->pfp         = (packet[1] & 0x100u) != 0u;
+	return true;
+}
+
+void ForEachMemoryWait(std::span<const uint32_t> ib, const std::function<bool(size_t dw, const WaitCond& wait)>& visit) {
+	for (size_t dw = 0; dw < ib.size();) {
+		if ((ib[dw] >> 30u) != 3u) {
+			dw++;
+			continue;
+		}
+		WaitCond wait;
+		if (ReadMemoryWait(ib.subspan(dw), &wait) && !visit(dw, wait)) {
+			return;
+		}
+		dw += PacketSizeDw(ib[dw]);
+	}
+}
+
 int LabelWrite::Covers(uint64_t a, bool wide_wait, uint64_t* out, uint64_t wait_mask) const {
 	const bool low_only = wide_wait && (wait_mask >> 32u) == 0;
 	if (span_dw > 2) {
@@ -1691,10 +1746,11 @@ bool RareOps() {
 	return on;
 }
 
-// Packets of the kernel and of queue management (KIQ), which a title never writes and which reprogram the CP, the VM
-// or the queues: ME_INITIALIZE, PREAMBLE_CNTL, INTERRUPT, GEN_PDEPTE, INDIRECT_BUFFER_PASID, PRIME_UTCL2,
-// LOAD_CONFIG_REG, SET_CONFIG_REG, SET_QUEUE_REG, INVALIDATE_TLBS, INDIRECT_BUFFER_PRIV, REG_RMW, and 0xA0-0xAF
-// (SET_RESOURCES, MAP_PROCESS, MAP_QUEUES, UNMAP_QUEUES, QUERY_STATUS, RUN_LIST ...).
+// Packets of the kernel and of queue management (KIQ), which reprogram the CP, the VM or the queues: ME_INITIALIZE,
+// PREAMBLE_CNTL, INTERRUPT, GEN_PDEPTE, INDIRECT_BUFFER_PASID, LOAD_CONFIG_REG, SET_QUEUE_REG, INVALIDATE_TLBS,
+// INDIRECT_BUFFER_PRIV, REG_RMW, and 0xA0-0xAF (SET_RESOURCES, MAP_PROCESS, MAP_QUEUES, UNMAP_QUEUES, QUERY_STATUS, RUN_LIST
+// ...). Two of the list a title can write (libSceAgc has builders for them): PRIME_UTCL2, a page-table prefetch the
+// translator leaves out, and SET_CONFIG_REG, which killed the board from an IB.
 bool PrivilegedOp(uint32_t op) {
 	switch (op) {
 		case 0x21u:
@@ -2097,6 +2153,12 @@ bool ValidateNativeIbStrict(std::span<const uint32_t> ib, bool lod_stats, uint32
 			case IT_ACQUIRE_MEM:
 			case IT_SET_SH_REG:
 				if (compute && (header & 2u) == 0 && !MecPlainOp((header >> 8u) & 0xffu)) {
+					return bad();
+				}
+				break;
+			// A title's COND_WRITE from memory to memory, as written; the shader-type bit on MEC.
+			case IT_COND_WRITE:
+				if (!CondWriteToMemory({b, size - 1u}) || (compute && (header & 2u) == 0 && !MecPlainOp(IT_COND_WRITE))) {
 					return bad();
 				}
 				break;
@@ -6028,10 +6090,18 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		}
 	};
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+	// Work of our own goes into the title's stream only between our barriers (emit_barrier_raw), and those need the fence
+	// address: without one they are empty, and an inserted dispatch would read what the title's pixels still write.
+	const auto inserts = [&]() {
+		if (m_fence_va == 0 && (NativeUpscaler::Enabled() || NativeUpscaler::TaaWanted() || NativeUpscaler::FgHudlessWanted())) {
+			NoteOnce(52, "no fence address: the upscaler's and frame generation's passes are left out of this stream");
+		}
+		return m_fence_va != 0;
+	};
 	// Frame generation's HUD-less frame, ahead of the title's UI composite: its dispatch (compute SH registers), the
 	// copies written back to memory (the presenter reads them after this frame's flip), the title's registers back.
 	hudless_hook = [&]() {
-		if (!NativeUpscaler::FgHudlessWanted()) {
+		if (!NativeUpscaler::FgHudlessWanted() || !inserts()) {
 			return;
 		}
 		const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008u)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009u) & 0xffu) << 40u);
@@ -6184,6 +6254,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				case IT_WRITE_DATA:
 				case IT_MEM_SEMAPHORE:
 				case IT_COPY_DATA:
+				case IT_COND_WRITE:
 				case IT_GET_LOD_STATS:
 				case IT_COND_EXEC: return 0;
 				default: break;
@@ -6934,11 +7005,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		const uint32_t        body_count = size - 1u;
 		const uint32_t        op         = (pk[0] >> 8u) & 0xffu;
 		const uint32_t* const bptr       = pk.data() + 1;
-		// Shadow mode drops guest waits: native IBs run one at a time and to completion before
-		// Kyty records the same DCB, and Kyty's Vulkan path does the real synchronization. Passing
-		// a wait through would hang the gfx ring on a label that Kyty only writes later. The
-		// condition is still evaluated against guest memory now, so the stats show which waits a
-		// primary (non-shadow) native path will have to honour.
+		// Without native labels (SetFenceAddress and the wait switches off, as in the translator's tests) a wait is left out
+		// and only counted, with its condition as guest memory has it now.
 		const bool     wide = op == IT_WAIT_REG_MEM_64;
 		const uint32_t need = wide ? 8u : 6u;
 		// WaitUntilSafeForRendering: the PS5's GPU waits here until the display buffer's label is 0 (off
@@ -9508,7 +9576,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				uint64_t composite_id = 0;
 				const uint64_t raster_ps = (static_cast<uint64_t>(reg(sh, 0x008)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009) & 0xffu) << 40u);
                 // Native 4K uses a raster postprocess consumer instead of the lower-resolution compute pass.
-                if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaRasterConsumerMatch(raster_ps)) {
+                if (!skipped && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaRasterConsumerMatch(raster_ps) && labels && inserts()) {
                     uint32_t ud[32] {}, have=0, left=0;
                     for (uint32_t i=0; i<32; ++i) if (const auto* v=sh.Find(0x00Cu+i)) { ud[i]=*v; have|=1u<<i; }
                     const uint64_t packet=source_va(static_cast<uint32_t>(dw), &left);
@@ -9517,7 +9585,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
                     if (NativeUpscaler::TakeBoundary(packet,raster_ps,false,&consumer)) { ScanShadowFeature(kScanFeatTaa); emit_upscaler_boundary(consumer); }
                     else emit_stamp(); // (this draw is the first reader of the title's own TAA)
                 }
-				if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaRasterShaderMatch(raster_ps)) {
+				if (!skipped && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaRasterShaderMatch(raster_ps) && labels && inserts()) {
 					uint32_t ud[32] {}, have = 0;
 					for (uint32_t i = 0; i < 32; ++i) if (const auto* v = sh.Find(0x00Cu + i)) { ud[i] = *v; have |= 1u << i; }
 					const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009) & 0xffu) << 40u);
@@ -9542,23 +9610,20 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					NativeUpscaler::NoteKeepTaaShader(raster_ps, false);
 				}
 				// The pass that puts the scene and the effects made from the title's TAA together: it reads the raw scene (adapters/composite/effectsPass.h).
-				uint32_t effects_user = 0;
-				bool     effects      = false;
-				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaWanted()) {
+				NativeUpscaler::EffectsDraw effects;
+				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && (bptr[0] == 3 || bptr[0] == 4) && NativeUpscaler::TaaWanted()) {
 					uint32_t ud[16] {}, have = 0;
 					for (uint32_t i = 0; i < 16; ++i) {
 						if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { ud[i] = *v; have |= 1u << i; }
 					}
-					uint64_t table = 0;
-					effects        = NativeUpscaler::TakeEffectsPass(raster_ps, ud, have, &effects_user, &table);
-					if (effects) {
+					if (NativeUpscaler::TakeEffectsPass(raster_ps, ud, have, &effects)) {
 						ScanShadowFeature(kScanFeatComposite);
-						EmitSet(body, IT_SET_SH_REG, 0x00Cu + effects_user, static_cast<uint32_t>(table), false);
-						EmitSet(body, IT_SET_SH_REG, 0x00Du + effects_user, static_cast<uint32_t>(table >> 32u), false);
+						EmitSet(body, IT_SET_SH_REG, 0x00Cu + effects.user_data, static_cast<uint32_t>(effects.table), false);
+						EmitSet(body, IT_SET_SH_REG, 0x00Du + effects.user_data, static_cast<uint32_t>(effects.table >> 32u), false);
 					}
 				}
-				if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 6 && NativeUpscaler::TaaWanted() &&
-				    NativeUpscaler::CompositeDrawCount(bptr[0])) {
+				if (!skipped && !cond.active && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 6 && NativeUpscaler::TaaWanted() &&
+				    NativeUpscaler::CompositeDrawCount(bptr[0]) && labels && inserts()) {
 					uint32_t ud[16] {}, have = 0;
 					for (uint32_t i = 0; i < 16; ++i) {
 						if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { ud[i] = *v; have |= 1u << i; }
@@ -9588,7 +9653,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				// `replay` in graphics/picture/adapters/hud/ways.h.
 				// Replay only this profiled full-screen composite, with transparent UI, then draw its real UI below.
-				if (!skipped && labels && !cond.active && body_count >= 1 && (bptr[0] == 3 || bptr[0] == 4) && NativeUpscaler::FgHudlessShaderMatch(raster_ps)) {
+				if (!skipped && !cond.active && body_count >= 1 && (bptr[0] == 3 || bptr[0] == 4) && NativeUpscaler::FgHudlessShaderMatch(raster_ps) && labels && inserts()) {
 					const auto target = Picture::Adapters::Hud::DisplayTargetOf([&](uint32_t off) { return reg(cx, off); });
 					uint32_t   ud[32] {}, have = 0;
 					for (uint32_t i = 0; i < 32; ++i) if (const auto* v = sh.Find(0x00Cu + i)) { ud[i] = *v; have |= 1u << i; }
@@ -9606,6 +9671,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						if (NativeUpscaler::FgHudlessDisplayCopy(target, replay)) {
 							ScanShadowFeature(kScanFeatFgHudless);
 							body.insert(body.end(), replay.begin(), replay.end());
+							body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
+							body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH: the copy's reads done before the title's draw
 							emit_barrier_raw(true);
 							for (const uint32_t off: NativeUpscaler::kTouchedSh) {
 								const auto* v = sh.Find(off);
@@ -9618,8 +9685,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				// `hdr` in graphics/picture/adapters/hud/ways.h: the title's last pass is full screen and does not blend, so its own draw covers
 				// the added one.
-				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && bptr[0] == 3 &&
-				    NativeUpscaler::FgHdrReplayWanted()) {
+				if (!skipped && !m_compute_ring && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::FgHdrReplayWanted() &&
+				    labels && inserts()) {
 					const uint32_t info = reg(cx, kCbColor0Info), a2 = reg(cx, kCbColor0Attrib2);
 					const uint64_t cb0  = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
 					                     (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u);
@@ -9702,8 +9769,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				// The title's own scene composite, into the 8_8_8_8 display it blends its UI onto afterwards, while HLX's
 				// composite route is not the one drawing it (the game's dynamic resolution): once this draw has run the
 				// target holds this frame's scene without UI, so copy it as the frame generation HUD-less frame.
-				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && bptr[0] == 3 &&
-				    NativeUpscaler::FgHudlessDisplayWanted(raster_ps)) {
+				if (!skipped && !m_compute_ring && !cond.active && body_count >= 1 && bptr[0] == 3 &&
+				    NativeUpscaler::FgHudlessDisplayWanted(raster_ps) && labels && inserts()) {
 					const auto target = Picture::Adapters::Hud::DisplayTargetOf([&](uint32_t off) { return reg(cx, off); });
 					// The copy is only ever of a video-out buffer (a draw into another surface with the composite's code
 					// leaves the HUD-less slots alone). FgNoteDisplayWrite answers that without recording it again.
@@ -9731,9 +9798,12 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					                                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u),
 					                                  (reg(cx, kCbColor0Info) >> 2u) & 0x1fu);
 				}
-				if (effects) { // (the title's table again)
-					EmitSet(body, IT_SET_SH_REG, 0x00Cu + effects_user, PatchSh(0x00Cu + effects_user, reg(sh, 0x00Cu + effects_user)), false);
-					EmitSet(body, IT_SET_SH_REG, 0x00Du + effects_user, PatchSh(0x00Du + effects_user, reg(sh, 0x00Du + effects_user)), false);
+				if (effects.table != 0) { // (the title's table again)
+					EmitSet(body, IT_SET_SH_REG, 0x00Cu + effects.user_data, PatchSh(0x00Cu + effects.user_data, reg(sh, 0x00Cu + effects.user_data)), false);
+					EmitSet(body, IT_SET_SH_REG, 0x00Du + effects.user_data, PatchSh(0x00Du + effects.user_data, reg(sh, 0x00Du + effects.user_data)), false);
+					if (const uint64_t ref = effects.images_of != 0 ? NativeUpscaler::EffectsDrawDoneAddr(effects.images_of) : 0; ref != 0) { // (it has read the upscaler's image)
+						EmitRelease32(body, ref, static_cast<uint32_t>(effects.images_of), m_compute_ring);
+					}
 				}
 				if (composite_ud != 0) {
 					EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, PatchSh(0x00Cu + composite_user, reg(sh, 0x00Cu + composite_user)), false);
@@ -9860,7 +9930,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				NativeUpscaler::Boundary upscaler;
 				bool                     upscaler_hit = false;
 				bool                     stamp        = false; // KYTY_FRAME_LEDGER=stamp: no boundary, the title's own pass makes the picture
-				if (labels && !cond.active && (NativeUpscaler::Enabled() || NativeUpscaler::TaaWanted())) {
+				if (!cond.active && (NativeUpscaler::Enabled() || NativeUpscaler::TaaWanted()) && labels && inserts()) {
 					uint32_t left = 0;
 					// A TAA title (taa_paths_v1 / taa_static_v1): its TAA pass is recognised here and queued for TakeBoundary,
 					// on whichever ring the title runs it (ASTRO BOT resolves on its asynchronous compute queues).
@@ -10072,6 +10142,12 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					// inside the range (SetExitGuard) get one more right after it, so none of them skips past the range's
 					// end, where the IB may end. KYTY_NATIVE_GPU_ACB_COND_EXEC=0 refuses it on MEC, as before.
 					const uint64_t addr = (bptr[0] & ~3u) | (static_cast<uint64_t>(bptr[1] & 0xffffu) << 32u);
+					// An address the title never filled in (sceAgcDcbCondExec takes null for later): the packet is left out and what
+					// it guards runs, as when the builder wrote nothing for null. The rest of the buffer is not lost for it.
+					if (body_count == 4 && addr == 0) {
+						NoteOnce(53, "a COND_EXEC whose address is still null at submission: left out, the dwords it guards run");
+						break;
+					}
 					// libSceAgc masks EXEC_COUNT to 14 bits (AgcDcbCondExec); the CP reads more of the dword (probe condexec:
 					// a 20005-dword skip on MEC), so a count with higher bits is not libSceAgc's and its range is not known.
 					// A flag the tracker writes in this segment (a store, atomic or timestamp the GPU cannot do) lands on the
@@ -10157,6 +10233,50 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					}
 					return fail(op, dw, *why);
 				}
+				break;
+			}
+			case IT_COND_WRITE: {
+				// Compares a dword of memory and writes another when that holds: as written where the GPU may write the
+				// destination, else the tracker does both on the CPU (CpuCondWrite). Whether it writes is not known when
+				// translating, so no wait is planned as met on it.
+				if (!labels) {
+					soft_unknown(op, dw);
+					break;
+				}
+				const std::span<const uint32_t> packet_body {bptr, body_count};
+				if (!CondWriteToMemory(packet_body)) {
+					if (drop_refused(op, dw, RefuseWhy::CondWriteForm)) {
+						break;
+					}
+					return fail(op, dw, RefuseWhy::CondWriteForm);
+				}
+				const uint64_t poll = bptr[1] | (static_cast<uint64_t>(bptr[2]) << 32u);
+				const uint64_t dst  = bptr[5] | (static_cast<uint64_t>(bptr[6]) << 32u);
+				const bool     gpu  = label_gpu(dst, 4) && label_gpu(poll, 4);
+				TrackerPoint   point;
+				if (gpu) {
+					if (direct && !m_compute_ring) {
+						in_place = true;
+					} else {
+						const size_t at = body.size();
+						body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
+						if (m_compute_ring) {
+							body[at] |= 2u; // SHADER_TYPE compute
+						}
+					}
+					note_gpu_written(dst, dst + 4u);
+					point.kind = TrackerPoint::Kind::Wake; // a guest asleep on the label is woken once the GPU has been here
+				} else {
+					point.kind = TrackerPoint::Kind::CondWrite;
+					point.data.assign(packet_body.begin(), packet_body.end());
+					NoteOnce(51, "COND_WRITE performed by the tracker (memory the GPU cannot reach)");
+				}
+				point.addr = dst;
+				tracker_point(std::move(point));
+				note_write({dst, 0, false, gpu, false});
+				r.label_writes.emplace_back(dst, 0u);
+				stats.cond_writes++;
+				seg_effects = true;
 				break;
 			}
 			case IT_CLEAR_STATE:

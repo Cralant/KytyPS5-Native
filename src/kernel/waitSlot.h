@@ -8,24 +8,18 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <vector>
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#define KYTY_WAIT_SLOT_FUTEX 1
-#else
-#include <condition_variable>
-#include <mutex>
-#endif
 
-#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
-#endif
 
 namespace Libs::LibKernel {
 
@@ -41,27 +35,16 @@ public:
 	WaitSlot() = default;
 	WaitSlot(const WaitSlot&)            = delete;
 	WaitSlot& operator=(const WaitSlot&) = delete;
-#ifndef KYTY_WAIT_SLOT_FUTEX
-	// The releaser may still be inside Release on the slot's mutex.
-	~WaitSlot() { std::lock_guard<std::mutex> lock(m_mutex); }
-#endif
 
 	// The releaser, under the object's lock, after it wrote the waiter's result (callers go through WaitWakes::Release).
 	void Release() {
-#ifdef KYTY_WAIT_SLOT_FUTEX
 		// A spinning waiter needs no wake. The waiter may return and its stack be reused before the wake: a futex wake
 		// of a word no one waits on, or a spurious one of whatever waits there now, is harmless.
 		if (m_state.exchange(RELEASED, std::memory_order_release) == SLEEPING) {
 			syscall(SYS_futex, reinterpret_cast<uint32_t*>(&m_state), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
 		}
-#else
-		std::lock_guard<std::mutex> lock(m_mutex);
-		m_state.store(RELEASED, std::memory_order_release);
-		m_cv.notify_one();
-#endif
 	}
 
-#ifdef KYTY_WAIT_SLOT_FUTEX
 	// Release in two steps, for a releaser that wants to leave the object's lock before the wake: ReleaseNoWake under
 	// the lock returns the word to wake (nullptr: the waiter was not asleep), Wake after the lock is left. The waiter
 	// may be gone by then: see Release.
@@ -69,7 +52,6 @@ public:
 		return m_state.exchange(RELEASED, std::memory_order_release) == SLEEPING ? reinterpret_cast<uint32_t*>(&m_state) : nullptr;
 	}
 	static void Wake(uint32_t* word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0); }
-#endif
 
 	[[nodiscard]] bool Released() const { return m_state.load(std::memory_order_acquire) == RELEASED; }
 
@@ -94,7 +76,6 @@ public:
 
 	// Sleeps up to `micros` (a host signal may end it sooner); true when released.
 	[[nodiscard]] bool Sleep(uint32_t micros) {
-#ifdef KYTY_WAIT_SLOT_FUTEX
 		uint32_t expected = WAITING;
 		if (!m_state.compare_exchange_strong(expected, SLEEPING, std::memory_order_acquire)) {
 			return true;
@@ -103,10 +84,19 @@ public:
 		syscall(SYS_futex, reinterpret_cast<uint32_t*>(&m_state), FUTEX_WAIT_PRIVATE, SLEEPING, &timeout, nullptr, 0);
 		expected = SLEEPING;
 		return !m_state.compare_exchange_strong(expected, WAITING, std::memory_order_acquire);
-#else
-		std::unique_lock<std::mutex> lock(m_mutex);
-		return m_cv.wait_for(lock, std::chrono::microseconds(micros), [this] { return Released(); });
-#endif
+	}
+
+	// Sleeps until released, with no timer behind it; false when it ended for another reason. A host signal whose handler
+	// asks for it (SA_RESTART, as the guest signals' does) runs its handler and the kernel goes back to the sleep, after it
+	// has looked at the word again: a release that came meanwhile ends it.
+	[[nodiscard]] bool SleepWithoutTimer() {
+		uint32_t expected = WAITING;
+		if (!m_state.compare_exchange_strong(expected, SLEEPING, std::memory_order_acquire)) {
+			return true;
+		}
+		syscall(SYS_futex, reinterpret_cast<uint32_t*>(&m_state), FUTEX_WAIT_PRIVATE, SLEEPING, nullptr, nullptr, 0);
+		expected = SLEEPING;
+		return !m_state.compare_exchange_strong(expected, WAITING, std::memory_order_acquire);
 	}
 
 	// KYTY_WAIT_SPIN_US, 0 (no spin) when unset. Live (common/liveFlags.h): it can be changed while a game runs.
@@ -118,11 +108,7 @@ public:
 
 private:
 	static void Pause() {
-#if defined(__x86_64__) || defined(_M_X64)
 		_mm_pause();
-#elif defined(__aarch64__)
-		__asm__ __volatile__("yield");
-#endif
 	}
 
 	static constexpr uint32_t WAITING  = 0;
@@ -130,10 +116,6 @@ private:
 	static constexpr uint32_t SLEEPING = 2;
 
 	std::atomic<uint32_t> m_state {WAITING};
-#ifndef KYTY_WAIT_SLOT_FUTEX
-	std::mutex              m_mutex;
-	std::condition_variable m_cv;
-#endif
 };
 
 // KYTY_WAIT_WAKE_AFTER_LOCK=1, read once (superkeka, KytyPS5-Native a57cce471 "kernel: wake waiters after the lock"):
@@ -146,11 +128,7 @@ inline bool WaitWakeAfterLock() {
 		const char* v = std::getenv("KYTY_WAIT_WAKE_AFTER_LOCK");
 		const bool  b = v != nullptr && v[0] == '1' && v[1] == '\0';
 		if (b) {
-#ifdef KYTY_WAIT_SLOT_FUTEX
 			std::fprintf(stderr, "kernel: KYTY_WAIT_WAKE_AFTER_LOCK: event flag and semaphore waiters are woken after the object's lock\n");
-#else
-			std::fprintf(stderr, "kernel: KYTY_WAIT_WAKE_AFTER_LOCK: no effect on this platform (no futex wait slots)\n");
-#endif
 		}
 		return b;
 	}();
@@ -168,7 +146,6 @@ class WaitWakes {
 public:
 	WaitWakes(): m_after_lock(WaitWakeAfterLock()) {}
 	~WaitWakes() {
-#ifdef KYTY_WAIT_SLOT_FUTEX
 		// The waiters may have returned and their stacks been reused: see WaitSlot::Release.
 		for (size_t i = 0; i < m_count; i++) {
 			WaitSlot::Wake(m_words[i]);
@@ -176,14 +153,12 @@ public:
 		for (uint32_t* word: m_more) {
 			WaitSlot::Wake(word);
 		}
-#endif
 	}
 	WaitWakes(const WaitWakes&)            = delete;
 	WaitWakes& operator=(const WaitWakes&) = delete;
 
 	// Under the object's lock, after the waiter's result is written; the slot is not touched after this.
 	void Release(WaitSlot* slot) {
-#ifdef KYTY_WAIT_SLOT_FUTEX
 		if (m_after_lock) {
 			uint32_t* word = slot->ReleaseNoWake();
 			if (word == nullptr) {
@@ -196,24 +171,39 @@ public:
 			}
 			return;
 		}
-#else
-		(void)m_after_lock;
-#endif
 		slot->Release();
 	}
 
 private:
 	bool m_after_lock;
-#ifdef KYTY_WAIT_SLOT_FUTEX
 	static constexpr size_t IN_PLACE = 16;
 
 	size_t                 m_count = 0;
 	uint32_t*              m_words[IN_PLACE];
 	std::vector<uint32_t*> m_more;
-#endif
 };
 
 void KernelPollPendingSignalsForCurrentThread();
+
+// One sleep of a wait without a timeout (Common::GuestWaitWithoutTimer); true when released.
+[[nodiscard]] inline bool EndlessSleep(WaitSlot* slot) {
+	if (Common::GuestWaitWithoutTimer()) {
+		return slot->SleepWithoutTimer();
+	}
+	return slot->Sleep(Common::GuestWaitSliceMicros());
+}
+
+// The same on a condition variable: until it is notified, or the slice is over, or for no reason (the caller looks at its
+// condition and comes back).
+inline void EndlessSleep(std::condition_variable& cv, std::unique_lock<std::mutex>& lock) {
+	if (Common::GuestWaitWithoutTimer()) {
+		// Not cv.wait(): that is a function in libstdc++, and a guest thread canceled in the wait is unwound from here, as it
+		// is from wait_for(), which is inline.
+		pthread_cond_wait(cv.native_handle(), lock.mutex()->native_handle());
+		return;
+	}
+	cv.wait_for(lock, std::chrono::microseconds(Common::GuestWaitSliceMicros()));
+}
 
 // Microseconds since `start`, saturated.
 inline uint32_t WaitElapsedMicros(std::chrono::steady_clock::time_point start) {
@@ -221,8 +211,8 @@ inline uint32_t WaitElapsedMicros(std::chrono::steady_clock::time_point start) {
 	return micros >= 0xffffffffll ? 0xffffffffu : static_cast<uint32_t>(micros);
 }
 
-// A registered waiter, the object's lock not held: spins, then sleeps in slices (Common::GuestWaitSliceMicros: 10 ms on
-// Windows, where a guest signal is dispatched between them; on Linux it comes as a host signal inside the sleep), until released or, for a timed wait, `micros` after `start`.
+// A registered waiter, the object's lock not held: spins, then sleeps in slices (Common::GuestWaitSliceMicros; a guest
+// signal comes as a host signal inside the sleep), until released or, for a timed wait, `micros` after `start`.
 // True when released; when false the caller takes the lock and looks again, as a release may have come since.
 inline bool WaitForRelease(WaitSlot* slot, bool infinitely, uint32_t micros, std::chrono::steady_clock::time_point start) {
 	const uint32_t SIGNAL_POLL_MICROS = Common::GuestWaitSliceMicros();
@@ -235,15 +225,17 @@ inline bool WaitForRelease(WaitSlot* slot, bool infinitely, uint32_t micros, std
 		return true;
 	}
 	for (;;) {
-		uint32_t slice = SIGNAL_POLL_MICROS;
-		if (!infinitely) {
+		bool released = false;
+		if (infinitely) {
+			released = EndlessSleep(slot);
+		} else {
 			const uint32_t elapsed = WaitElapsedMicros(start);
 			if (elapsed >= micros) {
 				return slot->Released();
 			}
-			slice = std::min(slice, micros - elapsed);
+			released = slot->Sleep(std::min(SIGNAL_POLL_MICROS, micros - elapsed));
 		}
-		if (slot->Sleep(slice)) {
+		if (released) {
 			return true;
 		}
 		KernelPollPendingSignalsForCurrentThread();

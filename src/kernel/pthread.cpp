@@ -1,7 +1,10 @@
 #include "kernel/pthread.h"
+#include "kernel/consoleRules.h"
+#include "kernel/keptObjects.h"
 #include "kernel/longWait.h"
 
 #include "common/assert.h"
+#include "common/cancelWait.h"
 #include "common/common.h"
 #include "common/deviceThread.h"
 #include "common/processLimits.h"
@@ -13,8 +16,12 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "graphics/native_gpu/renderNode.h"
 #include "kernel/memory.h"
+#include "kernel/syncOnAddress.h"
+#include "kernel/waitSlot.h"
 #include "libs/errno.h"
+#include "libs/hostZone.h"
 #include "libs/libs.h"
 #include "loader/runtimeLinker.h"
 
@@ -219,7 +226,7 @@ uint64_t TscFrequencyFromGpuClock(uint64_t wall_frequency) {
 	if (const char* v = std::getenv("KYTY_TSC_GPU_LOCK"); v != nullptr && v[0] == '0') {
 		return 0;
 	}
-	const int fd = ::open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+	const int fd = ::open(Libs::Graphics::NativeGpu::RenderNode().c_str(), O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		return 0;
 	}
@@ -316,12 +323,28 @@ uint64_t KernelGuestTscMultiplier() {
 	return multiplier;
 }
 
+// The guest's clock in one number, for some titles read it several hundred thousand times a second: 0, it is the host's TSC;
+// else host TSC * number >> 32. It follows from the command line and is the same whoever works it out, so the first to need it
+// does, and nobody reads the clock with it missing: a reading at the wrong rate would put the clock back later.
+static constexpr uint64_t                TSC_SCALE_UNKNOWN = UINT64_MAX; // (a real one is 2^32 at a host rate of 1.6 GHz)
+static constinit std::atomic<uint64_t>   g_tsc_scale {TSC_SCALE_UNKNOWN};
+
+[[gnu::noinline, gnu::cold]] static uint64_t FindTscScale() {
+	const uint64_t scale = Config::GuestTscEnabled() ? KernelGuestTscMultiplier() : 0;
+	g_tsc_scale.store(scale, std::memory_order_relaxed);
+	return scale;
+}
+
 static uint64_t KernelReadTscNative() {
-	if (!Config::GuestTscEnabled()) {
+	uint64_t scale = g_tsc_scale.load(std::memory_order_relaxed);
+	if (scale == 0) [[likely]] {
 		return KernelHostTsc();
 	}
-	return static_cast<uint64_t>(
-	    (static_cast<unsigned __int128>(KernelHostTsc()) * KernelGuestTscMultiplier()) >> 32u);
+	if (scale == TSC_SCALE_UNKNOWN) [[unlikely]] {
+		scale = FindTscScale();
+	}
+	const uint64_t tsc = KernelHostTsc();
+	return scale == 0 ? tsc : static_cast<uint64_t>((static_cast<unsigned __int128>(tsc) * scale) >> 32u);
 }
 
 static uint64_t KernelGetTscFrequencyNative() {
@@ -490,6 +513,9 @@ struct PthreadMutexPrivate {
 	int                     pprotocol = PTHREAD_PRIO_NONE;
 	Waiter*                 first_waiter = nullptr;
 	Waiter*                 last_waiter  = nullptr;
+	// KeptObjects:
+	std::atomic<PthreadMutexPrivate*> next_kept = nullptr;
+	std::atomic<bool>                 kept      = false;
 };
 
 struct PthreadMutexattrPrivate {
@@ -631,7 +657,20 @@ struct PthreadCondPrivate {
 	std::mutex              m;
 	KernelClockid           clock_id = KERNEL_CLOCK_REALTIME;
 	std::vector<Pthread>    waiters;
+	// KeptObjects:
+	std::atomic<PthreadCondPrivate*> next_kept = nullptr;
+	std::atomic<bool>                kept      = false;
 };
+
+static KeptObjects<PthreadMutexPrivate> g_mutex_places;
+static KeptObjects<PthreadCondPrivate>  g_cond_places;
+
+// A second destroy of an object that is gone, through another copy of its handle: the title's error, refused like one through
+// the same handle.
+static int DestroyedTwice() {
+	Common::Live::StatOnce("lock-destroyed-twice", "[kernel] a mutex or condition is destroyed through two copies of its handle: the second is refused (EINVAL)");
+	return KERNEL_ERROR_EINVAL;
+}
 
 static void CondAddWaiter(PthreadCondPrivate* cond, Pthread thread) {
 	EXIT_IF(cond == nullptr);
@@ -739,6 +778,19 @@ static void SleepMicroWithSignalPoll(uint64_t microseconds) {
 	SleepNanoWithSignalPoll(microseconds * 1000ull);
 }
 
+// What a lock's 8 bytes hold while there is no object, as in the console's library: 0 a static one not used yet, 1 in a
+// mutex a static one of the adaptive kind; a destroyed one is told from both.
+constexpr uintptr_t MUTEX_ADAPTIVE_UNUSED = 1;
+constexpr uintptr_t MUTEX_DESTROYED       = 2;
+constexpr uintptr_t COND_DESTROYED        = 1;
+constexpr uintptr_t RWLOCK_DESTROYED      = 1;
+constexpr uintptr_t LAST_WITHOUT_OBJECT   = 2;
+
+template <typename Object>
+static bool HasObject(const Object* value) {
+	return reinterpret_cast<uintptr_t>(value) > LAST_WITHOUT_OBJECT;
+}
+
 struct PthreadStaticObject {
 	enum class Type { Mutex, Cond, Rwlock };
 
@@ -754,12 +806,13 @@ public:
 
 	KYTY_CLASS_NO_COPY(PthreadStaticObjects);
 
-	// Every lock, wait and signal of the title comes through here, and nearly always the object is there already.
+	// Every lock, wait and signal of the title comes through here, and nearly always the object is there already. nullptr:
+	// there is none and none is made, the call answers EINVAL.
 	[[gnu::always_inline]] void* CreateObject(void* addr, PthreadStaticObject::Type type) {
 		if (addr == nullptr) {
 			return addr;
 		}
-		if (const void* value = std::atomic_ref<void*>(*static_cast<void**>(addr)).load(std::memory_order_acquire); Made(value, type)) [[likely]] {
+		if (const void* value = std::atomic_ref<void*>(*static_cast<void**>(addr)).load(std::memory_order_acquire); HasObject(value)) [[likely]] {
 			return addr;
 		}
 		return Create(addr, type);
@@ -767,10 +820,6 @@ public:
 	void  DeleteObjects(Loader::Program* program);
 
 private:
-	// 0: never used; 1 in a mutex: a static one of the adaptive kind, not used yet
-	static bool Made(const void* value, PthreadStaticObject::Type type) {
-		return value != nullptr && !(type == PthreadStaticObject::Type::Mutex && reinterpret_cast<uintptr_t>(value) == 1);
-	}
 	void* Create(void* addr, PthreadStaticObject::Type type);
 
 	std::vector<PthreadStaticObject*> m_objects;
@@ -1961,22 +2010,6 @@ static void PthreadAttrDbgPrint(const PthreadAttr* src) {
 	     reinterpret_cast<uint64_t>(stack_addr), static_cast<uint64_t>(stack_size));
 }
 
-static constexpr int32_t DST_NONE = 0;
-static constexpr int32_t DST_MET  = 4;
-
-static int32_t GetDstSeconds() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	TIME_ZONE_INFORMATION tzi {};
-	const DWORD           result = GetTimeZoneInformation(&tzi);
-	return (result == TIME_ZONE_ID_DAYLIGHT ? -tzi.DaylightBias * 60 : 0);
-#else
-	const std::time_t now = std::time(nullptr);
-	std::tm           local_tm {};
-	localtime_r(&now, &local_tm);
-	return (local_tm.tm_isdst > 0 ? 3600 : 0);
-#endif
-}
-
 static bool GetPosixClockId(KernelClockid clock_id, clockid_t* out) {
 	EXIT_IF(out == nullptr);
 
@@ -2182,8 +2215,12 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 			waiter.starving = true;
 			mutex->starving.fetch_add(1, std::memory_order_seq_cst);
 		}
-		waiter.cv.wait_until(lock, std::min(deadline, now +
-		    std::chrono::microseconds(SignalApcPollMicros())));
+		if (timeout_us == nullptr) {
+			EndlessSleep(waiter.cv, lock);
+		} else {
+			waiter.cv.wait_until(lock, std::min(deadline, now +
+			    std::chrono::microseconds(SignalApcPollMicros())));
+		}
 		if (mutex->owner.load(std::memory_order_relaxed) != nullptr) {
 			lock.unlock();
 			KernelPollPendingSignalsForCurrentThread();
@@ -2218,7 +2255,7 @@ static int NativeMutexTrylock(PthreadMutexPrivate* mutex) {
 			mutex->count++;
 			return OK;
 		}
-		return EBUSY;
+		return mutex->type == KERNEL_PTHREAD_MUTEX_ADAPTIVE && ConsoleRuleApplies(ConsoleRule::AdaptiveTrylock) ? EINVAL : EBUSY;
 	}
 
 	return NativeMutexTryTake(mutex, self) ? OK : EBUSY;
@@ -2277,6 +2314,28 @@ static int NativeMutexLockRecurse(PthreadMutexPrivate* mutex, uint32_t recurse) 
 	return result;
 }
 
+// A thread in a wait on a condition, for the case that it is canceled there.
+struct CondWaitState {
+	PthreadCondPrivate*  cond;
+	PthreadMutexPrivate* mutex;
+	Pthread              thread;
+	uint64_t             sequence; // the thread's, from before the wait
+	uint32_t             recurse;
+};
+
+// Its place in the queue goes; a signal that had chosen it goes to the next; and it comes back with the title's mutex held, as
+// from any wait: its cleanup counts on that.
+static void CondWaitCanceled(void* arg) {
+	const auto state = *static_cast<CondWaitState*>(arg);
+	if (state.thread->cond_sequence != state.sequence) {
+		CondWakeWaiter(state.cond, nullptr);
+	} else {
+		CondRemoveWaiter(state.cond, state.thread);
+	}
+	state.cond->m.unlock();
+	NativeMutexLockRecurse(state.mutex, state.recurse);
+}
+
 static bool NativeCondDeadlineFromAbs(KernelClockid clock_id, const KernelTimespec* abstime,
                                       std::chrono::steady_clock::time_point* out) {
 	if (abstime == nullptr || out == nullptr || abstime->tv_sec < 0 || abstime->tv_nsec < 0 ||
@@ -2296,14 +2355,31 @@ static bool NativeCondDeadlineFromAbs(KernelClockid clock_id, const KernelTimesp
 	return true;
 }
 
+static bool IsDestroyed(const void* value, PthreadStaticObject::Type type) {
+	const uintptr_t mark = type == PthreadStaticObject::Type::Mutex  ? MUTEX_DESTROYED
+	                       : type == PthreadStaticObject::Type::Cond ? COND_DESTROYED
+	                                                                 : RWLOCK_DESTROYED;
+	return reinterpret_cast<uintptr_t>(value) == mark;
+}
+
+static ConsoleRule DestroyedRule(PthreadStaticObject::Type type) {
+	return type == PthreadStaticObject::Type::Mutex  ? ConsoleRule::DestroyedMutex
+	       : type == PthreadStaticObject::Type::Cond ? ConsoleRule::DestroyedCond
+	                                                 : ConsoleRule::DestroyedRwlock;
+}
+
 void* PthreadStaticObjects::Create(void* addr, PthreadStaticObject::Type type) {
 	Common::LockGuard lock(m_mutex);
 
 	const void* current_value = std::atomic_ref<void*>(*static_cast<void**>(addr)).load(std::memory_order_acquire);
-	if (Made(current_value, type)) { // (another thread was quicker)
+	if (HasObject(current_value)) { // (another thread was quicker)
 		return addr;
 	}
-	const bool adaptive_static_mutex_after_lock = current_value != nullptr;
+	if (IsDestroyed(current_value, type) && ConsoleRuleApplies(DestroyedRule(type))) {
+		return nullptr;
+	}
+	const bool adaptive_static_mutex =
+	    type == PthreadStaticObject::Type::Mutex && reinterpret_cast<uintptr_t>(current_value) == MUTEX_ADAPTIVE_UNUSED;
 
 	auto* rt      = Common::Singleton<Loader::RuntimeLinker>::Instance();
 	auto  vaddr   = reinterpret_cast<uint64_t>(addr);
@@ -2315,7 +2391,7 @@ void* PthreadStaticObjects::Create(void* addr, PthreadStaticObject::Type type) {
 	switch (type) {
 		case PthreadStaticObject::Type::Mutex:
 			result = PthreadMutexInitNamed(static_cast<PthreadMutex*>(addr), nullptr, name.c_str(),
-			                               adaptive_static_mutex_after_lock ? 4 : 0);
+			                               adaptive_static_mutex ? 4 : 0);
 			break;
 		case PthreadStaticObject::Type::Cond:
 			result = PthreadCondInitNamed(static_cast<PthreadCond*>(addr), nullptr, name.c_str());
@@ -2355,21 +2431,13 @@ void PthreadStaticObjects::DeleteObjects(Loader::Program* program) {
 
 	for (auto& obj: m_objects) {
 		if (obj != nullptr && obj->program == program) {
-			int result = OK;
+			// The module goes, whatever they answer: one the title destroyed itself is gone already, one still held
+			// stays behind.
 			switch (obj->type) {
-				case PthreadStaticObject::Type::Mutex:
-					result = PthreadMutexDestroy(reinterpret_cast<PthreadMutex*>(obj->vaddr));
-					break;
-				case PthreadStaticObject::Type::Cond:
-					result = PthreadCondDestroy(reinterpret_cast<PthreadCond*>(obj->vaddr));
-					break;
-				case PthreadStaticObject::Type::Rwlock:
-					result = PthreadRwlockDestroy(reinterpret_cast<PthreadRwlock*>(obj->vaddr));
-					break;
-				default: EXIT("unknown type: %d\n", static_cast<int>(obj->type));
+				case PthreadStaticObject::Type::Mutex: PthreadMutexDestroy(reinterpret_cast<PthreadMutex*>(obj->vaddr)); break;
+				case PthreadStaticObject::Type::Cond: PthreadCondDestroy(reinterpret_cast<PthreadCond*>(obj->vaddr)); break;
+				case PthreadStaticObject::Type::Rwlock: PthreadRwlockDestroy(reinterpret_cast<PthreadRwlock*>(obj->vaddr)); break;
 			}
-
-			EXIT_NOT_IMPLEMENTED(result != OK);
 
 			delete obj;
 			obj = nullptr;
@@ -2448,7 +2516,9 @@ static void DestructPthreadSpecific() {
 int KYTY_SYSV_ABI PthreadMutexattrInit(PthreadMutexattr* attr) {
 	// PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(attr == nullptr);
+	if (attr == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
 
 	*attr = new PthreadMutexattrPrivate {};
 
@@ -2467,7 +2537,9 @@ int KYTY_SYSV_ABI PthreadMutexattrInit(PthreadMutexattr* attr) {
 int KYTY_SYSV_ABI PthreadMutexattrDestroy(PthreadMutexattr* attr) {
 	// PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(attr == nullptr || *attr == nullptr);
+	if (attr == nullptr || *attr == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
 
 	int result = pthread_mutexattr_destroy(&(*attr)->p);
 
@@ -2484,7 +2556,9 @@ int KYTY_SYSV_ABI PthreadMutexattrDestroy(PthreadMutexattr* attr) {
 int KYTY_SYSV_ABI PthreadMutexattrSettype(PthreadMutexattr* attr, int type) {
 	// PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(attr == nullptr || *attr == nullptr);
+	if (attr == nullptr || *attr == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
 
 	int ptype = PTHREAD_MUTEX_DEFAULT;
 	switch (type) {
@@ -2505,18 +2579,28 @@ int KYTY_SYSV_ABI PthreadMutexattrSettype(PthreadMutexattr* attr, int type) {
 	return KERNEL_ERROR_EINVAL;
 }
 
+int KYTY_SYSV_ABI PthreadMutexattrGettype(const PthreadMutexattr* attr, int* type) {
+	if (attr == nullptr || *attr == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	*type = (*attr)->type;
+	return OK;
+}
+
 int KYTY_SYSV_ABI PthreadMutexattrSetprotocol([[maybe_unused]] PthreadMutexattr* attr,
                                               int                                protocol) {
 	// PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(attr == nullptr || *attr == nullptr);
+	if (attr == nullptr || *attr == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
 
 	[[maybe_unused]] int pprotocol = PTHREAD_PRIO_NONE;
 	switch (protocol) {
 		case 0: pprotocol = PTHREAD_PRIO_NONE; break;
 		case 1: pprotocol = PTHREAD_PRIO_INHERIT; break;
 		case 2: pprotocol = PTHREAD_PRIO_PROTECT; break;
-		default: EXIT("invalid protocol: %d\n", protocol);
+		default: return KERNEL_ERROR_EINVAL;
 	}
 
 	// protocol doesn't work in winpthreads
@@ -2550,16 +2634,18 @@ static int PthreadMutexInitNamed(PthreadMutex* mutex, const PthreadMutexattr* at
 		PthreadMutexattrSettype(&static_attr_ptr, static_type);
 		PthreadMutexattrSetprotocol(&static_attr_ptr, 0);
 		attr = &static_attr_ptr;
-	} else if (attr == nullptr) {
+	} else if (attr == nullptr || *attr == nullptr) {
 
 		attr = g_pthread_context->GetDefaultMutexattr();
 	}
 
-	auto* new_mutex = new PthreadMutexPrivate {};
-
-	new_mutex->name      = (name != nullptr ? name : "");
-	new_mutex->type      = (*attr)->type;
-	new_mutex->pprotocol = (*attr)->pprotocol;
+	auto* new_mutex = g_mutex_places.Take();
+	{
+		std::lock_guard lock(new_mutex->m);
+		new_mutex->name      = (name != nullptr ? name : "");
+		new_mutex->type      = (*attr)->type;
+		new_mutex->pprotocol = (*attr)->pprotocol;
+	}
 
 	int result = 0;
 
@@ -2590,14 +2676,19 @@ int KYTY_SYSV_ABI PthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* 
 int KYTY_SYSV_ABI PthreadMutexDestroy(PthreadMutex* mutex) {
 	// Hot path for Python/Ren'Py startup; keep this quiet unless it fails.
 
-	if (mutex == nullptr || *mutex == nullptr) {
+	if (mutex == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
+	auto* const gone = std::atomic_ref<PthreadMutex>(*mutex).load(std::memory_order_acquire);
+	if (!HasObject(gone)) {
+		// A static one of the adaptive kind that nobody used: nothing to free, and its first use still makes it.
+		return reinterpret_cast<uintptr_t>(gone) == MUTEX_ADAPTIVE_UNUSED ? OK : KERNEL_ERROR_EINVAL;
+	}
 
-	int result = ((*mutex)->owner == nullptr ? 0 : EBUSY);
+	int result = (gone->owner == nullptr ? 0 : EBUSY);
 
 	if (result != 0) {
-		LOGF("\tmutex destroy: %s, %d\n", (*mutex)->name.c_str(), result);
+		LOGF("\tmutex destroy: %s, %d\n", gone->name.c_str(), result);
 		switch (result) {
 			case EBUSY: return KERNEL_ERROR_EBUSY;
 			case EINVAL:
@@ -2605,8 +2696,18 @@ int KYTY_SYSV_ABI PthreadMutexDestroy(PthreadMutex* mutex) {
 		}
 	}
 
-	delete *mutex;
-	*mutex = nullptr;
+	bool queued = false;
+	if (PthreadMutex there = gone; !std::atomic_ref<PthreadMutex>(*mutex).compare_exchange_strong(there, reinterpret_cast<PthreadMutex>(MUTEX_DESTROYED))) {
+		return KERNEL_ERROR_EINVAL; // another thread was quicker
+	}
+	{
+		std::lock_guard lock(gone->m);
+		queued = gone->first_waiter != nullptr;
+	}
+	// (destroyed under a thread that waits for it, the title's error: it is left to that thread)
+	if (!queued && !g_mutex_places.Give(gone)) {
+		return DestroyedTwice();
+	}
 
 	switch (result) {
 		case 0: return OK;
@@ -2970,7 +3071,7 @@ int KYTY_SYSV_ABI PthreadAttrSetdetachstate(PthreadAttr* attr, int state) {
 	switch (state) {
 		case 0: pstate = PTHREAD_CREATE_JOINABLE; break;
 		case 1: pstate = PTHREAD_CREATE_DETACHED; break;
-		default: EXIT("unknown state: %d\n", state);
+		default: return KERNEL_ERROR_EINVAL;
 	}
 
 	// int result = pthread_attr_setdetachstate(&(*attr)->p, pstate);
@@ -3008,7 +3109,7 @@ int KYTY_SYSV_ABI PthreadAttrSetinheritsched(PthreadAttr* attr, int inherit_sche
 	switch (inherit_sched) {
 		case 0:
 		case 4: break;
-		default: EXIT("unknown inherit_sched: %d\n", inherit_sched);
+		default: return KERNEL_ERROR_ENOTSUP;
 	}
 
 	// Keep this in Kyty state. winpthreads' inheritsched support is not needed for guest-visible
@@ -3145,21 +3246,28 @@ int KYTY_SYSV_ABI PthreadRwlockDestroy(PthreadRwlock* rwlock) {
 	}
 
 	// SCE_PTHREAD_RWLOCK_INITIALIZER has no allocated resources until first use.
-	if (*rwlock == nullptr) {
-		return OK;
+	if (!HasObject(*rwlock)) {
+		return *rwlock != nullptr && ConsoleRuleApplies(ConsoleRule::DestroyedRwlock) ? KERNEL_ERROR_EINVAL : OK;
 	}
 
+	bool held = false;
 	{
 		std::lock_guard lock((*rwlock)->m);
-		if ((*rwlock)->writer != nullptr || (*rwlock)->reader_count != 0) {
+		held = (*rwlock)->writer != nullptr || (*rwlock)->reader_count != 0;
+	}
+	if (held) {
+		if (!ConsoleRuleApplies(ConsoleRule::HeldRwlockDestroy)) {
 			return KERNEL_ERROR_EBUSY;
 		}
+		// The object stays behind: other threads may be waiting in it.
+		*rwlock = reinterpret_cast<PthreadRwlock>(RWLOCK_DESTROYED);
+		return OK;
 	}
 
 	LOGF("\trwlock destroy: %s, 0\n", (*rwlock)->name.c_str());
 
 	delete *rwlock;
-	*rwlock = nullptr;
+	*rwlock = reinterpret_cast<PthreadRwlock>(RWLOCK_DESTROYED);
 
 	return OK;
 }
@@ -3255,7 +3363,9 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 			};
 
 			if (write) {
-				if (rwlock->writer == self || RwlockFindReader(rwlock, self) != nullptr) {
+				// The writer waits for itself: with a timeout a console lets it run out. (A reader's: not measured.)
+				if ((rwlock->writer == self && !(has_timeout && ConsoleRuleApplies(ConsoleRule::RwlockTimedHeld))) ||
+				    RwlockFindReader(rwlock, self) != nullptr) {
 					unregister_writer_wait();
 					return KERNEL_ERROR_EDEADLK;
 				}
@@ -3273,7 +3383,7 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 				const bool already_reader = (RwlockFindReader(rwlock, self) != nullptr);
 				if ((rwlock->writer == nullptr &&
 				     (rwlock->waiting_writers == 0 || already_reader)) ||
-				    rwlock->writer == self) {
+				    (rwlock->writer == self && !(has_timeout && ConsoleRuleApplies(ConsoleRule::RwlockTimedHeld)))) {
 					RwlockAddReader(rwlock, self);
 					return OK;
 				}
@@ -3291,9 +3401,11 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 				                       ? remaining
 				                       : std::chrono::steady_clock::duration(
 				                             std::chrono::microseconds(SignalApcPollMicros())));
+				const Common::NoCancel no_cancel; // (no cancellation point in FreeBSD's library)
 				rwlock->cv.wait_for(lock, poll);
 			} else {
-				rwlock->cv.wait_for(lock, std::chrono::microseconds(SignalApcPollMicros()));
+				const Common::NoCancel no_cancel;
+				EndlessSleep(rwlock->cv, lock);
 			}
 		}
 
@@ -3378,7 +3490,7 @@ int KYTY_SYSV_ABI PthreadRwlockTryrdlock(PthreadRwlock* rwlock) {
 		std::lock_guard lock((*rwlock)->m);
 		const bool      already_reader = (RwlockFindReader(*rwlock, self) != nullptr);
 		if (((*rwlock)->writer == nullptr && ((*rwlock)->waiting_writers == 0 || already_reader)) ||
-		    (*rwlock)->writer == self) {
+		    ((*rwlock)->writer == self && !ConsoleRuleApplies(ConsoleRule::RwlockTryHeld))) {
 			RwlockAddReader(*rwlock, self);
 			return OK;
 		}
@@ -3389,6 +3501,11 @@ int KYTY_SYSV_ABI PthreadRwlockTryrdlock(PthreadRwlock* rwlock) {
 
 int KYTY_SYSV_ABI PthreadRwlockTrywrlock(PthreadRwlock* rwlock) {
 	PRINT_NAME();
+
+	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
+
+	rwlock = static_cast<PthreadRwlock*>(
+	    pthread_static_objects->CreateObject(rwlock, PthreadStaticObject::Type::Rwlock));
 
 	if (rwlock == nullptr) {
 		return KERNEL_ERROR_EINVAL;
@@ -3404,7 +3521,7 @@ int KYTY_SYSV_ABI PthreadRwlockTrywrlock(PthreadRwlock* rwlock) {
 	{
 		std::lock_guard lock((*rwlock)->m);
 		if ((*rwlock)->writer == self || RwlockFindReader(*rwlock, self) != nullptr) {
-			return KERNEL_ERROR_EDEADLK;
+			return ConsoleRuleApplies(ConsoleRule::RwlockTryHeld) ? KERNEL_ERROR_EBUSY : KERNEL_ERROR_EDEADLK;
 		}
 		if ((*rwlock)->writer == nullptr && (*rwlock)->reader_count == 0) {
 			(*rwlock)->writer       = self;
@@ -3476,11 +3593,9 @@ int KYTY_SYSV_ABI PthreadRwlockWrlock(PthreadRwlock* rwlock) {
 int KYTY_SYSV_ABI PthreadRwlockattrDestroy(PthreadRwlockattr* attr) {
 	PRINT_NAME();
 
-	if (attr == nullptr) {
+	if (attr == nullptr || *attr == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
-
-	EXIT_NOT_IMPLEMENTED(*attr == nullptr);
 
 	int result = pthread_rwlockattr_destroy(&(*attr)->p);
 
@@ -3512,7 +3627,7 @@ int KYTY_SYSV_ABI PthreadRwlockattrInit(PthreadRwlockattr* attr) {
 int KYTY_SYSV_ABI PthreadRwlockattrGettype(PthreadRwlockattr* attr, int* type) {
 	PRINT_NAME();
 
-	if (type == nullptr || attr == nullptr) {
+	if (type == nullptr || attr == nullptr || *attr == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
@@ -3524,7 +3639,7 @@ int KYTY_SYSV_ABI PthreadRwlockattrGettype(PthreadRwlockattr* attr, int* type) {
 int KYTY_SYSV_ABI PthreadRwlockattrSettype(PthreadRwlockattr* attr, int type) {
 	PRINT_NAME();
 
-	if (attr == nullptr) {
+	if (attr == nullptr || *attr == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
@@ -3536,11 +3651,9 @@ int KYTY_SYSV_ABI PthreadRwlockattrSettype(PthreadRwlockattr* attr, int type) {
 int KYTY_SYSV_ABI PthreadCondattrDestroy(PthreadCondattr* attr) {
 	PRINT_NAME();
 
-	if (attr == nullptr) {
+	if (attr == nullptr || *attr == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
-
-	EXIT_NOT_IMPLEMENTED(*attr == nullptr);
 
 	int result = pthread_condattr_destroy(&(*attr)->p);
 
@@ -3635,14 +3748,28 @@ int KYTY_SYSV_ABI PthreadCondDestroy(PthreadCond* cond) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	EXIT_NOT_IMPLEMENTED(*cond == nullptr);
+	auto* const gone = std::atomic_ref<PthreadCond>(*cond).load(std::memory_order_acquire);
+	if (!HasObject(gone)) {
+		// Nobody used it: nothing to free. Destroyed already: refused.
+		return gone == nullptr ? OK : KERNEL_ERROR_EINVAL;
+	}
 
 	int result = 0;
 
-	LOGF("\tcond destroy: %s, %d\n", (*cond)->name.c_str(), result);
+	LOGF("\tcond destroy: %s, %d\n", gone->name.c_str(), result);
 
-	delete *cond;
-	*cond = nullptr;
+	bool queued = false;
+	if (PthreadCond there = gone; !std::atomic_ref<PthreadCond>(*cond).compare_exchange_strong(there, reinterpret_cast<PthreadCond>(COND_DESTROYED))) {
+		return KERNEL_ERROR_EINVAL; // another thread was quicker
+	}
+	{
+		std::lock_guard lock(gone->m);
+		queued = !gone->waiters.empty();
+	}
+	// (destroyed under a thread nobody woke, the title's error: it is left to that thread)
+	if (!queued && !g_cond_places.Give(gone)) {
+		return DestroyedTwice();
+	}
 
 	switch (result) {
 		case 0: return OK;
@@ -3661,15 +3788,17 @@ static int PthreadCondInitNamed(PthreadCond* cond, const PthreadCondattr* attr, 
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	if (attr == nullptr) {
+	if (attr == nullptr || *attr == nullptr) {
 
 		attr = g_pthread_context->GetDefaultCondattr();
 	}
 
-	auto* new_cond = new PthreadCondPrivate {};
-
-	new_cond->name     = (name != nullptr ? name : "");
-	new_cond->clock_id = (*attr)->clock_id;
+	auto* new_cond = g_cond_places.Take();
+	{
+		std::lock_guard lock(new_cond->m);
+		new_cond->name     = (name != nullptr ? name : "");
+		new_cond->clock_id = (*attr)->clock_id;
+	}
 
 	int result = 0;
 
@@ -3775,6 +3904,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(usec);
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
+	CondWaitState state {cond_value, mutex_value, thread, thread_sequence, recurse};
 
 	if (usec == 0) {
 		result = ETIMEDOUT;
@@ -3790,7 +3920,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 			                            ? remaining
 			                            : std::chrono::steady_clock::duration(
 			                                  std::chrono::microseconds(SignalApcPollMicros())));
-			thread->cond_cv.wait_for(cond_lock, poll);
+			Common::SleepOrCancel([&] { thread->cond_cv.wait_for(cond_lock, poll); }, CondWaitCanceled, &state);
 
 			if (!ready()) {
 				cond_lock.unlock();
@@ -3869,6 +3999,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 	}
 
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
+	CondWaitState state {cond_value, mutex_value, thread, thread_sequence, recurse};
 
 	while (!ready()) {
 		const auto now = std::chrono::steady_clock::now();
@@ -3881,7 +4012,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 		                            ? remaining
 		                            : std::chrono::steady_clock::duration(
 		                                  std::chrono::microseconds(SignalApcPollMicros())));
-		thread->cond_cv.wait_for(cond_lock, poll);
+		Common::SleepOrCancel([&] { thread->cond_cv.wait_for(cond_lock, poll); }, CondWaitCanceled, &state);
 
 		if (!ready()) {
 			cond_lock.unlock();
@@ -3951,9 +4082,10 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 	}
 
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
+	CondWaitState state {cond_value, mutex_value, thread, thread_sequence, recurse};
 
 	while (!ready()) {
-		thread->cond_cv.wait_for(cond_lock, std::chrono::microseconds(SignalApcPollMicros()));
+		Common::SleepOrCancel([&] { EndlessSleep(thread->cond_cv, cond_lock); }, CondWaitCanceled, &state);
 		if (!ready()) {
 			cond_lock.unlock();
 			KernelPollPendingSignalsForCurrentThread();
@@ -4076,6 +4208,7 @@ int PthreadGetCurrentPriorityForKernel() {
 static void CleanupThread(void* arg) {
 	auto* thread = static_cast<Pthread>(arg);
 
+	SyncOnAddress::LeaveWaits(); // (canceled in one)
 	LibcInternalExt::RunThreadAtexitDestructors();
 
 	auto thread_dtors = g_pthread_context->GetThreadDtors();
@@ -4299,7 +4432,10 @@ int KYTY_SYSV_ABI PthreadJoin(Pthread thread, void** value) {
 	const auto native_thread = thread->p;
 	native_lock.Unlock();
 
-	int result = pthread_join(native_thread, value);
+	// Canceled here, the thread leaves the other one to be joined by somebody else.
+	int result = 0;
+	Common::SleepOrCancel([&] { result = pthread_join(native_thread, value); }, [](void* arg) { static_cast<std::mutex*>(arg)->unlock(); },
+	                      &thread->join_mutex);
 
 	if (PRINT_NAME_ENABLED) {
 		LOGF("\tthread join: %s, %d\n", thread->name.c_str(), result);
@@ -4385,7 +4521,7 @@ int KYTY_SYSV_ABI PthreadSetcancelstate(int state, int* old_state) {
 	switch (state) {
 		case 0: pstate = PTHREAD_CANCEL_ENABLE; break;
 		case 1: pstate = PTHREAD_CANCEL_DISABLE; break;
-		default: EXIT("unknown state: %d", state);
+		default: return KERNEL_ERROR_EINVAL;
 	}
 
 	int result = pthread_setcancelstate(pstate, old_state);
@@ -4406,33 +4542,26 @@ int KYTY_SYSV_ABI PthreadSetcancelstate(int state, int* old_state) {
 	return KERNEL_ERROR_EINVAL;
 }
 
+// The cancel type the calling thread set: 0 deferred, 2 asynchronous. Only recorded and reported back. The host thread stays
+// deferred: a host thread of the asynchronous type is canceled at any instruction, also where it holds one of Kyty's own locks
+// or the allocator's, and nothing would release that again (common/cancelWait.h).
+static thread_local int g_guest_cancel_type = 0;
+
 int KYTY_SYSV_ABI PthreadSetcanceltype(int type, int* old_type) {
 	PRINT_NAME();
 
-	int ptype = PTHREAD_CANCEL_DEFERRED;
-
-	switch (type) {
-		case 0: ptype = PTHREAD_CANCEL_DEFERRED; break;
-		case 2: ptype = PTHREAD_CANCEL_ASYNCHRONOUS; break;
-		default: EXIT("unknown type: %d", type);
+	if (type != 0 && type != 2) {
+		return KERNEL_ERROR_EINVAL;
 	}
-
-	int result = pthread_setcanceltype(ptype, old_type);
-
-	LOGF("\tthread setcanceltype: %d\n", result);
 
 	if (old_type != nullptr) {
-		switch (*old_type) {
-			case PTHREAD_CANCEL_DEFERRED: *old_type = 0; break;
-			case PTHREAD_CANCEL_ASYNCHRONOUS: *old_type = 2; break;
-			default: EXIT("unknown type: %d", *old_type);
-		}
+		*old_type = g_guest_cancel_type;
 	}
+	g_guest_cancel_type = type;
 
-	if (result == 0) {
-		return OK;
-	}
-	return KERNEL_ERROR_EINVAL;
+	LOGF("\tguest cancel type: %d (host thread stays deferred)\n", type);
+
+	return OK;
 }
 
 int KYTY_SYSV_ABI PthreadGetprio(Pthread thread, int* prio) {
@@ -4523,6 +4652,8 @@ void KYTY_SYSV_ABI PthreadTestcancel() {
 
 void KYTY_SYSV_ABI PthreadExit(void* value) {
 	PRINT_NAME();
+
+	SyncOnAddress::LeaveWaits(); // (called by a signal handler that interrupted one)
 
 #if defined(__x86_64__) || defined(_M_X64)
 	if (g_guest_entry_return_rsp != 0) {
@@ -4745,79 +4876,48 @@ int KYTY_SYSV_ABI KernelGettimezone(KernelTimezone* tz) {
 		return KERNEL_ERROR_EFAULT;
 	}
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	TIME_ZONE_INFORMATION tzi {};
-	const DWORD           result = GetTimeZoneInformation(&tzi);
-
-	tz->tz_minuteswest = tzi.Bias;
-	tz->tz_dsttime     = (result == TIME_ZONE_ID_UNKNOWN ? DST_NONE : DST_MET);
-#else
-	const std::time_t now = std::time(nullptr);
-	std::tm           local_tm {};
-	std::tm           utc_tm {};
-	localtime_r(&now, &local_tm);
-	gmtime_r(&now, &utc_tm);
-	const auto local = std::mktime(&local_tm);
-	const auto utc   = std::mktime(&utc_tm);
-
-	tz->tz_minuteswest = static_cast<int32_t>((utc - local) / 60);
-	tz->tz_dsttime     = (local_tm.tm_isdst > 0 ? DST_MET : DST_NONE);
-#endif
+	// Not what BSD's gettimeofday has there: a PS5 (13.40) set to US Eastern answered -300 and 60 in summer.
+	const auto offset = HostZone::At(static_cast<int64_t>(std::time(nullptr)));
+	tz->minutes_east     = offset.standard / 60;
+	tz->daylight_minutes = offset.daylight / 60;
 
 	return OK;
 }
 
-int KYTY_SYSV_ABI KernelConvertLocaltimeToUtc(int64_t  local_time, int64_t /*reserved*/,
-                                              int64_t* utc_time, KernelTimezone* timezone,
-                                              int32_t* dst_seconds) {
+// The two conversions. The record tells the offset at the converted moment, `daylight_amount` what the zone adds in summer
+// whatever the season: a title's own C library takes its _timezone and its daylight hour from them.
+static void WriteZoneRecord(int64_t utc_time, const HostZone::Offset& offset, KernelTimesec* record, uint32_t* daylight_amount) {
+	if (record != nullptr) {
+		*record = {.t = utc_time, .standard_sec = offset.standard, .daylight_sec = offset.daylight};
+	}
+	if (daylight_amount != nullptr) {
+		*daylight_amount = static_cast<uint32_t>(HostZone::DaylightAmount());
+	}
+}
+
+int KYTY_SYSV_ABI KernelConvertLocaltimeToUtc(int64_t local_time, int32_t isdst, int64_t* utc_time,
+                                              KernelTimesec* record, uint32_t* daylight_amount) {
 	// Hot path in Unity's time/date code.
 
-	if (timezone == nullptr) {
-		return KERNEL_ERROR_EINVAL;
-	}
-
-	KernelTimezone local_timezone {};
-	auto           ret = KernelGettimezone(&local_timezone);
-	if (ret != OK) {
-		return ret;
-	}
-
-	const auto dst_sec = GetDstSeconds();
-	*timezone          = local_timezone;
-
+	const auto offset = HostZone::AtLocal(local_time, isdst);
+	const auto utc    = local_time - offset.Total();
 	if (utc_time != nullptr) {
-		*utc_time = local_time + static_cast<int64_t>(local_timezone.tz_minuteswest) * 60 - dst_sec;
+		*utc_time = utc;
 	}
-	if (dst_seconds != nullptr) {
-		*dst_seconds = dst_sec;
-	}
+	WriteZoneRecord(utc, offset, record, daylight_amount);
 
 	return OK;
 }
 
 int KYTY_SYSV_ABI KernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_time,
-                                              KernelTimesec* st, uint64_t* dst_sec) {
+                                              KernelTimesec* record, uint32_t* daylight_amount) {
 	// Hot path in Unity's time/date code.
 
-	KernelTimezone tz {};
-	auto           ret = KernelGettimezone(&tz);
-	if (ret != OK) {
-		return ret;
-	}
-
-	const auto dst  = static_cast<int64_t>(GetDstSeconds());
-	const auto west = static_cast<int64_t>(tz.tz_minuteswest) * 60;
+	const auto offset = HostZone::At(utc_time);
 	if (local_time != nullptr) {
-		*local_time = utc_time - west + dst;
+		*local_time = utc_time + offset.Total();
 	}
-	if (st != nullptr) {
-		st->t        = utc_time;
-		st->west_sec = static_cast<uint32_t>(-west);
-		st->dst_sec  = static_cast<uint32_t>(dst);
-	}
-	if (dst_sec != nullptr) {
-		*dst_sec = static_cast<uint64_t>(dst);
-	}
+	WriteZoneRecord(utc_time, offset, record, daylight_amount);
 
 	return OK;
 }
@@ -5055,8 +5155,11 @@ int KYTY_SYSV_ABI pthread_once(void* once_control, void(KYTY_SYSV_ABI* init_rout
 				case PTHREAD_ONCE_WAIT:
 					once->state = PTHREAD_ONCE_WAIT;
 					while (once->state == PTHREAD_ONCE_WAIT) {
-						g_pthread_once_cv.wait_for(
-						    lock, std::chrono::microseconds(LibKernel::SignalApcPollMicros()));
+						{
+							const Common::NoCancel no_cancel;
+							g_pthread_once_cv.wait_for(
+							    lock, std::chrono::microseconds(LibKernel::SignalApcPollMicros()));
+						}
 						if (once->state == PTHREAD_ONCE_WAIT) {
 							lock.unlock();
 							LibKernel::KernelPollPendingSignalsForCurrentThread();
@@ -5070,7 +5173,17 @@ int KYTY_SYSV_ABI pthread_once(void* once_control, void(KYTY_SYSV_ABI* init_rout
 	}
 
 run_init:
-	init_routine();
+	// pthread_once is no cancellation point, but the routine may have some: canceled there, it counts as not run.
+	Common::SleepOrCancel(
+	    [&] { init_routine(); },
+	    [](void* arg) {
+		    {
+			    std::lock_guard lock(g_pthread_once_mutex);
+			    static_cast<PthreadOnce*>(arg)->state = PTHREAD_ONCE_NEEDS_INIT;
+		    }
+		    g_pthread_once_cv.notify_all();
+	    },
+	    once);
 
 	{
 		std::lock_guard lock(g_pthread_once_mutex);
@@ -5128,28 +5241,11 @@ int KYTY_SYSV_ABI pthread_setcancelstate(int state, int* old_state) {
 	return POSIX_PTHREAD_CALL(LibKernel::PthreadSetcancelstate(state, old_state));
 }
 
-// Cancel type this guest thread set through the Posix export (2dEhvvjlq30, registered only with
-// KYTY_POSIX_SETCANCELTYPE=1): 0 deferred (the POSIX default), 2 asynchronous. Only recorded and reported back:
-// the host thread stays PTHREAD_CANCEL_DEFERRED, so PthreadCancel never interrupts HLE code asynchronously (for
-// example while it holds the malloc lock or another lock that a cancel would never release). The libkernel export
-// (sCJd99Phct0, PthreadSetcanceltype) still sets the host type, as before the port; this record does not see it.
-static thread_local int g_guest_cancel_type = 0;
-
+// Registered only with KYTY_POSIX_SETCANCELTYPE=1.
 int KYTY_SYSV_ABI pthread_setcanceltype(int type, int* old_type) {
 	PRINT_NAME();
 
-	if (type != 0 && type != 2) {
-		return POSIX_EINVAL;
-	}
-
-	if (old_type != nullptr) {
-		*old_type = g_guest_cancel_type;
-	}
-	g_guest_cancel_type = type;
-
-	LOGF("\tguest cancel type: %d (host thread stays deferred)\n", type);
-
-	return 0;
+	return POSIX_PTHREAD_CALL(LibKernel::PthreadSetcanceltype(type, old_type));
 }
 
 int KYTY_SYSV_ABI pthread_setprio(LibKernel::Pthread thread, int prio) {
@@ -5185,12 +5281,16 @@ void KYTY_SYSV_ABI pthread_yield() {
 	LibKernel::PthreadYield();
 }
 
-// The numeric bounds of the priorities, which run from 256 (highest) to 767 (lowest).
+// The numeric bounds of the priorities, which run from 256 (highest) to 767 (lowest), for the two policies there are.
 int KYTY_SYSV_ABI sched_get_priority_max(int policy) {
 	PRINT_NAME();
 
 	LOGF("\t policy = %d\n", policy);
 
+	if (!LibKernel::IsGuestPolicy(policy)) {
+		*GetErrorAddr() = POSIX_EINVAL;
+		return -1;
+	}
 	return 767;
 }
 
@@ -5199,6 +5299,10 @@ int KYTY_SYSV_ABI sched_get_priority_min(int policy) {
 
 	LOGF("\t policy = %d\n", policy);
 
+	if (!LibKernel::IsGuestPolicy(policy)) {
+		*GetErrorAddr() = POSIX_EINVAL;
+		return -1;
+	}
 	return 256;
 }
 
@@ -5525,6 +5629,10 @@ int KYTY_SYSV_ABI pthread_mutexattr_settype(LibKernel::PthreadMutexattr* attr, i
 	PRINT_NAME();
 
 	return POSIX_PTHREAD_CALL(LibKernel::PthreadMutexattrSettype(attr, type));
+}
+
+int KYTY_SYSV_ABI pthread_mutexattr_gettype(const LibKernel::PthreadMutexattr* attr, int* type) {
+	return POSIX_PTHREAD_CALL(LibKernel::PthreadMutexattrGettype(attr, type));
 }
 
 int KYTY_SYSV_ABI pthread_mutexattr_setprotocol(LibKernel::PthreadMutexattr* attr, int protocol) {

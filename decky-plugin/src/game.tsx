@@ -30,7 +30,6 @@ import {
   setAudio,
   setGameHdr,
   setLanguage,
-  setNativeRt,
   setPatch,
   setPresentMode,
   setRenderResolution,
@@ -564,7 +563,7 @@ function SettingsTab(props: {
     const defHeight = !table && presetHeight === game.rr_ps5 ? 0 : presetHeight;
     const shown = kind === "default" ? (defHeight ? "fixed" : "game") : kind;
     // HLX's target: its output height when set below 4K (Ghost of Yotei), else 4K. Heights above it are not offered.
-    const target = hlx && table && (game.output === "1800" || game.output === "1440") ? Number(game.output) : 2160;
+    const target = hlx && table && game.outputs_hlx.includes(game.output) ? Number(game.output) : 2160;
     const heights = game.rr_heights.filter((h) => h <= target).sort((a, b) => b - a); // (large to small, for firstHeight)
     const heightLabel = (h: number) => {
       const dlss = hlx && !step ? dlssName(h, target) : "";
@@ -824,17 +823,6 @@ function SettingsTab(props: {
         selectedOption={game.hdr}
         onChange={(option) => apply({ hdr: option.data }, () => setGameHdr(game.title_id, option.data))}
       />
-      {game.rt_available && (
-        <ToggleField
-          label="Ray tracing"
-          description={
-            "The game's ray-traced effects, which its defaults turn on. Off saves GPU time and memory. " +
-            "Applies from the game's next start"
-          }
-          checked={game.rt}
-          onChange={(on) => apply({ rt: on }, () => setNativeRt(game.title_id, on))}
-        />
-      )}
       <Action
         label="Flags"
         description="Kyty's switches for this game, over the ones for every game and the game's defaults"

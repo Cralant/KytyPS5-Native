@@ -387,11 +387,12 @@ bool BbWriteManifest(const char* ev, const char* reason, int pid, double gpu_dea
 		b.Add("label=%llx 1 %s W watch (X = W - 0x20)\n", static_cast<unsigned long long>(w[i]), cur);
 	}
 	for (uint32_t i = 0; i < label_count; i++) {
-		char cur[16] = "?";
+		char cur[20] = "?";
 		if (labels[i].read_ok) {
-			std::snprintf(cur, sizeof(cur), "%x", labels[i].current);
+			std::snprintf(cur, sizeof(cur), "%llx", static_cast<unsigned long long>(labels[i].current));
 		}
-		b.Add("label=%llx %x %s %s\n", static_cast<unsigned long long>(labels[i].addr), labels[i].expected, cur, labels[i].what);
+		b.Add("label=%llx %llx %s %s\n", static_cast<unsigned long long>(labels[i].addr),
+		      static_cast<unsigned long long>(labels[i].expected), cur, labels[i].what);
 	}
 	char ww[512] = "";
 	(void)WwatchFilePath(ww, sizeof(ww));

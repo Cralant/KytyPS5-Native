@@ -10,7 +10,7 @@
 import { ButtonItem, DialogControlsSection, DialogControlsSectionHeader, DropdownItem, Field, Tabs, useParams } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { Flags, getFlags, getGame, hlxSkipClear, setFlag, toast } from "./api";
-import { FLAG_TABS, Flag, Opt } from "./flagcatalog";
+import { FLAG_TABS, Flag, Opt, SCREEN_NEEDS } from "./flagcatalog";
 import catalog from "./imageOptions.json"; // (its "titles": the names of the titles a gate lists)
 import { Screen, Scroll } from "./page";
 
@@ -76,16 +76,17 @@ function Row(props: { flag: Flag; flags: Flags; titleId: string; disabled: boole
   const offered = flag.opts.filter(([, , needs]) => supported(flags, needs));
   const opts: Opt[] = value && !offered.some(([v]) => v === value) ? [...offered, [value, labelOf(flag, value) === value ? `${value} (set by hand)` : labelOf(flag, value)]] : offered;
   const td = game ? flags.title_defaults?.[flag.name] : undefined;
+  const lacking = flag.screen && flags.screen?.[flag.screen] === false ? SCREEN_NEEDS[flag.screen] : "";
   return (
     <DropdownItem
       label={flag.label}
-      description={`${flag.desc}.${game ? "" : appliesTo(flag, flags)} ${flag.name}`}
+      description={`${lacking && `${lacking}. `}${flag.desc}.${game ? "" : appliesTo(flag, flags)} ${flag.name}`}
       rgOptions={[
         { data: "", label: inherited(flag, flags, game) },
         ...opts.map(([data, label]) => ({ data, label: data === td ? `${label} (this game's default)` : label })),
       ]}
       selectedOption={value}
-      disabled={props.disabled || (!value && !withOn(flag, flags, game))}
+      disabled={props.disabled || (!value && (!!lacking || !withOn(flag, flags, game)))}
       onChange={(o) => props.change(flag.name, o.data || null)}
     />
   );

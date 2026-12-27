@@ -6,10 +6,6 @@ file(GLOB common_src CONFIGURE_DEPENDS
 
 file(GLOB_RECURSE common_headers CONFIGURE_DEPENDS "*.h")
 
-if(KYTY_CLANG_CL)
-	set_source_files_properties(${common_src} PROPERTIES COMPILE_FLAGS "-Wno-pragma-pack")
-endif()
-
 add_library(common STATIC ${common_src} ${common_headers})
 
 set(localization_dir "${PROJECT_SOURCE_DIR}/assets/localization")
@@ -29,7 +25,6 @@ target_include_directories(common
 	PUBLIC ${KYTY_SOURCE_DIR}
 	PRIVATE
 		${CMAKE_CURRENT_BINARY_DIR}
-		${KYTY_THIRD_PARTY_DIR}/cpuinfo/include
 )
 
 target_link_libraries(common
@@ -37,7 +32,6 @@ target_link_libraries(common
 		fmt::fmt
 		Tracy::TracyClient
 	PRIVATE
-		cpuinfo
 		kyty_git_version
 		spdlog::spdlog
 		ZArchive::zarchive
@@ -46,10 +40,6 @@ target_link_libraries(common
 if(KYTY_PKG_ENABLED)
 	target_link_libraries(common PRIVATE kyty_kraken_lib)
 	target_compile_definitions(common PUBLIC KYTY_ENABLE_PKG=1)
-endif()
-if(APPLE)
-	# hostStats.cpp reads GPU utilization from the IOAccelerator registry entries.
-	target_link_libraries(common PRIVATE "-framework CoreFoundation" "-framework IOKit")
 endif()
 
 get_property(inc_headers TARGET common PROPERTY INCLUDE_DIRECTORIES)

@@ -131,6 +131,9 @@ struct EffectsPass {
 	uint32_t user_data = 0; // the pair of registers with the table's address
 	uint32_t bytes     = 0; // of the table
 	uint32_t scene     = 0; // the offset of the scene's descriptor in it: the TAA's result
+	// Where the registers have the address of a small table of pointers instead, one of them to this one: its size, and the pointer's offset in it. 0: they do not.
+	static constexpr uint32_t kMostRoot = 64;
+	uint32_t root_bytes = 0, pointer = 0;
 };
 struct LastPass {
 	LastPassShader                sdr;

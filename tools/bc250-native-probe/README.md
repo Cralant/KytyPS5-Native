@@ -51,6 +51,20 @@ IN.bin OUT.bin NUM_VGPRS` applies the native_gpu shader patcher
 shader allocates (the stubs use `v[NUM_VGPRS]` as scratch for the literal/DPP/aliasing forms) and
 it prints the minimum `--vgprs` the patched blob needs.
 
+`sample_adjust_probe.py` (one compute job per case through `integer_patch_probe`, no game running) asks two things. `texels`
+reads a 64 x 4 texture the CPU wrote with plain loads and with `image_load`, and looks at a shader's stores from the CPU. `control`
+does that and checks ordinary bilinear samples against the filtered texels; every other step runs it first. `adjust`: do 0xa0 and 0xa5, the PS5's
+sample opcodes with the adjustment flag, give what 0x20 and 0x25 give, with bits 12-29 of S# dword 3 clear and set. `loads` and
+`loads-align`: what dword, dwordx2, dwordx4, short and byte loads read at every byte offset, in Linux's alignment mode and in
+DWORD mode (`PROBE_ALIGN=1`, which needs kernel patch 0041). `danger FORM` runs one form from 0xa8 up, on which a title hung the
+gfx ring: **it may hang the board**, needs `SAMPLE_ADJUST_I_KNOW=1` and runs last, one form per run. `build DIR` only assembles.
+
+2026-12-27, kernel 7.3.9-1.517, wave32 and wave64: `texels` and `control` exact (no difference at all). 0xa0 gives what 0x20 gives and
+0xa5 what 0x25 gives in every case, 64 lanes of 64, on both textures, with bits 12-29 of S# dword 3 clear and set. Limits: one 2D texture
+format, one mip, bilinear, a compute shader; no LOD, gradients or anisotropy. Loads (buffer and global alike): Linux's mode reads the exact
+bytes at every offset. DWORD mode reads the dword below for dword, dwordx2 and dwordx4, the even address below for shorts, and bytes as
+they are. `danger` was not run: those forms are rewritten by default (`KYTY_NATIVE_GPU_SAMPLE_ADJUST`), so no answer would change anything.
+
 ## Probes
 
 | Probe | What it checks |

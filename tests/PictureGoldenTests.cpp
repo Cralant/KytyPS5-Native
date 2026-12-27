@@ -831,7 +831,13 @@ struct CompositeDraw {
 		if (const auto& e = p.last_pass->effects; e.shader != 0) {
 			effects_ps    = Shader(9, e.shader);
 			effects_table = Block(e.bytes);
-			effects_ud.Set(e.user_data, &effects_table, 8);
+			uint64_t named = effects_table;
+			if (e.root_bytes != 0) { // by way of a table of pointers
+				named = Block(e.root_bytes);
+				for (uint32_t i = 0; i < e.root_bytes; i += 8) Poke<uint64_t>(named + i, 0x20000u + i);
+				Poke(named + e.pointer, effects_table);
+			}
+			effects_ud.Set(e.user_data, &named, 8);
 			for (uint32_t i = 0; i < e.bytes; i += 4) Poke<uint32_t>(effects_table + i, 0x1000u + i);
 		}
 		for (uint32_t i = 0; i < 64; i++) Poke<uint32_t>(constants + i * 4u, 0x3f000000u + i);
@@ -849,11 +855,12 @@ struct CompositeDraw {
 	void Effects() {
 		if (effects_ps == 0 || !has_effects) return;
 		Poke(effects_table + Inside::Profile().last_pass->effects.scene, effects_read ? *effects_read : taa->output);
-		uint32_t    pair  = 0;
-		uint64_t    table_va = 0;
-		const auto& seen  = readable ? effects_ud : Nowhere();
-		if (Answer("gives the pass that adds the effects the raw scene", NU::TakeEffectsPass(effects_ps, seen.r, seen.have, &pair, &table_va))) {
-			Line("  its user data %u: %s", pair, InControl(table_va).c_str());
+		NU::EffectsDraw effects;
+		const auto&     seen = readable ? effects_ud : Nowhere();
+		if (Answer("gives the pass that adds the effects the raw scene", NU::TakeEffectsPass(effects_ps, seen.r, seen.have, &effects))) {
+			Line("  its user data %u: %s", effects.user_data, InControl(effects.table).c_str());
+			if (effects.images_of != 0) Line("  it reads the upscaler's image of TAA run %llu%s", static_cast<unsigned long long>(effects.images_of),
+			                                 Inside::WaitsFor(Picture::Upscale::ImageWork::EffectsDraw, effects.images_of) ? "" : ", AND NO STOP WAITS FOR IT");
 		}
 	}
 	bool Draw(uint64_t n) {
@@ -1183,6 +1190,21 @@ void CompositeNotDrawnYet() {
 	g.Play(62, "the first last pass");
 	g.Play(63, "the helper is asked for");
 }
+void CompositePassGoesMissing() { // (a menu without it, or the game now draws one that the profile does not know)
+	CompositeGame g;
+	g.Start();
+	g.Play(61, "upscaled");
+	for (uint64_t n = 62; n < 64; n++) {
+		NextFrame();
+		Unrecorded([&] { g.taa.Dispatch(n); });
+	}
+	NextFrame();
+	Step(FrameName(64, "TAA, the third in a row without a last pass"), [&] { g.taa.Dispatch(64); });
+	NextFrame();
+	Step(FrameName(65, "TAA, the game keeps it now"), [&] { g.taa.Dispatch(65); });
+	g.Play(66, "the last pass is back");
+	g.Play(67, "upscaled again");
+}
 void CompositeComputeRing() {
 	CompositeGame g;
 	g.Start();
@@ -1207,6 +1229,20 @@ void CompositeFollows() {
 		});
 	}
 	small.Play(91, "the 30th in a row: the route takes that size");
+}
+void CompositeFollowsAboveOutput() { // (an output of 1080 lines: an upscaler makes no picture smaller)
+	CompositeGame g(1280, 720);
+	g.Start();
+	g.Play(61, "720 lines, upscaled to the output chosen");
+	CompositeGame larger(2560, 1440);
+	for (uint64_t n = 62; n < 91; n++) {
+		NextFrame();
+		Unrecorded([&] {
+			larger.taa.Dispatch(n);
+			larger.draw.Draw(n);
+		});
+	}
+	larger.Play(91, "1440 lines for the 30th time: the route takes that size");
 }
 void CompositeOtherSize(void (*then)(CompositeGame&)) {
 	CompositeGame g;
@@ -1241,6 +1277,23 @@ void CompositeRoots() {
 }
 
 // Two sizes written before the start, one for each of the game's display modes: the route follows the mode.
+// A TAA that applies the exposure: the pass that adds the effects gets a copy of the raw scene that has it.
+void CompositeEffectsExposed() {
+	g_mode_table.status     = 1;
+	g_mode_table.width      = 1920;
+	g_mode_table.height     = 1080;
+	g_mode_table.every_mode = true;
+	CompositeGame g(1920, 1080);
+	g.taa.exposure = 1.25f;
+	g.Start();
+	g.Play(61, "the first one with a helper");
+	g.Play(62, "the next one");
+	g.draw.has_effects = false;
+	g.Play(63, "without that pass: the resolved scene, without jitter");
+	CompositeGame hdr(1920, 1080, true);
+	hdr.taa.exposure = 1.25f;
+	hdr.Play(64, "the last pass for HDR");
+}
 void CompositeTwoSizes() {
 	g_mode_table.status     = 1;
 	g_mode_table.width      = 1920;
@@ -2033,7 +2086,7 @@ const std::vector<Case>& Cases() {
 		const Env packets = With(t, {"KYTY_NATIVE_PSSR=hlx-hdr"});
 		const Env old     = {"KYTY_UPSCALER_PROFILE=@old/PPSA38500-01.002.001-4a8b2d1dc72d.json",
 		                     "KYTY_UPSCALER_CALIBRATION=@profiles/PPSA38500-01.002.001-4a8b2d1dc72d.calibration.json"};
-		const Env fsr3 = {"KYTY_UPSCALER=fsr3"}, guides = {"KYTY_FRAMEGEN=fsr3"}, at_1440 = {"KYTY_UPSCALE_OUTPUT=1440"};
+		const Env fsr3 = {"KYTY_UPSCALER=fsr3"}, guides = {"KYTY_FRAMEGEN=fsr3"}, at_1440 = {"KYTY_UPSCALE_OUTPUT=1440"}, at_1080 = {"KYTY_UPSCALE_OUTPUT=1080"};
 		const Env full = {"KYTY_UPSCALER_FIT=0"}; // images for the largest size, where they would grow or start again for the frames of a case
 		const Env chosen = With(fsr3, {"KYTY_UPSCALE_PRESET=quality"});
 		// a helper that is there already
@@ -2043,6 +2096,7 @@ const std::vector<Case>& Cases() {
 		    {"pssr_output_1440", "an output of 1440 lines, stretched", table, With(With(planned, {"KYTY_NATIVE_PSSR=hlx-hdr"}), With(fsr3, at_1440)),
 		     PssrOneFrame, true},
 		    {"pssr_output_1440_no_plan", "the same setting without a render preset plan", table, With(packets, With(fsr3, at_1440)), PssrOneFrame, true},
+		    {"pssr_output_1080", "an output of 1080 lines, stretched", table, With(packets, With(fsr3, at_1080)), PssrOneFrame, true},
 		    {"pssr_menu", "what the menu says of the route in Pro mode", table, With(packets, fsr3), PssrMenu, true},
 		    {"pssr_plain", "the game's own upscaler chosen", table, packets, PssrOwn, true},
 		    {"pssr_linear", "plain scaling as a mode of its own", table, With(t, With(fsr3, {"KYTY_NATIVE_PSSR=linear"})), PssrLinear, true},
@@ -2088,6 +2142,7 @@ const std::vector<Case>& Cases() {
 		    {"fsr3_misfit_stand_in", "an image does not fit, and the game's FSR 3 has no memory", own_fsr3, With(o, chosen), Fsr3MisfitStandIn},
 		    {"fsr3_misfit_lasts", "no frame fits: the player is told", own_fsr3, With(o, With(chosen, full)), Fsr3MisfitLasts},
 		    {"fsr3_output_1440", "an output of 1440 lines, stretched", own_fsr3, With(o, With(chosen, at_1440)), Fsr3Scaled},
+		    {"fsr3_output_1080", "an output of 1080 lines, stretched", own_fsr3, With(o, With(chosen, at_1080)), Fsr3Scaled},
 		    {"fsr3_fitted", "images that grow", own_fsr3, With(o, fsr3), Fsr3Fitted},
 		    {"fsr3_fit_between", "a frame that fits among those that do not", own_fsr3, With(o, fsr3), Fsr3FitBetween},
 
@@ -2118,10 +2173,15 @@ const std::vector<Case>& Cases() {
 		    {"composite_turns", "turns with the game's own upscaler", table, With(planned, With(fsr3, With(guides, {"KYTY_NATIVE_UPSCALER_AB=0.02"}))),
 		     CompositeTurns},
 		    {"composite_not_drawn_yet", "the start waits for the first last pass", table, With(planned, fsr3), CompositeNotDrawnYet},
+		    {"composite_pass_missing", "the last pass is not drawn any more for a while", table, With(planned, fsr3), CompositePassGoesMissing},
 		    {"composite_calibrating", "a TAA whose measurement ends while the game runs", table, With(planned, With(fsr3, guides)), CompositeCalibrating, false, true},
 		    {"composite_compute_ring", "a TAA on a compute ring", table, With(planned, fsr3), CompositeComputeRing},
 		    {"composite_hdr_guides", "HDR with frame generation", table, With(planned, With(fsr3, guides)), CompositeHdrGuides},
 		    {"composite_output_1440", "the helper's picture at 1440 lines", table, With(planned, With(fsr3, at_1440)), CompositeOneFrame},
+		    {"composite_output_1080", "720 lines rendered, the helper's picture at 1080", table,
+		     With(With(t, {"KYTY_UPSCALE_PRESET=ultra_performance", "KYTY_RENDER_PRESET_PATCH=@profiles/PPSA38500-01.002.001-render-ultra_performance.json"}),
+		          With(fsr3, at_1080)), CompositeFollowsAboveOutput},
+		    {"composite_output_below_render", "1080 lines asked for where 1440 are rendered: 4K stays", table, With(planned, With(fsr3, at_1080)), CompositeOneFrame},
 		    {"composite_no_early_guides", "depth and motion not copied at the TAA: refused", table, With(planned, With(fsr3, {"KYTY_HLX_EARLY_GUIDES=0"})),
 		     CompositeOneFrame},
 		    {"composite_late_guides", "the same where it is allowed: copied at the composite", table,
@@ -2145,6 +2205,7 @@ const std::vector<Case>& Cases() {
 		    {"composite_old_profile", "a profile from an older Kyty: no mask, no camera, looser checks", table,
 		     With(With(old, {planned[1], planned[2]}), fsr3), CompositeOldProfile},
 		    {"composite_roots", "a composite read through a root of pointers", roots, With(r, With(fsr3, {"KYTY_UPSCALER_RR_COMPOSITE=1"})), CompositeRoots},
+		    {"composite_effects_exposed", "the TAA applies an exposure, and the glow is made from its result", roots, With(r, With(fsr3, {"KYTY_UPSCALER_RR_COMPOSITE=1"})), CompositeEffectsExposed},
 		    {"composite_two_sizes", "the render size follows the display mode", roots, With(r, With(fsr3, {"KYTY_UPSCALER_RR_COMPOSITE=1"})), CompositeTwoSizes},
 
 		    {"raster", "a TAA that is a draw", draw, With(d, fsr3), Raster},

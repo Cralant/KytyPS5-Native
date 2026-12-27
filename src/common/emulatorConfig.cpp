@@ -118,22 +118,6 @@ bool Ps5ProEnabled() {
 	return g_config->pro_enabled;
 }
 
-PssrUpscaler GetPssrUpscaler() {
-	return g_config->pssr_upscaler;
-}
-
-const std::filesystem::path& GetDlssFolder() {
-	return g_config->dlss_folder;
-}
-
-uint32_t GetDlssPreset() {
-	return g_config->dlss_preset;
-}
-
-const std::filesystem::path& GetFsrFolder() {
-	return g_config->fsr_folder;
-}
-
 bool AmdCpuEnabled() {
 	return g_config->amd_cpu_enabled;
 }
@@ -187,22 +171,6 @@ bool PsnEmulationEnabled() {
 	return on || g_config->psn_emulation_enabled;
 }
 
-bool ShaderValidationEnabled() {
-	return g_config->shader_validation_enabled;
-}
-
-bool ShaderCacheEnabled() {
-	return g_config->shader_cache_enabled;
-}
-
-LogDirection GetShaderLogDirection() {
-	return g_config->shader_log_direction;
-}
-
-std::filesystem::path GetShaderLogFolder() {
-	return g_config->shader_log_folder;
-}
-
 bool CommandBufferDumpEnabled() {
 	return g_config->command_buffer_dump_enabled;
 }
@@ -227,56 +195,8 @@ bool ProfilerEnabled() {
 	return g_config->profiler_enabled;
 }
 
-bool SpirvDebugPrintfEnabled() {
-	return g_config->spirv_debug_printf_enabled;
-}
-
-bool GpuAssistedValidationEnabled() {
-	return g_config->gpu_assisted_validation_enabled && g_config->vulkan_validation_enabled;
-}
-
 bool RenderDocEnabled() {
 	return g_config->renderdoc_enabled;
-}
-
-bool ReadbackLinearImagesEnabled() {
-	return g_config->readback_linear_images;
-}
-
-bool ReadbackTiledImagesEnabled() {
-	return g_config->readback_tiled_images;
-}
-
-bool ReadbackStorageImagesEnabled() {
-	return g_config->readback_storage_images;
-}
-
-bool SyncRawImageBuffersEnabled() {
-	return g_config->sync_raw_image_buffers;
-}
-
-uint32_t GetFlushDraws() {
-	return g_config->flush_draws;
-}
-
-bool TessellationEnabled() {
-	return g_config->tessellation_enabled;
-}
-
-bool OcclusionQueriesEnabled() {
-	return g_config->occlusion_queries_enabled;
-}
-
-bool RelaxedShaderFloatEnabled() {
-	return g_config->relaxed_shader_float;
-}
-
-bool NativeRtEnabled() {
-	return g_config->native_rt;
-}
-
-bool LodStatsEnabled() {
-	return g_config->lod_stats_enabled;
 }
 
 bool TrophyEnabled() {

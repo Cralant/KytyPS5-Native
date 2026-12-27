@@ -1,0 +1,31 @@
+# Rows we answer differently from the console today, each with its gap and the reason. When a fix makes a row right, the
+# test fails until its line here is gone. A row that must stay different says "on purpose".
+# G328 is the gap of this test itself.
+#
+# row | gap | reason
+
+# ---- User and system service ----
+dialog-initialize-again | G345 | on purpose: refused there with 0x80b80002; PPSA07631, 05754, 10112, 12544 and 38500 give something up when it fails, and which call comes first is not known
+
+# ---- Network ----
+netctl-check-calls-nobody | G342 | on purpose: a new callback is told the state at the first check; a title may learn it only there
+
+# ---- Sound jobs ----
+ajm-register-3 | G345 | on purpose: Kyty has no decoder for this codec and says so; the console has one
+
+# ---- Kernel: locks ----
+mutex-4-trylock-by-its-holder | G331 | EINVAL there for an adaptive mutex, EBUSY here; right with KYTY_KERNEL_CONSOLE_RULES=1
+gone-condition-signal | G330 | a destroyed condition is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+gone-condition-destroy-again | G330 | a destroyed condition is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+gone-rwlock-tryrdlock | G330 | a destroyed lock is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+gone-rwlock-destroy-again | G330 | a destroyed lock is made new by the next call; right with KYTY_KERNEL_CONSOLE_RULES=1
+writer-timedwrlock | G331 | ETIMEDOUT after the wait there, EDEADLK at once here; right with KYTY_KERNEL_CONSOLE_RULES=1
+writer-timedrdlock | G331 | ETIMEDOUT after the wait there, succeeds here; right with KYTY_KERNEL_CONSOLE_RULES=1
+attribute-default-stack | G331 | on purpose: part of our own code runs on a title's stack, 64 KiB would be too small
+
+# ---- Kernel: the rest ----
+event-all-in-order | G331 | events are reported in the order they were triggered there, in the order they were added here; right with KYTY_KERNEL_CONSOLE_RULES=1
+event-one-first | G331 | events are reported in the order they were triggered there, in the order they were added here; right with KYTY_KERNEL_CONSOLE_RULES=1
+
+# ---- Command buffers ----
+command-write-address-record | G328 | on purpose: we keep the commands in a list of our own, the buffer only shows how full it is

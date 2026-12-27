@@ -56,16 +56,13 @@ struct AgcStartState {
 	uint32_t                                   version = 0;
 };
 AgcStartState AgcStartStateDefaults(uint32_t ver);
-// True for the default context table AgcDcbContextStateOp loads (a clear, a push then clear).
-bool AgcIsDefaultContextTable(const void* table);
-// True for an address inside the SH and UCONFIG default tables AgcDcbResetQueue loads (ops 2, 4 and 0x800).
-bool AgcIsResetTable(const void* table);
 // The version the title passed to AgcInit, UINT32_MAX before it did.
 uint32_t AgcRegisterDefaultsVersion();
 
 int KYTY_SYSV_ABI   AgcInit(uint32_t* state, uint32_t ver);
 void* KYTY_SYSV_ABI AgcGetRegisterDefaults2(uint32_t ver);
 void* KYTY_SYSV_ABI AgcGetRegisterDefaults2Internal(uint32_t ver);
+int KYTY_SYSV_ABI   AgcGetDefaultCxStateFlat(uint32_t* out, uint32_t first, uint32_t end, uint32_t instance);
 int KYTY_SYSV_ABI   AgcCreateShader(Shader** dst, void* header, const volatile void* code);
 int KYTY_SYSV_ABI   AgcGetFusedShaderSize(SizeAlign* dst, const Shader* front,
                                                  const Shader* back);
@@ -95,6 +92,12 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMapping(ShaderRegister* regs, const Shader
                                               const Shader* ps);
 int KYTY_SYSV_ABI AgcCreateInterpolantMapping2(ShaderRegister* regs, const Shader* gs,
                                                const Shader* ps);
+int KYTY_SYSV_ABI AgcUpdateInterpolantMapping(ShaderRegister* regs, const Shader* gs, const Shader* ps);
+int KYTY_SYSV_ABI AgcUpdateInterpolantMapping2(ShaderRegister* regs, const Shader* gs, const Shader* ps);
+int KYTY_SYSV_ABI AgcCreateInterpolantMappingFlat(ShaderRegister* regs, const Shader* gs, const Shader* ps);
+int KYTY_SYSV_ABI AgcUpdateInterpolantMappingFlat(ShaderRegister* regs, const Shader* gs, const Shader* ps);
+int KYTY_SYSV_ABI AgcLinkShaders(ShaderRegister* cx_regs, ShaderRegister* uc_regs, const void* reserved, const Shader* gs,
+                                 const Shader* ps, uint32_t prim_type);
 int KYTY_SYSV_ABI AgcGetDataPacketPayloadAddress(uint32_t** addr, uint32_t* cmd, int type);
 int KYTY_SYSV_ABI AgcGetDataPacketPayloadRange(MemoryRange* range, uint32_t* cmd, int type);
 int KYTY_SYSV_ABI AgcWriteDataPatchSetAddressOrOffset(uint32_t* cmd, uint64_t address_or_offset);
@@ -102,7 +105,14 @@ int KYTY_SYSV_ABI AgcJumpPatchSetTarget(uint32_t* cmd, const volatile uint32_t* 
                                         uint32_t size_in_dwords);
 int KYTY_SYSV_ABI AgcSuspendPoint();
 uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operation);
+uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOpNoSave(CommandBuffer* buf, uint32_t operation);
 uint64_t KYTY_SYSV_ABI  AgcDcbContextStateOpGetSize(uint32_t operation);
+uint32_t* KYTY_SYSV_ABI AgcDcbClearState(CommandBuffer* buf, uint32_t mode);
+uint32_t* KYTY_SYSV_ABI AgcDcbSetCfRegisterDirect(CommandBuffer* buf, ShaderRegister reg);
+uint32_t* KYTY_SYSV_ABI AgcDcbSetWorkloadStreamInactive(CommandBuffer* buf, uint32_t stream_id);
+uint32_t* KYTY_SYSV_ABI AgcAcbSetWorkloadStreamInactive(CommandBuffer* buf, uint32_t stream_id);
+uint32_t* KYTY_SYSV_ABI AgcCbMemSemaphore(CommandBuffer* buf, const volatile void* address, uint8_t mailbox, uint8_t signal_type,
+                                          uint8_t op);
 void KYTY_SYSV_ABI      AgcGetIsTrinityMode(uint8_t* result);
 
 uint32_t KYTY_SYSV_ABI AgcDriverGetDefaultOwner();

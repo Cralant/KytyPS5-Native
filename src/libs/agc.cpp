@@ -1,6 +1,7 @@
 #include "libs/agc.h"
 #include "libs/agcDiff.h"
 #include "libs/agcWords.h"
+#include "common/onceTable.h"
 #include "graphics/native_gpu/nativePassCapture.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 
@@ -13,10 +14,9 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
-#include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/tile.h"
-#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/native_gpu/nativeShadow.h"
@@ -725,6 +725,28 @@ static void patch_shader_register_address(ShaderRegister* regs, uint32_t num_reg
 	lo->value = static_cast<uint32_t>((address >> 8u) & 0xffffffffu);
 	hi->value &= 0xffffff00u;
 	hi->value |= static_cast<uint32_t>((address >> 40u) & 0xffu);
+}
+
+// sceAgcGetDefaultCxStateFlat: the default values of the context registers [first, end) as an array, from which a title
+// that skips writes of unchanged values starts (PPSA26344 and PPSA10112 import it; no recorded run called it). Not done: the
+// register defaults here cover about half of the 0x400 registers, and what the array holds for the rest is not known. A title
+// that calls it keeps its old array and may skip a write it needs, so the call is named with what is missing.
+int KYTY_SYSV_ABI AgcGetDefaultCxStateFlat(uint32_t* out, uint32_t first, uint32_t end, uint32_t instance) {
+	PRINT_NAME();
+
+	static std::atomic<uint32_t> told {0};
+	if (told.fetch_add(1) < 4) {
+		uint32_t known = 0;
+		for (const auto& [reg, value]: AgcStartStateDefaults(AgcRegisterDefaultsVersion()).context) {
+			known += reg >= first && reg < end ? 1u : 0u;
+		}
+		std::fprintf(stderr,
+		             "agc: sceAgcGetDefaultCxStateFlat(%p, 0x%x, 0x%x, 0x%x) is not done, the array stays as it is: defaults known for %u of %u "
+		             "registers. Registers the title sets after this may stay at old values: please report the title\n",
+		             static_cast<void*>(out), first, end, instance, known, end > first ? end - first : 0u);
+	}
+
+	return OK;
 }
 
 int KYTY_SYSV_ABI AgcCreateShader(Shader** dst, void* header, const volatile void* code) {
@@ -1453,29 +1475,21 @@ static void set_identity_interpolant_registers(ShaderRegister* regs, uint32_t fi
 	}
 }
 
-int KYTY_SYSV_ABI AgcCreateInterpolantMapping(ShaderRegister* regs, const Shader* gs,
-                                              const Shader* ps) {
-	PRINT_NAME();
-
-	AgcTrace("\t regs = 0x%016" PRIx64 "\n"
-	         "\t gs   = 0x%016" PRIx64 "\n"
-	         "\t ps   = 0x%016" PRIx64 "\n",
-	         reinterpret_cast<uint64_t>(regs), reinterpret_cast<uint64_t>(gs),
-	         reinterpret_cast<uint64_t>(ps));
-
+// The registers of a pixel shader's inputs, one each, and with `identity_tail` the unused ones up to 32 as well (Create; an
+// Update leaves them alone). `flat_passthrough`: a flat 32-bit input is read past the interpolator (OFFSET bit 5), so the
+// shader finds the three vertices' values in P0, P10 and P20; without it P10 and P20 read 0.
+static int interpolant_mapping(ShaderRegister* regs, const Shader* gs, const Shader* ps, bool flat_passthrough, bool identity_tail) {
 	EXIT_NOT_IMPLEMENTED(regs == nullptr);
 	EXIT_NOT_IMPLEMENTED(ps != nullptr && ps->num_input_semantics != 0 &&
 	                     ps->input_semantics == nullptr);
 
-	if (ps == nullptr || ps->num_input_semantics == 0) {
-		set_identity_interpolant_registers(regs, 0);
-		return OK;
+	const uint32_t inputs = ps != nullptr ? ps->num_input_semantics : 0u;
+	if (inputs != 0) {
+		EXIT_NOT_IMPLEMENTED(gs == nullptr);
+		EXIT_NOT_IMPLEMENTED(gs->num_output_semantics != 0 && gs->output_semantics == nullptr);
 	}
 
-	EXIT_NOT_IMPLEMENTED(gs == nullptr);
-	EXIT_NOT_IMPLEMENTED(gs->num_output_semantics != 0 && gs->output_semantics == nullptr);
-
-	for (uint32_t ps_index = 0; ps_index < ps->num_input_semantics; ps_index++) {
+	for (uint32_t ps_index = 0; ps_index < inputs; ps_index++) {
 		const auto& ps_semantic = ps->input_semantics[ps_index];
 		const auto* gs_semantic = find_interpolant_output_semantic(gs, ps_semantic.semantic);
 		const auto  ps_word     = shader_semantic_word(ps_semantic);
@@ -1486,13 +1500,75 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMapping(ShaderRegister* regs, const Shader
 		value = (gs_semantic == nullptr ? create_interpolant_default_value(value, ps_word)
 		                                : create_interpolant_mapping_value(
 		                                      value, ps_word, shader_semantic_word(*gs_semantic)));
+		if (flat_passthrough && gs_semantic != nullptr && (ps_word & 0x00700000u) == 0x00400000u) {
+			value |= 0x20u;
+		}
 
 		set_interpolant_register(regs, ps_index, value);
 	}
 
-	set_identity_interpolant_registers(regs, ps->num_input_semantics);
+	if (identity_tail) {
+		set_identity_interpolant_registers(regs, inputs);
+	}
 
 	return OK;
+}
+
+int KYTY_SYSV_ABI AgcCreateInterpolantMapping(ShaderRegister* regs, const Shader* gs,
+                                              const Shader* ps) {
+	PRINT_NAME();
+
+	AgcTrace("\t regs = 0x%016" PRIx64 "\n"
+	         "\t gs   = 0x%016" PRIx64 "\n"
+	         "\t ps   = 0x%016" PRIx64 "\n",
+	         reinterpret_cast<uint64_t>(regs), reinterpret_cast<uint64_t>(gs),
+	         reinterpret_cast<uint64_t>(ps));
+
+	return interpolant_mapping(regs, gs, ps, false, true);
+}
+
+// NOT CONFIRMED on a console (G348): assumed to be the Create of its version without the registers past the inputs.
+int KYTY_SYSV_ABI AgcUpdateInterpolantMapping(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
+	PRINT_NAME();
+
+	return interpolant_mapping(regs, gs, ps, false, false);
+}
+
+// The Create without a version, which sceAgcLinkShaders shares. A PS5 (13.00, a homebrew program; aKazm1, AnyPS5 PR 27327)
+// gave both times, for an input linked to slot 0: smooth 0x000, flat 0x420, custom 0x420, flat and custom 0x420; flat linked
+// to slot 2: 0x422. Flat 16-bit inputs were not measured: they stay as the versioned exports have them.
+int KYTY_SYSV_ABI AgcCreateInterpolantMappingFlat(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
+	PRINT_NAME();
+
+	return interpolant_mapping(regs, gs, ps, true, true);
+}
+
+// A PS5 12.40 answered 0 to this call with a pixel shader without inputs and left the first four registers alone (obSCEne,
+// 166-agc/update-interpolant-mapping), where the Create writes them. NOT CONFIRMED on a console (G348): with inputs it is
+// assumed to write the Create's values, and nothing past them.
+int KYTY_SYSV_ABI AgcUpdateInterpolantMappingFlat(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
+	PRINT_NAME();
+
+	return interpolant_mapping(regs, gs, ps, true, false);
+}
+
+// sceAgcLinkShaders: the whole link state of a vertex and a pixel shader. Context registers: the 32 of the interpolants,
+// then VGT_SHADER_STAGES_EN and VGT_GS_OUT_PRIM_TYPE (order and interpolant values from the same measurement). Those two and
+// the UCONFIG registers are the ones AgcCreatePrimState makes, which the measurement did not list. Homebrew passes no
+// third argument; what a title would pass there is not known.
+int KYTY_SYSV_ABI AgcLinkShaders(ShaderRegister* cx_regs, ShaderRegister* uc_regs, const void* reserved, const Shader* gs,
+                                 const Shader* ps, uint32_t prim_type) {
+	PRINT_NAME();
+
+	EXIT_NOT_IMPLEMENTED(reserved != nullptr);
+
+	if (cx_regs != nullptr) {
+		const int result = interpolant_mapping(cx_regs, gs, ps, true, true);
+		if (result != OK) {
+			return result;
+		}
+	}
+	return AgcCreatePrimState(cx_regs != nullptr ? cx_regs + 32 : nullptr, uc_regs, nullptr, gs, prim_type);
 }
 
 static uint32_t apply_interpolant_two_bit_field(uint32_t value, uint32_t field,
@@ -1509,22 +1585,15 @@ static uint32_t apply_interpolant_final_mask(uint32_t flags, uint32_t source,
 	return flags;
 }
 
-int KYTY_SYSV_ABI AgcCreateInterpolantMapping2(ShaderRegister* regs, const Shader* gs,
-                                               const Shader* ps) {
-	PRINT_NAME();
-
-	AgcTrace("\t regs = 0x%016" PRIx64 "\n"
-	         "\t gs   = 0x%016" PRIx64 "\n"
-	         "\t ps   = 0x%016" PRIx64 "\n",
-	         reinterpret_cast<uint64_t>(regs), reinterpret_cast<uint64_t>(gs),
-	         reinterpret_cast<uint64_t>(ps));
-
+static int interpolant_mapping2(ShaderRegister* regs, const Shader* gs, const Shader* ps, bool identity_tail) {
 	EXIT_NOT_IMPLEMENTED(regs == nullptr);
 	EXIT_NOT_IMPLEMENTED(ps != nullptr && ps->num_input_semantics != 0 &&
 	                     ps->input_semantics == nullptr);
 
 	if (ps == nullptr || ps->num_input_semantics == 0) {
-		set_identity_interpolant_registers(regs, 0);
+		if (identity_tail) {
+			set_identity_interpolant_registers(regs, 0);
+		}
 		return OK;
 	}
 
@@ -1578,11 +1647,31 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMapping2(ShaderRegister* regs, const Shade
 		set_interpolant_register(regs, i, flags);
 	}
 
-	if (ps->num_input_semantics < 32u) {
+	if (identity_tail && ps->num_input_semantics < 32u) {
 		set_identity_interpolant_registers(regs, ps->num_input_semantics);
 	}
 
 	return OK;
+}
+
+int KYTY_SYSV_ABI AgcCreateInterpolantMapping2(ShaderRegister* regs, const Shader* gs,
+                                               const Shader* ps) {
+	PRINT_NAME();
+
+	AgcTrace("\t regs = 0x%016" PRIx64 "\n"
+	         "\t gs   = 0x%016" PRIx64 "\n"
+	         "\t ps   = 0x%016" PRIx64 "\n",
+	         reinterpret_cast<uint64_t>(regs), reinterpret_cast<uint64_t>(gs),
+	         reinterpret_cast<uint64_t>(ps));
+
+	return interpolant_mapping2(regs, gs, ps, true);
+}
+
+// NOT CONFIRMED on a console (G348): assumed to be the Create of its version without the registers past the inputs.
+int KYTY_SYSV_ABI AgcUpdateInterpolantMapping2(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
+	PRINT_NAME();
+
+	return interpolant_mapping2(regs, gs, ps, false);
 }
 
 int KYTY_SYSV_ABI AgcGetDataPacketPayloadAddress(uint32_t** addr, uint32_t* cmd, int type) {
@@ -1698,11 +1787,6 @@ struct ContextStateMemory {
 };
 
 static constexpr uint32_t CONTEXT_STATE_TABLE_PAIRS = 0x400u;
-static std::atomic<const uint32_t*> g_context_state_table {nullptr};
-
-bool AgcIsDefaultContextTable(const void* table) {
-	return table != nullptr && table == g_context_state_table.load(std::memory_order_acquire);
-}
 
 static ContextStateMemory* context_state_memory() {
 	static std::mutex           mutex;
@@ -1717,7 +1801,6 @@ static ContextStateMemory* context_state_memory() {
 		mem.flags    = mem.table + 2u * CONTEXT_STATE_TABLE_PAIRS;
 		mem.flags[0] = 0;
 		mem.flags[1] = 1;
-		g_context_state_table.store(mem.table, std::memory_order_release);
 	}
 	const uint32_t ver = AgcRegisterDefaultsVersion();
 	if (mem.version != ver) {
@@ -1785,10 +1868,9 @@ static bool context_state_save_restore(CommandBuffer* buf, uint32_t operation, c
 // AgcDcbContextStateOp as libSceAgc writes it: 0 clear (the default context loaded), 1 push, 2 pop (the
 // save/restore piece, CONTEXT_CONTROL with shadowing, CLEAR_STATE with the operation: the CP's
 // PUSH_STATE / POP_STATE), 3 push then clear (a push, then the default context loaded).
-uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operation) {
-	PRINT_NAME();
-	AgcTrace("\t operation = 0x%08" PRIx32 "\n", operation);
-
+// `save`: with the save/restore piece around a push or pop. Without it, for the export without a version, a push is
+// CONTEXT_CONTROL and CLEAR_STATE 1 alone.
+static uint32_t* agc_context_state_op(CommandBuffer* buf, uint32_t operation, bool save) {
 	if (buf == nullptr || context_state_op_size_dw(operation) == 0) {
 		return nullptr;
 	}
@@ -1818,9 +1900,11 @@ uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operat
 		}
 		case 1:
 		case 3: {
-			mark_first();
+			if (save) {
+				mark_first();
+			}
 			// The push's kernel context id carries the operation (libSceAgc passes 3 for a push then clear).
-			if (!context_state_save_restore(buf, operation, mem)) {
+			if (save && !context_state_save_restore(buf, operation, mem)) {
 				return nullptr;
 			}
 			break;
@@ -1831,7 +1915,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operat
 				return nullptr;
 			}
 			context_state_control(cmd, 0x80018003u);
-			if (!context_state_save_restore(buf, 2, mem)) {
+			if (save && !context_state_save_restore(buf, 2, mem)) {
 				return nullptr;
 			}
 			auto* clear = buf->AllocateDW(2);
@@ -1844,7 +1928,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operat
 		}
 		default: return nullptr;
 	}
-	auto* cmd = buf->AllocateDW(3);
+	auto* cmd = put(3);
 	if (cmd == nullptr) {
 		return nullptr;
 	}
@@ -1863,6 +1947,39 @@ uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operat
 		context_state_load_defaults(load, mem);
 	}
 	return first;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operation) {
+	PRINT_NAME();
+
+	AgcTrace("\t operation = 0x%08" PRIx32 "\n", operation);
+
+	return agc_context_state_op(buf, operation, true);
+}
+
+// NOT CONFIRMED on a console (G348): assumed to write the packet with the mode cut to 4 bits.
+uint32_t* KYTY_SYSV_ABI AgcDcbClearState(CommandBuffer* buf, uint32_t mode) {
+	PRINT_NAME();
+
+	auto* cmd = buf != nullptr ? buf->AllocateDW(2) : nullptr;
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	cmd[0] = KYTY_PM4(2, Pm4::IT_CLEAR_STATE, 0u);
+	cmd[1] = mode & 0xfu;
+	return cmd;
+}
+
+// The export without a version. NOT CONFIRMED on a console (G348): assumed to be the versioned one without the save
+// and restore piece, and above 3 a CLEAR_STATE alone with null as the answer.
+uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOpNoSave(CommandBuffer* buf, uint32_t operation) {
+	PRINT_NAME();
+
+	if (operation > 3u) {
+		AgcDcbClearState(buf, operation);
+		return nullptr;
+	}
+	return agc_context_state_op(buf, operation, false);
 }
 
 uint64_t KYTY_SYSV_ABI AgcDcbContextStateOpGetSize(uint32_t operation) {
@@ -2381,14 +2498,6 @@ struct ResetTables {
 };
 static constexpr uint32_t RESET_TABLE_PAIRS = 0x400u;
 static constexpr uint32_t RESET_UC_TAIL     = 8u;
-static std::atomic<const uint32_t*> g_reset_tables {nullptr};
-
-bool AgcIsResetTable(const void* table) {
-	// Op 0x800 points into the UCONFIG table (its last 8 pairs), so any address inside the block counts.
-	const auto* base = g_reset_tables.load(std::memory_order_acquire);
-	const auto* p    = static_cast<const uint32_t*>(table);
-	return base != nullptr && p >= base && p < base + 4u * RESET_TABLE_PAIRS;
-}
 
 static ResetTables* reset_tables() {
 	static std::mutex           mutex;
@@ -2400,7 +2509,6 @@ static ResetTables* reset_tables() {
 		EXIT_NOT_IMPLEMENTED(addr == 0);
 		t.sh = reinterpret_cast<uint32_t*>(addr);
 		t.uc = t.sh + 2u * RESET_TABLE_PAIRS;
-		g_reset_tables.store(t.sh, std::memory_order_release);
 	}
 	const uint32_t ver = AgcRegisterDefaultsVersion();
 	if (t.version != ver) {
@@ -2574,6 +2682,20 @@ uint32_t* KYTY_SYSV_ABI AgcDcbResetQueue(CommandBuffer* buf, uint32_t op, uint32
 	return first;
 }
 
+// SET_CONFIG_REG (a PS5 12.40 wrote the same three words, obSCEne's 166-agc/dcb-set-cf-reg). The native path refuses the packet: one from an IB killed the board (nativeSafeForms.cpp).
+uint32_t* KYTY_SYSV_ABI AgcDcbSetCfRegisterDirect(CommandBuffer* buf, ShaderRegister reg) {
+	PRINT_NAME();
+
+	auto* cmd = buf != nullptr ? buf->AllocateDW(3) : nullptr;
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	cmd[0] = KYTY_PM4(3, Pm4::IT_SET_CONFIG_REG, 0u);
+	cmd[1] = reg.offset & 0xffffu;
+	cmd[2] = reg.value;
+	return cmd;
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbSetShRegisterDirect(CommandBuffer* buf, ShaderRegister reg) {
 	PRINT_NAME();
 
@@ -2742,14 +2864,13 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexBuffer(CommandBuffer* buf, uint64_t index_
 	AgcTrace("\t index_addr = 0x%016" PRIx64 "\n", index_addr);
 
 	EXIT_NOT_IMPLEMENTED(buf == nullptr);
-	EXIT_NOT_IMPLEMENTED((index_addr & 1u) != 0);
 
 	auto* cmd = buf->AllocateDW(3);
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
 
 	cmd[0] = KYTY_PM4(3, Pm4::IT_INDEX_BASE, 0u);
-	cmd[1] = static_cast<uint32_t>(index_addr & 0xffffffffu);
+	cmd[1] = static_cast<uint32_t>(index_addr) & ~1u; // NOT CONFIRMED on a console (G348): assumed to clear bit 0
 	cmd[2] = static_cast<uint32_t>((index_addr >> 32u) & 0xffffffffu);
 
 	return cmd;
@@ -3382,6 +3503,23 @@ uint32_t* KYTY_SYSV_ABI AgcAcbEventWrite(CommandBuffer* buf, uint8_t event_type,
 	return cmd;
 }
 
+// What the titles pass to a DB action (cb_db_op bit 26), a line per distinct operation, size and kind of base. It decides what
+// KYTY_AGC_DB_ACTION changes: a call that already covers the whole address space loses nothing with the form below, one with
+// size 0 or a range of its own does.
+static void NoteDbAction(uint32_t cb_db_op, uint32_t gcr_cntl, const volatile void* base, uint64_t size_bytes) {
+	static Common::OnceTable<32> seen;
+	const uint64_t key = ((static_cast<uint64_t>(cb_db_op) << 32u) | gcr_cntl) * 0x9e3779b97f4a7c15ull ^ (size_bytes * 0xc2b2ae3d27d4eb4full) ^
+	                     (base == nullptr ? 1u : 0u);
+	switch (seen.Note(key)) {
+		case Common::OnceTable<32>::Seen::New:
+			std::fprintf(stderr, "agc: DB action: cb_db_op 0x%08x gcr_cntl 0x%08x base %p size 0x%" PRIx64 "%s\n", cb_db_op, gcr_cntl,
+			             const_cast<const void*>(base), size_bytes, size_bytes == 0 ? " (no range)" : "");
+			break;
+		case Common::OnceTable<32>::Seen::Full: std::fprintf(stderr, "agc: DB action: more forms than 32, the rest are not shown\n"); break;
+		case Common::OnceTable<32>::Seen::Before: break;
+	}
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbAcquireMem(CommandBuffer* buf, uint8_t engine, uint32_t cb_db_op,
                                          uint32_t gcr_cntl, const volatile void* base,
                                          uint64_t size_bytes, uint32_t poll_cycles) {
@@ -3416,11 +3554,14 @@ uint32_t* KYTY_SYSV_ABI AgcDcbAcquireMem(CommandBuffer* buf, uint8_t engine, uin
 	}
 	// A DB action (cb_db_op bit 26), as libSceAgc writes it: DB_DEST_BASE_ENA, the whole address range, the GL1 and
 	// GL2 actions on all of it instead of a range, and GLI_INV 2 (range) as 1 (all). Only with KYTY_AGC_DB_ACTION=1:
-	// Demon's Souls hung its first frame in load mode with this form (not without CP shadowing); not yet understood.
+	// PPSA01341 hung its first frame in load mode with this form (not without CP shadowing); not yet understood.
 	static const bool db_action = [] {
 		const char* v = std::getenv("KYTY_AGC_DB_ACTION");
 		return v != nullptr && v[0] == '1';
 	}();
+	if ((cb_db_op & (1u << 26u)) != 0) {
+		NoteDbAction(cb_db_op, gcr_cntl, base, size_bytes);
+	}
 	if ((cb_db_op & (1u << 26u)) != 0 && db_action) {
 		cmd[1] |= 0x4000u;
 		cmd[2] = 0xfffffffeu;
@@ -3455,6 +3596,9 @@ uint32_t KYTY_SYSV_ABI AgcAcbAcquireMemGetSize() {
 	return AgcDcbAcquireMemGetSize();
 }
 
+// A null address is no error: the packet is written with it (a PS5 12.40, obSCEne's 166-agc/dcb-cond-exec), and the title can fill it
+// in later.
+// NOT CONFIRMED on a console (G348): an unaligned address and a count above 0x3fff are assumed to be cut to the packet's fields.
 uint32_t* KYTY_SYSV_ABI AgcDcbCondExec(CommandBuffer* buf, const volatile uint32_t* address,
                                        uint32_t num_dwords) {
 	PRINT_NAME();
@@ -3463,35 +3607,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbCondExec(CommandBuffer* buf, const volatile uint32
 	         "\t num_dwords = %" PRIu32 "\n",
 	         reinterpret_cast<uint64_t>(address), num_dwords);
 
-	if (buf == nullptr || address == nullptr) {
-		LOGF_COLOR(Log::Color::Red, "\t invalid arguments\n");
-		return nullptr;
-	}
-	if ((reinterpret_cast<uintptr_t>(address) & 0x3u) != 0) {
-		LOGF_COLOR(Log::Color::Red, "\t condExec command address is not 4-byte aligned\n");
-		return nullptr;
-	}
-	if (num_dwords > 0x3fffu) {
-		LOGF_COLOR(Log::Color::Red, "\t condExec range is too large: %" PRIu32 "\n", num_dwords);
-		return nullptr;
-	}
-
-	auto* cmd = buf->AllocateDW(5);
-
-	if (cmd == nullptr) {
-		LOGF_COLOR(Log::Color::Red, "\t failed to allocate condExec packet\n");
-		return nullptr;
-	}
-
-	auto addr = reinterpret_cast<uint64_t>(address);
-
-	cmd[0] = KYTY_PM4(5, Pm4::IT_COND_EXEC, 0u);
-	cmd[1] = static_cast<uint32_t>(addr) & 0xfffffffcu;
-	cmd[2] = static_cast<uint32_t>(addr >> 32u);
-	cmd[3] = 0;
-	cmd[4] = num_dwords & 0x3fffu;
-
-	return cmd;
+	return AgcAcbCondExec(buf, address, num_dwords);
 }
 
 uint32_t KYTY_SYSV_ABI AgcDcbCondExecGetSize() {
@@ -3568,37 +3684,53 @@ uint32_t* KYTY_SYSV_ABI AgcAcbWaitRegMem(CommandBuffer* buf, uint8_t size, uint8
 	return cmd;
 }
 
+// MEM_SEMAPHORE itself. NOT CONFIRMED on a console (G348): sceAgcCbMemSemaphore is assumed to write it alone, without markers.
+static void write_mem_semaphore(uint32_t* cmd, uint64_t address, uint8_t mailbox, uint8_t signal_type, uint8_t op) {
+	cmd[0] = KYTY_PM4(4, Pm4::IT_MEM_SEMAPHORE, 0u);
+	cmd[1] = static_cast<uint32_t>(address) & ~0x7u;
+	cmd[2] = static_cast<uint32_t>(address >> 32u);
+	cmd[3] = (static_cast<uint32_t>(op) << 29u) | ((signal_type & 0x1u) << 20u) | ((mailbox & 0x1u) << 16u);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcCbMemSemaphore(CommandBuffer* buf, const volatile void* address, uint8_t mailbox, uint8_t signal_type,
+                                          uint8_t op) {
+	PRINT_NAME();
+
+	auto* cmd = buf != nullptr ? buf->AllocateDW(4) : nullptr;
+	if (cmd != nullptr) {
+		write_mem_semaphore(cmd, reinterpret_cast<uint64_t>(address), mailbox, signal_type, op);
+	}
+	return cmd;
+}
+
+// The DCB and ACB forms: a begin marker, then for a signal
+// (6) a NOP of the end marker's size, the packet, and for a wait (7) the end marker. NOT CONFIRMED on a console (G348): the begin marker's
+// header bit 2 is assumed to be clear in a DCB too, and another operation to be written with neither.
 static uint32_t* agc_mem_semaphore(CommandBuffer* buf, const volatile void* address, uint8_t mailbox,
                                    uint8_t signal_type, uint8_t op, bool acb) {
-	EXIT_NOT_IMPLEMENTED(op != 6u && op != 7u);
+	const bool signal = (op == 6u);
+	const bool wait   = (op == 7u);
+	auto*      cmd =
+	    buf->AllocateDW(AGC_WAIT_USER_DATA_BEGIN_DW + 4u + (signal || wait ? AGC_INTERNAL_DATA_PACKET_SIZE_DW : 0u));
 
-	auto* cmd =
-	    buf->AllocateDW(AGC_WAIT_USER_DATA_BEGIN_DW + AGC_INTERNAL_DATA_PACKET_SIZE_DW + 4u);
 	if (cmd == nullptr) {
 		return nullptr;
 	}
 
 	const auto address_value = reinterpret_cast<uint64_t>(address);
-	const bool signal        = (op == 6u);
-	// The markers' header bit 2: set in a DCB, clear in an ACB, as libSceAgc writes them.
-	cmd[0] = KYTY_PM4(AGC_WAIT_USER_DATA_BEGIN_DW, Pm4::IT_SET_UCONFIG_REG, acb ? 0u : 1u);
+	cmd[0] = KYTY_PM4(AGC_WAIT_USER_DATA_BEGIN_DW, Pm4::IT_SET_UCONFIG_REG, 0u);
 	cmd[1] = Pm4::SQ_THREAD_TRACE_USERDATA_2;
 	cmd[2] = (signal ? AGC_MEM_SEMAPHORE_SIGNAL_BEGIN_TAG : AGC_MEM_SEMAPHORE_WAIT_BEGIN_TAG) |
 	         static_cast<uint32_t>((address_value >> 32u) & 0xffffu);
 	cmd[3] = static_cast<uint32_t>(address_value);
 
-	// A signal pads with a NOP header where a wait ends with its end marker.
 	auto* semaphore = cmd + AGC_WAIT_USER_DATA_BEGIN_DW;
 	if (signal) {
 		semaphore[0] = KYTY_PM4(AGC_INTERNAL_DATA_PACKET_SIZE_DW, Pm4::IT_NOP, 0u);
 		semaphore += AGC_INTERNAL_DATA_PACKET_SIZE_DW;
 	}
-	semaphore[0] = KYTY_PM4(4, Pm4::IT_MEM_SEMAPHORE, 0u);
-	semaphore[1] = static_cast<uint32_t>(address_value) & ~0x7u;
-	semaphore[2] = static_cast<uint32_t>(address_value >> 32u);
-	semaphore[3] = (static_cast<uint32_t>(op) << 29u) | ((signal_type & 0x1u) << 20u) |
-	               ((mailbox & 0x1u) << 16u);
-	if (!signal) {
+	write_mem_semaphore(semaphore, address_value, mailbox, signal_type, op);
+	if (wait) {
 		const bool was_acb         = g_agc_internal_data_in_acb;
 		g_agc_internal_data_in_acb = acb;
 		write_agc_internal_data_packet(semaphore + 4, AGC_MEM_SEMAPHORE_END_TAG);
@@ -4395,10 +4527,7 @@ bool AgcIsInternalDataPacket(uint32_t cmd_id, const uint32_t* payload) {
 	    (KYTY_PM4_LEN(cmd_id) == AGC_INTERNAL_DATA_PACKET_SIZE_DW || KYTY_PM4_LEN(cmd_id) == 4u)) {
 		return true;
 	}
-	if (KYTY_PM4_R(cmd_id) != 1u) {
-		return false;
-	}
-
+	// The wait and semaphore markers, header bit 2 set (a DCB's waits) or clear (an ACB's).
 	const auto size_dw = KYTY_PM4_LEN(cmd_id);
 	if (size_dw == AGC_WAIT_USER_DATA_BEGIN_DW) {
 		const auto tag = payload[1] & 0xffff0000u;
@@ -4942,6 +5071,34 @@ uint32_t* KYTY_SYSV_ABI AgcAcbSetWorkloadComplete(CommandBuffer* buf, uint32_t s
 	return agc_set_workload_complete(buf, true, stream_id, workload_id);
 }
 
+// NOT CONFIRMED on a console (G348): assumed to write the stream's marker with an empty mask. Its slot is left alone;
+// null for a stream that is not registered.
+static uint32_t* agc_set_workload_stream_inactive(CommandBuffer* buf, bool acb, uint32_t stream_id) {
+	if (buf == nullptr || stream_id < WORKLOAD_STREAM_MIN_ID || stream_id > WORKLOAD_STREAM_MAX_ID ||
+	    !workload_stream_registered(stream_id)) {
+		return nullptr;
+	}
+	auto* cmd = buf->AllocateDW(agc_marker_payload_size_dw(2));
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	const uint32_t zero[2] = {0, 0};
+	agc_write_marker(cmd, acb, AGC_WORKLOADS_ACTIVE_TAG | stream_id, zero, 2);
+	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbSetWorkloadStreamInactive(CommandBuffer* buf, uint32_t stream_id) {
+	PRINT_NAME();
+
+	return agc_set_workload_stream_inactive(buf, false, stream_id);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbSetWorkloadStreamInactive(CommandBuffer* buf, uint32_t stream_id) {
+	PRINT_NAME();
+
+	return agc_set_workload_stream_inactive(buf, true, stream_id);
+}
+
 // ATOMIC_MEM as libSceAgc writes it: the DCB form also takes the engine (bits 31:30), the loop
 // interval is in units of 64 clocks, at most 0xfff.
 static uint32_t* agc_atomic_mem(CommandBuffer* buf, uint32_t engine, uint8_t op, uint8_t command,
@@ -5119,7 +5276,9 @@ uint32_t* KYTY_SYSV_ABI AgcAcbAtomicGds(CommandBuffer* buf, uint32_t op, uint32_
 	return agc_atomic_gds(buf, 0, op, command, write_confirm, gds_base, offset0, offset1, mask, data0, data1, data2);
 }
 
-static uint32_t* agc_prime_utcl2(CommandBuffer* buf, uint32_t permission, uint32_t prime_mode, uint64_t address, uint32_t num_pages) {
+// The DCB form names the prefetch parser (bit 30); a compute queue's packet has no engine field (Mesa's
+// cp_pm4_table_data_gfx11.json, mec against pfp).
+static uint32_t* agc_prime_utcl2(CommandBuffer* buf, bool acb, uint32_t permission, uint32_t prime_mode, uint64_t address, uint32_t num_pages) {
 	if (buf == nullptr) {
 		return nullptr;
 	}
@@ -5128,7 +5287,7 @@ static uint32_t* agc_prime_utcl2(CommandBuffer* buf, uint32_t permission, uint32
 		return nullptr;
 	}
 	cmd[0] = KYTY_PM4(5, 0x5du /* PRIME_UTCL2 */, 0u);
-	cmd[1] = (permission & 0x7u) | ((prime_mode & 0x1u) << 3u) | (1u << 30u);
+	cmd[1] = (permission & 0x7u) | ((prime_mode & 0x1u) << 3u) | (acb ? 0u : 1u << 30u);
 	cmd[2] = static_cast<uint32_t>(address) & ~0x3fffu;
 	cmd[3] = static_cast<uint32_t>(address >> 32u);
 	cmd[4] = num_pages & 0x3fffu;
@@ -5137,12 +5296,12 @@ static uint32_t* agc_prime_utcl2(CommandBuffer* buf, uint32_t permission, uint32
 
 uint32_t* KYTY_SYSV_ABI AgcDcbPrimeUtcl2(CommandBuffer* buf, uint32_t permission, uint32_t prime_mode, uint64_t address,
                                          uint32_t num_pages) {
-	return agc_prime_utcl2(buf, permission, prime_mode, address, num_pages);
+	return agc_prime_utcl2(buf, false, permission, prime_mode, address, num_pages);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcAcbPrimeUtcl2(CommandBuffer* buf, uint32_t permission, uint32_t prime_mode, uint64_t address,
                                          uint32_t num_pages) {
-	return agc_prime_utcl2(buf, permission, prime_mode, address, num_pages);
+	return agc_prime_utcl2(buf, true, permission, prime_mode, address, num_pages);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexIndirectArgs(CommandBuffer* buf, uint64_t address, uint16_t mode) {
@@ -6128,8 +6287,7 @@ static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords, uint32_t queue = 
 		});
 		return;
 	}
-	// BC-250 native GPU shadow path: translate and submit this DCB to the amdgpu gfx ring next to
-	// the Vulkan path. No-op unless KYTY_NATIVE_GPU_SHADOW and KYTY_NATIVE_GPU_GEM are both set.
+	// The DCB goes to amdgpu here (synchronous submission, KYTY_NATIVE_GPU_ASYNC=0), then to the command processor.
 	Libs::Graphics::NativeGpu::ShadowSubmitDcb(dcb, size_in_dwords);
 	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords});
 }
@@ -6263,6 +6421,27 @@ static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords) {
 	g_renderer->GetGpu().SubmitCompute(queue, std::span {acb, size_in_dwords});
 }
 
+// Names a queue number no title was known to use, once each and up to 16 of them, with what became of its buffer.
+static void note_unknown_queue(const char* call, uint32_t queue, const char* outcome) {
+	static std::mutex               mutex;
+	static std::array<uint32_t, 16> seen {};
+	static size_t                   count = 0;
+	std::lock_guard<std::mutex>     lock(mutex);
+	if (count < seen.size() && std::find(seen.begin(), seen.begin() + count, queue) == seen.begin() + count) {
+		seen[count++] = queue;
+		std::fprintf(stderr, "agc: %s to queue 0x%x: %s (known are 0 graphics, 0x20 to 0x58 compute)\n", call, queue, outcome);
+	}
+}
+
+// Whether a compute submit names a compute queue: a PS5's driver faulted on 0x1F, so another number's buffer is not run.
+static bool compute_queue(const char* call, uint32_t queue) {
+	if (IsGuestComputeQueue(queue)) {
+		return true;
+	}
+	note_unknown_queue(call, queue, "refused, not a compute queue");
+	return false;
+}
+
 static uint32_t get_driver_queue(const void* queue_context) {
 	uint32_t queue = 0;
 	std::memcpy(&queue, static_cast<const uint8_t*>(queue_context) + 4, sizeof(queue));
@@ -6274,7 +6453,7 @@ static void submit_command_buffer(uint32_t queue, uint32_t* commands, uint32_t s
 		return;
 	}
 
-	if (queue >= 0x20 && queue < 0x58) {
+	if (GuestQueueKindOf(queue) == GuestQueueKind::Compute) {
 		submit_acb(queue, commands, size_in_dwords);
 	} else {
 		submit_dcb(commands, size_in_dwords, queue);
@@ -6299,6 +6478,9 @@ int KYTY_SYSV_ABI AgcDriverSubmitCommandBuffer(void* queue_context, const Packet
 	         "\t flags = 0x%02" PRIx8 "\n",
 	         queue, reinterpret_cast<uint64_t>(packet->addr), packet->dw_num, packet->flags);
 
+	if (GuestQueueKindOf(queue) == GuestQueueKind::Unknown) {
+		note_unknown_queue("SubmitCommandBuffer", queue, "run on the main graphics queue");
+	}
 	submit_command_buffer(queue, packet->addr, packet->dw_num);
 	return OK;
 }
@@ -6322,6 +6504,9 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiCommandBuffers(void*            queue_cont
 	}
 
 	const uint32_t queue = get_driver_queue(queue_context);
+	if (GuestQueueKindOf(queue) == GuestQueueKind::Unknown) {
+		note_unknown_queue("SubmitMultiCommandBuffers", queue, "run on the main graphics queue");
+	}
 	for (uint32_t i = 0; i < count; i++) {
 		submit_command_buffer(queue, command_buffers[i], sizes_in_dwords[i]);
 	}
@@ -6337,6 +6522,9 @@ int KYTY_SYSV_ABI AgcDriverSubmitAcb(uint32_t queue, const Packet* packet) {
 
 	if (packet == nullptr) {
 		return OK;
+	}
+	if (!compute_queue("SubmitAcb", queue)) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 	AgcTrace("\t acb   = 0x%016" PRIx64 "\n"
 	         "\t size  = 0x%08" PRIx32 "\n"
@@ -6359,7 +6547,7 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiAcbs(uint32_t queue, uint32_t* const* acbs
 		// libSceAgcDriver answers an empty submission with 0x8a6d0109 (77c6e3d54), with KYTY_AGC_WORDS=1.
 		return AgcWords::On() ? static_cast<int>(0x8a6d0109u) : OK;
 	}
-	if (acbs == nullptr || sizes_in_dwords == nullptr) {
+	if (acbs == nullptr || sizes_in_dwords == nullptr || !compute_queue("SubmitMultiAcbs", queue)) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 

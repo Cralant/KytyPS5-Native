@@ -1,9 +1,11 @@
 #include "common/abi.h"
 #include "common/liveFlags.h"
 #include "libs/errno.h"
+#include "libs/hostZone.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +23,7 @@ namespace Rtc {
 
 constexpr int RTC_ERROR_INVALID_POINTER     = -2135621630; /* 0x80B50002 */
 constexpr int RTC_ERROR_INVALID_VALUE       = -2135621629; /* 0x80B50003 */
+constexpr int RTC_ERROR_BAD_PARSE           = -2135621625; /* 0x80B50007 */
 constexpr int RTC_ERROR_INVALID_YEAR        = -2135621624; /* 0x80B50008 */
 constexpr int RTC_ERROR_INVALID_MONTH       = -2135621623; /* 0x80B50009 */
 constexpr int RTC_ERROR_INVALID_DAY         = -2135621622; /* 0x80B5000A */
@@ -94,16 +97,21 @@ static int KYTY_SYSV_ABI RtcCheckValid(const RtcDateTime* time) {
 static int KYTY_SYSV_ABI RtcIsLeapYear(int year) {
 	PRINT_NAME();
 
-	if (year <= 0 || year > 9999) {
+	// NOT CONFIRMED on a console (G348): that there is no upper bound here, unlike in the calls that take a whole date.
+	if (year <= 0) {
 		return RTC_ERROR_INVALID_YEAR;
 	}
 
-	return std::chrono::year {year}.is_leap() ? 1 : 0;
+	return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) ? 1 : 0;
 }
 
 static int KYTY_SYSV_ABI RtcGetDayOfWeek(int year, int month, int day) {
 	PRINT_NAME();
 
+	// The month before the year, unlike in the other calls (PS5 12.40).
+	if (month <= 0 || month > 12) {
+		return RTC_ERROR_INVALID_MONTH;
+	}
 	const auto days = GetDaysInMonth(year, month);
 	if (days < 0) {
 		return days;
@@ -259,35 +267,6 @@ static int KYTY_SYSV_ABI RtcGetCurrentClock(RtcDateTime* time, int time_zone_min
 	return RtcSetTick(time, &tick);
 }
 
-// Seconds the host's zone is ahead of UTC at this moment of UTC, daylight saving of that moment included.
-static int64_t HostZoneSecondsAt(std::time_t utc) {
-	std::tm local {};
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	if (_localtime64_s(&local, &utc) != 0) {
-		return 0;
-	}
-	return static_cast<int64_t>(_mkgmtime64(&local)) - static_cast<int64_t>(utc);
-#else
-	if (localtime_r(&utc, &local) == nullptr) {
-		return 0;
-	}
-	return local.tm_gmtoff;
-#endif
-}
-
-// The zone's offset for a local time. A local time that comes twice (the clock went back) is its first occurrence; one
-// that never was (the clock went forward) counts on with the offset from before the change.
-static int64_t HostZoneSecondsAtLocal(int64_t local) {
-	constexpr int64_t DAY    = 86400;
-	const auto        before = HostZoneSecondsAt(static_cast<std::time_t>(local - DAY));
-	const auto        after  = HostZoneSecondsAt(static_cast<std::time_t>(local + DAY));
-	if (before != after && HostZoneSecondsAt(static_cast<std::time_t>(local - before)) != before &&
-	    HostZoneSecondsAt(static_cast<std::time_t>(local - after)) == after) {
-		return after;
-	}
-	return before;
-}
-
 // KYTY_RTC_ZONE=0: the two conversions hand the tick back unchanged, as they did before 2026-12-25.
 static bool ZoneConversionOn() {
 	static const bool on = [] {
@@ -306,8 +285,8 @@ static int ConvertZone(const RtcTick& from, RtcTick* to, ZoneDirection direction
 	}
 	constexpr int64_t SECOND  = 1000000;
 	const auto        seconds = static_cast<int64_t>(from.tick / SECOND) - static_cast<int64_t>(RTC_UNIX_EPOCH_TICKS / SECOND);
-	const auto        offset  = direction == ZoneDirection::ToLocal ? HostZoneSecondsAt(static_cast<std::time_t>(seconds))
-	                                                                : -HostZoneSecondsAtLocal(seconds);
+	const int64_t     offset  = direction == ZoneDirection::ToLocal ? HostZone::TotalAt(seconds)
+	                                                                : -HostZone::TotalAtLocal(seconds);
 	const auto        moved   = offset * SECOND;
 	if (moved < 0 ? from.tick < static_cast<uint64_t>(-moved)
 	              : from.tick > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(moved)) {
@@ -326,7 +305,7 @@ static int ConvertZone(const RtcTick& from, RtcTick* to, ZoneDirection direction
 static int KYTY_SYSV_ABI RtcGetCurrentClockLocalTime(RtcDateTime* time) {
 	PRINT_NAME();
 
-	return RtcGetCurrentClock(time, static_cast<int>(HostZoneSecondsAt(std::time(nullptr)) / 60));
+	return RtcGetCurrentClock(time, HostZone::TotalAt(std::time(nullptr)) / 60);
 }
 
 static int KYTY_SYSV_ABI RtcConvertUtcToLocalTime(const RtcTick* utc, RtcTick* local_time) {
@@ -355,6 +334,11 @@ static int KYTY_SYSV_ABI RtcFormatRFC3339(char* date_time, const RtcTick* utc,
 
 	if (date_time == nullptr) {
 		return RTC_ERROR_INVALID_POINTER;
+	}
+	// A zone of a whole day ahead is refused (PS5 12.40). NOT CONFIRMED on a console (G348): that one of a day behind is too.
+	constexpr int DAY_MINUTES = 24 * 60;
+	if (time_zone_minutes >= DAY_MINUTES || time_zone_minutes <= -DAY_MINUTES) {
+		return RTC_ERROR_INVALID_VALUE;
 	}
 
 	RtcTick tick {};
@@ -397,6 +381,7 @@ static int KYTY_SYSV_ABI RtcFormatRFC3339(char* date_time, const RtcTick* utc,
 	return OK;
 }
 
+// A text that is not of the form, one without a zone included, is a parse error, and nothing is written on any error (a PS5, 12.40, obSCEne's log).
 static int KYTY_SYSV_ABI RtcParseRFC3339(RtcTick* utc, const char* date_time) {
 	PRINT_NAME();
 
@@ -409,7 +394,7 @@ static int KYTY_SYSV_ABI RtcParseRFC3339(RtcTick* utc, const char* date_time) {
 	int         count = std::sscanf(date_time, "%hu-%hu-%huT%hu:%hu:%hu%n", &time.year, &time.month,
 	                                &time.day, &time.hour, &time.minute, &time.second, &parsed);
 	if (count != 6) {
-		return RTC_ERROR_INVALID_VALUE;
+		return RTC_ERROR_BAD_PARSE;
 	}
 
 	const char* pos = date_time + parsed;
@@ -431,22 +416,24 @@ static int KYTY_SYSV_ABI RtcParseRFC3339(RtcTick* utc, const char* date_time) {
 		time.microsecond = microsecond;
 	}
 
-	auto ret = RtcGetTick(&time, utc);
+	RtcTick tick {};
+	auto    ret = RtcGetTick(&time, &tick);
 	if (ret != OK) {
 		return ret;
 	}
 
-	if (*pos == 'Z' || *pos == '\0') {
+	if (*pos == 'Z') {
+		*utc = tick;
 		return OK;
 	}
 	if (*pos != '+' && *pos != '-') {
-		return RTC_ERROR_INVALID_VALUE;
+		return RTC_ERROR_BAD_PARSE;
 	}
 
 	int zone_hour = 0;
 	int zone_min  = 0;
 	if (std::sscanf(pos + 1, "%02d:%02d", &zone_hour, &zone_min) != 2) {
-		return RTC_ERROR_INVALID_VALUE;
+		return RTC_ERROR_BAD_PARSE;
 	}
 
 	int zone_minutes = zone_hour * 60 + zone_min;
@@ -455,10 +442,10 @@ static int KYTY_SYSV_ABI RtcParseRFC3339(RtcTick* utc, const char* date_time) {
 	}
 
 	const auto offset_ticks = static_cast<int64_t>(zone_minutes) * 60000000ll;
-	if (offset_ticks > 0 && utc->tick < static_cast<uint64_t>(offset_ticks)) {
+	if (offset_ticks > 0 && tick.tick < static_cast<uint64_t>(offset_ticks)) {
 		return RTC_ERROR_INVALID_VALUE;
 	}
-	utc->tick = static_cast<uint64_t>(static_cast<int64_t>(utc->tick) - offset_ticks);
+	utc->tick = static_cast<uint64_t>(static_cast<int64_t>(tick.tick) - offset_ticks);
 
 	return OK;
 }
@@ -476,9 +463,11 @@ static int KYTY_SYSV_ABI RtcGetTime_t(const RtcDateTime* time, int64_t* seconds)
 		return ret;
 	}
 
-	*seconds = (tick.tick < RTC_UNIX_EPOCH_TICKS
-	                ? 0
-	                : static_cast<int64_t>((tick.tick - RTC_UNIX_EPOCH_TICKS) / 1000000ull));
+	if (tick.tick < RTC_UNIX_EPOCH_TICKS) {
+		*seconds = 0; // and an error (PS5 12.40)
+		return RTC_ERROR_INVALID_YEAR;
+	}
+	*seconds = static_cast<int64_t>((tick.tick - RTC_UNIX_EPOCH_TICKS) / 1000000ull);
 
 	return OK;
 }
@@ -496,9 +485,11 @@ static int KYTY_SYSV_ABI RtcGetWin32FileTime(const RtcDateTime* time, uint64_t* 
 		return ret;
 	}
 
-	*win32_time = (tick.tick < RTC_WIN32_FILETIME_EPOCH_TICKS
-	                   ? 0
-	                   : (tick.tick - RTC_WIN32_FILETIME_EPOCH_TICKS) * 10ull);
+	if (tick.tick < RTC_WIN32_FILETIME_EPOCH_TICKS) {
+		*win32_time = 0; // and an error (PS5 12.40)
+		return RTC_ERROR_INVALID_YEAR;
+	}
+	*win32_time = (tick.tick - RTC_WIN32_FILETIME_EPOCH_TICKS) * 10ull;
 
 	return OK;
 }
@@ -590,10 +581,55 @@ static int KYTY_SYSV_ABI RtcTickAddWeeks(RtcTick* dst, const RtcTick* src, int32
 	return RtcTickAddTicks(dst, src, static_cast<int64_t>(weeks) * 604800000000ll);
 }
 
+// The same day of another month; a month without it ends on its last day (31 January and one month: 28 or 29 February).
+static int AddMonths(RtcTick* dst, const RtcTick* src, int64_t months) {
+	if (dst == nullptr || src == nullptr) {
+		return RTC_ERROR_INVALID_POINTER;
+	}
+
+	RtcDateTime time {};
+	if (const auto error = RtcSetTick(&time, src); error != OK) {
+		return error;
+	}
+
+	const auto month_count = static_cast<int64_t>(time.year) * 12 + time.month - 1 + months;
+	if (month_count < 12 || month_count >= 10000 * 12) {
+		return RTC_ERROR_INVALID_YEAR;
+	}
+	time.year  = static_cast<uint16_t>(month_count / 12);
+	time.month = static_cast<uint16_t>(month_count % 12 + 1);
+	time.day   = std::min(time.day, static_cast<uint16_t>(GetDaysInMonth(time.year, time.month)));
+
+	return RtcGetTick(&time, dst);
+}
+
+static int KYTY_SYSV_ABI RtcTickAddMonths(RtcTick* dst, const RtcTick* src, int32_t months) {
+	PRINT_NAME();
+
+	return AddMonths(dst, src, months);
+}
+
+static int KYTY_SYSV_ABI RtcTickAddYears(RtcTick* dst, const RtcTick* src, int32_t years) {
+	PRINT_NAME();
+
+	return AddMonths(dst, src, static_cast<int64_t>(years) * 12);
+}
+
+static int KYTY_SYSV_ABI RtcCompareTick(const RtcTick* first, const RtcTick* second) {
+	PRINT_NAME();
+
+	if (first == nullptr || second == nullptr) {
+		return RTC_ERROR_INVALID_POINTER;
+	}
+
+	return first->tick < second->tick ? -1 : first->tick > second->tick ? 1 : 0;
+}
+
 } // namespace Rtc
 
 LIB_DEFINE(InitRtc_1) {
 	LIB_FUNC("lPEBYdVX0XQ", Rtc::RtcCheckValid);
+	LIB_FUNC("fNaZ4DbzHAE", Rtc::RtcCompareTick);
 	LIB_FUNC("8Yr143yEnRo", Rtc::RtcConvertLocalTimeToUtc);
 	LIB_FUNC("M1TvFst-jrM", Rtc::RtcConvertUtcToLocalTime);
 	LIB_FUNC("WJ3rqFwymew", Rtc::RtcFormatRFC3339);
@@ -616,9 +652,11 @@ LIB_DEFINE(InitRtc_1) {
 	LIB_FUNC("MDc5cd8HfCA", Rtc::RtcTickAddHours);
 	LIB_FUNC("XPIiw58C+GM", Rtc::RtcTickAddMicroseconds);
 	LIB_FUNC("mn-tf4QiFzk", Rtc::RtcTickAddMinutes);
+	LIB_FUNC("CL6y9q-XbuQ", Rtc::RtcTickAddMonths);
 	LIB_FUNC("07O525HgICs", Rtc::RtcTickAddSeconds);
 	LIB_FUNC("AqVMssr52Rc", Rtc::RtcTickAddTicks);
 	LIB_FUNC("gI4t194c2W8", Rtc::RtcTickAddWeeks);
+	LIB_FUNC("-5y2uJ62qS8", Rtc::RtcTickAddYears);
 }
 
 } // namespace LibRtc

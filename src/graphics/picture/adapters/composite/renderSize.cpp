@@ -4,8 +4,8 @@
 
 namespace Picture::Adapters::Composite {
 
-std::optional<int> RenderSizeFollower::Live(int seen, int current, int highest, bool whole) {
-	if (seen <= 0 || seen < highest || seen == current || !whole) {
+std::optional<int> RenderSizeFollower::Live(int seen, int current, bool whole) {
+	if (seen <= 0 || seen == current || !whole) {
 		candidate_ = -1;
 		seen_      = 0;
 		return std::nullopt;

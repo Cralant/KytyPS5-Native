@@ -56,6 +56,11 @@ struct Lifecycle {
 
 void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only = false);
 void                  Umount(const std::string& folder_or_point);
+// The folder development tools give a title for its own logs, /devlog/app: `folder` with everything in it deleted, writable, and taking at
+// most `max_bytes` of writes in a run; the write that would go over gets ENOSPC, as on a full disk. False: the folder cannot be made.
+// 64 MiB: an hour of text at 18 KiB a second, and little enough for a slow drive that a game streams from at the same time.
+inline constexpr uint64_t DevLogMaxBytes = uint64_t {64} << 20u;
+bool MountDevLog(const std::filesystem::path& folder, uint64_t max_bytes = DevLogMaxBytes);
 // Returns an empty path when the guest path has no mounted filesystem.
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name);
 

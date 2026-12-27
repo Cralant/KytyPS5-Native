@@ -3,10 +3,9 @@
 
 #include "common/common.h"
 
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <condition_variable>
+#include <memory>
 #include <mutex>
-#endif
 
 namespace Common {
 
@@ -14,11 +13,15 @@ void InitializeThreads();
 
 using wait_poll_func_t = void (*)();
 
-// How long a guest wait sleeps before it looks for a guest signal again. Windows queues a guest signal as a user APC
-// that runs only when a wait returns: 10 ms slices. Linux delivers it as a host signal that runs the handler inside
+// How long a guest wait sleeps before it looks for a guest signal again. A guest signal comes as a host signal that runs the handler inside
 // the wait, so a wait sleeps until it is signalled or times out (a slice of an hour; a wait that wakes on every
 // slice costs a context switch for nothing, ~100 a second per idle guest thread). KYTY_GUEST_WAIT_SLICE_US=<us> sets it.
 uint32_t GuestWaitSliceMicros();
+
+// A guest wait without a timeout sleeps without one in the host's kernel too. KYTY_WAIT_NO_TIMER=0, read once: it asks for the
+// slice of an hour, for which the kernel arms and cancels a timer around every sleep. False when
+// KYTY_GUEST_WAIT_SLICE_US asks for slices.
+bool GuestWaitWithoutTimer();
 
 namespace Thread {
 
@@ -40,25 +43,11 @@ bool RunAtTopClock(const char* off_env);
 // Recursive.
 class Mutex {
 public:
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	Mutex();
-	~Mutex();
-
-	void Lock();
-	void Unlock();
-
-	KYTY_CLASS_NO_COPY(Mutex);
-
-private:
-	// A CRITICAL_SECTION.
-	alignas(8) unsigned char m_cs[40];
-#else
 	void Lock() { m_mutex.lock(); }
 	void Unlock() { m_mutex.unlock(); }
 
 private:
 	std::recursive_mutex m_mutex;
-#endif
 
 	friend class CondVar;
 };
@@ -69,25 +58,30 @@ public:
 
 	void Wait(Mutex* mutex);
 	bool WaitFor(Mutex* mutex, uint32_t micros);
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	void Signal();
-	void SignalAll();
-#else
-	void Signal() { m_cv.notify_one(); }
-	void SignalAll() { m_cv.notify_all(); }
-#endif
+	void Signal() {
+		std::lock_guard lock(m_sleepers->mutex);
+		m_sleepers->cv.notify_one();
+	}
+	void SignalAll() {
+		std::lock_guard lock(m_sleepers->mutex);
+		m_sleepers->cv.notify_all();
+	}
 
 	static void SetWaitPollCallback(wait_poll_func_t callback);
 
 	KYTY_CLASS_NO_COPY(CondVar);
 
 private:
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	// A CONDITION_VARIABLE, whose initial state is zero.
-	void* m_cv = nullptr;
-#else
-	std::condition_variable_any m_cv;
-#endif
+	// What std::condition_variable_any does, for any mutex, but a thread canceled in the wait leaves nothing locked: neither
+	// `mutex` of the call, nor the one in here. The last thread to leave a wait may outlive the CondVar.
+	struct Sleepers {
+		std::mutex              mutex;
+		std::condition_variable cv;
+	};
+	static void Canceled(void* arg);
+	bool        Sleep(Mutex* mutex, const uint32_t* micros);
+
+	std::shared_ptr<Sleepers> m_sleepers = std::make_shared<Sleepers>();
 };
 
 class LockGuard {

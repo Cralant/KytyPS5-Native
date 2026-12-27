@@ -179,12 +179,6 @@ PICTURE_TEST(StartSize) {
 	auto at_1440     = quality;
 	at_1440.output_h = 1440;
 	CHECK(size(at_1440, Mapped()) == is(17, Preset::Quality)); // relative to the upscaler's output
-	auto at_1080     = quality;
-	at_1080.output_h = 1080; // only with a render size that was fixed for it before the start (#73)
-	CHECK(StartWith({}, at_1080, Mapped()).choices.output_h == 0 && size(at_1080, Mapped()) == is(10, Preset::Quality));
-	auto for_1080   = Mapped();
-	for_1080.sizing = {.at_start = true, .plan_lines = 1080};
-	CHECK(StartWith({}, at_1080, for_1080).choices.output_h == 1080 && size(at_1080, for_1080) == is(20, Preset::Quality));
 
 	auto row = quality;
 	row.row  = "fixed:1080";

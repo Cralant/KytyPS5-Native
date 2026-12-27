@@ -300,7 +300,7 @@ PICTURE_TEST(ImagesMarksStayWithTheirSet) {
 	const uint64_t at = f.images.DoneAt(ImageWork::EarlyCopies, 5);
 	f.images.Drop();
 	MonoSetSource([] { return g_now += 0.25; });
-	CHECK(f.Import().has_value() && f.images.DoneAt(ImageWork::EarlyCopies, 5) == at && f.images.DoneAt(ImageWork::EarlyCopies, 6) == at + 4 + 512);
+	CHECK(f.Import().has_value() && f.images.DoneAt(ImageWork::EarlyCopies, 5) == at && f.images.DoneAt(ImageWork::EarlyCopies, 6) == at + 4 + 3 * Gpu::kSlots * 4);
 	f.Done(5, ImageWork::EarlyCopies);
 	f.images.Reap();
 	CHECK(Board::The().freed == UpTo(6));

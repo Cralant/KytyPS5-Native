@@ -65,7 +65,7 @@ check "upscaler fsr3" '[ "$(envv KYTY_UPSCALER)" = fsr3 ]'
 check "title-defaults preset" '[ "$(envv KYTY_UPSCALE_PRESET)" = performance ]'
 check "title-defaults output" '[ "$(envv KYTY_UPSCALE_OUTPUT)" = 1440 ]'
 check "preset patch applied" 'patch_is performance'
-check "HLX output sizes offered" '[ "$(envv KYTY_MENU_OUTPUT_HLX)" = 1800,1440 ]'
+check "HLX output sizes offered" '[ "$(envv KYTY_MENU_OUTPUT_HLX)" = 1800,1440,1080 ]'
 check "menu default preset" '[ "$(envv KYTY_MENU_RENDER_DEFAULT)" = performance ]'
 rm -rf "$T"
 
@@ -130,15 +130,25 @@ run
 check "KYTY_FALLBACKS empty" '[ -z "$(envv KYTY_FALLBACKS)" ] && grep -q "^KYTY_FALLBACKS=$" "$T/emu-env"'
 rm -rf "$T"
 
-echo "== PSSR source on a game without a PSSR route, and output 1080 with FSR 3.1 (G47)"
+echo "== PSSR source on a game without a PSSR route, and output 1080 with FSR 3.1 on a game that takes neither (G47)"
 setup fsr3 0 KYTY_IMAGE_SOURCE=pssr KYTY_UPSCALE_OUTPUT=1080
+sed -i 's/"upscale_composite": {[^}]*}/"none": {}/' "$T/bin/title-profiles/$ID-01.000.000.json"
 run
 check "two fallbacks" '[ "$(envv KYTY_FALLBACKS | tr ";" "\n" | cut -d"|" -f1 | tr "\n" " ")" = "source output " ]'
 check "PSSR to Standard" 'envv KYTY_FALLBACKS | grep -q "source|PSSR (as on PS5 Pro)|Standard|it isn.t available for this version of the game;"'
 check "the title and version in the log" 'grep -q "for this version of the game (no PSSR route for $ID 01.000.000)" "$T/share/KytyPS5-Native/logs/$ID.log"'
-check "1080 to 4K" 'envv KYTY_FALLBACKS | grep -q "output|1080p|4K|Kyty.s upscalers have no 1080p output for this game or image source$"'
+check "1080 to 4K" 'envv KYTY_FALLBACKS | grep -q "output|1080p|4K|it is not available for this game$" && [ -z "$(envv KYTY_UPSCALE_OUTPUT)" ]'
 check "notices named as the rows" 'grep -q "Image source changed$" "$T/emu-env" && grep -q "^Upscale to changed$" "$T/emu-env"'
 rm -rf "$T"
+
+echo "== output 1080 on a game that takes it: with FSR 3.1, and kept beside the game's own upscaler"
+for up in fsr3 game; do
+	setup $up 0 KYTY_UPSCALE_OUTPUT=1080
+	run
+	check "$up: 1080 passed on, nothing to tell" '[ "$(envv KYTY_UPSCALE_OUTPUT)" = 1080 ] && [ -z "$(envv KYTY_FALLBACKS)" ]'
+	check "$up: the game is told of no other screen" '[ -z "$(envv KYTY_VIDEO_OUT_RESOLUTION)" ]'
+	rm -rf "$T"
+done
 
 echo "== Dynamic preset with FSR 3.1 runs Quality, said (G47)"
 setup fsr3 0 KYTY_UPSCALE_PRESET=dynamic
@@ -221,7 +231,7 @@ setup_table game
 run
 check "profile picked" 'basename "$(envv KYTY_UPSCALER_PROFILE)" | grep -q "^PPSA26344-02.002.000-"'
 check "the HLX set-up runs" '[ "$(envv KYTY_HLX_MISSING)" = missing:hlx_helper ]'
-check "HLX output sizes offered" '[ "$(envv KYTY_MENU_OUTPUT_HLX)" = 1800,1440 ]'
+check "HLX output sizes offered" '[ "$(envv KYTY_MENU_OUTPUT_HLX)" = 1800,1440,1080 ]'
 check "no preset" '[ -z "$(envv KYTY_UPSCALE_PRESET)" ]'
 check "menu default: the game's own" '[ -z "$(envv KYTY_MENU_RENDER_DEFAULT)" ]'
 rm -rf "$T"
@@ -244,7 +254,7 @@ echo "== PPSA26344, its profile named by the env file: the table is known all th
 setup_table game "KYTY_UPSCALER_PROFILE=$(ls "$REPO/beta/title-profiles/"PPSA26344-*.json)" KYTY_UPSCALE_PRESET=balanced
 rm -f "$T/bin/title-profiles/"*.json
 run
-check "HLX output sizes offered" '[ "$(envv KYTY_MENU_OUTPUT_HLX)" = 1800,1440 ]'
+check "HLX output sizes offered" '[ "$(envv KYTY_MENU_OUTPUT_HLX)" = 1800,1440,1080 ]'
 check "menu default balanced" '[ "$(envv KYTY_MENU_RENDER_DEFAULT)" = balanced ]'
 rm -rf "$T"
 
@@ -347,6 +357,7 @@ pssr_out_case() { # <name> <expected KYTY_UPSCALE_OUTPUT> <menu file>
 pssr_out_case "PSSR route, no line: 1440" 1440 'KYTY_IMAGE_SOURCE=pssr\n'
 pssr_out_case "PSSR route, the player's 4K line stays" 2160 'KYTY_IMAGE_SOURCE=pssr\nKYTY_UPSCALE_OUTPUT=2160\n'
 pssr_out_case "PSSR route, the player's 1800 line stays" 1800 'KYTY_IMAGE_SOURCE=pssr\nKYTY_UPSCALE_OUTPUT=1800\n'
+pssr_out_case "PSSR route, the player's 1080 line stays" 1080 'KYTY_IMAGE_SOURCE=pssr\nKYTY_UPSCALE_OUTPUT=1080\n'
 pssr_out_case "Standard route: no output set" "" 'KYTY_IMAGE_SOURCE=standard\n'
 ID=TEST00001
 
@@ -376,6 +387,10 @@ if [ -f "$REPO/beta/title-defaults/PPSA01342.json" ]; then
 	check "the emulator's own default frees the images" '[ -z "$(envv KYTY_HLX_DEFER_FREE)" ]'
 	check "and sizes them" '[ -z "$(envv KYTY_UPSCALER_FIT)" ]'
 	check "composite route on" '[ "$(envv KYTY_UPSCALER_RR_COMPOSITE)" = 1 ]'
+	check "its outputs offered" '[ "$(envv KYTY_MENU_OUTPUT_HLX)" = 1800,1440,1080 ]'
+	printf 'KYTY_UPSCALER_RR_COMPOSITE=0\n' > "$C/env/$ID"
+	run
+	check "without the route: not offered" '[ -z "$(envv KYTY_MENU_OUTPUT_HLX)" ]'
 	rm -rf "$T"
 	ID=TEST00001
 fi
@@ -467,7 +482,7 @@ if ls "$REPO/beta/title-profiles/"PPSA10112-*.json > /dev/null 2>&1; then
 		run
 	}
 	setup_eng
-	check "1800 and 1440 offered" '[ "$(envv KYTY_MENU_OUTPUT_HLX)" = 1800,1440 ]'
+	check "outputs offered" '[ "$(envv KYTY_MENU_OUTPUT_HLX)" = 1800,1440,1080 ]'
 	check "the player's 1440 passed on" '[ "$(envv KYTY_UPSCALE_OUTPUT)" = 1440 ] && [ -z "$(envv KYTY_FALLBACKS)" ]'
 	rm -rf "$T"
 	for sw in KYTY_RENDER_DRS_UPSAMPLING KYTY_RENDER_DRS_BOUNDS; do

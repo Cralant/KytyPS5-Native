@@ -62,11 +62,11 @@ inline Bounds BoundsAtOutput(Bounds b, double game_min, double game_max, int out
 // with `on` the cvar is held at 1, so the TAA pass writes at the output size and a Kyty upscaler that replaces it does
 // too; without, the game's own value is put back. Called every half second by the upscaler (picture/run/status.cpp
 // FallbackTick) for a profile that names the upsampling shader. KYTY_RENDER_DRS_UPSAMPLING=0: never written.
-// While it is on, the Upscale to row's height (KYTY_UPSCALE_OUTPUT 1800 / 1440, read at the start) is the size that
+// While it is on, the Upscale to row's height (KYTY_UPSCALE_OUTPUT, one of kReducedOutputs, read at the start) is the size that
 // step writes at: r.SecondaryScreenPercentage.GameViewport (kTitles' secondary_obj) is held at 100 * height / 2160,
 // the engine stretches from there to the screen, and the bounds are converted (BoundsAtOutput).
 void WantUpsampling(bool on);
-// The Upscale to row's height now (1800, 1440; anything else: the 2160p output), for a title with an upscale target
+// The Upscale to row's height now (one of kReducedOutputs; anything else: the 2160p output), for a title with an upscale target
 // (State().target): applied at the next tick, the bounds are converted again.
 void RequestOutput(int height);
 

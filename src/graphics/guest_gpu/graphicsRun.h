@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
+#include "graphics/guest_gpu/guestQueues.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 
 #include <array>
@@ -75,11 +76,9 @@ public:
 	void                      RunPendingCommands();
 
 private:
-	static constexpr uint32_t ComputePipeCount     = 7;
-	static constexpr uint32_t QueuesPerComputePipe = 8;
-	static constexpr uint32_t ComputeQueueCount    = ComputePipeCount * QueuesPerComputePipe;
-	static constexpr uint32_t ComputeQueueBase     = 0x20;
-	static constexpr uint32_t QueueCount           = 1 + ComputeQueueCount;
+	static constexpr uint32_t ComputeQueueCount = kGuestComputeQueueCount;
+	static constexpr uint32_t ComputeQueueBase  = kGuestComputeQueueBase;
+	static constexpr uint32_t QueueCount        = 1 + ComputeQueueCount;
 
 	enum class SubmissionType { Commands, FlipPreparation, SuspendPoint, EopFlip, HostTask };
 

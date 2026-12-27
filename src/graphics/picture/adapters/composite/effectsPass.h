@@ -9,6 +9,7 @@
 #include <optional>
 
 #include "graphics/picture/adapters/capturedFrame.h"
+#include "graphics/picture/adapters/frameFit.h"
 #include "graphics/picture/facts/titleProfile.h"
 #include "graphics/picture/gpu/controlPage.h"
 #include "graphics/picture/gpu/image.h"
@@ -24,11 +25,17 @@ private:
 	Gpu::ShaderClasses<bool> is_pass_ {4096};
 };
 
-// Whether the pass can read the TAA's input where it reads the TAA's result: one size, one format, and an exposure of 1, for the TAA applies it.
-bool RawSceneFits(const CapturedFrame& taa);
+// How the pass can read the TAA's input where it reads the TAA's result.
+enum class RawScene : uint8_t {
+	None,    // another size, or no way to give it the exposure
+	AsItIs,  // one size, one format, and an exposure of 1
+	Exposed, // the TAA applies an exposure: a copy that has it, in the upscaler's own colour image. That is free from the end of one last pass to the next.
+};
+RawScene RawSceneOf(const CapturedFrame& taa, const Planes& upscaler);
 
 struct EffectsTable { // what the draw reads its images through
 	std::array<uint32_t, Facts::EffectsPass::kMostTable / 4> words {};
+	std::array<uint32_t, Facts::EffectsPass::kMostRoot / 4>  root {}; // where the registers name a table of pointers
 	Gpu::Texture                                              scene {};
 };
 std::optional<EffectsTable> ReadEffectsTable(const uint32_t* ud, uint32_t have, const Facts::EffectsPass& pass); // nothing: not readable now

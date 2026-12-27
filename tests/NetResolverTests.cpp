@@ -19,6 +19,10 @@ namespace Libs::LibSsl {
 void InitNet_1_Ssl(Loader::SymbolDatabase *symbols);
 }
 
+namespace Libs {
+void InitLibKernel_1(Loader::SymbolDatabase *symbols);
+}
+
 namespace {
 
 namespace Network = Libs::Network;
@@ -118,6 +122,53 @@ TEST_F(NetResolverTest, BooleanSocketOptions) {
   check(28, 41, 27);     // IPV6_V6ONLY
 }
 
+// obSCEne's log of a PS5 (12.40): the sender's address is cut to the room there is and the datagram is delivered; a record
+// of 8 bytes is refused as an address to send to.
+TEST_F(NetResolverTest, AddressRecordsOfAnotherSize) {
+  const int sender = Network::Net::Socket(2, 2, 0);
+  const int receiver = Network::Net::Socket(2, 2, 0);
+  ASSERT_GE(sender, 0);
+  ASSERT_GE(receiver, 0);
+  std::array<uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+  ASSERT_EQ(Network::Net::Bind(receiver, address.data(), address.size()), 0);
+  uint32_t size = address.size();
+  ASSERT_EQ(Network::Net::Getsockname(receiver, address.data(), &size), 0);
+  EXPECT_EQ(size, 16u);
+
+  const std::array<char, 13> text{'a', ' ', 'd', 'a', 't', 'a', 'g', 'r', 'a', 'm', ' ', '1', '3'};
+  for (const uint32_t room : {0u, 4u, 8u, 16u, 32u}) {
+    ASSERT_EQ(Network::Net::Sendto(sender, text.data(), text.size(), 0, address.data(), 16), 13);
+    std::array<char, 64> data{};
+    std::array<uint8_t, 32> from;
+    from.fill(0xa5);
+    size = room;
+    EXPECT_EQ(Network::Net::Recvfrom(receiver, data.data(), data.size(), 0, from.data(), &size), 13) << room;
+    EXPECT_EQ(std::memcmp(data.data(), text.data(), text.size()), 0) << room;
+    const uint32_t written = room < 16 ? room : 16;
+    EXPECT_EQ(size, written);
+    const std::array<uint8_t, 8> known{16, 2, from[2], from[3], 127, 0, 0, 1};
+    EXPECT_EQ(std::memcmp(from.data(), known.data(), written < 8 ? written : 8), 0) << room;
+    for (size_t i = written; i < from.size(); i++) {
+      EXPECT_EQ(from[i], 0xa5) << room << " " << i;
+    }
+  }
+
+  size = 4;
+  std::array<uint8_t, 8> name;
+  name.fill(0xa5);
+  EXPECT_EQ(Network::Net::Getsockname(receiver, name.data(), &size), 0);
+  EXPECT_EQ(size, 4u);
+  EXPECT_EQ(name[1], 2);
+  EXPECT_EQ(name[4], 0xa5);
+
+  for (const uint32_t short_size : {0u, 2u, 8u, 15u}) {
+    EXPECT_EQ(Network::Net::Sendto(sender, text.data(), text.size(), 0, address.data(), short_size), -1) << short_size;
+    EXPECT_EQ(*Libs::Posix::GetErrorAddr(), Libs::Posix::POSIX_EINVAL) << short_size;
+  }
+  EXPECT_EQ(Network::Net::SocketClose(sender), 0);
+  EXPECT_EQ(Network::Net::SocketClose(receiver), 0);
+}
+
 TEST_F(NetResolverTest, OfflineBlocksExternalDnsAndSockets) {
   const char *connected = std::getenv("KYTY_NET_CONNECTED");
   if (connected != nullptr && connected[0] == '1') {
@@ -214,6 +265,96 @@ TEST_F(NetResolverTest, ClosedNetworkLooksConnectedAndBlocksEverything) {
   EXPECT_EQ(Network::Net::Connect(tcp, remote_https.data(), remote_https.size()), -1);
   EXPECT_EQ(*Libs::Posix::GetErrorAddr(), Libs::Posix::POSIX_ENETUNREACH);
   EXPECT_EQ(Network::Net::SocketClose(tcp), 0);
+}
+
+// 28 is IPv6 to a title, as to any FreeBSD program, whatever the host's number is.
+TEST_F(NetResolverTest, AddressesOfBothFamiliesBecomeText) {
+  using Ntop = const char *(KYTY_SYSV_ABI *)(int, const void *, char *,
+                                             uint32_t);
+  Libs::InitLibKernel_1(&symbols);
+  for (const char *nid : {"9vA2aW+CHuA", "5jRCs2axtr4"}) {
+    const auto ntop = Function<Ntop>(nid);
+    ASSERT_NE(ntop, nullptr);
+    const std::array<uint8_t, 4> v4{192, 0, 2, 7};
+    std::array<uint8_t, 16> v6{0x20, 0x01, 0x0d, 0xb8};
+    v6[15] = 0x2a;
+    std::array<char, 64> text{};
+    EXPECT_EQ(ntop(2, v4.data(), text.data(), 32), text.data());
+    EXPECT_STREQ(text.data(), "192.0.2.7");
+    EXPECT_EQ(ntop(28, v6.data(), text.data(), 64), text.data());
+    EXPECT_STREQ(text.data(), "2001:db8::2a");
+    EXPECT_EQ(ntop(2, v4.data(), text.data(), 4), nullptr);
+    EXPECT_EQ(ntop(10, v6.data(), text.data(), 64), nullptr);
+  }
+}
+
+// ionut27001's measurement on a PS5 (12.70), AnyPS5 PR 7539.
+TEST_F(NetResolverTest, ZerosBehindAnIpv6Text) {
+  using Ntop = const char *(KYTY_SYSV_ABI *)(int, const void *, char *, uint32_t);
+  Libs::InitLibKernel_1(&symbols);
+  const auto ntop = Function<Ntop>("5jRCs2axtr4");
+  ASSERT_NE(ntop, nullptr);
+
+  std::array<uint8_t, 16> address{};
+  address[15] = 1;
+  std::array<char, 64> text;
+  for (const uint32_t size : {4u, 5u, 46u}) {
+    text.fill('Z');
+    EXPECT_EQ(ntop(28, address.data(), text.data(), size), text.data());
+    EXPECT_STREQ(text.data(), "::1");
+    for (size_t i = 3; i < text.size(); i++) {
+      EXPECT_EQ(text[i], i < size ? 0 : 'Z') << size << " " << i;
+    }
+  }
+  text.fill('Z');
+  EXPECT_EQ(ntop(2, address.data(), text.data(), 46), text.data());
+  EXPECT_STREQ(text.data(), "0.0.0.0");
+  EXPECT_EQ(text[8], 'Z');
+}
+
+// obSCEne's log of a PS5 (12.40), for libSceNet's call only.
+TEST_F(NetResolverTest, AddressTextWithBlanksOrWithoutOutput) {
+  using Pton = int(KYTY_SYSV_ABI *)(int, const char *, void *);
+  Libs::InitLibKernel_1(&symbols);
+  const auto net_pton = Function<Pton>("8Kcp5d-q1Uo");
+  const auto posix_pton = Function<Pton>("4n51s0zEf0c");
+  ASSERT_NE(net_pton, nullptr);
+  ASSERT_NE(posix_pton, nullptr);
+
+  std::array<uint8_t, 5> address;
+  address.fill(0xa5);
+  EXPECT_EQ(net_pton(2, "1.2.3.4 ", address.data()), 1);
+  EXPECT_EQ(address, (std::array<uint8_t, 5>{1, 2, 3, 4, 0xa5}));
+  EXPECT_EQ(net_pton(2, "192.168.1.1", nullptr), 1);
+  EXPECT_EQ(net_pton(2, "256.1.1.1", nullptr), 0);
+  address.fill(0xa5);
+  for (const char *text : {"", " ", " 1.2.3.4", "1.2.3", "1.2.3.4 x"}) {
+    EXPECT_EQ(net_pton(2, text, address.data()), 0) << text;
+  }
+  EXPECT_EQ(address[0], 0xa5);
+  EXPECT_LT(net_pton(2, nullptr, address.data()), 0);
+  EXPECT_EQ(posix_pton(2, "1.2.3.4 ", address.data()), 0);
+  EXPECT_EQ(posix_pton(2, "1.2.3.4", address.data()), 1);
+}
+
+TEST_F(NetResolverTest, TheLastLookupsErrorCanBeAsked) {
+  const auto get_error = Function<int(KYTY_SYSV_ABI *)(int, int *)>("J5i3hiLJMPk");
+  ASSERT_NE(get_error, nullptr);
+  int error = 0x5a5a5a5a;
+  EXPECT_EQ(get_error(rid, &error), 0);
+  EXPECT_EQ(error, 0);
+  uint32_t address = 0;
+  const int failed = ntoa(rid, "no-such-host.invalid", &address, 0, 0, 0);
+  EXPECT_LT(failed, 0);
+  EXPECT_EQ(get_error(rid, &error), 0);
+  EXPECT_EQ(error, failed);
+  EXPECT_EQ(ntoa(rid, "127.0.0.1", &address, 0, 0, 0), 0);
+  EXPECT_EQ(get_error(rid, &error), 0);
+  EXPECT_EQ(error, 0);
+  error = 0x5a5a5a5a;
+  EXPECT_LT(get_error(rid + 1, &error), 0);
+  EXPECT_LT(get_error(rid, nullptr), 0);
+  EXPECT_EQ(error, 0x5a5a5a5a);
 }
 
 } // namespace

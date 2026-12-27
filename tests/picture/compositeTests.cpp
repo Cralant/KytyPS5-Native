@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <thread>
 
 using namespace Picture;
@@ -24,19 +25,18 @@ using namespace PictureTests;
 
 PICTURE_TEST(RenderSizeFollowsWhatLasts) {
 	RenderSizeFollower f;
-	const auto         frames = [&f](int n, int seen, int highest = 0, bool whole = true) {
+	const auto         frames = [&f](int n, int seen, bool whole = true) {
 		std::optional<int> to;
 		for (int i = 0; i < n; i++) {
 			CHECK(!to);
-			to = f.Live(seen, 10, highest, whole);
+			to = f.Live(seen, 10, whole);
 		}
 		return to;
 	};
 	CHECK(!frames(29, 15) && frames(1, 15) == 15);
 	CHECK(!frames(29, 15) && !frames(1, 14) && !frames(28, 14) && frames(1, 14) == 14); // another size begins a new row
 	CHECK(!frames(29, 15) && !frames(1, 10) && !frames(29, 15) && frames(1, 15) == 15); // the present one ends it
-	CHECK(!frames(40, 15, 16) && frames(30, 15, 15) == 15);                             // not above what the upscaler writes
-	CHECK(!frames(40, 0) && !frames(40, -1) && !frames(40, 15, 0, false));
+	CHECK(!frames(40, 0) && !frames(40, -1) && !frames(40, 15, false));
 }
 
 PICTURE_TEST(RenderSizeRefusedIsToldLate) {
@@ -333,13 +333,13 @@ PICTURE_TEST(HandoverRawScene) {
 	w.Taa(1);
 	w.h.Arm(w.taa, kAll, true);
 	CHECK(w.h.RawScene() == nullptr); // the TAA stays for another reason
-	w.h.OfferRawScene();
-	CHECK(w.h.RawScene() == w.taa.get() && w.h.SceneResolved());
+	w.h.OfferRawScene(w.taa->res[kColor].t);
+	CHECK(w.h.RawScene() == w.taa.get() && w.h.RawImage().Base40() == w.taa->res[kColor].t.Base40() && w.h.SceneResolved());
 	auto s = w.Take(1);
 	CHECK(s && s->n.jitter[0] == 0); // the pass did not come: the scene is resolved
 	w.Taa(2);
 	w.h.Arm(w.taa, kAll, true);
-	w.h.OfferRawScene();
+	w.h.OfferRawScene(w.taa->res[kColor].t);
 	const auto before = w.h.Now();
 	const auto turn   = w.h.Turn();
 	w.h.RawSceneTaken();
@@ -350,7 +350,7 @@ PICTURE_TEST(HandoverRawScene) {
 	CHECK(w.h.RawScene() != nullptr && w.h.SceneResolved());
 	w.h.Arm(w.taa, kAll, true); // nothing is left for the next frame
 	CHECK(w.h.RawScene() == nullptr);
-	w.h.OfferRawScene();
+	w.h.OfferRawScene(w.taa->res[kColor].t);
 	w.h.PassEnds();
 	CHECK(w.h.RawScene() == nullptr);
 }
@@ -378,12 +378,48 @@ PICTURE_TEST(EffectsPassTable) {
 	s.res[kOutput].present = true;
 	s.res[kOutput].t       = s.res[kColor].t;
 	s.n.output_scale       = 1.0f;
-	CHECK(RawSceneFits(s));
+	Planes own {};
+	CHECK(RawSceneOf(s, own) == RawScene::AsItIs);
+	s.n.output_scale = 1.5f; // the TAA applies the exposure: a copy in the upscaler's colour image, where that is the same
+	CHECK(RawSceneOf(s, own) == RawScene::None);
+	const Size size    = Gpu::SizeOf(s.res[kColor].t);
+	own[kColor].w      = size.w;
+	own[kColor].h      = size.h;
+	own[kColor].format = kRgba16f;
+	s.res[kOutput].t   = Image(size.w, size.h, kRgba16f, 0x1000000);
+	CHECK(RawSceneOf(s, own) == RawScene::Exposed);
+	for (const float bad: {0.0f, -1.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+		s.n.output_scale = bad;
+		CHECK(RawSceneOf(s, own) == RawScene::None);
+	}
 	s.n.output_scale = 1.5f;
-	CHECK(!RawSceneFits(s)); // the TAA applies the exposure
-	s.n.output_scale = 1.0f;
-	s.res[kOutput].t = Image(1280, 720, static_cast<uint32_t>(s.res[kColor].t.Format()), 0x1000000);
-	CHECK(!RawSceneFits(s));
+	own[kColor].w    = size.w + 128;
+	CHECK(RawSceneOf(s, own) == RawScene::None);
+	own[kColor].w    = size.w;
+	s.res[kOutput].t = Image(1280, 720, kRgba16f, 0x1000000);
+	CHECK(RawSceneOf(s, own) == RawScene::None);
+}
+
+// The registers name a table of pointers, and one of them the table: both are copied, and the copy of the first names the copy of the second.
+PICTURE_TEST(EffectsPassTableByPointer) {
+	const Facts::EffectsPass pass {.shader = 1, .user_data = 0, .bytes = 416, .scene = 192, .root_bytes = 24, .pointer = 8};
+	alignas(16) std::array<uint32_t, 104> table {};
+	alignas(16) std::array<uint64_t, 3>   root {0x111100, reinterpret_cast<uint64_t>(table.data()), 0x222200};
+	for (uint32_t i = 0; i < table.size(); i++) table[i] = 0x100 + i;
+	const auto made = Image(1280, 720, kRgba16f, 0x7000000), raw = Image(1280, 720, kRgba16f, 0x8000000);
+	std::memcpy(&table[48], made.fields, 32);
+	uint32_t       ud[16] {};
+	const uint64_t at = reinterpret_cast<uint64_t>(root.data());
+	std::memcpy(ud, &at, 8);
+	const auto read = ReadEffectsTable(ud, 0x3, pass);
+	CHECK(read && read->scene.Base40() == made.Base40());
+	Page           p;
+	const uint64_t to = WriteEffectsTable(p.page, 5, *read, pass, raw) - FakeKfd::kVa, copy = Page::At({Gpu::SetId::Effects, 5});
+	CHECK(to == copy + 1216 && p.Word(to) == 0x111100 && p.Word(to + 16) == 0x222200);
+	CHECK(p.Word(to + 8) == static_cast<uint32_t>(FakeKfd::kVa + copy) && p.Word(to + 12) == static_cast<uint32_t>((FakeKfd::kVa + copy) >> 32u));
+	CHECK(p.Address(copy + 192) == raw.Base40() && p.Word(copy) == 0x100 && p.Word(copy + 412) == 0x100 + 103);
+	root[1] = 0;
+	CHECK(!ReadEffectsTable(ud, 0x3, pass));
 }
 
 PICTURE_TEST(HandoverHistory) {
@@ -463,6 +499,20 @@ PICTURE_TEST(OtherLastPassLasts) {
 	p.Forget();
 	CHECK(frame("x") == 0 && frame("x") == 1 && frame("") == 1 && frame("o") == 1 && frame("x") == 0); // (a frame without a last pass says nothing)
 	for (int i = 0; i < 10; i++) CHECK(frame(i % 2 == 0 ? "ox" : "xo") == (i == 0 ? 1 : 0));
+}
+
+PICTURE_TEST(LastPassGoesMissing) {
+	OtherPass  p;
+	const auto frame = [&p](bool seen) { // what its TAA is answered
+		p.NextFrame();
+		const bool missing = p.Missing();
+		if (seen) p.Seen();
+		return missing;
+	};
+	CHECK(!frame(true) && !frame(true) && !frame(false) && !frame(false) && !frame(false) && frame(false) && frame(false)); // the 3rd TAA in a row after which none came
+	CHECK(frame(true) && !frame(true) && !frame(false) && !frame(true));
+	p.Forget();
+	CHECK(!frame(false) && !frame(false));
 }
 
 PICTURE_TEST(HandoverCamera) {

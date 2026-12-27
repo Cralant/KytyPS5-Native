@@ -160,10 +160,6 @@ inline bool Install(Program* p) {
 	};
 	constexpr const char* kSaidFile  = "this game's settings file rules it out";
 	constexpr const char* kSaidPatch = "a patch that is on for this game is in the way";
-	const auto eq = [](const char* key, const char* value) {
-		const char* v = std::getenv(key);
-		return v != nullptr && std::strcmp(v, value) == 0;
-	};
 	if (p == nullptr || !p->elf || p->elf->IsShared() || p->file_name.filename() != "eboot.bin") return refuse("no executable");
 	if (SystemContentIsTrinityMode()) return refuse("Pro mode is on (the title takes its own PSSR path)", "", "Pro console mode is on");
 	if (!named) return refuse("no title id or version");
@@ -177,8 +173,8 @@ inline bool Install(Program* p) {
 	if (up == nullptr || Choice::UpscalerOfKey(up) == Choice::UpscalerKind::Game) {
 		return refuse("the upscaler is not one the native boundary serves: ", up != nullptr ? up : "(unset)", "it needs one of Kyty's upscalers");
 	}
-	if (eq("KYTY_NATIVE_GPU", "0") || std::getenv("KYTY_NATIVE_GPU_NULL") != nullptr) {
-		return refuse("the native GPU path is off", "", kSaidFile);
+	if (std::getenv("KYTY_NATIVE_GPU_NULL") != nullptr) {
+		return refuse("nothing renders (KYTY_NATIVE_GPU_NULL)", "", kSaidFile);
 	}
 	// Frame generation: any that takes the guides and the HUD-less frame that this route provides (Guides::ForPackets), so every one but MAKO FG's own
 	// program. A name nobody knows is refused too.
@@ -189,11 +185,10 @@ inline bool Install(Program* p) {
 		return refuse("frame generation is on and neither FSR 3 nor MAKO FG in Kyty's runtime (the ones ported to this route): ", fg,
 		              "it does not work with the Original MAKO FG program");
 	}
-	// (1800 / 1440 / 2160: the size HLX makes, stretched into the title's output, picture/run/upscaler.cpp; 1080 is
-	// the game's own upscaler told of a 1080p screen, which leaves nothing for the route)
+	// (2160 or a reduced output: the size the upscaler makes, stretched into the title's output, picture/run/upscaler.cpp)
 	if (const char* o = std::getenv("KYTY_UPSCALE_OUTPUT");
-	    o != nullptr && *o != '\0' && std::strcmp(o, "1800") != 0 && std::strcmp(o, "1440") != 0 && std::strcmp(o, "2160") != 0) {
-		return refuse("an output size is set: ", o, "it does not work with Upscale to 1080p");
+	    o != nullptr && *o != '\0' && std::strcmp(o, "2160") != 0 && RenderResolution::ReducedOutput(std::atoi(o)) == 0) {
+		return refuse("an output size is set that no upscaler of Kyty's has: ", o, kSaidFile);
 	}
 	if (const char* m = std::getenv("KYTY_NATIVE_PSSR"); m != nullptr && *m != '\0' && std::strcmp(m, "hlx-hdr") != 0 &&
 	                                                     std::strcmp(m, "linear") != 0 && std::strcmp(m, "probe") != 0) {

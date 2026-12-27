@@ -28,6 +28,7 @@ struct Written {
 	std::vector<Taken>                                    frames; // in their order
 	std::vector<std::shared_ptr<Adapters::CapturedFrame>> runs;   // of a TAA, captured here
 
+	std::vector<uint64_t>                                 effects_draws; // EffectsDraw::images_of
 	std::vector<Stray>                                    strays; // that were met
 
 	struct LastPass {

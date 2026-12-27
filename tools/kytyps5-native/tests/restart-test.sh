@@ -33,6 +33,7 @@ T=$T C=$C S=$S
 EMU
 	cat >> "$T/bin/kyty_emulator" <<'EMU'
 if [ "${1:-}" = --play-video ]; then echo "video $(basename "$2")" >> "$T/calls"; exit 0; fi
+if [ "${1:-}" = --progress-screen ]; then echo "notice $(sed -n 's/^text=//p' "$2")" >> "$T/calls"; exit 0; fi
 [ "${1:-}" = --zar-cat ] && exit 1
 n=$(grep -c '^run ' "$T/calls")
 status=$(sed -n "$((n + 1))p" "$T/plan")
@@ -43,6 +44,7 @@ echo "run $((n + 1)) status=${status:-0} code=${KYTY_RESTART_EXIT_CODE:-} foo=${
 # Choices for the next start, as the menu's (next start) rows and an edit of the env file make them.
 echo "KYTY_UPSCALE_PRESET=balanced$((n + 1))" > "$C/menu/TEST00001"
 { echo "FOO=after$((n + 1))"; cat "$T/extra-env" 2> /dev/null; } > "$C/env/TEST00001"
+[ -f "$T/notice" ] && [ "${status:-0}" = 72 ] && printf 'title=t\nstate=ended\ntext=%s\nnote=n\n' "$(cat "$T/notice")" > "$KYTY_END_NOTICE"
 [ -f "$T/sleep" ] && sleep "$(cat "$T/sleep")"
 exit "${status:-0}"
 EMU
@@ -96,6 +98,22 @@ for status in 0 139 65; do
 	check "status $status: no restart line" '! grep -q "restart from the Home menu\|restart not done\|restart failed" "$L"'
 	rm -rf "$T"
 done
+
+echo "== Kyty ends the game itself (72) and says why; without a reason nothing is shown"
+setup 72 0
+echo "no access to a node" > "$T/notice"
+start
+finish
+check "the reason is shown once" '[ "$(grep -c "^notice no access to a node$" "$T/calls")" = 1 ]'
+check "log: the reason" 'grep -q "ended by Kyty: no access to a node" "$L"'
+check "the reason's file is gone" '[ -z "$(ls "$S"/data/.end-notice-* 2>/dev/null)" ]'
+check "one start" '[ "$(runs)" = 1 ]'
+rm -rf "$T"
+setup 0
+start
+finish
+check "Exit game: no notice" '! grep -q "^notice" "$T/calls"'
+rm -rf "$T"
 
 echo "== loop guard: 4 restarts in a row"
 setup 75 75 75 75 0

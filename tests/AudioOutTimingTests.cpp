@@ -527,6 +527,48 @@ void TestControllerSpeakerPacing() {
 	      "stalled USB speaker waited longer than one audio block");
 }
 
+// sceAudioOutSetMixLevelPadSpk: taken and kept. Without a controller the port's sound stays whole on the main output at every level; with one that plays it, the
+// main output gets nothing, as before.
+void TestControllerSpeakerMixLevel() {
+	const std::array pcm {0.5f, -0.5f};
+	const auto       play = [&](Fixture& f, Audio::Id port) {
+		Audio::OutputParam output {port, pcm.data()};
+		f.audio.AudioOutOutputs(&output, 1, false);
+	};
+	{
+		Fixture    f;
+		const auto speaker = f.audio.AudioOutOpen(4, 1, 48000, Audio::Format::FloatStereo);
+		const auto tv      = f.audio.AudioOutOpen(0, 1, 48000, Audio::Format::FloatStereo);
+		const auto whole   = [&] {
+			auto& all = streams[0]->pcm; // (the last block put in)
+			all.clear();
+			play(f, speaker);
+			float       got[2] {};
+			Check(all.size() == sizeof(got), "nothing was queued");
+			std::memcpy(got, all.data(), sizeof(got));
+			Check(got[0] == 0.5f && got[1] == -0.5f, "without a controller the sound is not whole on the main output");
+		};
+		whole();
+		for (const int level: {8192, 0, 32768, -1, 40000}) {
+			Check(f.audio.AudioOutSetMixLevelPadSpk(speaker, level) == OK, "a level was refused");
+			whole();
+		}
+		Check(f.audio.AudioOutSetMixLevelPadSpk(tv, 8192) == Libs::Audio::AUDIO_OUT_ERROR_INVALID_PORT_TYPE, "a main port took a level");
+		Check(f.audio.AudioOutSetMixLevelPadSpk(Audio::Id(33), 8192) == Libs::Audio::AUDIO_OUT_ERROR_INVALID_PORT, "a port that is none took a level");
+	}
+	{
+		Fixture f;
+		pad_connected      = true;
+		pad_queue_us       = 1000;
+		const auto speaker = f.audio.AudioOutOpen(4, 1, 48000, Audio::Format::FloatStereo);
+		for (const int level: {32768, 0}) {
+			Check(f.audio.AudioOutSetMixLevelPadSpk(speaker, level) == OK, "a level was refused");
+			play(f, speaker);
+			for (const auto& stream: streams) Check(stream->pcm.empty(), "the main output got a sound that the controller plays");
+		}
+	}
+}
+
 void TestInvalidBatchSize() {
 	Libs::Audio::AudioOut::AudioOutOutputParam param {};
 	for (const auto count: {0u, 33u}) {
@@ -661,6 +703,7 @@ int main() {
 	TestFallbackUsesEachPortsPeriod();
 	TestFailedQueueUsesFallbackClock();
 	TestControllerSpeakerPacing();
+	TestControllerSpeakerMixLevel();
 	TestInvalidBatchSize();
 	TestZeroOutputFrequency();
 	TestChannelGains();

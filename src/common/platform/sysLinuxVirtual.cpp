@@ -1,9 +1,5 @@
 #include "common/common.h"
 
-#if KYTY_PLATFORM != KYTY_PLATFORM_LINUX
-// #error "KYTY_PLATFORM != KYTY_PLATFORM_LINUX"
-#else
-
 #include "common/virtualMemory.h"
 
 #include <sys/mman.h>
@@ -33,10 +29,8 @@ static int get_protection_flag(Mode mode) {
 bool AllocFixed(uint64_t address, uint64_t size, Mode mode) {
 	auto* addr  = reinterpret_cast<void*>(static_cast<uintptr_t>(address));
 	int   flags = MAP_PRIVATE | MAP_ANON;
-#ifdef MAP_FIXED_NOREPLACE
 	flags |= MAP_FIXED_NOREPLACE;
-#endif
-	// Without MAP_FIXED_NOREPLACE (macOS) the address is a hint, and an occupied range maps
+	// A kernel that does not know MAP_FIXED_NOREPLACE takes the address as a hint, and an occupied range maps
 	// elsewhere.
 	void* ptr = mmap(addr, size, get_protection_flag(mode), flags, -1, 0); // NOLINT
 	if (ptr != MAP_FAILED && ptr != addr) {
@@ -63,5 +57,3 @@ bool FlushInstructionCache(uint64_t /*address*/, uint64_t /*size*/) {
 }
 
 } // namespace Common::VirtualMemory
-
-#endif

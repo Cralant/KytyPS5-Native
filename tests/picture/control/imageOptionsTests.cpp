@@ -15,7 +15,7 @@ TitleCaps WithProfile() {
 	c.fg_guides    = true;
 	c.mako_program = true;
 	c.mako_dynamic = true;
-	c.outputs_kyty = {1800, 1440};
+	c.outputs_kyty = {1800, 1440, 1080};
 	c.files_there[static_cast<size_t>(Picture::FrameGen::Maker::Mako)] = true;
 	return c;
 }
@@ -39,7 +39,7 @@ PICTURE_TEST(OptionsOutputHeightIsTheRuns) {
 				ImageSettings s;
 				s.upscaler = static_cast<UpscalerKind>(u);
 				s.output   = output;
-				CHECK(Resolve(c, s, {}, {}).output_h == Picture::Titles::TargetLines(s.upscaler != UpscalerKind::Game, Picture::Titles::ReducedOutput(output, {}), games));
+				CHECK(Resolve(c, s, {}, {}).output_h == Picture::Titles::TargetLines(s.upscaler != UpscalerKind::Game, output, games));
 			}
 		}
 	}
@@ -148,6 +148,26 @@ PICTURE_TEST(OptionsASmallerOutputShowsItsOwnMemory) {
 	s.render_h = 1080;
 	CHECK(Option(WithProfile(), s, RowKey::Output, "1440").mib == UpscalerMiB(UpscalerKind::Fsr3, 1080, 1440, true));
 	CHECK(Option(WithProfile(), s, RowKey::Output, "1800").mib == UpscalerMiB(UpscalerKind::Fsr3, 1080, 2160, true)); // (measured as 4K)
+	CHECK(Option(WithProfile(), s, RowKey::Output, "1080").mib == UpscalerMiB(UpscalerKind::Fsr3, 1080, 1080, true));
 	s.upscaler = UpscalerKind::Game;
 	CHECK(Option(WithProfile(), s, RowKey::Output, "1440").mib == -1);
+}
+
+// Who can make 1080 lines: Kyty's upscalers, the game told of such a screen, both, or nobody.
+PICTURE_TEST(OptionsAnOutputByWhoMakesIt) {
+	const auto why = [](std::vector<int> kytys, std::vector<int> games, UpscalerKind up, int render_h) {
+		auto c         = WithProfile();
+		c.outputs_kyty = std::move(kytys);
+		c.outputs_game = std::move(games);
+		return Why(c, {.render_h = render_h, .upscaler = up}, RowKey::Output, "1080");
+	};
+	for (const int render_h: {720, 1080}) {
+		CHECK(why({1440, 1080}, {}, UpscalerKind::Hlx, render_h) == "ok" && why({1440, 1080}, {}, UpscalerKind::Game, render_h) == "not_with:upscaler=game");
+		CHECK(why({}, {1080}, UpscalerKind::Hlx, render_h) == "needs:upscaler=game" && why({}, {1080}, UpscalerKind::Game, render_h) == "ok");
+		CHECK(why({1080}, {1080}, UpscalerKind::Hlx, render_h) == "ok" && why({1080}, {1080}, UpscalerKind::Game, render_h) == "ok");
+		CHECK(why({1440}, {}, UpscalerKind::Hlx, render_h) == "no_hook" && why({}, {}, UpscalerKind::Game, render_h) == "no_hook");
+	}
+	CHECK(why({1080}, {}, UpscalerKind::Hlx, 1440) == "below_render");
+	CHECK(Why(WithProfile(), {.render_h = 1440, .render_follows = true, .upscaler = UpscalerKind::Hlx}, RowKey::Output, "1080") == "ok"); // (it renders less then)
+	CHECK(why({1080}, {1080}, UpscalerKind::Game, 1440) == "ok"); // (the game's own business)
 }

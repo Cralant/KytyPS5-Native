@@ -1,4 +1,5 @@
 #include "kernel/eventFlag.h"
+#include "kernel/handleTable.h"
 #include "kernel/longWait.h"
 #include "kernel/sharedAttribute.h"
 #include "kernel/waitSlot.h"
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <chrono>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -23,32 +25,67 @@ namespace Libs::LibKernel::EventFlag {
 
 LIB_NAME("libkernel", "libkernel");
 
-class KernelEventFlagPrivate {
+// One flag's place in the table (kernel/handleTable.h): its memory stays, and every step below that changes it checks
+// that it still holds the life the caller's handle named.
+class alignas(64) KernelEventFlagObject {
 public:
-	enum class Result { Ok, AlreadyWaiting, TimedOut, Canceled, Deleted };
+	enum class Result { Ok, AlreadyWaiting, TimedOut, Canceled, Deleted, Gone };
 
 	enum class ClearMode { None, All, Bits };
 
 	enum class WaitMode { And, Or };
 
-	KernelEventFlagPrivate(const std::string& name, bool single, bool /*fifo*/, uint64_t bits)
-	    : m_name(name), m_single_thread(single), m_bits(bits) {}
-	virtual ~KernelEventFlagPrivate();
+	static constexpr const char* KIND_NAME = "event flag";
 
-	KYTY_CLASS_NO_COPY(KernelEventFlagPrivate);
+	KernelEventFlagObject() = default;
 
-	void   Set(uint64_t bits);
-	void   Clear(uint64_t bits);
-	void   Cancel(uint64_t bits, int* num_waiting_threads);
-	Result Wait(uint64_t bits, WaitMode wait_mode, ClearMode clear_mode, uint64_t* result,
+	KYTY_CLASS_NO_COPY(KernelEventFlagObject);
+
+	[[nodiscard]] uint32_t Life() const { return static_cast<uint32_t>(m_word.life.load(std::memory_order_acquire)); }
+
+	[[nodiscard]] uint32_t NotedLife() const { return m_noted_life.load(std::memory_order_acquire); } // HandleTable
+
+	// A new flag in this place; returns its life.
+	uint32_t Open(const char* name, bool single, uint64_t bits);
+	Result   Close(uint32_t life);
+
+	Result Set(uint32_t life, uint64_t bits);
+	Result Clear(uint32_t life, uint64_t bits);
+	Result Cancel(uint32_t life, uint64_t bits, int* num_waiting_threads);
+	Result Wait(uint32_t life, uint64_t bits, WaitMode wait_mode, ClearMode clear_mode, uint64_t* result,
 	            uint32_t* ptr_micros);
 
-	Result Poll(uint64_t bits, WaitMode wait_mode, ClearMode clear_mode, uint64_t* result) {
+	Result Poll(uint32_t life, uint64_t bits, WaitMode wait_mode, ClearMode clear_mode, uint64_t* result) {
 		uint32_t micros = 0;
-		return Wait(bits, wait_mode, clear_mode, result, &micros);
+		return Wait(life, bits, wait_mode, clear_mode, result, &micros);
 	}
 
 private:
+	// The bits and the life they belong to. Under m_mutex the life does not change and the bits are changed alone; a
+	// lockless Set or Wait changes them in one step with a look at the life (ChangeInLife).
+	struct alignas(16) Word {
+		std::atomic<uint64_t> bits {0};
+		std::atomic<uint64_t> life {0};
+	};
+
+	enum class Step { Done, Again, Gone };
+
+	// bits: `*expected` -> `desired`, if the life is still `life`. Again: `*expected` holds the bits there are now.
+	static Step ChangeInLife(Word* word, uint64_t* expected, uint64_t desired, uint32_t life) {
+		uint64_t low  = *expected;
+		uint64_t high = life;
+		bool     done = false;
+		asm volatile("lock cmpxchg16b %[word]"
+		             : [word] "+m"(*word), "+a"(low), "+d"(high), "=@ccz"(done)
+		             : "b"(desired), "c"(static_cast<uint64_t>(life))
+		             : "memory");
+		if (done) {
+			return Step::Done;
+		}
+		*expected = low;
+		return high == life ? Step::Again : Step::Gone;
+	}
+
 	// A thread in Wait, on its own stack, in m_waiters while it sleeps. Set releases only the waiters whose condition
 	// the new bits meet, in the order they came, and hands each its result there: the bits as they were when it was
 	// released, its clear mode applied before the next waiter is looked at (as the console's kernel does). Waking every
@@ -91,42 +128,45 @@ private:
 	void ReleaseAll(Result result, WaitWakes* wakes);
 	void RemoveWaiter(Waiter* waiter);
 
-	// m_bits changes only in single atomic steps, each the whole of one call's effect, so that a Set that found no
+	// The bits change only in single atomic steps, each the whole of one call's effect, so that a Set that found no
 	// waiter can store its bits without the lock. Everything else takes m_mutex, and every holder of it first releases
 	// the waiters such a Set's bits meet (ReleaseMet(0)), so they come before what the holder does next.
+	Word                 m_word;
 	std::mutex           m_mutex;
-	std::vector<Waiter*> m_waiters;
-	std::vector<Waiter*> m_releasing;
 	// Threads in Wait from before they read the bits until they leave m_waiters; a Set reads it after it stored its
 	// bits, a Wait counts itself before it reads them, so one of the two sees the other.
 	std::atomic<int> m_num_waiters {0};
-	// Threads in Wait that may still touch the object; the destructor waits for them.
-	std::atomic<int>      m_inside {0};
-	std::string           m_name;
-	bool                  m_single_thread = false;
-	std::atomic<uint64_t> m_bits {0};
+
+	// What the calls only read, and the lists of the holder of m_mutex.
+	alignas(64) std::atomic<uint32_t> m_noted_life {0};
+	bool                 m_single_thread = false;
+	char                 m_name[32] {}; // for a debugger
+	std::vector<Waiter*> m_waiters;
+	std::vector<Waiter*> m_releasing;
 };
+
+static HandleTable<KernelEventFlagObject, 1> g_event_flags;
 
 namespace {
 
 struct EventFlagWaitMode {
-	KernelEventFlagPrivate::WaitMode  wait  = KernelEventFlagPrivate::WaitMode::And;
-	KernelEventFlagPrivate::ClearMode clear = KernelEventFlagPrivate::ClearMode::None;
+	KernelEventFlagObject::WaitMode  wait  = KernelEventFlagObject::WaitMode::And;
+	KernelEventFlagObject::ClearMode clear = KernelEventFlagObject::ClearMode::None;
 };
 
 // A mode with neither or an unknown wait condition, or an unknown clear mode, is the caller's error and returns EINVAL
 // (as upstream does since 727ccd1c), not a reason to stop the emulator.
 bool DecodeEventFlagWaitMode(uint32_t wait_mode, EventFlagWaitMode* mode) {
 	switch (wait_mode & 0xfu) {
-		case 0x01: mode->wait = KernelEventFlagPrivate::WaitMode::And; break;
-		case 0x02: mode->wait = KernelEventFlagPrivate::WaitMode::Or; break;
+		case 0x01: mode->wait = KernelEventFlagObject::WaitMode::And; break;
+		case 0x02: mode->wait = KernelEventFlagObject::WaitMode::Or; break;
 		default: return false;
 	}
 
 	switch (wait_mode & 0xf0u) {
-		case 0x00: mode->clear = KernelEventFlagPrivate::ClearMode::None; break;
-		case 0x10: mode->clear = KernelEventFlagPrivate::ClearMode::All; break;
-		case 0x20: mode->clear = KernelEventFlagPrivate::ClearMode::Bits; break;
+		case 0x00: mode->clear = KernelEventFlagObject::ClearMode::None; break;
+		case 0x10: mode->clear = KernelEventFlagObject::ClearMode::All; break;
+		case 0x20: mode->clear = KernelEventFlagObject::ClearMode::Bits; break;
 		default: return false;
 	}
 
@@ -135,11 +175,10 @@ bool DecodeEventFlagWaitMode(uint32_t wait_mode, EventFlagWaitMode* mode) {
 
 } // namespace
 
-
 // Under m_mutex: Set's `set_bits` (none for a holder that only settles a Set made without the lock) and the waiters
 // they release, in order, each one's clear mode applied before the next is looked at, stored in one step.
-void KernelEventFlagPrivate::ReleaseMet(uint64_t set_bits, WaitWakes* wakes, LateWakes* late) {
-	uint64_t old = m_bits.load();
+void KernelEventFlagObject::ReleaseMet(uint64_t set_bits, WaitWakes* wakes, LateWakes* late) {
+	uint64_t old = m_word.bits.load();
 	for (;;) {
 		uint64_t value = old | set_bits;
 		m_releasing.clear();
@@ -153,7 +192,7 @@ void KernelEventFlagPrivate::ReleaseMet(uint64_t set_bits, WaitWakes* wakes, Lat
 				value = Cleared(w->clear_mode, w->bits, value);
 			}
 		}
-		if (value == old || m_bits.compare_exchange_strong(old, value)) {
+		if (value == old || m_word.bits.compare_exchange_strong(old, value)) {
 			break;
 		}
 	}
@@ -173,7 +212,6 @@ void KernelEventFlagPrivate::ReleaseMet(uint64_t set_bits, WaitWakes* wakes, Lat
 	m_num_waiters.fetch_sub(static_cast<int>(m_releasing.size()));
 	for (auto* w: m_releasing) {
 		w->result = Result::Ok;
-#ifdef KYTY_WAIT_SLOT_FUTEX
 		if (late != nullptr && late->num < LateWakes::MAX) {
 			// `w` is not touched after this: its thread may return as soon as the slot says released.
 			if (uint32_t* word = w->slot.ReleaseNoWake(); word != nullptr) {
@@ -181,15 +219,14 @@ void KernelEventFlagPrivate::ReleaseMet(uint64_t set_bits, WaitWakes* wakes, Lat
 			}
 			continue;
 		}
-#endif
 		wakes->Release(&w->slot);
 	}
 	m_releasing.clear();
 }
 
 // Under m_mutex: every waiter leaves with `result` and the bits (a cancel, a delete).
-void KernelEventFlagPrivate::ReleaseAll(Result result, WaitWakes* wakes) {
-	const uint64_t bits = m_bits.load();
+void KernelEventFlagObject::ReleaseAll(Result result, WaitWakes* wakes) {
+	const uint64_t bits = m_word.bits.load();
 	auto           waiters = std::move(m_waiters);
 	m_waiters.clear();
 	m_num_waiters.fetch_sub(static_cast<int>(waiters.size()));
@@ -200,21 +237,35 @@ void KernelEventFlagPrivate::ReleaseAll(Result result, WaitWakes* wakes) {
 	}
 }
 
-void KernelEventFlagPrivate::RemoveWaiter(Waiter* waiter) {
+void KernelEventFlagObject::RemoveWaiter(Waiter* waiter) {
 	std::erase(m_waiters, waiter);
 	m_num_waiters.fetch_sub(1);
 }
 
-KernelEventFlagPrivate::~KernelEventFlagPrivate() {
-	{
-		WaitWakes       wakes;
-		std::lock_guard lock(m_mutex);
-		ReleaseMet(0, &wakes);
-		ReleaseAll(Result::Deleted, &wakes);
+uint32_t KernelEventFlagObject::Open(const char* name, bool single, uint64_t bits) {
+	std::lock_guard lock(m_mutex);
+	const uint32_t  life = Life() + 1;
+	EXIT_IF((life & 1u) == 0 || !m_waiters.empty());
+	std::strncpy(m_name, name, sizeof(m_name) - 1);
+	m_single_thread = single;
+	m_word.bits.store(bits, std::memory_order_relaxed);
+	m_word.life.store(life, std::memory_order_release);
+	m_noted_life.store(life, std::memory_order_release);
+	return life;
+}
+
+// The life ends first: a lockless Set or Wait after this finds it over, the bits of one before it are settled here.
+KernelEventFlagObject::Result KernelEventFlagObject::Close(uint32_t life) {
+	WaitWakes       wakes;
+	std::lock_guard lock(m_mutex);
+	if (Life() != life) {
+		return Result::Gone;
 	}
-	while (m_inside.load(std::memory_order_acquire) > 0) {
-		Common::Thread::SleepMicro(10);
-	}
+	m_word.life.store(static_cast<uint32_t>(life + 1), std::memory_order_seq_cst);
+	m_noted_life.store(life + 1, std::memory_order_release);
+	ReleaseMet(0, &wakes);
+	ReleaseAll(Result::Deleted, &wakes);
+	return Result::Ok;
 }
 
 // KYTY_SYNC_FASTPATH=1, read once (superkeka#68): a Wait whose bits are met while no thread is queued takes them
@@ -227,9 +278,9 @@ static bool SyncFastPath() {
 	return on;
 }
 
-KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitMode wait_mode,
-                                                            ClearMode clear_mode, uint64_t* result,
-                                                            uint32_t* ptr_micros) {
+KernelEventFlagObject::Result KernelEventFlagObject::Wait(uint32_t life, uint64_t bits, WaitMode wait_mode,
+                                                          ClearMode clear_mode, uint64_t* result,
+                                                          uint32_t* ptr_micros) {
 	const bool     infinitely = (ptr_micros == nullptr);
 	const uint32_t micros     = (infinitely ? 0 : *ptr_micros);
 
@@ -237,21 +288,22 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 	// consume them atomically without taking m_mutex or reading steady_clock.
 	const bool fast = SyncFastPath();
 	if (fast && m_num_waiters.load(std::memory_order_acquire) == 0) {
-		uint64_t value = m_bits.load(std::memory_order_acquire);
+		uint64_t value = m_word.bits.load(std::memory_order_acquire);
 		while (Met(bits, wait_mode, value)) {
 			if (m_num_waiters.load(std::memory_order_acquire) != 0) {
 				break;
 			}
-			if (clear_mode == ClearMode::None) {
-				if (result != nullptr) {
-					*result = value;
-				}
-				return Result::Ok;
+			// Without a clear the bits were this flag's if its life is not over after they were read.
+			const uint64_t seen = value;
+			const auto     step = clear_mode != ClearMode::None ? ChangeInLife(&m_word, &value, Cleared(clear_mode, bits, value), life)
+			                      : Life() == life              ? Step::Done
+			                                                    : Step::Gone;
+			if (step == Step::Gone) {
+				return Result::Gone;
 			}
-			if (m_bits.compare_exchange_weak(value, Cleared(clear_mode, bits, value), std::memory_order_acq_rel,
-			                                 std::memory_order_acquire)) {
+			if (step == Step::Done) {
 				if (result != nullptr) {
-					*result = value;
+					*result = seen;
 				}
 				return Result::Ok;
 			}
@@ -266,6 +318,9 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 		WaitWakes       wakes;
 		std::lock_guard lock(m_mutex);
 
+		if (Life() != life) {
+			return Result::Gone;
+		}
 		if (m_single_thread && !m_waiters.empty()) {
 			return Result::AlreadyWaiting;
 		}
@@ -274,9 +329,9 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 		ReleaseMet(0, &wakes);
 
 		// Met already: the bits are taken with the clear mode applied, in one step.
-		uint64_t value = m_bits.load();
+		uint64_t value = m_word.bits.load();
 		while (Met(bits, wait_mode, value)) {
-			if (m_bits.compare_exchange_weak(value, Cleared(clear_mode, bits, value))) {
+			if (m_word.bits.compare_exchange_weak(value, Cleared(clear_mode, bits, value))) {
 				m_num_waiters.fetch_sub(1);
 				if (result != nullptr) {
 					*result = value;
@@ -295,18 +350,20 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 		}
 
 		m_waiters.push_back(&waiter);
-		m_inside.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	if (!WaitForRelease(&waiter.slot, infinitely, micros, start)) {
 		WaitWakes       wakes;
 		std::lock_guard lock(m_mutex);
-		// A Set may have released it since, or stored bits that do.
-		ReleaseMet(0, &wakes);
+		// A Set may have released it since (or a delete, and this place may hold another flag by now), or stored bits
+		// that do.
+		if (!waiter.slot.Released()) {
+			ReleaseMet(0, &wakes);
+		}
 		if (!waiter.slot.Released()) {
 			RemoveWaiter(&waiter);
 			waiter.result      = Result::TimedOut;
-			waiter.result_bits = m_bits.load();
+			waiter.result_bits = m_word.bits.load();
 		}
 	}
 
@@ -317,23 +374,32 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 		const uint32_t elapsed = WaitElapsedMicros(start);
 		*ptr_micros            = (elapsed >= micros ? 0 : micros - elapsed);
 	}
-	const Result ret = waiter.result;
-	m_inside.fetch_sub(1, std::memory_order_release);
-	return ret;
+	return waiter.result;
 }
 
-void KernelEventFlagPrivate::Set(uint64_t bits) {
+KernelEventFlagObject::Result KernelEventFlagObject::Set(uint32_t life, uint64_t bits) {
 	// No one waits: the bits are stored without the lock. A Wait that counts itself meanwhile sees them, or is
-	// released by them in its first look under the lock, before anything else is done there.
+	// released by them in its first look under the lock, before anything else is done there. Once they are stored the
+	// answer is Ok, even if the flag was deleted since: by a thread they released.
+	Result late_answer = Result::Gone;
 	if (m_num_waiters.load() == 0) {
-		m_bits.fetch_or(bits);
-		if (m_num_waiters.load() == 0) {
-			return;
+		uint64_t value = m_word.bits.load(std::memory_order_relaxed);
+		for (;;) {
+			const auto step = ChangeInLife(&m_word, &value, value | bits, life);
+			if (step == Step::Gone) {
+				return Result::Gone;
+			}
+			if (step == Step::Done) {
+				break;
+			}
 		}
-		bits = 0;
+		if (m_num_waiters.load() == 0) {
+			return Result::Ok;
+		}
+		bits        = 0;
+		late_answer = Result::Ok;
 	}
 
-#ifdef KYTY_WAIT_SLOT_FUTEX
 	// KYTY_EVENT_FLAG_WAKE_UNLOCKED=1 (live, common/liveFlags.h; off by default): the released waiters are woken after
 	// m_mutex is left, not under it. The lock is held for no system call then, so another Set or Wait on this flag
 	// waits less for it (a dense-city profile of a title had 1.4% of all CPU in futex wakes inside Set, 2026-12-10).
@@ -346,39 +412,53 @@ void KernelEventFlagPrivate::Set(uint64_t bits) {
 			{
 				WaitWakes       wakes;
 				std::lock_guard lock(m_mutex);
+				if (Life() != life) {
+					return late_answer;
+				}
 				ReleaseMet(bits, &wakes, &late);
 			}
 			for (size_t i = 0; i < late.num; i++) {
 				WaitSlot::Wake(late.words[i]);
 			}
-			return;
+			return Result::Ok;
 		}
 	}
-#endif
 
 	WaitWakes       wakes;
 	std::lock_guard lock(m_mutex);
+	if (Life() != life) {
+		return late_answer;
+	}
 	ReleaseMet(bits, &wakes);
+	return Result::Ok;
 }
 
-void KernelEventFlagPrivate::Clear(uint64_t bits) {
+KernelEventFlagObject::Result KernelEventFlagObject::Clear(uint32_t life, uint64_t bits) {
 	WaitWakes       wakes;
 	std::lock_guard lock(m_mutex);
+	if (Life() != life) {
+		return Result::Gone;
+	}
 	ReleaseMet(0, &wakes);
-	m_bits.fetch_and(bits);
+	m_word.bits.fetch_and(bits);
+	return Result::Ok;
 }
 
-void KernelEventFlagPrivate::Cancel(uint64_t bits, int* num_waiting_threads) {
+KernelEventFlagObject::Result KernelEventFlagObject::Cancel(uint32_t life, uint64_t bits, int* num_waiting_threads) {
 	WaitWakes       wakes;
 	std::lock_guard lock(m_mutex);
+	if (Life() != life) {
+		return Result::Gone;
+	}
 	ReleaseMet(0, &wakes);
 
 	if (num_waiting_threads != nullptr) {
 		*num_waiting_threads = static_cast<int>(m_waiters.size());
 	}
 
-	m_bits.store(bits);
+	m_word.bits.store(bits);
 	ReleaseAll(Result::Canceled, &wakes);
+	return Result::Ok;
 }
 
 int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, uint32_t attr,
@@ -395,12 +475,12 @@ int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, u
 	}
 
 	bool single = true;
-	bool fifo   = true;
 
+	// Arrival or priority order: the waiters are released in arrival order either way.
 	switch (attr & 0x0fu) {
 		case 0x00:
-		case 0x01: fifo = true; break;
-		case 0x02: fifo = false; break;
+		case 0x01:
+		case 0x02: break;
 		default: return KERNEL_ERROR_EINVAL;
 	}
 
@@ -411,7 +491,12 @@ int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, u
 		default: return KERNEL_ERROR_EINVAL;
 	}
 
-	*ef = new KernelEventFlagPrivate(std::string(name), single, fifo, init_pattern);
+	uint32_t place  = 0;
+	auto*    object = g_event_flags.Take(&place);
+	if (object == nullptr) {
+		return KERNEL_ERROR_ENOMEM;
+	}
+	*ef = g_event_flags.HandleOf(place, object->Open(name, single, init_pattern));
 
 	LOGF("\tEventFlag create: %s\n", name);
 
@@ -421,23 +506,27 @@ int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, u
 int KYTY_SYSV_ABI KernelDeleteEventFlag(KernelEventFlag ef) {
 	PRINT_NAME();
 
-	if (ef == nullptr) {
+	uint32_t life   = 0;
+	auto*    object = g_event_flags.Find(ef, &life);
+	// Of two threads that delete it at once, one closes it.
+	if (object == nullptr || object->Close(life) != KernelEventFlagObject::Result::Ok) {
 		return KERNEL_ERROR_ESRCH;
 	}
-
-	delete ef;
+	g_event_flags.Give(g_event_flags.PlaceOf(ef));
 
 	return OK;
 }
 
 int KYTY_SYSV_ABI KernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, uint32_t wait_mode,
                                       uint64_t* result_pat, KernelUseconds* timeout) {
-	LongWait long_wait("event_flag", ef, __builtin_return_address(0), bit_pattern);
 	PRINT_NAME();
 
-	if (ef == nullptr) {
+	uint32_t life   = 0;
+	auto*    object = g_event_flags.Find(ef, &life);
+	if (object == nullptr) {
 		return KERNEL_ERROR_ESRCH;
 	}
+	LongWait long_wait("event_flag", object, __builtin_return_address(0), bit_pattern);
 
 	if (bit_pattern == 0) {
 		return KERNEL_ERROR_EINVAL;
@@ -448,16 +537,17 @@ int KYTY_SYSV_ABI KernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	auto result = ef->Wait(bit_pattern, mode.wait, mode.clear, result_pat, timeout);
+	auto result = object->Wait(life, bit_pattern, mode.wait, mode.clear, result_pat, timeout);
 
 	int ret = OK;
 
 	switch (result) {
-		case KernelEventFlagPrivate::Result::Ok: ret = OK; break;
-		case KernelEventFlagPrivate::Result::AlreadyWaiting: ret = KERNEL_ERROR_EPERM; break;
-		case KernelEventFlagPrivate::Result::TimedOut: ret = KERNEL_ERROR_ETIMEDOUT; break;
-		case KernelEventFlagPrivate::Result::Canceled: ret = KERNEL_ERROR_ECANCELED; break;
-		case KernelEventFlagPrivate::Result::Deleted: ret = KERNEL_ERROR_EACCES; break;
+		case KernelEventFlagObject::Result::Ok: ret = OK; break;
+		case KernelEventFlagObject::Result::AlreadyWaiting: ret = KERNEL_ERROR_EPERM; break;
+		case KernelEventFlagObject::Result::TimedOut: ret = KERNEL_ERROR_ETIMEDOUT; break;
+		case KernelEventFlagObject::Result::Canceled: ret = KERNEL_ERROR_ECANCELED; break;
+		case KernelEventFlagObject::Result::Deleted: ret = KERNEL_ERROR_EACCES; break;
+		case KernelEventFlagObject::Result::Gone: ret = KERNEL_ERROR_ESRCH; break;
 	}
 
 	return ret;
@@ -467,7 +557,9 @@ int KYTY_SYSV_ABI KernelPollEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
                                       uint64_t* result_pat) {
 	PRINT_NAME();
 
-	if (ef == nullptr) {
+	uint32_t life   = 0;
+	auto*    object = g_event_flags.Find(ef, &life);
+	if (object == nullptr) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
@@ -480,16 +572,17 @@ int KYTY_SYSV_ABI KernelPollEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	auto result = ef->Poll(bit_pattern, mode.wait, mode.clear, result_pat);
+	auto result = object->Poll(life, bit_pattern, mode.wait, mode.clear, result_pat);
 
 	int ret = OK;
 
 	switch (result) {
-		case KernelEventFlagPrivate::Result::Ok: ret = OK; break;
-		case KernelEventFlagPrivate::Result::AlreadyWaiting: ret = KERNEL_ERROR_EPERM; break;
-		case KernelEventFlagPrivate::Result::TimedOut:
-		case KernelEventFlagPrivate::Result::Canceled:
-		case KernelEventFlagPrivate::Result::Deleted: ret = KERNEL_ERROR_EBUSY; break;
+		case KernelEventFlagObject::Result::Ok: ret = OK; break;
+		case KernelEventFlagObject::Result::AlreadyWaiting: ret = KERNEL_ERROR_EPERM; break;
+		case KernelEventFlagObject::Result::TimedOut:
+		case KernelEventFlagObject::Result::Canceled:
+		case KernelEventFlagObject::Result::Deleted: ret = KERNEL_ERROR_EBUSY; break;
+		case KernelEventFlagObject::Result::Gone: ret = KERNEL_ERROR_ESRCH; break;
 	}
 
 	return ret;
@@ -498,39 +591,40 @@ int KYTY_SYSV_ABI KernelPollEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
 int KYTY_SYSV_ABI KernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
 	PRINT_NAME();
 
-	if (ef == nullptr) {
+	uint32_t life   = 0;
+	auto*    object = g_event_flags.Find(ef, &life);
+	if (object == nullptr) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
-	Common::DipRecorder::Signal(ef);
-	ef->Set(bit_pattern);
+	Common::DipRecorder::Signal(object);
 
-	return OK;
+	return object->Set(life, bit_pattern) == KernelEventFlagObject::Result::Ok ? OK : KERNEL_ERROR_ESRCH;
 }
 
 int KYTY_SYSV_ABI KernelClearEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
 	PRINT_NAME();
 
-	if (ef == nullptr) {
+	uint32_t life   = 0;
+	auto*    object = g_event_flags.Find(ef, &life);
+	if (object == nullptr) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
-	ef->Clear(bit_pattern);
-
-	return OK;
+	return object->Clear(life, bit_pattern) == KernelEventFlagObject::Result::Ok ? OK : KERNEL_ERROR_ESRCH;
 }
 
 int KYTY_SYSV_ABI KernelCancelEventFlag(KernelEventFlag ef, uint64_t set_pattern,
                                         int* num_wait_threads) {
 	PRINT_NAME();
 
-	if (ef == nullptr) {
+	uint32_t life   = 0;
+	auto*    object = g_event_flags.Find(ef, &life);
+	if (object == nullptr) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
-	ef->Cancel(set_pattern, num_wait_threads);
-
-	return OK;
+	return object->Cancel(life, set_pattern, num_wait_threads) == KernelEventFlagObject::Result::Ok ? OK : KERNEL_ERROR_ESRCH;
 }
 
 } // namespace Libs::LibKernel::EventFlag

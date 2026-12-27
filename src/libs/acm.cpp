@@ -32,9 +32,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
-#endif
 
 namespace Libs::Audio {
 
@@ -151,7 +149,6 @@ struct AcmComplexFft {
 			std::swap(im[i], im[j]);
 		}
 		uint32_t done = 0; // samples the wide form below has taken through the stages of length 2 and 4
-#if defined(__AVX2__) && defined(__FMA__)
 		// Both stages in registers, two groups of four at a time (intrinsics: the compiler leaves these strided loops scalar).
 		// The same sums as the two loops below: a subtraction is the addition of the negated value, to the bit.
 		{
@@ -176,7 +173,6 @@ struct AcmComplexFft {
 				_mm256_storeu_ps(im + done, _mm256_add_ps(i_lo, _mm256_xor_ps(i_hi, im_neg)));
 			}
 		}
-#endif
 		// Stage len = 2 (twiddle (1, 0)): adds and subtracts.
 		for (uint32_t a = done; a + 1 < n; a += 2) {
 			const float ar = re[a], ai = im[a];
@@ -204,7 +200,6 @@ struct AcmComplexFft {
 		}
 		const float* const cos_base = cosine.data();
 		const float* const sin_base = inverse ? neg_sine.data() : sine.data();
-#if defined(__AVX2__) && defined(__FMA__)
 		// Stage len = 8: 4 wide.
 		if (n >= 8) {
 			const __m128 vc = _mm_loadu_ps(cos_base + 4);
@@ -248,27 +243,6 @@ struct AcmComplexFft {
 				}
 			}
 		}
-#else
-		for (uint32_t len = 8; len <= n; len <<= 1) {
-			const uint32_t          half = len / 2;
-			const float* __restrict tc   = cos_base + half;
-			const float* __restrict ts   = sin_base + half;
-			for (uint32_t start = 0; start < n; start += len) {
-				float* __restrict ar = re + start;
-				float* __restrict ai = im + start;
-				float* __restrict br = re + start + half;
-				float* __restrict bi = im + start + half;
-				for (uint32_t k = 0; k < half; k++) {
-					const float c = tc[k], s = ts[k];
-					const float tr = br[k] * c - bi[k] * s, ti = br[k] * s + bi[k] * c;
-					br[k] = ar[k] - tr;
-					bi[k] = ai[k] - ti;
-					ar[k] += tr;
-					ai[k] += ti;
-				}
-			}
-		}
-#endif
 	}
 };
 // The transform of a real signal of n samples (twice a block: 256 to 2048) through a complex one of n / 2: half the work
@@ -892,17 +866,8 @@ static void acm_fft_slots_trim() { // (under g_acm_fft_slots_mutex)
 }
 
 static float acm_half(uint16_t h) {
-#if defined(__F16C__)
-	const float f = _cvtsh_ss(h); // (exact, as below; the compiler makes a loop of these 8 wide)
+	const float f = _cvtsh_ss(h); // (exact; the compiler makes a loop of these 8 wide)
 	return std::fabs(f) <= std::numeric_limits<float>::max() ? f : 0.0f;
-#else
-	const uint32_t e = (h >> 10u) & 31u, m = h & 1023u;
-	if (e == 31) {
-		return 0.0f; // (infinity, NaN: not a sample)
-	}
-	const float v = e == 0 ? std::ldexp(static_cast<float>(m), -24) : std::ldexp(static_cast<float>(m | 1024u), static_cast<int>(e) - 25);
-	return (h & 0x8000u) != 0 ? -v : v;
-#endif
 }
 
 // A filter a title prepared without sceAcm_FFT, as its sound engine ships them: each block is the spectrum of
@@ -1314,7 +1279,6 @@ static void acm_conv_run(const AcmConvJob& job) {
 					const float* const rim = response.im.data();
 					float* const       sr  = sum_re.data();
 					float* const       si  = sum_im.data();
-#if defined(__AVX2__) && defined(__FMA__)
 					for (size_t idx = 0; idx < active.size(); idx++) {
 						const auto [poff, roff] = active[idx];
 						const float* const xr   = pre + poff;
@@ -1351,20 +1315,6 @@ static void acm_conv_run(const AcmConvJob& job) {
 						sr[b] += xr[b] * hr[b] - xi[b] * hi[b];
 						si[b] += xr[b] * hi[b] + xi[b] * hr[b];
 					}
-#else
-					std::memset(sr, 0, (b + 1) * sizeof(float));
-					std::memset(si, 0, (b + 1) * sizeof(float));
-					for (const auto& [poff, roff]: active) {
-						const float* __restrict xr = pre + poff;
-						const float* __restrict xi = pim + poff;
-						const float* __restrict hr = rre + roff;
-						const float* __restrict hi = rim + roff;
-						for (uint32_t bin = 0; bin <= b; bin++) {
-							sr[bin] = std::fma(xr[bin], hr[bin], std::fma(-xi[bin], hi[bin], sr[bin]));
-							si[bin] = std::fma(xr[bin], hi[bin], std::fma(xi[bin], hr[bin], si[bin]));
-						}
-					}
-#endif
 				}
 				const bool tail_loud = tail_out != nullptr && tail_out->loud;
 				if (!loud && !tail_loud) {
@@ -1806,15 +1756,11 @@ constexpr uint32_t kPannerOutputs = 36;
 class PannerFloatMode {
 public:
 	PannerFloatMode() {
-#if defined(__AVX2__) && defined(__FMA__)
 		m_saved = _mm_getcsr();
 		_mm_setcsr(m_saved | 0x8040u); // FTZ, DAZ
-#endif
 	}
 	~PannerFloatMode() {
-#if defined(__AVX2__) && defined(__FMA__)
 		_mm_setcsr(m_saved);
-#endif
 	}
 	PannerFloatMode(const PannerFloatMode&)            = delete;
 	PannerFloatMode& operator=(const PannerFloatMode&) = delete;

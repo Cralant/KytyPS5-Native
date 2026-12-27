@@ -20,6 +20,8 @@
 
 #include "graphics/native_gpu/gemWinMap.h"
 #include "graphics/native_gpu/gpuMappingIndex.h"
+#include "graphics/native_gpu/nativePs5Regs.h"
+#include "graphics/native_gpu/renderNode.h"
 #include "graphics/native_gpu/vmCompletionTracker.h"
 #include "graphics/native_gpu/vaJournal.h"
 
@@ -61,7 +63,7 @@
 namespace Libs::Graphics::NativeGpu {
 
 // Backs guest direct memory so every guest direct-memory mapping is also mapped into the GPU VM
-// at the same virtual address, on /dev/dri/renderD128, while only the memory the GPU actually
+// at the same virtual address, on the APU's render node (renderNode.h), while only the memory the GPU actually
 // needs is held in GPU buffers.
 //
 // The CPU side is a memfd, like the upstream backing: the guest views and the contiguous alias all
@@ -132,23 +134,19 @@ inline bool KfdQueuesWanted() {
 	}();
 	return on;
 }
-// KYTY_NATIVE_GPU_PS5_REGS with "align": the KFD process asks the kernel for SH_MEM_CONFIG DWORD alignment on its
+// KYTY_NATIVE_GPU_PS5_REGS with "align" (in its default list): the KFD process asks the kernel for SH_MEM_CONFIG DWORD alignment on its
 // own VMID (SET_MEMORY_POLICY, KFD_PROC_FLAG_BC250_ALIGN_DWORD), where the kernel has it
 // (/sys/module/amdgpu/parameters/bc250_kfd_align_dword). KFD then loads it at every VMID assignment, so the
 // helper writes only the gfx VMID's. Older kernels: the helper writes KFD's VMIDs after each queue is created.
 // The gfx VMID: AMDGPU_VM_OP_BC250_ALIGN on the reserved VMID where the kernel has it (amdgpu keeps it across
 // resets); otherwise the helper's write, which a GPU reset undoes until the next start.
 inline constexpr uint32_t kKfdProcFlagAlignDword = 1u << 31u;
+// The kernel has 0041's per-process alignment mode (the KFD flag and AMDGPU_VM_OP_BC250_ALIGN came with one patch).
+inline bool KernelKeepsAlignDword() {
+	return ::access("/sys/module/amdgpu/parameters/bc250_kfd_align_dword", F_OK) == 0;
+}
 inline bool KfdAlignDwordWanted() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_NATIVE_GPU_PS5_REGS");
-		if (v == nullptr) {
-			return false;
-		}
-		const std::string list = std::string(",") + v + ",";
-		return list.find(",align,") != std::string::npos &&
-		       ::access("/sys/module/amdgpu/parameters/bc250_kfd_align_dword", F_OK) == 0;
-	}();
+	static const bool on = (Ps5RegsWanted() & kPs5Align) != 0 && KernelKeepsAlignDword();
 	return on;
 }
 // Set once SET_MEMORY_POLICY took the flag: the KFD VMID needs no SH_MEM_CONFIG write from the helper.
@@ -694,7 +692,7 @@ public:
 
 	// Creates the backing for `size` bytes: opens the device, creates the memfd, its contiguous
 	// alias and the dummy GPU buffer. Returns nullptr on failure. No block is resident yet.
-	static GemBacking* Create(uint64_t size, const char* device = "/dev/dri/renderD128") {
+	static GemBacking* Create(uint64_t size, const char* device = RenderNode().c_str()) {
 		if (size == 0) {
 			return nullptr;
 		}

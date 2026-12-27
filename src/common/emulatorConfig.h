@@ -26,8 +26,6 @@ enum class LogDirection { Silent, Console, File };
 
 enum class PresentMode { Fifo, Mailbox, Immediate };
 
-enum class PssrUpscaler { Linear, DLSS, FSR };
-
 using Keymap = std::vector<std::string>;
 using ControllerColor = std::array<uint8_t, 3>;
 
@@ -68,10 +66,6 @@ struct ConfigOptions {
 	bool                   splash_enabled              = true;
 	bool                   vr_enabled                  = false;
 	bool                   pro_enabled                 = false;
-	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
-	std::filesystem::path  dlss_folder;
-	uint32_t               dlss_preset                 = 0; // 0 is the model default
-	std::filesystem::path  fsr_folder;
 	bool                   amd_cpu_enabled             = false;
 	bool                   guest_tsc_enabled           = false;
 	bool                   network_connected           = false;
@@ -81,29 +75,13 @@ struct ConfigOptions {
 	bool                   vblank_frequency_auto       = true;
 	uint32_t               console_language            = DEFAULT_CONSOLE_LANGUAGE;
 	bool                   vulkan_validation_enabled   = false;
-	bool                   shader_validation_enabled   = false;
-	bool                   shader_cache_enabled        = false;
-	LogDirection           shader_log_direction        = LogDirection::Silent;
-	std::filesystem::path  shader_log_folder           = "_Shaders";
 	bool                   command_buffer_dump_enabled = false;
 	std::filesystem::path  command_buffer_dump_folder  = "_Buffers";
 	bool                   graphics_debug_dump_enabled = false;
 	LogDirection           printf_direction            = LogDirection::Silent;
 	std::filesystem::path  printf_output_file          = "_kyty.txt";
 	bool                   profiler_enabled            = false;
-	bool                   spirv_debug_printf_enabled  = false;
-	bool                   gpu_assisted_validation_enabled = false;
 	bool                   renderdoc_enabled           = false;
-	bool                   readback_linear_images      = false;
-	bool                   readback_tiled_images       = false;
-	bool                   readback_storage_images     = false;
-	bool                   sync_raw_image_buffers      = false;
-	uint32_t               flush_draws                 = 0; // 0 is off
-	bool                   tessellation_enabled        = false;
-	bool                   occlusion_queries_enabled   = false;
-	bool                   relaxed_shader_float        = false;
-	bool                   native_rt                   = false;
-	bool                   lod_stats_enabled           = false;
 	bool                   trophy_enabled              = true;
 	uint32_t               trophy_duration_seconds     = 6;
 	bool                   perf_overlay_enabled            = false;
@@ -143,10 +121,6 @@ bool     HideCursorEnabled();
 bool     StretchEnabled();
 bool     VrEnabled();
 bool     Ps5ProEnabled();
-PssrUpscaler GetPssrUpscaler();
-const std::filesystem::path& GetDlssFolder();
-uint32_t GetDlssPreset();
-const std::filesystem::path& GetFsrFolder();
 bool     AmdCpuEnabled();
 bool     GuestTscEnabled();
 // The network, in two settings, both off unless set to 1 and read once:
@@ -168,10 +142,6 @@ bool     VblankFrequencyAuto();
 uint32_t GetConsoleLanguage();
 bool     VulkanValidationEnabled();
 
-bool                   ShaderValidationEnabled();
-bool                   ShaderCacheEnabled();
-LogDirection           GetShaderLogDirection();
-std::filesystem::path  GetShaderLogFolder();
 
 bool                  CommandBufferDumpEnabled();
 std::filesystem::path GetCommandBufferDumpFolder();
@@ -183,21 +153,9 @@ std::filesystem::path GetPrintfOutputFile();
 
 bool ProfilerEnabled();
 
-bool SpirvDebugPrintfEnabled();
 
-bool GpuAssistedValidationEnabled();
 
 bool RenderDocEnabled();
-bool ReadbackLinearImagesEnabled();
-bool ReadbackTiledImagesEnabled();
-bool ReadbackStorageImagesEnabled();
-bool SyncRawImageBuffersEnabled();
-uint32_t GetFlushDraws();
-bool TessellationEnabled();
-bool OcclusionQueriesEnabled();
-bool RelaxedShaderFloatEnabled();
-bool NativeRtEnabled();
-bool LodStatsEnabled();
 bool TrophyEnabled();
 uint32_t GetTrophyDurationSeconds();
 bool PlayGoHackEnabled();

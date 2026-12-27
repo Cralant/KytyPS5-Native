@@ -58,7 +58,9 @@ struct World {
 };
 World*                         g = nullptr;
 std::atomic<int64_t>           g_now {0};
+std::atomic<int64_t>           g_lost {0}; // the thread that next reads the process time loses the CPU for so long just before, once
 std::atomic<bool>              g_waits {false}, g_go {false}, g_end {false}, g_follows {false};
+std::atomic<bool>              g_sees {false}; // the title is told of VRR (Vrr::TitleSees)
 Libs::VideoOut::VideoOutDriver* g_driver = nullptr;
 const char*                    g_case   = "";
 alignas(64) std::byte          g_nothing[1 << 16]; // stands for the parts that are only passed on
@@ -189,8 +191,12 @@ bool CondVar::WaitFor(Mutex* mutex, uint32_t micros) {
 
 namespace Libs::LibKernel {
 uint64_t KYTY_SYSV_ABI KernelReadTsc() { return static_cast<uint64_t>(g_now.load()); }
-uint64_t KYTY_SYSV_ABI KernelGetProcessTime() { return static_cast<uint64_t>(g_now / 1000); }
+uint64_t KYTY_SYSV_ABI KernelGetProcessTime() {
+	g_now += g_lost.exchange(0);
+	return static_cast<uint64_t>(g_now / 1000);
+}
 uint64_t KYTY_SYSV_ABI KernelGetProcessTimeCounter() { return static_cast<uint64_t>(g_now.load()); }
+uint64_t KYTY_SYSV_ABI KernelGetProcessTimeCounterFrequency() { return 1000000000; }
 namespace EventQueue {
 int KYTY_SYSV_ABI KernelTriggerEvent(KernelEqueue eq, uintptr_t ident, int16_t, void* data) {
 	Game::Say(fmt::format("event {} of queue {}: {}", ident, eq, reinterpret_cast<uintptr_t>(data)));
@@ -217,9 +223,13 @@ LedgerMode             ReadLedgerMode() { return LedgerMode::Off; }
 namespace Picture::Run {
 FrameGenMode FrameGen() { return FrameGenMode::Off; }
 void         FgNoteFlip(int) {}
+void         NoteTitleHdr(bool) {}
 uint64_t     FgFlipGuides(uint64_t, int) { return 0; }
 void         FgAddDisplayBuffer(uint64_t, uint64_t) {}
 } // namespace Picture::Run
+namespace Loader {
+bool SystemContentParamSfoGetInt(const char*, int32_t*) { return false; }
+} // namespace Loader
 namespace Loader::TimeStep {
 bool Active() { return true; }
 void Keep(double frame) { g->frame_told.push_back(frame); }
@@ -229,6 +239,8 @@ namespace Vrr {
 void     Start() {}
 bool     Active() { return g_follows; }
 bool     InUseOnDisplay() { return g->vrr || g_follows; }
+bool     TellsTitle() { return true; }
+bool     TitleSees() { return g_sees; }
 uint32_t DisplayHz() { return g->display_hz; }
 bool     ByDisplay() { return g->by_display; }
 double   PictureHz() { return PictureHz(g->display_hz, ByDisplay() ? g->limit : 0, InUseOnDisplay()); } // (vrr.cpp: VideoOutGamescopeTests)
@@ -246,11 +258,10 @@ void RenderDocOnGuestFlip(RenderContext&) {}
 void ImageInfo::UpdateSize() {
 	data.size               = 8u << 20u;
 	tiling.block.block_size = 65536;
+	pitch                   = extent.width;
 }
-void ImageOps::Validate(const ImageInfo&) {}
 void GuestGpu::Wake() {}
 GuestGpu& RenderContext::GetGpu() const { return *reinterpret_cast<GuestGpu*>(g_nothing); }
-bool      RenderContext::InvalidateMemory(uint64_t, uint64_t, bool) { return false; }
 namespace FrameGen {
 bool Enabled() { return g->framegen; }
 } // namespace FrameGen
@@ -263,7 +274,7 @@ void ShadowYieldGfxRing() {}
 bool ShadowShowsNativeFrames() { return false; }
 bool ShadowDisplayWithoutDcc(uint64_t, uint64_t) { return false; }
 void ShadowNoteFlipContext(uint32_t, uint64_t) {}
-void ShadowOnFlip(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const std::function<uint32_t(uint64_t, uint64_t)>&) {}
+void ShadowOnFlip(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
 } // namespace NativeGpu
 
 struct Presenter::Frame {
@@ -318,6 +329,7 @@ void Open() {
 	listen(cfg.events->flip, 11, VideoOutEventKind::Flip);
 	listen(cfg.events->vblank, 12, VideoOutEventKind::Vblank);
 	listen(cfg.events->pre_vblank, 13, VideoOutEventKind::PreVblankStart);
+	listen(cfg.events->vrr_status, 14, VideoOutEventKind::VrrStatus);
 	if (g->rate >= 0) CHECK(VideoOutSetFlipRate(1, g->rate) == 0);
 }
 World Play(World w, PaceMode mode) {
@@ -327,6 +339,7 @@ World Play(World w, PaceMode mode) {
 	g_now  = 1000 * kMs;
 	g_waits = g_go = g_end = false;
 	g_follows              = w.follows;
+	g_sees                 = false;
 	Graphics::Presenter          presenter(*reinterpret_cast<Graphics::WindowContext*>(g_nothing));
 	{
 		// (the present thread's first vblank comes at once; it then waits in SleepNano until the port is open)
@@ -592,6 +605,214 @@ void VrrAndAClosedPort() {
 		for (size_t i = 5; i < vblanks.at.size(); i++) CHECK(vblanks.at[i] - vblanks.at[i - 5] > 2 * kPeriod);
 	}
 }
+// The title is told of VRR as it comes and goes (KYTY_VRR_TELL_TITLE): the event once a change, both flags and the range with it, in the refresh of the
+// port's output mode. A title that pegs the output (its vblanks then no longer follow the frames) is told the same as before: it has to find VRR to let go.
+void VrrIsTold() {
+	g_case = "VRR is told";
+	struct Answer {
+		uint64_t               flags = 0;
+		std::array<uint16_t, 4> range {};
+		uint8_t                vblank = 0;
+	};
+	const auto ask = [] {
+		Answer                    a;
+		std::array<uint8_t, 0x40> with;
+		with.fill(0xee);
+		VideoOutOutputStatus status;
+		VideoOutVblankStatus vblank;
+		CHECK(VideoOutGetOutputStatus(1, &status) == 0 && VideoOutGetOutputStatusWithVrr(1, with.data()) == 0 && VideoOutGetVblankStatus(1, &vblank) == 0);
+		CHECK(std::memcmp(&status, with.data(), sizeof(status)) == 0 && with[0x38] == 0xee); // (nothing is written behind the range)
+		std::memcpy(a.range.data(), with.data() + 0x30, sizeof(a.range));
+		a.flags  = status.flags;
+		a.vblank = vblank.flags;
+		return a;
+	};
+	const auto is = [&ask](bool sees, uint16_t hz) {
+		const Answer a = ask();
+		CHECK(a.flags == (sees ? 0x10u : 0u) && a.vblank == (sees ? 0x04 : 0));
+		CHECK((a.range == std::array<uint16_t, 4> {static_cast<uint16_t>(sees ? 48 : 0), static_cast<uint16_t>(sees ? hz : 0), static_cast<uint16_t>(sees ? hz : 0), 0}));
+	};
+	int   asked = 0;
+	World w {.follows = true, .cost = Even(12)};
+	w.at[100]  = [&] { is(false, 60), asked++; };
+	w.at[500]  = [&] { g_sees = true, is(true, 60), asked++; };
+	w.at[900]  = [&] { g_follows = false, is(true, 60), asked++; }; // it pegs
+	w.at[1200] = [&] {
+		CHECK(VideoOutConfigureOutput(1, 15, nullptr, nullptr, 0) == 0);
+		is(true, 120), asked++;
+	};
+	w.at[1500] = [&] {
+		CHECK(VideoOutConfigureOutput(1, 1, nullptr, nullptr, 0) == 0);
+		is(true, 60), asked++;
+	};
+	w.at[1900] = [&] { g_sees = false, is(false, 60), asked++; };
+	const Events events = Of(Play(w, PaceMode::Midway), 14);
+	CHECK(asked == 6 && events.at.size() == 2);
+	CHECK(events.what[0] == 1 && events.at[0] - 1500 * kMs < 2 * kPeriod && events.what[1] == 0);
+	EventQueue::KernelEvent ev {};
+	ev.ident  = VideoOutEventId(VideoOutEventKind::VrrStatus);
+	ev.filter = EventQueue::KERNEL_EVFILT_VIDEO_OUT;
+	CHECK(VideoOutGetEventId(&ev) == 16);
+	CHECK(VideoOutGetOutputStatusWithVrr(1, nullptr) == VIDEO_OUT_ERROR_INVALID_ADDRESS);
+}
+// Answers a console was measured to give.
+void Answers() {
+	g_case = "answers";
+	int   asked = 0;
+	World w {.cost = Even(12)};
+	w.at[100] = [&] {
+		asked++;
+		// The output options as the library initializes them are taken back, and so are cleared ones; any value of word 3; nothing else.
+		VideoOutOutputOptions options;
+		std::memset(&options, 0xee, sizeof(options));
+		CHECK(VideoOutInitializeOutputOptions(&options) == 0 && options.internalData[0] == 0x00FF0000u);
+		for (int i = 1; i < 16; i++) CHECK(options.internalData[i] == 0);
+		const auto supported = [&options] { return VideoOutIsOutputSupported(1, 15, &options, nullptr, 0); };
+		CHECK(supported() == 1);
+		options.internalData[3] = 0x12345678u;
+		CHECK(supported() == 1);
+		options.internalData[0] = 0;
+		CHECK(supported() == 1);
+		for (const int i: {0, 1, 2, 4, 15}) {
+			options                 = {};
+			options.internalData[i] = 1;
+			CHECK(supported() == VIDEO_OUT_ERROR_INVALID_OPTION);
+		}
+		// Modes a console knows but does not have, and numbers that are none.
+		for (uint64_t mode = 0; mode < 64; mode++) {
+			const bool known = mode == 4 || mode == 7 || mode == 8 || (mode >= 12 && mode <= 14) || mode == 16 || mode == 17 || mode == 19;
+			const int  is    = mode == 1 || mode == 15 ? 1 : static_cast<int>(known ? 0x80290016u : 0x8029001Eu);
+			CHECK(VideoOutIsOutputSupported(1, mode, nullptr, nullptr, 0) == is);
+			if (is != 1) CHECK(VideoOutConfigureOutput(1, mode, nullptr, nullptr, 0) == is);
+		}
+		CHECK(VideoOutIsOutputSupported(1, 0xd000000a, nullptr, nullptr, 0) == static_cast<int>(0x8029001Eu));
+		// Registering over what is registered: set 0 holds buffers 0 to 2 here.
+		const auto refusal = [](int set, int first, int count) { return RegisterRefusalLocked(Game::Port(), set, first, count); };
+		CHECK(refusal(0, 0, 3) == static_cast<int>(0x80290010u) && refusal(0, 2, 2) == static_cast<int>(0x80290010u) && refusal(1, 0, 3) == static_cast<int>(0x80290010u));
+		CHECK(refusal(0, 3, 1) == static_cast<int>(0x80290001u) && refusal(1, 3, 2) == 0);
+	};
+	(void)Play(w, PaceMode::Midway);
+	CHECK(asked == 1);
+	CHECK(OutputResolutionClass(1280, 720) == 1 && OutputResolutionClass(1920, 1080) == 1 && OutputResolutionClass(2560, 1080) == 1 && OutputResolutionClass(1440, 2560) == 1);
+	CHECK(OutputResolutionClass(2560, 1440) == 2 && OutputResolutionClass(3440, 1440) == 2 && OutputResolutionClass(3840, 2160) == 2);
+}
+// The times of vblanks and flips (KYTY_VIDEO_OUT_STAMP_DUE): with it a vblank's is the one it was due, whatever the thread's lateness (kLate here, and a frame that
+// takes 22 ms to hand over); they never go back, a flip's is not before its frame was done, a vblank's not before a title began to wait for it. Without it they are
+// the times read. The TSC fields are there either way.
+void Stamps() {
+	for (const bool due: {true, false}) {
+		for (const bool vrr: {false, true}) {
+			for (const int slow: {0, 5}) {
+				if (vrr && slow != 0) continue;
+				g_case      = "stamps";
+				g_stamp_due = due;
+				std::vector<VideoOutVblankStatus> vblanks;
+				std::vector<VideoOutFlipStatus>   flips;
+				World w {.follows = vrr, .cost = Between(12, 24, 31), .slow = slow};
+				for (int at = 1; at < 5000; at++) {
+					w.at[at] = [&] {
+						VideoOutVblankStatus v;
+						VideoOutFlipStatus   f;
+						CHECK(VideoOutGetVblankStatus(1, &v) == 0 && VideoOutGetFlipStatus(1, &f) == 0);
+						if (v.count != 0 && (vblanks.empty() || vblanks.back().count != v.count)) vblanks.push_back(v);
+						if (f.count != 0 && (flips.empty() || flips.back().count != f.count)) flips.push_back(f);
+						CHECK(v.reserved == v.processTimeCounter && f.tsc == f.processTimeCounter); // (one clock here)
+						CHECK(v.processTimeCounter <= static_cast<uint64_t>(g_now.load()) && f.processTimeCounter <= static_cast<uint64_t>(g_now.load()));
+					};
+				}
+				const World played = Play(w, PaceMode::Midway);
+				CHECK(vblanks.size() > 200 && flips.size() > 100);
+				int uneven = 0;
+				for (size_t i = 1; i < vblanks.size(); i++) {
+					CHECK(vblanks[i].processTimeCounter >= vblanks[i - 1].processTimeCounter && vblanks[i].processTime >= vblanks[i - 1].processTime);
+					const auto gap = static_cast<double>(vblanks[i].processTimeCounter - vblanks[i - 1].processTimeCounter) / static_cast<double>(vblanks[i].count - vblanks[i - 1].count);
+					uneven += std::abs(gap - 1e9 / 60) > 2000 ? 1 : 0;
+				}
+				if (!vrr) CHECK(due ? uneven == 0 : slow == 0 || uneven > 10);
+				for (size_t i = 0; i < flips.size(); i++) {
+					const auto& f = flips[i];
+					CHECK(f.submitTsc != 0 && f.submitTsc <= f.tsc);
+					CHECK(f.tsc + 1 >= static_cast<uint64_t>(played.ready[static_cast<size_t>(f.flipArg)]));
+					CHECK(i == 0 || f.tsc >= flips[i - 1].tsc);
+				}
+			}
+		}
+	}
+	// A title that began to wait after the vblank was due, before the thread got to it.
+	g_stamp_due = true;
+	for (const int64_t before: {kLate / 2, 3 * kLate}) {
+		g_case     = "waited";
+		int  asked = 0;
+		World w {.cost = Even(12)};
+		w.at[500]  = [&] {
+			auto&        port = Game::Port();
+			const double now  = DirectNow();
+			auto&        impl = g_driver->State();
+			port.waited_from  = now - static_cast<double>(before) * 1e-9;
+			const auto   due  = now - static_cast<double>(kLate) * 1e-9;
+			impl.VblankEnd(due, 1.0 / 60);
+			const auto given = static_cast<int64_t>(port.vblank_status.processTimeCounter);
+			CHECK(std::abs(given - (g_now - std::min(before, kLate))) < 1000);
+			asked++;
+		};
+		(void)Play(w, PaceMode::Midway);
+		CHECK(asked == 1);
+	}
+	// The thread loses the CPU for 25 ms between the look at how late it is and the title's clocks: that vblank's times are 25 ms late, and the next vblank, which was
+	// due before them, is not given earlier ones.
+	{
+		g_case     = "lost the CPU";
+		int  asked = 0;
+		World w {.cost = Even(12)};
+		w.at[500]  = [&] {
+			constexpr int64_t    lost   = 25 * kMs;
+			auto&                port   = Game::Port();
+			auto&                impl   = g_driver->State();
+			const int64_t        before = g_now;
+			const double         due    = DirectNow() - static_cast<double>(kLate) * 1e-9;
+			g_lost                      = lost;
+			impl.VblankEnd(due, 1.0 / 60);
+			const VideoOutVblankStatus first = port.vblank_status;
+			CHECK(g_lost == 0 && g_now == before + lost);
+			CHECK(std::abs(static_cast<int64_t>(first.processTimeCounter) - (before + lost - kLate)) < 1000);
+			impl.VblankEnd(due + 1.0 / 60, 1.0 / 60);
+			const VideoOutVblankStatus second = port.vblank_status;
+			CHECK(second.count == first.count + 1);
+			CHECK(second.processTimeCounter >= first.processTimeCounter && second.processTime >= first.processTime && second.reserved >= first.reserved);
+			asked++;
+		};
+		(void)Play(w, PaceMode::Midway);
+		CHECK(asked == 1);
+	}
+	g_stamp_due = false;
+}
+// sceVideoOutClearFlipMaster: what a console answers without a master, and that the ports are free of each other after it.
+void FlipMaster() {
+	g_case = "flip master";
+	int   asked = 0;
+	World w {.cost = Even(12), .waiting = 1};
+	w.then[30] = [&] { // (no flip is pending)
+		asked++;
+		constexpr int no_master = static_cast<int>(0x8029001Cu);
+		CHECK(VideoOutIsFlipPending(1) == 0);
+		CHECK(VideoOutClearFlipMaster(-1) == VIDEO_OUT_ERROR_INVALID_HANDLE && VideoOutClearFlipMaster(2) == VIDEO_OUT_ERROR_INVALID_HANDLE);
+		CHECK(VideoOutClearFlipMaster(1) == no_master);
+		CHECK(g_driver->State().Open(VIDEO_OUT_BUS_TYPE_OVERLAY, 0) == 2);
+		for (int again = 0; again < 2; again++) {
+			CHECK(VideoOutSetFlipMaster(2, 1) == 0 && VideoOutSetFlipMaster(2, 1) == no_master);
+			CHECK(VideoOutClearFlipMaster(1) == no_master && VideoOutClearFlipMaster(2) == 0 && VideoOutClearFlipMaster(2) == no_master);
+		}
+		// With a flip waiting on the slave it is refused.
+		CHECK(VideoOutSetFlipMaster(2, 1) == 0);
+		g_driver->State().Get(2)->flip_status.flipPendingNum = 1;
+		CHECK(VideoOutClearFlipMaster(2) == VIDEO_OUT_ERROR_RESOURCE_BUSY);
+		g_driver->State().Get(2)->flip_status.flipPendingNum = 0;
+		CHECK(VideoOutClearFlipMaster(2) == 0);
+		CHECK(Game::Port().slave_count == 0 && g_driver->State().Close(2));
+	};
+	(void)Play(w, PaceMode::Midway);
+	CHECK(asked == 1);
+}
 } // namespace
 
 int main() {
@@ -689,6 +910,10 @@ int main() {
 	VrrAndTheLimit();
 	VrrComesAndGoes();
 	VrrAndAClosedPort();
+	VrrIsTold();
+	Answers();
+	Stamps();
+	FlipMaster();
 	std::puts("VideoOutTitleTests: ok");
 	return 0;
 }

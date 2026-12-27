@@ -14,7 +14,7 @@
 
 namespace Libs::Graphics {
 class RenderContext;
-enum class PageFaultAccess;
+enum class PageFaultAccess { Read, Write, Execute };
 } // namespace Libs::Graphics
 
 namespace Libs::Graphics::NativeGpu {
@@ -154,12 +154,10 @@ int CommitAmmMemory(uint64_t vaddr, size_t size, int type, int prot);
 int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int prot);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
-bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
 [[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size);
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
-void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 // For a fault in a guest range briefly unmapped while the emulator replaced its mapping (MAP_FIXED
 // over a mapping, or a Windows file view split by a partial unmap): waits until it is mapped again
 // and returns the range's id. 0 for any other fault.

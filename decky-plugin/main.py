@@ -138,8 +138,10 @@ STATUS_SHM_MARK = b"status shm: flip intervals in "
 RR_COMPOSITE_MARK = b"the render mode table wrote no render size"
 CINEMATIC_SCALE_MARK = b"would scale it too"
 # Rows of switches newer than a Kyty may be: a log format each brings.
-PRESENT_DIRECT_DETILE_MARK = b"presenter: KYTY_PRESENT_DIRECT_DETILE: "
 VRR_ANCHOR_MARK = b"counted from their due time (KYTY_VRR_ANCHOR="
+VRR_TELL_MARK = b"KYTY_VRR_TELL_TITLE=1: the title is told"
+# What amdgpu says of each connector's variable refresh range (its debug files, which root may read).
+VRR_RANGE_FILES = "/sys/kernel/debug/dri/*/*/vrr_range"
 VBLANK_FOLLOW_MARK = b"KYTY_VBLANK_FOLLOW"
 DISPLAY_PACE_MARK = b"KYTY_DISPLAY_PACE"
 PRESENT_TILED_IMPORT_MARK = b"presenter: KYTY_PRESENT_TILED_IMPORT: "
@@ -290,7 +292,7 @@ FLAG_FORMER = {"KYTY_UPSCALER_EXACT_INPUTS": "KYTY_PPSA38500_TEMPORAL", "KYTY_FR
 # Names the wrapper sets itself and does not take from env-default.
 # (The run script's OWN set; tests/test_settings.py WrapperOwnTest checks that the two agree.)
 FLAG_WRAPPER_OWN = {"KYTY_UPSCALER", "KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT", "KYTY_UPSCALER_PROFILE", "KYTY_FRAMEGEN",
-                    "KYTY_FLIP_RATE", "KYTY_NATIVE_RT", "KYTY_MENU_SETTINGS", "KYTY_RENDER_PRESET_PATCH",
+                    "KYTY_FLIP_RATE", "KYTY_MENU_SETTINGS", "KYTY_RENDER_PRESET_PATCH",
                     "KYTY_RENDER_RESOLUTION", "KYTYPS5_TRINITY"}
 AUDIO_DIR = os.path.join(CONFIG_DIR, "audio")
 # The console language a game runs in, by its code (one of TROPHY_LOCALES, Kyty's console languages): the game's own
@@ -528,14 +530,16 @@ RENDER_PRESETS_WRAPPER_MARK = "'dlaa', 'ultra_quality', 'quality', 'balanced', '
 # Render and output resolution per game (the per-game-resolution change): the wrapper reads KYTY_UPSCALE_OUTPUT from
 # the menu file and works out what each title offers (title-defaults "resolution", the profile's render patches,
 # Ghost of Yotei's mapped table). "dynamic" is Ghost of Yotei's own scaling. Output heights: 4K (no line) is the
-# game's own; 1800 and 1440 with HLX; 1080 with the game's own upscaler where a check run showed it works.
+# game's own; the ones below it with Kyty's upscalers; 1080 with the game's own upscaler where a check run showed it works.
 RESOLUTION_WRAPPER_MARK = "KYTY_MENU_OUTPUT_HLX"
 # A wrapper that offers HLX output sizes with startup render patches (PPSA38500; Kyty sizes HLX's output on the
 # composite route at or above the render height).
 RESOLUTION_COMPOSITE_MARK = "hlx_comp = bool("
-# A wrapper that makes the render plan for a 1080p HLX output (PPSA38500 and its regions, #73).
-RESOLUTION_1080_MARK = "can_1080 = bool("
-UPSCALE_OUTPUTS = ("1080", "1440", "1800")
+# ... and one that does so where Kyty writes the size into the game's mode table.
+RESOLUTION_WRITTEN_MARK = "written = E.get('KYTY_UPSCALER_RR_COMPOSITE')"
+UPSCALE_OUTPUTS = tuple(v for v in IMAGE_ROWS["KYTY_UPSCALE_OUTPUT"] if v)
+# With one of Kyty's upscalers: all of them with a wrapper that has the list, else what the wrappers before it took.
+KYTY_OUTPUTS_MARK = "KYTY_OUTPUTS = ('1800', '1440', '1080')"
 # What the game page's rows write to the menu file (image-pipeline-design.md): IMAGE_ROWS, but None for the two that are set another way.
 # Kyty writes what its resolver decided for a game to PLAN_DIR/<title id>.json (graphics/presentation/gameMenu.cpp
 # PlanFileTick); the page greys options from it and, without it, asks to start the game once.
@@ -685,6 +689,49 @@ ENV_DIR = os.path.join(CONFIG_DIR, "env")
 # "env_starts": the env file's unpinned values of names the menu file does not hold.
 ENV_NOTE_KEYS = ("KYTY_UPSCALER", "KYTY_FLIP_RATE", "KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT", "KYTY_UPSCALER_SHARPNESS",
                  "KYTY_RENDER_RESOLUTION", "KYTY_HLX_DESPECKLE")
+
+
+# What a row's "Standard" wrote before Kyty's own default changed (KYTY_NATIVE_GPU_PS5_REGS without align, 2026-12-27). A file
+# that still holds it would now turn off what the default has on.
+FLAG_FORMER_STANDARD = {"KYTY_NATIVE_GPU_PS5_REGS": "hqd,kfd_gds,shmem"}
+
+
+def _keep_beside(path, suffix):
+    """A copy of one of the user's files beside it, byte for byte; one that is there already stays. The copy's path."""
+    to = path + suffix
+    with _files_lock:
+        with open(path, "rb") as f:
+            data = f.read()
+        try:
+            # Root writes in the user's folder: never through a link put there.
+            out = os.open(to, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        except FileExistsError:
+            return to
+        with os.fdopen(out, "wb") as f:
+            f.write(data)
+        os.lchown(to, *_ids())
+    return to
+
+
+def _drop_former_standards():
+    """Takes those lines out of env-default and every game's env file, once per PC: the row is at its default again, and
+    the same words chosen or written after that stay. Only env-default and files named as a title id, never copies beside
+    them; a line KYTYPS5_PIN names was meant and stays. Each file changed is kept beside it as it was."""
+    if _load().get("former_standards_dropped"):
+        return
+    try:
+        games = [os.path.join(ENV_DIR, name) for name in sorted(os.listdir(ENV_DIR)) if TITLE_ID.fullmatch(name)]
+    except FileNotFoundError:
+        games = []
+    for path in [ENV_DEFAULT] + games:
+        for name, value in FLAG_FORMER_STANDARD.items():
+            keys = _keys_read(path)
+            if keys.get(name) == value and not _env_pinned(keys, name):
+                backup = _keep_beside(path, ".bak-align-default")
+                _keys_write(path, name, None)
+                decky.logger.info("%s: %s=%s was the old standard, now the default; the file as it was: %s", path, name, value, backup)
+    with _settings() as s:
+        s["former_standards_dropped"] = True
 
 
 def _env_pinned(env, key):
@@ -1186,7 +1233,7 @@ def _kyty_build(path):
 
 def _ps5_apu():
     """The PS5's APU (BC-250 1002:13fe, PS5 1002:13da or 1002:13fc): the native backend, its kernel
-    settings and the root helper. Elsewhere Kyty runs on its Vulkan path and needs none of them."""
+    settings and the root helper. Kyty runs nowhere else."""
     for dev in glob.glob("/sys/class/drm/card*/device"):
         if _read(f"{dev}/vendor") == "0x1002" and _read(f"{dev}/device") in ("0x13fe", "0x13da", "0x13fc"):
             return True
@@ -2298,16 +2345,16 @@ def _resolution_offer(size_facts, defaults, fixed, env):
     if mapped:  # Kyty offers every preset, and the game's own scaling
         presets = ["dynamic"] + list(fixed)
     comp = taa.get("upscale_composite") if isinstance(taa.get("upscale_composite"), dict) else {}
-    composite = bool(srp and comp.get("shader_hash")) and _wrapper_has(RESOLUTION_COMPOSITE_MARK)
+    # (KYTY_UPSCALER_RR_COMPOSITE=1, a title default or the env file's: the size written into the game's mode table counts as a patch.)
+    title_env = defaults.get("env") if isinstance(defaults.get("env"), dict) else {}
+    written = str(env.get("KYTY_UPSCALER_RR_COMPOSITE", title_env.get("KYTY_UPSCALER_RR_COMPOSITE", ""))) == "1" and _wrapper_has(RESOLUTION_WRITTEN_MARK)
+    composite = bool((srp or written) and comp.get("shader_hash")) and _wrapper_has(RESOLUTION_COMPOSITE_MARK)
     # (a profile that names the engine's upsampling TAA shader, with a Kyty that sets the engine's upscale target, and
     # neither of that backend's switches off)
     engine = (bool(taa.get("upsampling_shader_hashes")) and _binary_has(_emulator(), RR_UPSCALE_TARGET_MARK)
               and "0" not in (str(env.get("KYTY_RENDER_DRS_UPSAMPLING", "")), str(env.get("KYTY_RENDER_DRS_BOUNDS", ""))))
-    hlx = ["1800", "1440"] if folder and (mapped or composite or engine) else []
-    gen = os.path.basename(str(srp.get("generator") or ""))  # (the wrapper's can_1080)
-    if hlx and composite and presets and gen and srp.get("game_lines") and os.path.isfile(os.path.join(folder, gen)) \
-            and _wrapper_has(RESOLUTION_1080_MARK):
-        hlx.append("1080")
+    kytys = list(reversed(UPSCALE_OUTPUTS)) if _wrapper_has(KYTY_OUTPUTS_MARK) else ["1800", "1440"]
+    hlx = kytys if folder and (mapped or composite or engine) else []
     game = [str(h) for h in (res.get("output_game") or []) if str(h) == "1080"]
     return presets, hlx, game
 
@@ -2450,6 +2497,24 @@ def _flag_values(keys):
     return _names_now({str(k): str(v) for k, v in keys.items() if FLAG_NAME.fullmatch(str(k))})
 
 
+def _screen_vrr():
+    """Whether a connected screen takes a variable refresh rate: amdgpu's vrr_range of each connector ("Min: 48", "Max: 120"; no range: both 0 or
+    the same; not connected: the read fails). None when nothing says it (another driver, debugfs not mounted)."""
+    known = False
+    for path in glob.glob(VRR_RANGE_FILES):
+        try:
+            with open(path, encoding="ascii", errors="replace") as f:
+                said = dict(re.findall(r"^(Min|Max):\s*(\d+)", f.read(256), re.M))
+        except OSError:
+            continue
+        if len(said) != 2:
+            continue
+        known = True
+        if 0 < int(said["Min"]) < int(said["Max"]):
+            return True
+    return False if known else None
+
+
 def _flags(tid):
     """The flag manager's view: Kyty switches for every game (env-default), and with a title id the game's
     own (its env file) and its title defaults' ("env" of title-defaults/<title id>.json)."""
@@ -2476,8 +2541,7 @@ def _flags(tid):
                      "status_shm": _binary_has(_emulator(), STATUS_SHM_MARK),
                      "rr_composite": _binary_has(_emulator(), RR_COMPOSITE_MARK),
                      "cinematic_scale": _binary_has(_emulator(), CINEMATIC_SCALE_MARK),
-                     "present_direct_detile": _binary_has(_emulator(), PRESENT_DIRECT_DETILE_MARK),
-                     "vrr_anchor": _binary_has(_emulator(), VRR_ANCHOR_MARK), "vblank_follow": _binary_has(_emulator(), VBLANK_FOLLOW_MARK),
+                     "vrr_anchor": _binary_has(_emulator(), VRR_ANCHOR_MARK), "vrr_tell": _binary_has(_emulator(), VRR_TELL_MARK), "vblank_follow": _binary_has(_emulator(), VBLANK_FOLLOW_MARK),
                      "display_pace": _binary_has(_emulator(), DISPLAY_PACE_MARK),
                      "present_tiled_import": _binary_has(_emulator(), PRESENT_TILED_IMPORT_MARK),
                      "present_dcc_import": _binary_has(_emulator(), PRESENT_DCC_IMPORT_MARK),
@@ -2500,6 +2564,8 @@ def _flags(tid):
                      "mako_fg": _binary_has(_emulator(), MAKO_FG_MARK), "fg_pace": _binary_has(_emulator(), FG_PACE_MARK)},
         # HLX FSR 4's skip list (the Upscaler tab's row while there is one).
         "hlx_skip": _hlx_skip(),
+        # What a row needs of the screen (flagcatalog.ts "screen"): false greys it out; None (not known) does not.
+        "screen": {"vrr": _screen_vrr()},
     }
     # Title gates: on a game's page only for their titles; on the page for every game with their titles.
     gates = _flag_titles()
@@ -2684,10 +2750,6 @@ def _launch_settings(tid, version):
         "postfx_lut": os.path.isfile(os.path.join(LUT_DIR, tid + ".cube")),
         # PPSA38500 graphics settings: offered for that title with a Kyty that has the engine.
         "graphics_supported": _canon(tid) == GFX_TITLE and _binary_has(_emulator(), GFX_SCHEMA.encode()),
-        # Native ray tracing: the wrapper passes --native-rt when the title-defaults say "nativeRt": "1"
-        # and KYTY_NATIVE_RT is not 0. The switch is offered for those games only.
-        "rt_available": str(defaults.get("nativeRt", "0")) == "1",
-        "rt": env.get("KYTY_NATIVE_RT", "1") != "0",
         "hdr": _word_read(os.path.join(HDR_DIR, tid), HDR_MODES) or "global",
         "hdr_all": not os.path.exists(SDR_FLAG),
         "hdr_per_game": _hdr_per_game(),
@@ -3285,9 +3347,13 @@ def _trophies(path, language):
 class Plugin:
     async def _main(self):
         decky.logger.info("KytyPS5-Native plugin %s", decky.DECKY_PLUGIN_VERSION)
-        # Nothing is scanned, written or downloaded at start: a game's add-ons are looked for when the
+        # Nothing is scanned or downloaded at start: a game's add-ons are looked for when the
         # game is opened or launched in Steam (look_for_addons_at) or from its page here (find_addons),
-        # releases when Updates is pressed.
+        # releases when Updates is pressed. Written once: _drop_former_standards.
+        try:
+            await asyncio.to_thread(_drop_former_standards)
+        except OSError:
+            decky.logger.exception("old standards")  # (tried again at the next start)
         loop = asyncio.get_event_loop()
         loop.create_task(self._repair_helper())
 
@@ -4004,19 +4070,6 @@ class Plugin:
                                         None if value in ("default", "") else value)
         except OSError as e:
             decky.logger.exception("menu file")
-            return {"ok": False, "log": str(e)}
-        return {"ok": True}
-
-    async def set_native_rt(self, title_id, on):
-        """Native ray tracing of a game whose defaults turn it on: off is KYTY_NATIVE_RT=0 in its env file
-        (the only line of that file this changes); on removes that line."""
-        if not _title_ok(title_id):
-            return {"ok": False, "log": "not a game"}
-        try:
-            await asyncio.to_thread(_keys_write, os.path.join(ENV_DIR, title_id), "KYTY_NATIVE_RT",
-                                    None if on else "0")
-        except OSError as e:
-            decky.logger.exception("env file")
             return {"ok": False, "log": str(e)}
         return {"ok": True}
 

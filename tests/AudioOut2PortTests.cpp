@@ -1,5 +1,6 @@
 #include "libs/ambisonicsDecoder.h"
 #include "libs/audio.h"
+#include "libs/audioCounts.h"
 #include "libs/audioHeadphones.h"
 #include "libs/audio_internal.h"
 #include "libs/errno.h"
@@ -19,6 +20,7 @@
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -43,7 +45,7 @@ std::atomic_uint64_t              g_process_time {0};
 std::atomic_bool                  g_process_time_frozen {false};
 int                                             g_host_channels = 2; // DetectedOutputChannels
 std::vector<Libs::Audio::AudioInternal::Format> g_open_formats;
-// Run the binary once without and once with KYTY_AUDIO2_PUSH_WAIT_SLOT=1.
+// main runs everything without KYTY_AUDIO2_PUSH_WAIT_SLOT, then starts itself again with it.
 const bool g_push_wait_slot = [] {
 	const char* v = std::getenv("KYTY_AUDIO2_PUSH_WAIT_SLOT");
 	return v != nullptr && v[0] == '1' && v[1] == '\0';
@@ -753,18 +755,26 @@ void TestAsynchronousDevicePushKeepsQueueBounded() {
 	SetPcm(port, pcm);
 	ResetOutputCalls();
 
-	Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "first async push failed");
-	Check(AudioOut2::AudioOut2ContextPush(context, 0) != OK,
-	      "full async queue accepted another buffer");
+	// (with KYTY_AUDIO2_PUSH_WAIT_SLOT=1 the queue holds a grain more, and a push at a full one answers OK, as a console's; it plays nothing either way)
+	const uint32_t capacity = g_push_wait_slot ? 2 : 1;
+	g_process_time_frozen   = true;
+	for (uint32_t push = 0; push < capacity; push++) {
+		SetPcm(port, pcm);
+		Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "async push into a free entry failed");
+	}
+	SetPcm(port, pcm);
+	Check((AudioOut2::AudioOut2ContextPush(context, 0) == OK) == g_push_wait_slot,
+	      "a push at a full async queue gave the wrong answer");
 	const auto calls = OutputCalls();
-	Check(calls.size() == 1 && !calls[0], "rejected async push reached the device backend");
+	Check(calls.size() == capacity && !calls[0], "an async push at a full queue reached the device backend");
 
 	uint32_t queued    = 0;
 	uint32_t available = 0;
 	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &queued, &available) ==
 	          static_cast<int>(0x80268008u),
 	      "a full queue's level query did not report NOT_READY");
-	Check(queued == 1 && available == 0, "async queue level does not match accepted pushes");
+	Check(queued == capacity && available == 0, "async queue level does not match accepted pushes");
+	g_process_time_frozen = false;
 
 	AudioOut2::AudioOut2PortDestroy(port);
 	AudioOut2::AudioOut2ContextDestroy(context);
@@ -779,9 +789,10 @@ void TestHandleWithoutPcmDoesNotBypassQueue() {
 	ResetOutputCalls();
 
 	if (g_push_wait_slot) {
-		// The push waits for its 512-sample grain to drain from the queue.
+		// The queue holds two; the second push waits for a 512-sample grain to drain from it.
 		const auto start = g_process_time.load();
 		Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "empty sync push failed");
+		Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "second empty sync push failed");
 		Check(g_process_time - start >= 10667, "handle without PCM bypassed queue backpressure");
 	} else {
 		Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "empty sync push failed");
@@ -839,18 +850,19 @@ void TestQueueLevelResults() {
 	constexpr int invalid_param = static_cast<int>(0x80268001u);
 	constexpr int not_ready     = static_cast<int>(0x80268008u);
 	const auto    context       = CreateContext(2);
+	const uint32_t capacity     = g_push_wait_slot ? 3 : 2;
 	g_process_time_frozen       = true;
 	uint32_t queued = 7, available = 7;
 	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, nullptr, nullptr) == invalid_param,
 	      "two null outputs were accepted");
 	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, nullptr, &available) == OK &&
-	          available == 2,
+	          available == capacity,
 	      "an empty queue's free entries were wrong");
-	Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK &&
-	          AudioOut2::AudioOut2ContextPush(context, 0) == OK,
-	      "async pushes failed");
+	for (uint32_t push = 0; push < capacity; push++) {
+		Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "async push failed");
+	}
 	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &queued, &available) == not_ready &&
-	          queued == 2 && available == 0,
+	          queued == capacity && available == 0,
 	      "a full queue did not report NOT_READY with its levels");
 	g_process_time_frozen = false;
 	AudioOut2::AudioOut2ContextDestroy(context);
@@ -859,12 +871,57 @@ void TestQueueLevelResults() {
 	              invalid_param &&
 	          queued == 7 && available == 7,
 	      "a destroyed context answered the level query");
-	// Without the switch a synchronous push to an unknown context waits forever (as before).
-	if (g_push_wait_slot) {
-		Check(AudioOut2::AudioOut2ContextPush(context, 0) == invalid_param &&
-		          AudioOut2::AudioOut2ContextPush(context, 1) == invalid_param,
-		      "a destroyed context accepted a push");
+	Check(AudioOut2::AudioOut2ContextPush(context, 0) == invalid_param &&
+	          AudioOut2::AudioOut2ContextPush(context, 1) == invalid_param,
+	      "a destroyed context accepted a push");
+}
+
+// KYTY_AUDIO2_PUSH_WAIT_SLOT=1: the answers of a console to rounds of Advance, Push(0) and GetQueueLevel on a queue that does not drain: one entry more than the
+// depth, the level query NOT_READY at the last one with both numbers written, then every Advance refused, every push OK and the level unchanged. Measured on a
+// PS5 11.60 by xXPBSXx (AnyPS5 PR 33133) for the depths 1, 2, 3 and 5; the refused Advance in the run of depth 3.
+void TestAdvanceFillsTheQueueAsAConsole() {
+	constexpr int not_ready = static_cast<int>(0x80268008u);
+	for (const uint32_t depth: {1u, 2u, 3u, 5u}) {
+		const auto context    = CreateContext(depth);
+		g_process_time_frozen = true;
+		const auto level_is   = [&](uint32_t level, uint32_t available, int result) {
+			uint32_t is = 99, free = 99;
+			Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &is, &free) == result && is == level && free == available, "the queue level is not a console's");
+		};
+		level_is(0, depth + 1, OK);
+		for (uint32_t round = 1; round <= depth + 1; round++) {
+			Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "an advance into a free entry failed");
+			Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "a push failed");
+			level_is(round, depth + 1 - round, round == depth + 1 ? not_ready : OK);
+		}
+		const auto refused = Libs::Audio::Counts::g_advance_full.load();
+		for (int more = 0; more < 3; more++) {
+			Check(AudioOut2::AudioOut2ContextAdvance(context) == not_ready, "an advance into a full queue was not refused");
+			Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "a push at a full queue failed");
+			level_is(depth + 1, 0, not_ready);
+		}
+		Check(Libs::Audio::Counts::g_advance_full == refused + 3, "refused advances were not counted");
+		g_process_time_frozen = false;
+		AudioOut2::AudioOut2ContextDestroy(context);
 	}
+}
+
+// Each look at the level is counted, and each that finds nothing; the line comes once a minute from the first output on.
+void TestCounts() {
+	namespace Counts    = Libs::Audio::Counts;
+	const auto context  = CreateContext(4);
+	const auto asked = Counts::g_level_asks.load(), empty = Counts::g_level_empty.load();
+	uint32_t   level    = 0;
+	g_process_time_frozen = true;
+	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &level, nullptr) == OK, "query failed");
+	Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "push failed");
+	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &level, nullptr) == OK && level == 1, "query failed");
+	Check(Counts::g_level_asks == asked + 2 && Counts::g_level_empty == empty + 1, "looks at the queue level were not counted");
+	g_process_time_frozen = false;
+	AudioOut2::AudioOut2ContextDestroy(context);
+	Counts::g_next_report = 0;
+	Check(!Counts::Report(1000) && !Counts::Report(1000 + Counts::kReportEvery - 1), "the counts were said too early");
+	Check(Counts::Report(1000 + Counts::kReportEvery) && !Counts::Report(1001 + Counts::kReportEvery), "the counts were not said once a minute");
 }
 
 void TestPcmCopiedBeforeScratchBufferReuse() {
@@ -918,13 +975,14 @@ void TestAdvancedGrainsPlayOldestFirst() {
 	uint32_t available = 0;
 	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &queued, &available) == OK,
 	      "queue-level query failed");
-	Check(queued == 2 && available == 2, "queue level did not count the advanced grains");
+	const uint32_t free_entries = g_push_wait_slot ? 3 : 2; // of a depth of 4, and one more with the switch
+	Check(queued == 2 && available == free_entries, "queue level did not count the advanced grains");
 	const auto pcm_bytes = first.size() * sizeof(float);
 	CheckSamples(PushPcm(context, pcm_bytes).at(0), {0.25f}, "push did not play the oldest grain");
 	CheckSamples(PushPcm(context, pcm_bytes).at(0), {-0.5f}, "push did not play the next grain");
 	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &queued, &available) == OK,
 	      "queue-level query failed");
-	Check(queued == 2 && available == 2, "pushed grains left the queue level");
+	Check(queued == 2 && available == free_entries, "pushed grains left the queue level");
 	g_process_time_frozen = false;
 	AudioOut2::AudioOut2ContextDestroy(context);
 }
@@ -1404,7 +1462,7 @@ uint64_t KYTY_SYSV_ABI KernelGetProcessTime() {
 
 } // namespace Libs::LibKernel
 
-int main() {
+int main(int, char** argv) {
 	Check(AudioOut2::AudioOut2UserCreate(1000, &g_user_handle) == OK, "test user create failed");
 	TestUserSupportedAttributes();
 	TestSpeakerAngles();
@@ -1418,7 +1476,9 @@ int main() {
 	TestSynchronousDevicePushBypassesModelledQueue();
 	if (g_push_wait_slot) {
 		TestSynchronousPushLeavesFreeEntry();
+		TestAdvanceFillsTheQueueAsAConsole();
 	}
+	TestCounts();
 	TestFloat12ChannelPortOutputsPcm();
 	TestAsynchronousDevicePushKeepsQueueBounded();
 	TestHandleWithoutPcmDoesNotBypassQueue();
@@ -1444,5 +1504,12 @@ int main() {
 	Check(AudioOut2::AudioOut2UserDestroy(g_user_handle) == OK, "test user destroy failed");
 	std::printf("AudioOut2PortTests: all cases passed (KYTY_AUDIO2_PUSH_WAIT_SLOT %s)\n",
 	            g_push_wait_slot ? "on" : "off");
+	// The switch is read once a process: the same again with it on.
+	if (std::getenv("KYTY_AUDIO2_PUSH_WAIT_SLOT") == nullptr) {
+		std::fflush(stdout);
+		setenv("KYTY_AUDIO2_PUSH_WAIT_SLOT", "1", 1);
+		execl("/proc/self/exe", argv[0], static_cast<char*>(nullptr));
+		Check(false, "the run with the switch on did not start");
+	}
 	return 0;
 }

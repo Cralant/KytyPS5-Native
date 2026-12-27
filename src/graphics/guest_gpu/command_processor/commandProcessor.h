@@ -2,14 +2,10 @@
 #define GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_COMMAND_PROCESSOR_H
 
 #include "common/assert.h"
-#include "common/emulatorConfig.h"
-#include "graphics/guest_gpu/hardwareContext.h"
-#include "graphics/guest_gpu/pssr.h"
-#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include <cstdint>
-#include <optional>
 #include <span>
 #include <vector>
 
@@ -18,20 +14,6 @@ namespace Libs::Graphics {
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
 
 enum class Pm4ProcessResult { Complete, Blocked };
-
-enum class ContextStateOperation : uint32_t {
-	Clear     = 0,
-	Push      = 1,
-	Pop       = 2,
-	PushClear = 3,
-};
-
-struct IndirectDrawRegisters {
-	uint32_t vertex_offset;
-	uint32_t instance_offset;
-	uint32_t index_offset;
-	uint32_t draw_index;
-};
 
 class Pm4Execution {
 public:
@@ -69,34 +51,12 @@ public:
 	KYTY_CLASS_NO_COPY(CommandProcessor);
 
 	void Reset();
-	void ResetQueue(uint32_t op);
-	void ApplyContextStateOperation(ContextStateOperation operation);
+	void BufferInit();
+	void BufferFlush();
+	void BufferWait();
 
-	void            BufferInit();
-	void            BufferFlush();
-	void            BufferWait();
-	HW::Context&    GetCtx() { return m_ctx; }
-	HW::UserConfig& GetUcfg() { return m_ucfg; }
-	HW::Shader&     GetShCtx() { return m_sh_ctx; }
-
-	void SetIndexType(uint32_t index_type_and_size);
-	void SetIndexBaseAddress(uint64_t index_base_addr);
-	void SetIndexBufferSize(uint32_t index_buffer_size);
-	void SetDrawIndirectArgsBaseAddress(uint64_t draw_indirect_args_base_addr);
-	void SetDispatchIndirectArgsBaseAddress(uint64_t dispatch_indirect_args_base_addr);
-	[[nodiscard]] uint64_t GetDispatchIndirectArgsBaseAddress() const {
-		return m_dispatch_indirect_args_base_addr;
-	}
-	void SetNumInstances(uint32_t num_instances);
-	void DrawIndex(DrawIndexArgs args);
-	void DrawIndexOffset(uint32_t index_offset, uint32_t index_count);
-	void DrawIndexAuto(DrawAutoArgs args);
-	void DrawIndirectMulti(uint32_t data_offset, uint32_t max_count_or_count,
-	                       const volatile uint32_t* count_addr, uint32_t stride_in_bytes,
-	                       IndirectDrawRegisters registers, uint32_t draw_initiator, bool indexed);
 	void ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector, void* address, uint64_t data,
-	                uint32_t interrupt_context_id, bool gl2_writeback);
-	void WriteBackImages();
+	                uint32_t interrupt_context_id);
 	void Flip(int handle, int index, int flip_mode, int64_t flip_arg);
 	void PrepareCpuFlip(uint64_t request_id);
 	// GuestGpu::SubmitEopFlip on the GPU thread: the flip request and its recording, as Flip() does.
@@ -105,9 +65,6 @@ public:
 	void EopFlipRequest(uint64_t request_id);
 	// The presenter's passes of the reserved EOP flip `ctx`, ahead of its interrupt (GuestGpu::SubmitEopFlipAhead).
 	void EopFlipAhead(uint32_t ctx);
-	void DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y, uint32_t thread_group_z,
-	                    uint32_t mode);
-	void DispatchIndirect(uint64_t args_addr, uint32_t mode);
 	// libSceAgc's WaitUntilSafeForRendering (Pm4::KYTY_WAIT_FLIP_PAD_MAGIC): only flip requests older
 	// than `watermark` (NextFlipRequestId() when the wait was recorded) hold the buffer, and of the GPU
 	// (SetFlip) flips only those whose release ran before the wait: VideoOut's EopFlipOrder() <= `eop_mark`
@@ -117,8 +74,6 @@ public:
 	[[nodiscard]] uint64_t VideoOutEopFlipOrder() const;
 	// Whether `address` is a VideoOut display buffer label (its WAIT_REG_MEM_64 is WaitFlipDone's).
 	[[nodiscard]] bool IsVideoOutBufferLabel(uint64_t address) const;
-	void ProcessPssr(const Pssr::Request& request);
-	void TriggerEvent(uint32_t event_type, uint32_t event_index, uint64_t event_address = 0);
 
 	void WaitForRewind(bool valid);
 
@@ -127,9 +82,6 @@ public:
 	void MemSemaphore(uint64_t* counter, bool signal, bool write);
 	void WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num, uint32_t write_control);
 	void WriteReferenceClock(uint64_t dst_address, uint32_t num_bytes);
-	void GetLodStats(volatile uint32_t* dst, uint32_t size, bool reset);
-	void DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, uint8_t src_sel,
-	             uint64_t src_address_or_offset_or_immediate, uint32_t num_bytes);
 	void SetPredication(uint32_t condition, uint32_t op, uint32_t wait_op,
 	                    const volatile void* address);
 	[[nodiscard]] bool ShouldSkipPredicatedPackets() const { return m_predicate_skip; }
@@ -145,32 +97,12 @@ public:
 private:
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
-	void                CountDraw();
-	uint32_t            NumInstances();
-	const void*         IndexAddress(uint32_t first_index) const;
 	CommandScheduler&   GetScheduler() const { return m_renderer.GetCommandScheduler(); }
 	CommandBuffer&      CurrentBuffer() { return GetScheduler().Current(); }
 
 	RenderContext& m_renderer;
-	HW::Context    m_ctx;
-	std::optional<HW::Context> m_saved_ctx;
-	HW::UserConfig m_ucfg;
-	HW::Shader     m_sh_ctx;
-	uint32_t       m_index_type_and_size              = 0;
-	uint32_t       m_index_buffer_size                = 0;
-	uint64_t       m_index_base_addr                  = 0;
-	uint64_t       m_draw_indirect_args_base_addr     = 0;
-	uint64_t       m_dispatch_indirect_args_base_addr = 0;
-	// Persistent draw state. Indirect draws leave the address of their last instance count,
-	// read only when a later draw inherits it.
-	uint32_t m_num_instances      = 1;
-	uint64_t m_num_instances_addr = 0;
-
 	const int      m_interrupt_event_id;
-	const uint32_t m_flush_draws                 = Config::GetFlushDraws();
-	uint32_t       m_draws                       = 0; // Since the buffer start or CountDraw's flush
 	uint64_t       m_flip_watermark              = UINT64_MAX;
-	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;
 };
 

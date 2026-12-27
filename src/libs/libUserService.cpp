@@ -1,6 +1,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/liveFlags.h"
 #include "common/localization.h"
 #include "libs/controller.h"
 #include "libs/errno.h"
@@ -8,6 +9,9 @@
 #include "loader/symbolDatabase.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cinttypes>
+#include <cstdio>
 #include <cstring>
 #include <span>
 #include <string>
@@ -66,20 +70,33 @@ static void ListLoggedInUsers(std::span<int> user_ids) {
 	std::ranges::fill(user_ids.subspan(count), -1);
 }
 
-static KYTY_SYSV_ABI int UserServiceInitialize(const void* /*params*/) {
-	PRINT_NAME();
+static std::atomic_bool g_initialized {false};
 
-	return OK;
+// The priority of the library's thread, which Kyty does not have. A PS5 (13.60, olegon85's measurement, AnyPS5 PR 25405) looks at it
+// first, also when the library is up already, and has no error for no parameter at all.
+static int Initialize(int priority) {
+	if (priority < 256 || priority > 767) {
+		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+	}
+	return g_initialized.exchange(true) ? USER_SERVICE_ERROR_ALREADY_INITIALIZED : OK;
 }
 
-static KYTY_SYSV_ABI int UserServiceInitialize2() {
+static KYTY_SYSV_ABI int UserServiceInitialize(const int32_t* priority) {
 	PRINT_NAME();
 
-	return OK;
+	return Initialize(priority != nullptr ? *priority : 700);
+}
+
+static KYTY_SYSV_ABI int UserServiceInitialize2(int priority) {
+	PRINT_NAME();
+
+	return Initialize(priority);
 }
 
 static KYTY_SYSV_ABI int UserServiceTerminate() {
 	PRINT_NAME();
+
+	g_initialized = false;
 
 	return OK;
 }
@@ -99,7 +116,9 @@ static KYTY_SYSV_ABI int UserServiceGetForegroundUser(int* user_id) {
 static KYTY_SYSV_ABI int UserServiceGetInitialUser(int* user_id) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(user_id == nullptr);
+	if (user_id == nullptr) {
+		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+	}
 
 	*user_id = Config::GetUserId();
 
@@ -109,7 +128,9 @@ static KYTY_SYSV_ABI int UserServiceGetInitialUser(int* user_id) {
 static KYTY_SYSV_ABI int UserServiceGetEvent(SceUserServiceEvent* event) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(event == nullptr);
+	if (event == nullptr) {
+		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+	}
 
 	static bool logged_in[Config::MAX_PLAYERS] = {};
 
@@ -129,7 +150,9 @@ static KYTY_SYSV_ABI int UserServiceGetEvent(SceUserServiceEvent* event) {
 static KYTY_SYSV_ABI int UserServiceGetLoginUserIdList(UserServiceLoginUserIdList* user_id_list) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(user_id_list == nullptr);
+	if (user_id_list == nullptr) {
+		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+	}
 
 	ListLoggedInUsers(user_id_list->user_id);
 
@@ -166,6 +189,11 @@ static KYTY_SYSV_ABI int UserServiceGetUserName(int user_id, char* name, size_t 
 		return USER_SERVICE_ERROR_BUFFER_TOO_SHORT;
 	}
 	std::memcpy(name, user_name.c_str(), user_name.size() + 1);
+	// A PS5 (12.40) clears the rest of the 17 bytes a name can have. A title that gives more room keeps what is behind them.
+	constexpr size_t NAME_SIZE = 17;
+	for (size_t i = user_name.size() + 1; i < std::min(size, NAME_SIZE); i++) {
+		name[i] = '\0';
+	}
 
 	return OK;
 }
@@ -320,9 +348,23 @@ static KYTY_SYSV_ABI int UserServiceGetAccessibilityZoomFollowFocus(int      use
 	return OK;
 }
 
-static KYTY_SYSV_ABI int UserServicePlatformPrivacyWs1Stub(uint64_t, uint64_t, uint64_t, uint64_t,
-                                                           uint64_t, uint64_t) {
-	return OK;
+// Whether the user lets a title collect data about them: 1 is yes, 0 is no. The meaning is read from six titles' own code: each starts its
+// telemetry for 1 (two of them for anything but 0) and leaves it off for 0. Nobody was asked here, so the answer is no. It is written before
+// the user is looked up: a title that ignores an error must not find consent in what its stack held.
+static KYTY_SYSV_ABI int UserServiceGetPlatformPrivacyWs1(int user_id, int32_t* allowed) {
+	PRINT_NAME();
+
+	if (allowed == nullptr) {
+		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+	}
+	char line[160];
+	std::snprintf(line, sizeof(line), "[user] the title asks whether it may collect data: answered no (its variable held %" PRId32 " before)",
+	              *allowed);
+	Common::Live::StatOnce("user:privacy-ws1", line);
+
+	*allowed = 0;
+
+	return GetLoggedInPlayer(user_id) < 0 ? USER_SERVICE_ERROR_NOT_LOGGED_IN : OK;
 }
 
 } // namespace UserService
@@ -346,7 +388,7 @@ LIB_DEFINE(InitUserService_1) {
 	LIB_FUNC("-3Y5GO+-i78", UserService::UserServiceGetAccessibilityTriggerEffect);
 	LIB_FUNC("hD-H81EN9Vg", UserService::UserServiceGetAccessibilityZoomEnabled);
 	LIB_FUNC("O6IW1-Dwm-w", UserService::UserServiceGetAccessibilityZoomFollowFocus);
-	LIB_FUNC("D-CzAxQL0XI", UserService::UserServicePlatformPrivacyWs1Stub);
+	LIB_FUNC("D-CzAxQL0XI", UserService::UserServiceGetPlatformPrivacyWs1);
 }
 
 } // namespace Libs

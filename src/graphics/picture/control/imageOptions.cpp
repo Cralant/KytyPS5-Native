@@ -75,13 +75,11 @@ void Off(OptionState& o, std::string reason) {
 }
 
 // ---- size and memory ----
-// The height of the upscaled picture, by the rule of the run (Choices::LinesWith). A size the title does not take changes nothing: the title's stays,
-// or the one the engine writes at now where the row works during play.
+// The height of the upscaled picture, by the rule of the run (Choices::LinesWith).
 int OutputHeight(const Ask& a, UpscalerKind u, int output) {
 	const bool kyty = u != UpscalerKind::Game;
 	if (kyty && a.caps.pass_output_h > 0) return a.caps.pass_output_h;
-	const int  now  = kyty && output == 1080 && a.caps.output_live && a.caps.output_now > 0 ? a.caps.output_now : a.caps.output_h;
-	return kyty ? LinesOfOutput(a.caps, a.pssr, output, now) : now;
+	return Titles::TargetLines(kyty, output, a.caps.output_h);
 }
 
 struct Added { // MiB Kyty adds to the game's memory
@@ -183,7 +181,6 @@ void SourceRow(const Ask& a, Plan& p) {
 	if (MakoChosen(a) && !s.mako_kyty) {
 		Off(o, a.pssr_only ? Needs(RowKey::FrameGen, "off") : "not_with_mako_program");
 	}
-	if (s.output == 1080) Off(o, Needs(RowKey::Output, "game"));
 	if (!a.caps.pssr_path) Off(o, "no_hook");
 	if (!a.kyty) Off(o, NotWith(RowKey::Upscaler, "game"));
 	SetMiB(o, AddedMiB(a, s.upscaler, s.output, s.framegen, Source::Pssr));
@@ -228,7 +225,14 @@ void FrameGenRow(const Ask& a, const OptionRoom& room, Plan& p) {
 	}
 }
 
-// 1800, 1440 and 1080 with a Kyty upscaler where the title takes them, 1080 with the game's own where that was checked.
+// A size in the game's mode table is written at the start. The upscaler works at the game's last pass, and so at an output of its own, only with one that is a level
+// (Titles::LevelsWritten); with any other it takes the place of a pass that writes what it always does. A Scale of 100 % writes none (loader/renderModeTable.cpp).
+bool PassKeepsItsSize(const TitleCaps& caps, const ImageSettings& s) {
+	if (caps.backend != Backend::Mode) return false;
+	if (s.render.kind == RR::Kind::Scale && s.render_h == caps.ps5_h) return true;
+	return Titles::LevelOfSize({static_cast<uint32_t>(RR::ModeTableWidth(s.render_h)), static_cast<uint32_t>(s.render_h)}) == Titles::kNoLevel;
+}
+// The outputs below 4K: with a Kyty upscaler where the title takes them, with the game's own where that was checked (1080: it is told of such a screen).
 void OutputRow(const Ask& a, const OptionRoom& room, Plan& p) {
 	const auto& caps     = a.caps;
 	const auto& s        = a.want;
@@ -237,22 +241,18 @@ void OutputRow(const Ask& a, const OptionRoom& room, Plan& p) {
 	const int   asked    = OptionIndex(RowKey::Output, s.output == 0 ? "" : std::to_string(s.output));
 	const bool  any_size = !caps.outputs_kyty.empty() || !caps.outputs_game.empty();
 	auto&       r        = SetRow(p, RowKey::Output, false, caps.output_live ? When::Live : When::NextStart, asked >= 0 ? asked : titles);
-	for (const auto& [h, name]: {std::pair {1800, Named {RowKey::Output, "1800"}}, std::pair {1440, Named {RowKey::Output, "1440"}}}) {
-		auto& o = Option(p, name);
-		if (!has(caps.outputs_kyty, h)) Off(o, "no_hook");
-		if (a.kyty && !TakesOutput(caps, h, s.render_h)) Off(o, "below_render");
-		if (!a.kyty) Off(o, NotWith(RowKey::Upscaler, "game"));
-		if (!a.kyty) continue;
+	for (const int h: RR::kReducedOutputs) {
+		auto& o = r.options[static_cast<size_t>(OptionIndex(RowKey::Output, std::to_string(h)))];
+		const bool kytys = has(caps.outputs_kyty, h), games = has(caps.outputs_game, h);
+		if (!kytys && !games) Off(o, "no_hook");
+		if (!a.kyty) {
+			if (!games) Off(o, NotWith(RowKey::Upscaler, "game"));
+			continue;
+		}
+		if (!kytys) Off(o, Needs(RowKey::Upscaler, "game"));
+		if (!s.render_follows && !TakesOutput(caps, h, s.render_h)) Off(o, "below_render");
+		if (h != caps.ps5_h && PassKeepsItsSize(caps, s)) Off(o, Needs(RowKey::Render, "fixed")); // (ps5_h: what that pass writes)
 		SetMiB(o, AddedMiB(a, s.upscaler, h, s.framegen, s.source));
-	}
-	auto& o1080 = Option(p, {RowKey::Output, "1080"});
-	if (a.kyty && has(caps.outputs_kyty, 1080)) {
-		// The run script fixes a render size that fits at the next start (Quality: 1280x720), so the size rendered now does not grey it.
-		if (a.pssr) Off(o1080, NotWith(RowKey::Source, "pssr"));
-		SetMiB(o1080, AddedMiB(a, s.upscaler, 1080, s.framegen, s.source));
-	} else {
-		if (a.kyty) Off(o1080, Needs(RowKey::Upscaler, "game"));
-		if (!has(caps.outputs_game, 1080)) Off(o1080, any_size ? "untested" : "no_hook");
 	}
 	// (where the size changes at once the upscaler starts again for a larger one)
 	for (int i = 0; a.kyty && r.when == When::Live && i < OptionCount(RowKey::Output); i++) {

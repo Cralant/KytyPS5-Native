@@ -8,14 +8,24 @@
 #include "libs/errno.h"
 #include "loader/elf.h"
 #include "loader/runtimeLinker.h"
+#include "loader/selfStop.h"
 #include "loader/symbolDatabase.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <cstring>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <string>
+#include <vector>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace Libs {
 void InitLibKernel_1(Loader::SymbolDatabase* symbols);
@@ -137,6 +147,96 @@ TEST(KernelModuleInfo, ListsLoadedModulesInLoadOrderAndDescribesTheirMappedSegme
 	}
 	EXPECT_EQ(info.fingerprint[0], 0);
 }
+
+std::optional<SelfStop::Store> Decode(std::initializer_list<uint8_t> code) {
+	return SelfStop::DecodeStore({code.begin(), code.size()});
+}
+
+TEST(SelfStop, ImmediateStoreToAddressZero) {
+	// mov dword ptr [0], 0x4d8bd421; ret
+	auto store = Decode({0xc7, 0x04, 0x25, 0, 0, 0, 0, 0x21, 0xd4, 0x8b, 0x4d, 0xc3});
+	ASSERT_TRUE(store.has_value());
+	EXPECT_EQ(store->value, 0x4d8bd421u);
+	EXPECT_FALSE(store->then_int_41);
+	// the same with int 0x41 behind it
+	store = Decode({0xc7, 0x04, 0x25, 0, 0, 0, 0, 1, 0, 0, 0, 0xcd, 0x41});
+	ASSERT_TRUE(store.has_value());
+	EXPECT_EQ(store->value, 1u);
+	EXPECT_TRUE(store->then_int_41);
+	// qword, word and byte
+	store = Decode({0x48, 0xc7, 0x04, 0x25, 0, 0, 0, 0, 0x44, 0x33, 0x22, 0x11, 0xcd, 0x41});
+	ASSERT_TRUE(store.has_value());
+	EXPECT_EQ(store->value, 0x11223344u);
+	EXPECT_TRUE(store->then_int_41);
+	store = Decode({0x66, 0xc7, 0x04, 0x25, 0, 0, 0, 0, 0x34, 0x12, 0xcd, 0x41});
+	ASSERT_TRUE(store.has_value());
+	EXPECT_EQ(store->value, 0x1234u);
+	EXPECT_TRUE(store->then_int_41);
+	store = Decode({0xc6, 0x04, 0x25, 0, 0, 0, 0, 0x7f});
+	ASSERT_TRUE(store.has_value());
+	EXPECT_EQ(store->value, 0x7fu);
+	EXPECT_FALSE(store->then_int_41);
+}
+
+TEST(SelfStop, OtherInstructions) {
+	EXPECT_FALSE(Decode({}));
+	EXPECT_FALSE(Decode({0x66}));
+	EXPECT_FALSE(Decode({0xcd, 0x41}));
+	EXPECT_FALSE(Decode({0xc7, 0x04, 0x25, 0, 0, 0, 0, 1, 0, 0}));       // cut off
+	EXPECT_FALSE(Decode({0xc7, 0x04, 0x25, 8, 0, 0, 0, 1, 0, 0, 0}));    // address 8
+	EXPECT_FALSE(Decode({0xc7, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0}));       // through a null pointer in rax
+	EXPECT_FALSE(Decode({0x89, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0}));    // a register's value
+	EXPECT_FALSE(Decode({0x64, 0xc7, 0x04, 0x25, 0, 0, 0, 0, 1, 0, 0, 0})); // fs:[0]
+}
+
+#ifdef __linux__
+// What the crash report of a child process says when guest code runs `code`. The code ends where its mapping ends.
+std::string CrashReport(const std::vector<uint8_t>& code) {
+	(void)LoadModule("kyty_self_stop.prx"); // installs the fault handler
+	int ends[2] {};
+	EXPECT_EQ(pipe(ends), 0);
+	std::fflush(stdout);
+	const pid_t child = fork();
+	if (child == 0) {
+		alarm(60);
+		dup2(ends[1], STDOUT_FILENO);
+		dup2(ends[1], STDERR_FILENO);
+		close(ends[0]);
+		const auto page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+		auto*      area = static_cast<uint8_t*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+		if (area == MAP_FAILED || mprotect(area + page, page, PROT_NONE) != 0) {
+			_exit(1);
+		}
+		auto* start = area + page - code.size();
+		std::memcpy(start, code.data(), code.size());
+		reinterpret_cast<void (*)()>(start)();
+		_exit(0);
+	}
+	close(ends[1]);
+	std::string text;
+	char        part[4096];
+	for (ssize_t n = 0; (n = read(ends[0], part, sizeof(part))) > 0;) {
+		text.append(part, static_cast<size_t>(n));
+	}
+	close(ends[0]);
+	int status = 0;
+	EXPECT_EQ(waitpid(child, &status, 0), child);
+	EXPECT_FALSE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	return text;
+}
+
+TEST(SelfStop, TheCrashReportSaysThatTheTitleStoppedItself) {
+	const auto stopped = CrashReport({0xc7, 0x04, 0x25, 0, 0, 0, 0, 0x21, 0xd4, 0x8b, 0x4d});
+	EXPECT_NE(stopped.find("guest fatal assert (store of 0x4d8bd421 to address 0) at pc 0x"), std::string::npos) << stopped;
+	EXPECT_NE(stopped.find("the title stopped itself"), std::string::npos);
+	EXPECT_NE(stopped.find("Unhandled host exception"), std::string::npos);
+
+	// mov dword ptr [0], eax: a null pointer like any other
+	const auto crashed = CrashReport({0x89, 0x04, 0x25, 0, 0, 0, 0, 0xc3});
+	EXPECT_EQ(crashed.find("the title stopped itself"), std::string::npos) << crashed;
+	EXPECT_NE(crashed.find("Unhandled host exception"), std::string::npos);
+}
+#endif
 
 } // namespace
 

@@ -1,5 +1,6 @@
 // VRR vblank timing (graphics/presentation/vrr.h), driven through a simulated title and display.
 #include "graphics/presentation/displayVblank.h"
+#include "graphics/presentation/vblankStamp.h"
 #include "graphics/presentation/vrr.h"
 
 #include <algorithm>
@@ -84,6 +85,24 @@ void TestTitleVblankHz() {
 	const auto t = Vrr::MakeTiming(Vrr::TitleVblankHz(120, false, false), 120);
 	Check(Near(Vrr::FlipDue(0.0, 1, t), 2.0 / 60.0), "flip rate 1 is 30 a second without the high rate");
 	Check(Near(Vrr::FlipDue(0.0, 0, t), 1.0 / 60.0), "flip rate 0 is 60 a second without the high rate");
+}
+
+void TestStamps() {
+	namespace Stamp    = Libs::VideoOut::Stamp;
+	constexpr double p = 1.0 / 60;
+	Check(Stamp::Vblank(1.0, 1.00005, p) == 1.0 && Stamp::Vblank(1.0, 1.0 + 0.9 * p, p) == 1.0, "a vblank carries its due time");
+	Check(Stamp::Vblank(1.0, 1.0 + 1.1 * p, p) == 1.0 + 1.1 * p, "one a period behind carries the time it comes");
+	Check(Stamp::Vblank(1.0, 0.999, p) == 0.999, "never a time to come");
+	Check(Stamp::Flip(1.0, 0.98, 1.002) == 1.0 && Stamp::Flip(1.0, 1.001, 1.002) == 1.001 && Stamp::Flip(1.0, 1.005, 1.002) == 1.002, "a flip carries its vblank's, or its frame's");
+	Stamp::Lateness late;
+	Check(late.Take().n == 0, "nothing");
+	for (int i = 1; i <= 100; i++) late.Add(i * 1e-6);
+	const auto s = late.Take();
+	Check(s.n == 100 && std::fabs(s.mean - 50.5e-6) < 1e-9 && std::fabs(s.p99 - 99e-6) < 1e-9 && std::fabs(s.max - 100e-6) < 1e-9, "mean, 99th and maximum");
+	late.Add(-1.0);
+	Check(late.Take().max == 0, "early is not late");
+	for (size_t i = 0; i < Stamp::Lateness::kMost + 5; i++) late.Add(1e-3);
+	Check(late.Full() && late.Take().n == Stamp::Lateness::kMost && !late.Full(), "no more than there is room for");
 }
 
 void TestRefreshes() {
@@ -382,6 +401,7 @@ void TestDisplayThatWasOff() {
 
 int main() {
 	TestTitleVblankHz();
+	TestStamps();
 	TestRefreshes();
 	TestFlipDue();
 	TestNextVblank();

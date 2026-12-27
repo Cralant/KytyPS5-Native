@@ -100,7 +100,7 @@ void ChooseUpscaler(const StartChoices& asked, const StartFacts& facts, Start* s
 		s->automatic          = true;
 		s->automatic_upscaler = with_library(asked.automatic_upscaler);
 	}
-	if (asked.output_h) s->choices.output_h = Titles::ReducedOutput(*asked.output_h, facts.sizing);
+	if (asked.output_h) s->choices.output_h = *asked.output_h;
 	if (asked.hlx_by_mode) s->choices.upscaler = UpscalerKind::Hlx;
 }
 
@@ -194,7 +194,7 @@ Changed ChangeTo(const Choices& now, const Settings& asked, const ChangeFacts& f
 	Changed  to {.next = now};
 	Choices& c   = to.next;
 	c.upscaler   = asked.upscaler;
-	c.output_h   = Titles::ReducedOutput(asked.output_h, facts.sizing);
+	c.output_h   = Titles::ReducedOutput(asked.output_h);
 	const int target = LevelTarget(c);
 	// The row names a size. It stays that size when something else changes; its preset is only the name of the ratio to the present target,
 	// and another size at the next (1080 lines are Performance at 4K; at 1440 lines Performance is 720).
