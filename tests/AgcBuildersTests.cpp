@@ -245,6 +245,13 @@ void TestCondExecFields() {
 	Words(acb, {0xc0032200u, 0x10001230u, 0x56u, 0u, 0x24u}, "an ACB's CondExec too");
 }
 
+// NOT CONFIRMED on a console (G348): pins what ours writes.
+void TestIndexBufferOdd() {
+	Buffer b;
+	(void)Gen5::AgcDcbSetIndexBuffer(b(), 0x5610000101ull);
+	Words(b, {0xc0012600u, 0x10000100u, 0x56u}, "SetIndexBuffer");
+}
+
 // An ACB's wait carries its marker without header bit 2, a DCB's with it (a PS5 12.40, obSCEne's 166-agc/acb-wait-reg-mem and
 // dcb-wait-reg-mem); the patch calls refused the ACB's.
 void TestPatchAcbWait() {
@@ -303,6 +310,7 @@ int main() {
 	TestContextState();
 	TestInactiveStream();
 	TestCondExecFields();
+	TestIndexBufferOdd();
 	TestQueues();
 	TestOnceTable();
 	if (g_failures != 0) {
