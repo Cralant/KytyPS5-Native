@@ -36,8 +36,8 @@ void BlackboxNoteModule(const char* name, uint64_t base, uint64_t size, bool loa
 // One unmet wait or label for the manifest's label= lines.
 struct BlackboxLabel {
 	uint64_t addr     = 0;
-	uint32_t expected = 0;
-	uint32_t current  = 0;
+	uint64_t expected = 0; // the wait's reference; `what` names its compare function and mask
+	uint64_t current  = 0;
 	bool     read_ok  = false; // false: the CPU could not read it (current is meaningless)
 	char     what[112] {};
 };

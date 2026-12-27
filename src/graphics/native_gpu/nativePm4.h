@@ -738,6 +738,12 @@ struct WaitCond {
 	[[nodiscard]] bool Met(uint64_t value) const;
 };
 
+// The wait on memory that `packet` (its header first) is: WAIT_REG_MEM of 7 dwords or WAIT_REG_MEM_64 of 9, polling
+// memory. False for any other packet and for a wait on a register.
+bool ReadMemoryWait(std::span<const uint32_t> packet, WaitCond* out);
+// Calls `visit` with the dword offset and the condition of every such wait in `ib`, in order, until it returns false.
+void ForEachMemoryWait(std::span<const uint32_t> ib, const std::function<bool(size_t dw, const WaitCond& wait)>& visit);
+
 // A label write a buffer performs, for deciding who satisfies later waits.
 struct LabelWrite {
 	uint64_t addr  = 0;

@@ -1340,6 +1340,41 @@ bool WaitCond::Met(uint64_t value) const {
 	return WaitConditionMet(function, value & mask, ref);
 }
 
+bool ReadMemoryWait(std::span<const uint32_t> packet, WaitCond* out) {
+	if (packet.size() < 7u || (packet[0] >> 30u) != 3u || (packet[1] & 0x10u) == 0u) { // MEM_SPACE: memory
+		return false;
+	}
+	const uint32_t op   = (packet[0] >> 8u) & 0xffu;
+	const uint32_t len  = PacketSizeDw(packet[0]);
+	const bool     wide = op == IT_WAIT_REG_MEM_64;
+	if (!(op == IT_WAIT_REG_MEM && len == 7u) && !(wide && len == 9u && packet.size() >= 9u)) {
+		return false;
+	}
+	const auto qword = [&](size_t i) { return packet[i] | (static_cast<uint64_t>(packet[i + 1]) << 32u); };
+	*out             = {};
+	out->addr        = (static_cast<uint64_t>(packet[3]) << 32u) | (packet[2] & (wide ? ~7u : ~3u));
+	out->ref         = wide ? qword(4) : packet[4];
+	out->mask        = wide ? qword(6) : packet[5];
+	out->function    = packet[1] & 7u;
+	out->wide        = wide;
+	out->pfp         = (packet[1] & 0x100u) != 0u;
+	return true;
+}
+
+void ForEachMemoryWait(std::span<const uint32_t> ib, const std::function<bool(size_t dw, const WaitCond& wait)>& visit) {
+	for (size_t dw = 0; dw < ib.size();) {
+		if ((ib[dw] >> 30u) != 3u) {
+			dw++;
+			continue;
+		}
+		WaitCond wait;
+		if (ReadMemoryWait(ib.subspan(dw), &wait) && !visit(dw, wait)) {
+			return;
+		}
+		dw += PacketSizeDw(ib[dw]);
+	}
+}
+
 int LabelWrite::Covers(uint64_t a, bool wide_wait, uint64_t* out, uint64_t wait_mask) const {
 	const bool low_only = wide_wait && (wait_mask >> 32u) == 0;
 	if (span_dw > 2) {

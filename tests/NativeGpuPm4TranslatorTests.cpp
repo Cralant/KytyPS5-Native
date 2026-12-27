@@ -21,6 +21,7 @@ using Libs::Graphics::NativeGpu::LabelOracle;
 using Libs::Graphics::NativeGpu::Pm4Segment;
 using Libs::Graphics::NativeGpu::TrackerPoint;
 using Libs::Graphics::NativeGpu::WaitCond;
+using Libs::Graphics::NativeGpu::ForEachMemoryWait;
 using Libs::Graphics::NativeGpu::LodStatsHandoff;
 using Libs::Graphics::NativeGpu::LodStatsMode;
 using Libs::Graphics::NativeGpu::ParseLodStatsMode;
@@ -7205,6 +7206,36 @@ void TestCopyDataForms() {
 	Check(!rm.ok && RefusedFor(rm, RefuseWhy::CopyDataForm), "COPY_DATA on MEC with ENGINE_SEL 2 refused, as on the gfx ring");
 }
 
+// The hang dump's reading of an IB: every wait on memory, 32 and 64 bits, by its own compare function.
+void TestReadMemoryWaits() {
+	const uint64_t        addr = 0x1004278860ull;
+	std::vector<uint32_t> ib;
+	Append(ib, IT_DISPATCH_DIRECT, {1u, 1u, 1u, 1u}, false);
+	ib.push_back(0xffff1000u); // the one-dword NOP: its count is no length
+	const size_t first = ib.size();
+	Append(ib, 0x3Cu, {0x15u, static_cast<uint32_t>(addr), static_cast<uint32_t>(addr >> 32u), 0x1970u, ~0u, 0x19u}, false);
+	Append(ib, 0x3Cu, {0x05u, 0x1234u, 0u, 1u, ~0u, 4u}, false); // a register
+	const size_t second = ib.size();
+	Append(ib, 0x93u, {0x113u, static_cast<uint32_t>(addr) + 8u, static_cast<uint32_t>(addr >> 32u), 1u, 2u, ~0u, ~0u, 4u}, false);
+	std::vector<std::pair<size_t, WaitCond>> waits;
+	ForEachMemoryWait(ib, [&](size_t dw, const WaitCond& w) {
+		waits.emplace_back(dw, w);
+		return true;
+	});
+	Check(waits.size() == 2 && waits[0].first == first && waits[1].first == second, "both waits on memory, not the register's");
+	const WaitCond& a = waits[0].second;
+	const WaitCond& b = waits[1].second;
+	Check(a.addr == addr && a.ref == 0x1970u && a.mask == 0xffffffffull && a.function == 5 && !a.wide && !a.pfp, "the 32-bit wait's fields");
+	Check(a.Met(0x1970u) && a.Met(0x1971u) && !a.Met(0x196fu), "GREATER_EQUAL: a counter past the reference has met it");
+	Check(b.addr == addr + 8u && b.ref == 0x200000001ull && b.mask == ~0ull && b.function == 3 && b.wide && b.pfp, "the 64-bit wait's fields");
+	Check(b.Met(0x200000001ull) && !b.Met(1u), "the 64-bit wait compares both halves");
+	uint32_t n = 0;
+	ForEachMemoryWait(ib, [&](size_t, const WaitCond&) { return ++n < 1u; });
+	Check(n == 1, "stops when told to");
+	ForEachMemoryWait(std::span(ib).first(second + 4u), [&](size_t, const WaitCond&) { return ++n != 0u; });
+	Check(n == 2, "a wait cut off at the end is not read");
+}
+
 // An integer ATOMIC_MEM on MEC goes as written (probe atomicops and mecplain on compute ring 1, 2.11), and its value is
 // not known when translating: a wait on it in the same ACB is held, not planned as met or given to the GPU.
 void TestAtomicMecLabel() {
@@ -8968,6 +8999,7 @@ void RunAllCases() {
 	TestCondExecMec();
 	TestFlattenCondExecCount();
 	TestCopyDataForms();
+	TestReadMemoryWaits();
 	TestRegisterForms();
 	TestAtomicOpTable();
 	TestMemSemaphoreForms();

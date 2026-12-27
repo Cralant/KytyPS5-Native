@@ -6507,42 +6507,35 @@ public:
 				}
 				subs++;
 				bool first_unmet = true;
-				for (size_t i = 0; i + 6 < ib.size();) {
-					const uint32_t h = ib[i];
-					if ((h >> 30u) != 3u) {
-						i++;
-						continue;
-					}
-					const size_t n = h == 0xffff1000u ? 1u : ((h >> 16u) & 0x3fffu) + 2u; // 0xffff1000: a one-dword NOP
-					if (((h >> 8u) & 0xffu) == 0x3cu && n == 7 && (ib[i + 1] & 0x10u) != 0) {
-						const uint64_t addr = ib[i + 2] | (static_cast<uint64_t>(ib[i + 3]) << 32u);
-						uint32_t       now  = 0;
-						const bool     ok   = ReadWordCpu(addr, &now);
-						const bool     met  = ok && (now & ib[i + 5]) == ib[i + 4];
-						std::fprintf(f, "slot %u%s seq %llu dw %zu wait 0x%llx ref 0x%x mask 0x%x CPU reads %s0x%x%s | %s\n", slot,
-						             kfd ? " (KFD)" : "", static_cast<unsigned long long>(seq), i, static_cast<unsigned long long>(addr),
-						             ib[i + 4], ib[i + 5], ok ? "" : "?", now, met ? "" : "  <-- UNMET",
-						             m_gem != nullptr ? m_gem->DescribeGpuPage(addr).c_str() : "");
-						if (!met && first_unmet) {
-							first_unmet = false;
-							const uint64_t base = (addr & ~0x3full) - 0x40u;
-							std::fprintf(f, "  words from 0x%llx:", static_cast<unsigned long long>(base));
-							for (uint64_t a = base; a < base + 0x80u; a += 4) {
-								uint32_t   w  = 0;
-								const bool rd = ReadWordCpu(a, &w);
-								std::fprintf(f, "%s%s%x", (a - base) % 0x20u == 0 ? "  " : " ", rd ? "" : "?", w);
-							}
-							std::fprintf(f, "\n");
+				ForEachMemoryWait(ib, [&, seq = seq](size_t dw, const WaitCond& w) {
+					uint64_t   now = 0;
+					const bool ok  = ReadWaitWord(w, &now);
+					const bool met = ok && w.Met(now);
+					std::fprintf(f, "slot %u%s seq %llu dw %zu wait%s 0x%llx func %u (%s) ref 0x%llx mask 0x%llx CPU reads %s0x%llx%s | %s\n", slot,
+					             kfd ? " (KFD)" : "", static_cast<unsigned long long>(seq), dw, w.wide ? "64" : "",
+					             static_cast<unsigned long long>(w.addr), w.function, WaitFunctionText(w.function),
+					             static_cast<unsigned long long>(w.ref), static_cast<unsigned long long>(w.mask), ok ? "" : "?",
+					             static_cast<unsigned long long>(now), met ? "" : "  <-- UNMET",
+					             m_gem != nullptr ? m_gem->DescribeGpuPage(w.addr).c_str() : "");
+					if (!met && first_unmet) {
+						first_unmet = false;
+						const uint64_t base = (w.addr & ~0x3full) - 0x40u;
+						std::fprintf(f, "  words from 0x%llx:", static_cast<unsigned long long>(base));
+						for (uint64_t a = base; a < base + 0x80u; a += 4) {
+							uint32_t   word = 0;
+							const bool rd   = ReadCpu(a, &word, sizeof(word));
+							std::fprintf(f, "%s%s%x", (a - base) % 0x20u == 0 ? "  " : " ", rd ? "" : "?", word);
 						}
-						if (!met && m_hang_unmet.size() < 6) {
-							m_hang_unmet.push_back(addr);
-							if (list != nullptr) {
-								std::fprintf(list, "%llx\n", static_cast<unsigned long long>(addr));
-							}
+						std::fprintf(f, "\n");
+					}
+					if (!met && m_hang_unmet.size() < 6) {
+						m_hang_unmet.push_back(w);
+						if (list != nullptr) {
+							std::fprintf(list, "%llx\n", static_cast<unsigned long long>(w.addr));
 						}
 					}
-					i += n;
-				}
+					return true;
+				});
 			}
 		}
 		if (list != nullptr) {
@@ -6604,37 +6597,22 @@ public:
 				}
 				subs++;
 				uint32_t found = 0;
-				for (size_t i = 0; i + 6 < ib.size() && found < 4 && n < max;) {
-					const uint32_t h = ib[i];
-					if ((h >> 30u) != 3u) {
-						i++;
-						continue;
+				ForEachMemoryWait(ib, [&, seq = seq](size_t dw, const WaitCond& w) {
+					uint64_t   now = 0;
+					const bool ok  = ReadWaitWord(w, &now);
+					if (!ok || !w.Met(now)) {
+						BlackboxLabel& l = out[n++];
+						l.addr           = w.addr;
+						l.expected       = w.ref;
+						l.current        = now;
+						l.read_ok        = ok;
+						std::snprintf(l.what, sizeof(l.what), "slot %u%s%s seq %llu dw %zu func %u mask 0x%llx%s (hang dump)", slot,
+						              GfxSlot(slot) ? " (gfx)" : "", kfd ? " (KFD)" : "", static_cast<unsigned long long>(seq), dw,
+						              w.function, static_cast<unsigned long long>(w.mask), w.wide ? " 64-bit" : "");
+						found++;
 					}
-					const size_t len = h == 0xffff1000u ? 1u : ((h >> 16u) & 0x3fffu) + 2u; // 0xffff1000: a one-dword NOP
-					if (((h >> 8u) & 0xffu) == 0x3cu && len == 7 && (ib[i + 1] & 0x10u) != 0) {
-						const uint64_t addr = ib[i + 2] | (static_cast<uint64_t>(ib[i + 3]) << 32u);
-						const uint32_t ref  = ib[i + 4];
-						const uint32_t mask = ib[i + 5];
-						const uint32_t func = ib[i + 1] & 7u;
-						uint32_t       now  = 0;
-						const bool     ok   = ReadWordCpu(addr, &now);
-						const uint32_t v    = now & mask;
-						const bool met = ok && (func == 0 || (func == 1 && v < ref) || (func == 2 && v <= ref) || (func == 3 && v == ref) ||
-						                        (func == 4 && v != ref) || (func == 5 && v >= ref) || (func == 6 && v > ref));
-						if (!met) {
-							BlackboxLabel& l = out[n++];
-							l.addr           = addr;
-							l.expected       = ref;
-							l.current        = now;
-							l.read_ok        = ok;
-							std::snprintf(l.what, sizeof(l.what), "slot %u%s%s seq %llu dw %zu func %u mask 0x%x (hang dump)", slot,
-							              GfxSlot(slot) ? " (gfx)" : "", kfd ? " (KFD)" : "", static_cast<unsigned long long>(seq), i,
-							              func, mask);
-							found++;
-						}
-					}
-					i += len;
-				}
+					return found < 4 && n < max;
+				});
 			}
 		}
 #else
@@ -10718,7 +10696,7 @@ private:
 	std::array<std::atomic<uint64_t>, kIrqPaths * kIrqQueues> m_irq_count {};
 	std::array<std::atomic<uint32_t>, kIrqPaths * kIrqQueues> m_irq_last_ctx {};
 	std::array<std::atomic<double>, kIrqPaths * kIrqQueues>   m_irq_last_ms {};
-	std::vector<uint64_t> m_hang_unmet; // the labels the hang dump listed in unmet_labels.txt (read again after the hook)
+	std::vector<WaitCond> m_hang_unmet; // the labels the hang dump listed in unmet_labels.txt (read again after the hook)
 public:
 	void NoteIrq(uint32_t path, int queue, uint32_t ctx) {
 		const uint32_t i = path * kIrqQueues + (static_cast<uint32_t>(queue) & (kIrqQueues - 1u));
@@ -10728,14 +10706,26 @@ public:
 	}
 
 private:
-	// The CPU's view of 4 bytes at a guest address. Through a pipe: write() takes the bytes with copy_from_user, which
+	// The CPU's view of `bytes` (up to 8) at a guest address. Through a pipe: write() takes the bytes with copy_from_user, which
 	// reads a GEM mapping too and fails with EFAULT on a hole, where process_vm_readv refuses such mappings.
-	static bool ReadWordCpu(uint64_t addr, uint32_t* out) {
+	static bool ReadCpu(uint64_t addr, void* out, size_t bytes) {
 		static int pipe_fds[2] = {-1, -1};
 		if (pipe_fds[0] < 0 && ::pipe(pipe_fds) != 0) {
 			pipe_fds[0] = pipe_fds[1] = -1;
 		}
-		return pipe_fds[1] >= 0 && ::write(pipe_fds[1], reinterpret_cast<void*>(addr), 4) == 4 && ::read(pipe_fds[0], out, 4) == 4;
+		const auto n = static_cast<ssize_t>(bytes);
+		// A write that ends early at a page boundary leaves its bytes in the pipe: taken out, or the next read gets them.
+		const ssize_t put = pipe_fds[1] >= 0 ? ::write(pipe_fds[1], reinterpret_cast<void*>(addr), bytes) : -1;
+		return put > 0 && ::read(pipe_fds[0], out, static_cast<size_t>(put)) == put && put == n;
+	}
+	// What the CP compares: the wait's 4 or 8 bytes.
+	static bool ReadWaitWord(const WaitCond& w, uint64_t* out) {
+		*out = 0;
+		return ReadCpu(w.addr, out, w.wide ? 8u : 4u);
+	}
+	static const char* WaitFunctionText(uint32_t function) {
+		static const char* const kText[8] = {"always", "<", "<=", "==", "!=", ">=", ">", "reserved"};
+		return kText[function & 7u];
 	}
 	// The labels the hang dump listed, read again (after the hang hook), appended to kfd_waits.txt.
 	void RereadUnmetLabels(const char* when) {
@@ -10743,10 +10733,11 @@ private:
 			return;
 		}
 		if (std::FILE* f = std::fopen((m_hang_dump + "/kfd_waits.txt").c_str(), "a"); f != nullptr) {
-			for (const uint64_t addr: m_hang_unmet) {
-				uint32_t   now = 0;
-				const bool ok  = ReadWordCpu(addr, &now);
-				std::fprintf(f, "%s: 0x%llx CPU reads %s0x%x\n", when, static_cast<unsigned long long>(addr), ok ? "" : "?", now);
+			for (const WaitCond& w: m_hang_unmet) {
+				uint64_t   now = 0;
+				const bool ok  = ReadWaitWord(w, &now);
+				std::fprintf(f, "%s: 0x%llx CPU reads %s0x%llx%s\n", when, static_cast<unsigned long long>(w.addr), ok ? "" : "?",
+				             static_cast<unsigned long long>(now), ok && w.Met(now) ? " (met now)" : "");
 			}
 			std::fclose(f);
 		}
