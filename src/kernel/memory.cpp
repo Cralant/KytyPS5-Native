@@ -2891,10 +2891,13 @@ static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags
 	const uint64_t map_alignment =
 	    alignment_shift != 0 ? uint64_t {1} << alignment_shift : PAGE_SIZE;
 
-	VirtualMemory::Mode mode     = VirtualMemory::Mode::NoAccess;
-
+	// NOT CONFIRMED on a console (G348): assumed that a protection without an access bit (0x100 alone) is taken and maps memory
+	// nobody can touch.
+	VirtualMemory::Mode mode = VirtualMemory::Mode::NoAccess;
 	if (!DecodeMemoryProtection(prot, &mode)) {
-		EXIT("unknown prot: %d\n", prot);
+		char line[128];
+		std::snprintf(line, sizeof(line), "[kernel] flexible memory mapped with protection 0x%x, which names no access: nobody can touch it", static_cast<unsigned>(prot));
+		Common::Live::StatOnce("flexible-no-access", line);
 	}
 
 	// Guest threads may use a mapping that MAP_FIXED replaces: until the new one is in place,

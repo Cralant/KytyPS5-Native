@@ -1938,6 +1938,20 @@ void TestMunmapSkipsHoles() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+// A protection without an access bit maps: the pages are there, no one may touch them yet.
+void TestFlexibleMapWithoutAccessBits() {
+	using namespace Libs::LibKernel::Memory;
+	const char* test    = "FlexibleMapWithoutAccessBits";
+	void*       address = nullptr;
+	CheckOk(test, KernelMapNamedFlexibleMemory(&address, SceKernelPageSize, 0x100, 0, "no_access"),
+	        "KernelMapNamedFlexibleMemory(0x100)");
+	CheckOk(test, KernelMprotect(address, SceKernelPageSize, SceKernelProtCpuRw), "KernelMprotect");
+	*static_cast<volatile uint32_t*>(address) = 5;
+	Check(test, *static_cast<volatile uint32_t*>(address) == 5, "the page is not usable after mprotect");
+	CheckOk(test, KernelMunmap(reinterpret_cast<uint64_t>(address), SceKernelPageSize), "KernelMunmap");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestFlexibleRangeEditsCoalesce() {
 	using namespace Libs::LibKernel::Memory;
 	const char*        test     = "FlexibleRangeEditsCoalesce";
@@ -7023,6 +7037,7 @@ int main(int argc, char** argv) {
 	if (argc == 2 && std::strcmp(argv[1], "--virtual-ranges-only") == 0) {
 		RunTest(TestFlexibleNoCoalescePreservesBoundaries);
 		RunTest(TestFlexibleRangeEditsCoalesce);
+		RunTest(TestFlexibleMapWithoutAccessBits);
 		RunTest(TestMunmapSkipsHoles);
 		RunTest(TestPageTableStatsTrackRangeEdits);
 		RunTest(TestPartialFlexibleMunmapAndFindNext);
@@ -7133,6 +7148,7 @@ int main(int argc, char** argv) {
 	RunTest(TestAmmRemapIntoPrt);
 	RunTest(TestPartialFlexibleMunmapAndFindNext);
 	RunTest(TestFlexibleRangeEditsCoalesce);
+	RunTest(TestFlexibleMapWithoutAccessBits);
 	RunTest(TestMunmapSkipsHoles);
 	RunTest(TestPageTableStatsTrackRangeEdits);
 	RunTest(TestReserveMapFixedAndNoOverwrite);
