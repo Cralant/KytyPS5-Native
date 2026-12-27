@@ -1,4 +1,5 @@
 #include "libs/audio.h"
+#include "libs/audioCounts.h"
 #include "libs/audioHeadphones.h"
 
 #include "common/liveFlags.h"
@@ -587,6 +588,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 				}
 			}
 			port->taken_time = now;
+			Counts::Add(Counts::g_restarts);
 			if (!stalled && !g_device_restart_logged.exchange(true)) {
 				Log::WriteToConsoleAndLog(
 				    fmt::sprintf("AudioOut: the output device %s the game's %u Hz audio; its queue "
@@ -597,6 +599,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		if (blocking && queued < static_cast<int>(prepared_size)) {
 			if (port->queue_primed) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::AudioUnderruns);
+				Counts::Add(Counts::g_underruns);
 			}
 			port->queue_primed = false;
 		}
@@ -807,6 +810,7 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 	// Submit the whole batch before pacing it. Audible devices own its cadence while
 	// priming; silent/vibration-only batches use the same sample clock as SDL output.
 	const auto now = LibKernel::KernelGetProcessTime();
+	(void)Counts::Report(now);
 	for (uint32_t i = 0; i < num; i++) {
 		auto& port = m_out_ports[params[i].handle.GetId()];
 		if (blocking && (paced[i] || !any_device)) {
