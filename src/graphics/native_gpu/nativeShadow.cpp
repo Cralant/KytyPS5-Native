@@ -1882,12 +1882,12 @@ public:
 	// Its own lock: the scan asks under m_mutex, the tracker thread demotes (AfterWaitCheck).
 	mutable std::mutex          m_gpu_words_mutex;
 	SafeForms::GpuReleasedWords m_gpu_words;
-	// KYTY_NATIVE_GPU_WORDS_TABLE=1 (#47; live; off by default): the released words live in a fixed table that forgets the
+	// KYTY_NATIVE_GPU_WORDS_TABLE (#47; live; on, 0 turns it off): the released words live in a fixed table that forgets the
 	// oldest of a few when it needs room (GpuReleasedWords::SetTable). Off: a map of 262,144 words, cleared whole when full
-	// on the submitting thread (PPSA01317: every ~15 s; in the logs nearly every clear lies at a missed vblank). A change
+	// on the submitting thread (PPSA01317: every 11.5 s in a race, 12 to 16 ms each time with the GPU idle). A change
 	// while the title runs costs such a clear itself: set it before the start to measure. Under m_gpu_words_mutex.
 	void GpuWordsFormLocked() {
-		static const Common::Live::Int on("KYTY_NATIVE_GPU_WORDS_TABLE", 0);
+		static const Common::Live::Int on("KYTY_NATIVE_GPU_WORDS_TABLE", 1);
 		const bool                     table = on.Get() != 0;
 		if (m_gpu_words.SetTable(table)) {
 			std::fprintf(stderr, "native shadow: KYTY_NATIVE_GPU_WORDS_TABLE=%d: GPU-released words in %s\n", table ? 1 : 0,

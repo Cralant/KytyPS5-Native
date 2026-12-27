@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -3840,7 +3841,9 @@ void TestFlattenIndirectBuffers() {
 	buf.assign(16, 0u); // (what stands before the packet goes into the log)
 	buf.insert(buf.end(), nop_a.begin(), nop_a.end());
 	buf.insert(buf.end(), {0xc0005900u, 0x00000000u});
+	const auto rewind_start = std::chrono::steady_clock::now();
 	Check(!FlattenIndirectBuffers(std::span<const uint32_t>(buf).subspan(16), &out) && out.empty(), "a REWIND still waiting for the CPU is not inlined");
+	Check(std::chrono::steady_clock::now() - rewind_start >= std::chrono::milliseconds(50), "and it was waited for up to the limit (main sets 50 ms)");
 
 	// A command buffer of many chunks, each ending in a valid REWIND and a chain to the next.
 	std::vector<std::vector<uint32_t>> chunks(20);
@@ -8961,6 +8964,9 @@ int main() {
 	Libs::Graphics::NativeGpu::SetNativeIbValidation(true);
 	setenv("KYTY_NATIVE_GPU_CP_STATE", "0", 0);
 	setenv("KYTY_NATIVE_GPU_TESS_FLUSH", "1", 0); // opt-in in the emulator; the test covers the flush
+	// One case holds a REWIND that never becomes valid, in each of the eight rounds: not the emulator's 10 s each time. No
+	// other case waits for a thread here, so a busy machine cannot run into it.
+	setenv("KYTY_NATIVE_GPU_REWIND_WAIT_MS", "50", 1);
 	TestTranslateFastSame();
 	// Every case eight times: KYTY_NATIVE_GPU_TRANSLATE_FAST, _SPLIT and _REGISTER_ONCE off (the default), then in each
 	// other combination.
