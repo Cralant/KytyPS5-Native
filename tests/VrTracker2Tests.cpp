@@ -171,6 +171,43 @@ TEST(VrTracker2, PosesFollowTheCoordinateSystem) {
 	EXPECT_TRUE(local_floor_is());
 }
 
+// Leaving VR and coming back: PPSA01317 unregisters the headset when it is taken off and registers it again when it is put on.
+TEST(VrTracker2, AnUnregisteredDeviceIsNotConnectedUntilItIsRegisteredAgain) {
+	Loader::SymbolDatabase symbols;
+	Libs::InitVrTracker2_1(&symbols);
+	const auto find = [&](const char* nid) {
+		return symbols.FindByNid(nid, Loader::SymbolType::Func)->vaddr;
+	};
+	const auto initialize = reinterpret_cast<int(KYTY_SYSV_ABI*)(const void*)>(find("6Jy73SRfG-o"));
+	const auto add        = reinterpret_cast<int(KYTY_SYSV_ABI*)(int, int)>(find("Dog+g25QYjw"));
+	const auto remove     = reinterpret_cast<int(KYTY_SYSV_ABI*)(int)>(find("kFt4MB3SUEk"));
+	const auto get_result = reinterpret_cast<int(KYTY_SYSV_ABI*)(const void*, void*)>(find("J4Vh3VVX0iU"));
+	std::array<uint64_t, 9> param {};
+	param[4] = reinterpret_cast<uint64_t>(&param);
+	(void)initialize(param.data());
+	// Whether two answers for the handle are the same bytes: a device that is not there leaves all but the handle and time zero.
+	const auto answer = [&](int handle) {
+		alignas(8) std::array<uint8_t, 0x1a8> result {};
+		std::array<uint64_t, 6>               get {};
+		get[0] = sizeof(get) | uint64_t {static_cast<uint32_t>(handle)} << 32u;
+		EXPECT_EQ(get_result(get.data(), result.data()), 0);
+		int set = 0;
+		for (const uint8_t b: result) {
+			set += b != 0;
+		}
+		return set;
+	};
+	ASSERT_EQ(add(0, 7), 0);
+	const int there = answer(7);
+	EXPECT_EQ(remove(9), ERROR_ARGUMENT_INVALID);
+	EXPECT_EQ(answer(7), there);
+	EXPECT_EQ(remove(7), 0);
+	EXPECT_LT(answer(7), there);
+	EXPECT_EQ(remove(7), ERROR_ARGUMENT_INVALID);
+	ASSERT_EQ(add(0, 7), 0);
+	EXPECT_EQ(answer(7), there);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

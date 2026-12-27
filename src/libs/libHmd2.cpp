@@ -312,7 +312,21 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionEnableVrMode(uint64_t output_mode) 
 	if (!state->output_mode.compare_exchange_strong(expected, output_mode)) {
 		return ERROR_REPROJECTION_IN_VR_MODE;
 	}
-	LOGF("Hmd2: VR output mode=0x%" PRIx64 "\n", output_mode);
+	std::fprintf(stderr, "Hmd2: VR mode on, %s Hz\n", output_mode == OUTPUT_MODE_119_88HZ ? "119.88" : "89.91");
+	return OK;
+}
+
+// PPSA01317 calls it when the headset is taken off, and enables VR mode again when it is put on. Its answer outside VR
+// mode is not known: OK here.
+static int32_t KYTY_SYSV_ABI Hmd2ReprojectionDisableVrMode() {
+	PRINT_NAME();
+	auto* state = GetReprojectionState();
+	if (state == nullptr) {
+		return ERROR_REPROJECTION_NOT_INITIALIZED;
+	}
+	if (state->output_mode.exchange(0) != 0) {
+		std::fprintf(stderr, "Hmd2: VR mode off\n");
+	}
 	return OK;
 }
 
@@ -326,6 +340,15 @@ static int32_t KYTY_SYSV_ABI Hmd2Open(int32_t user_id, int32_t type, int32_t ind
 		return ERROR_PARAMETER_INVALID;
 	}
 	return HMD_HANDLE;
+}
+
+// The one headset keeps its handle: a title that closes it opens it again.
+static int32_t KYTY_SYSV_ABI Hmd2Close(int32_t handle) {
+	PRINT_NAME();
+	if (!g_initialized.load()) {
+		return ERROR_NOT_INITIALIZED;
+	}
+	return handle == HMD_HANDLE ? OK : ERROR_HANDLE_INVALID;
 }
 
 static int32_t KYTY_SYSV_ABI Hmd2SetVibration(int32_t handle, int32_t frequency) {
@@ -615,8 +638,10 @@ LIB_DEFINE(InitHmd2_1) {
 	LIB_FUNC("-C2nkoEYOnU", Hmd2::Hmd2ReprojectionQueryDisplayBufferSizeAlign);
 	LIB_FUNC("C0rPwER-yxg", Hmd2::Hmd2ReprojectionInitialize);
 	LIB_FUNC("VVvFh51o20s", Hmd2::Hmd2ReprojectionEnableVrMode);
+	LIB_FUNC("wj1kOyNF4vM", Hmd2::Hmd2ReprojectionDisableVrMode);
 	LIB_FUNC("FkQX7rjFomk", Hmd2::Hmd2ReprojectionSetTiming);
 	LIB_FUNC("f3kPeoTZnIE", Hmd2::Hmd2Open);
+	LIB_FUNC("oPhtjySuHa8", Hmd2::Hmd2Close);
 	LIB_FUNC("Al4qjNREVQQ", Hmd2::Hmd2SetVibration);
 	LIB_FUNC("Ocf081WpBpA", Hmd2::Hmd2ReprojectionBeginFrame);
 	LIB_FUNC("SVEG+1D7qHA", Hmd2::Hmd2ReprojectionGetPredictedDisplayTime);

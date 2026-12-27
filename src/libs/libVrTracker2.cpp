@@ -196,6 +196,21 @@ static int32_t KYTY_SYSV_ABI RegisterDevice(int32_t device_type, int32_t handle)
 	return OK;
 }
 
+// By handle, as sceVrTrackerUnregisterDevice of the first tracker. The device is then answered as not connected.
+static int32_t KYTY_SYSV_ABI UnregisterDevice(int32_t handle) {
+	PRINT_NAME();
+	LOGF("\t handle      = %d\n", handle);
+	if (!g_initialized.load()) {
+		return ERROR_NOT_INIT;
+	}
+	bool found = false;
+	for (auto& device: g_devices) {
+		int32_t expected = handle;
+		found            = (handle >= 0 && device.compare_exchange_strong(expected, -1)) || found;
+	}
+	return found ? OK : ERROR_ARGUMENT_INVALID;
+}
+
 // Without a headset runtime every device reports the identity pose at the tracking origin.
 static int32_t KYTY_SYSV_ABI GetResult(const SceVrTracker2GetResultParam* param,
                                        SceVrTracker2ResultData*           result) {
@@ -278,6 +293,7 @@ LIB_DEFINE(InitVrTracker2_1) {
 	LIB_FUNC("TwqZnaIjWv4", VrTracker2::QueryMemory);
 	LIB_FUNC("6Jy73SRfG-o", VrTracker2::Initialize);
 	LIB_FUNC("Dog+g25QYjw", VrTracker2::RegisterDevice);
+	LIB_FUNC("kFt4MB3SUEk", VrTracker2::UnregisterDevice);
 	LIB_FUNC("J4Vh3VVX0iU", VrTracker2::GetResult);
 	LIB_FUNC("UVCMLmS-Eas", VrTracker2::SetCoordinateSystem);
 	LIB_FUNC("SCph4ZbkqzU", VrTracker2::GetPlayAreaBoundaryGeometry);
