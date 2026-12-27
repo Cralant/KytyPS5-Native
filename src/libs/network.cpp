@@ -119,6 +119,8 @@ public:
 	int  ResolverCreate(const char* name, int memid);
 	bool ResolverDestroy(int rid);
 	bool ResolverValid(int rid);
+	void ResolverSetError(int rid, int error);
+	bool ResolverGetError(int rid, int* error);
 
 	Id   SslInit(uint64_t pool_size);
 	bool SslTerm(Id ssl_ctx_id);
@@ -182,6 +184,7 @@ private:
 		bool        used = false;
 		std::string name;
 		int         memid = 0;
+		int         error = 0; // how its last lookup ended
 	};
 
 	struct Http {
@@ -349,6 +352,24 @@ bool Network::ResolverDestroy(int rid) {
 	}
 
 	return false;
+}
+
+void Network::ResolverSetError(int rid, int error) {
+	Common::LockGuard lock(m_mutex);
+
+	if (rid >= 0 && rid < RESOLVERS_MAX && m_resolvers[rid].used) {
+		m_resolvers[rid].error = error;
+	}
+}
+
+bool Network::ResolverGetError(int rid, int* error) {
+	Common::LockGuard lock(m_mutex);
+
+	if (rid < 0 || rid >= RESOLVERS_MAX || !m_resolvers[rid].used) {
+		return false;
+	}
+	*error = m_resolvers[rid].error;
+	return true;
 }
 
 bool Network::ResolverValid(int rid) {
@@ -1727,11 +1748,19 @@ int KYTY_SYSV_ABI NetResolverAbort(int rid, int flags) {
 	return OK;
 }
 
-int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostname,
-                                                      NetResolverInfo* info, int timeout, int retry,
-                                                      int flags) {
+// How the resolver's last lookup ended: 0 or the error the lookup returned (one title reads it, and looks at 0 or not 0).
+int KYTY_SYSV_ABI NetResolverGetError(int rid, int* result) {
 	PRINT_NAME();
 
+	if (result == nullptr) {
+		return NET_ERROR_EINVAL;
+	}
+
+	EXIT_IF(g_net == nullptr);
+	return g_net->ResolverGetError(rid, result) ? OK : NET_ERROR_EBADF;
+}
+
+static int ResolveIpv4(int rid, const char* hostname, NetResolverInfo* info, int timeout, int retry, int flags) {
 	LOGF("\t rid      = %d\n"
 	     "\t hostname = %s\n"
 	     "\t timeout  = %d\n"
@@ -1807,6 +1836,17 @@ int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostn
 
 	freeaddrinfo(result);
 	return info->records > 0 ? OK : NET_ERROR_RESOLVER_ENORECORD;
+}
+
+int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostname,
+                                                      NetResolverInfo* info, int timeout, int retry,
+                                                      int flags) {
+	PRINT_NAME();
+
+	const int result = ResolveIpv4(rid, hostname, info, timeout, retry, flags);
+	EXIT_IF(g_net == nullptr);
+	g_net->ResolverSetError(rid, result);
+	return result;
 }
 
 int KYTY_SYSV_ABI NetResolverStartNtoa(int rid, const char* hostname, void* addr, int timeout,

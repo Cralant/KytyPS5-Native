@@ -241,6 +241,26 @@ TEST_F(NetResolverTest, AddressesOfBothFamiliesBecomeText) {
   }
 }
 
+TEST_F(NetResolverTest, TheLastLookupsErrorCanBeAsked) {
+  const auto get_error = Function<int(KYTY_SYSV_ABI *)(int, int *)>("J5i3hiLJMPk");
+  ASSERT_NE(get_error, nullptr);
+  int error = 0x5a5a5a5a;
+  EXPECT_EQ(get_error(rid, &error), 0);
+  EXPECT_EQ(error, 0);
+  uint32_t address = 0;
+  const int failed = ntoa(rid, "no-such-host.invalid", &address, 0, 0, 0);
+  EXPECT_LT(failed, 0);
+  EXPECT_EQ(get_error(rid, &error), 0);
+  EXPECT_EQ(error, failed);
+  EXPECT_EQ(ntoa(rid, "127.0.0.1", &address, 0, 0, 0), 0);
+  EXPECT_EQ(get_error(rid, &error), 0);
+  EXPECT_EQ(error, 0);
+  error = 0x5a5a5a5a;
+  EXPECT_LT(get_error(rid + 1, &error), 0);
+  EXPECT_LT(get_error(rid, nullptr), 0);
+  EXPECT_EQ(error, 0x5a5a5a5a);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {

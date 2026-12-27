@@ -151,6 +151,10 @@ int KYTY_SYSV_ABI NetResolverAbort(int rid, int flags) {
 	return FinishNetCall(Net::NetResolverAbort(rid, flags));
 }
 
+int KYTY_SYSV_ABI NetResolverGetError(int rid, int* result) {
+	return FinishNetCall(Net::NetResolverGetError(rid, result));
+}
+
 int KYTY_SYSV_ABI NetResolverStartNtoa(int rid, const char* hostname, void* addr, int timeout,
                                        int retry, int flags) {
 	return FinishNetCall(Net::NetResolverStartNtoa(rid, hostname, addr, timeout, retry, flags));
@@ -269,6 +273,7 @@ LIB_DEFINE(InitNet_1_Net) {
 	LIB_FUNC("C4UgDHHPvdw", LibNet::NetResolverCreate);
 	LIB_FUNC("kJlYH5uMAWI", LibNet::NetResolverDestroy);
 	LIB_FUNC("AzqoBha7js4", LibNet::NetResolverAbort);
+	LIB_FUNC("J5i3hiLJMPk", LibNet::NetResolverGetError);
 	LIB_FUNC("Nd91WaWmG2w", ::Libs::LibKernel::OnHostStack<&LibNet::NetResolverStartNtoa>::Call);
 	LIB_FUNC("RCCY01Xd+58",
 	         ::Libs::LibKernel::OnHostStack<&LibNet::NetResolverStartNtoaMultipleRecords>::Call);
