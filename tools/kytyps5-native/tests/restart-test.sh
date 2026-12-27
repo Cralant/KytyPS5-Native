@@ -33,7 +33,7 @@ T=$T C=$C S=$S
 EMU
 	cat >> "$T/bin/kyty_emulator" <<'EMU'
 if [ "${1:-}" = --play-video ]; then echo "video $(basename "$2")" >> "$T/calls"; exit 0; fi
-if [ "${1:-}" = --progress-screen ]; then echo "notice $(sed -n 's/^text=//p' "$2")" >> "$T/calls"; exit 0; fi
+if [ "${1:-}" = --progress-screen ]; then echo "notice $(sed -n 's/^text=//p' "$2")" >> "$T/calls"; sed -n 's/^where=/where /p; s/^note=/why /p' "$2" >> "$T/calls"; exit 0; fi
 [ "${1:-}" = --zar-cat ] && exit 1
 n=$(grep -c '^run ' "$T/calls")
 status=$(sed -n "$((n + 1))p" "$T/plan")
@@ -45,6 +45,7 @@ echo "run $((n + 1)) status=${status:-0} code=${KYTY_RESTART_EXIT_CODE:-} foo=${
 echo "KYTY_UPSCALE_PRESET=balanced$((n + 1))" > "$C/menu/TEST00001"
 { echo "FOO=after$((n + 1))"; cat "$T/extra-env" 2> /dev/null; } > "$C/env/TEST00001"
 [ -f "$T/notice" ] && [ "${status:-0}" = 72 ] && printf 'title=t\nstate=ended\ntext=%s\nnote=n\n' "$(cat "$T/notice")" > "$KYTY_END_NOTICE"
+[ -f "$T/leaves" ] && touch "$KYTY_EXIT_MARKER" && sleep 0.5
 [ -f "$T/sleep" ] && sleep "$(cat "$T/sleep")"
 exit "${status:-0}"
 EMU
@@ -95,6 +96,11 @@ for status in 0 139 65; do
 	start
 	finish
 	check "status $status: one start" '[ "$(runs)" = 1 ]'
+	case $status in 0) want= ;; 139) want='It crashed (SIGSEGV)' ;; 65) want='Kyty found an error it cannot go on from' ;; esac
+	check "status $status: the reason on screen: ${want:-none}" '[ "$(sed -n "s/^notice //p" "$T/calls")" = "$want" ]'
+	check "status $status: log: not Kyty's own end" '[ -z "$want" ] || { grep -qF "ended unexpectedly: $want" "$L" && ! grep -q "ended by Kyty" "$L"; }'
+	check "status $status: the reason names the game and its log" '[ -z "$want" ] || grep -qxF "where TEST00001, log: $L" "$T/calls"'
+	check "status $status: the lock is free once the script has ended" 'flock -n "$S/.running" true'
 	check "status $status: no restart line" '! grep -q "restart from the Home menu\|restart not done\|restart failed" "$L"'
 	rm -rf "$T"
 done
@@ -113,6 +119,49 @@ setup 0
 start
 finish
 check "Exit game: no notice" '! grep -q "^notice" "$T/calls"'
+rm -rf "$T"
+
+echo "== no reason on screen: a hung GPU (70), a stop (143), a crash after the player left from the menu"
+for status in 70 143 139; do
+	setup "$status" 0
+	[ "$status" = 139 ] && touch "$T/leaves"
+	start
+	finish
+	check "status $status: no notice" '! grep -q "^notice" "$T/calls"'
+	check "status $status: one start" '[ "$(runs)" = 1 ]'
+	rm -rf "$T"
+done
+echo "== ended from outside (137) and an odd status (3): the reason on screen"
+for status in 137 3; do
+	setup "$status" 0
+	start
+	finish
+	check "status $status: a notice" '[ "$(grep -c "^notice It " "$T/calls")" = 1 ]'
+	rm -rf "$T"
+done
+echo "== a game that never started (1): it is there, it is gone; a home the data lie in; logging off"
+setup 1 0
+start
+finish
+check "status 1: could not start" 'grep -qx "notice Kyty could not start it (status 1)" "$T/calls"'
+rm -rf "$T"
+setup 1 0
+rm -rf "$T/game"
+start KYTYPS5_TITLE=TEST00001
+finish
+check "the game is gone: says so" 'grep -q "^notice Its folder or file was not found" "$T/calls" '
+rm -rf "$T"
+setup 139 0
+start XDG_DATA_HOME="$T/home/.local/share"
+finish
+check "the log has the details" 'grep -q "^why .*The log has the details" "$T/calls"'
+check "a log under the home is shown with ~" 'grep -qx "where TEST00001, log: ~/.local/share/KytyPS5-Native/logs/TEST00001.log" "$T/calls"'
+rm -rf "$T"
+setup 139 0
+echo "KYTYPS5_LOG=0" >> "$C/env/TEST00001"
+start
+finish
+check "logging off: says so instead" 'grep -q "^why .*Logging is off" "$T/calls" && ! grep -q "^why .*has the details" "$T/calls"'
 rm -rf "$T"
 
 echo "== loop guard: 4 restarts in a row"

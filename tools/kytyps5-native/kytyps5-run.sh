@@ -1357,7 +1357,7 @@ helix_dlss_first_start() {
 	fi
 	echo "== $(date) HLX DLSS setup: $([ $rc = 0 ] && echo ready || echo "failed (exit $rc), tried again at the next start")" >> "$LOG"
 	# The screen closes by itself on done, a few seconds after failed; it never outlives this.
-	( sleep 15; kill $screen 2>/dev/null ) &
+	( sleep 15; kill $screen 2>/dev/null ) 9>&- & # (without the lock: its sleep outlives the kill below)
 	local guard=$!
 	wait $screen 2>/dev/null
 	kill $guard 2>/dev/null
@@ -1383,19 +1383,44 @@ keep_flips() {
 keep_flips
 printf '%s-%s\n' "$TITLE" "$(date +%Y%m%d-%H%M%S)" > "$SHARE/data/flips.owner"
 MARKER=$SHARE/data/.exit-$TITLE
-# Why Kyty itself ended the game (its native GPU mode could not start or go on): Kyty writes it, end_notice shows it.
+# Why the game ended: Kyty writes it when it ends the game itself (its native GPU mode could not start or go on), else
+# end_reason for a crash; end_notice shows it.
 END_NOTICE=$SHARE/data/.end-notice-$TITLE
 rm -f "$MARKER" "$VIDEO_FLAG" "$END_NOTICE"
+# A game that crashed or ended by an error (G377): the reason from its exit status, in the same file. Nothing for Exit game
+# (0), Restart game, a stop from outside (HUP, INT, TERM), a player who had already left from the Home menu, and exit 70
+# without a reason of Kyty's: that is a GPU that did not come free, and the screen needs the GPU.
+end_reason() { # <exit status> <1: the player left from the menu>
+	local text title='The game ended unexpectedly' note='Progress the game has not saved is lost.' log=' The log has the details.'
+	[ "${KYTYPS5_LOG:-1}" = 0 ] && log=' Logging is off for this game (KYTYPS5_LOG=0).'
+	KYTYS_REASON=0
+	[ -s "$END_NOTICE" ] && { KYTYS_REASON=1; return 0; }
+	[ "$2" = 1 ] && return 0
+	case $1 in
+	0 | "$RESTART_STATUS" | 70 | 129 | 130 | 143) return 0 ;;
+	1 | 126 | 127) # Kyty refused the game's path or an option, or could not be run: no game has started
+		title='The game did not start' note=
+		if [ -e "$GAME" ]; then text="Kyty could not start it (status $1)"; else text='Its folder or file was not found. Is its drive connected?'; fi ;;
+	65) text='Kyty found an error it cannot go on from' ;; # (its assert's _Exit(321))
+	137) text='It was ended from outside, most often because the memory ran out' ;;
+	*) if [ "$1" -gt 128 ] && [ "$1" -lt 193 ]; then text="It crashed (SIG$(kill -l $(($1 - 128)) 2>/dev/null))"; else text="It ended with the error status $1"; fi ;;
+	esac
+	note+=$log
+	printf 'title=%s\nstate=ended\ntext=%s\nnote=%s\n' "$title" "$text" "${note# }" > "$END_NOTICE"
+}
 end_notice() {
 	[ -s "$END_NOTICE" ] || return 0
-	echo "== $(date) ended by Kyty: $(sed -n 's/^text=//p' "$END_NOTICE")" >> "$LOG"
+	local log=$LOG
+	[ "${LOG#"$HOME"/}" = "$LOG" ] || log="~/${LOG#"$HOME"/}"
+	echo "where=$TITLE, log: $log" >> "$END_NOTICE"
+	echo "== $(date) $([ "$KYTYS_REASON" = 1 ] && echo 'ended by Kyty' || echo 'ended unexpectedly'): $(sed -n 's/^text=//p' "$END_NOTICE")" >> "$LOG"
 	if [ "$LAUNCHER" = 0 ]; then
 		touch "$VIDEO_FLAG"
 		front "$VIDEO_APPID"
 		# In the background with a wait, so a stop of this script is not held up by the screen (it closes when we end).
 		KYTY_GAMESCOPE_APPID=$VIDEO_APPID "$EMU" --progress-screen "$END_NOTICE" >> "$LOG" 2>&1 &
 		local screen=$!
-		( sleep 20; kill -KILL $screen 2>/dev/null ) &
+		( sleep 20; kill -KILL $screen 2>/dev/null ) 9>&- & # (without the lock: its sleep outlives the kill below)
 		local guard=$!
 		wait $screen 2>/dev/null
 		kill $guard 2>/dev/null
@@ -1520,7 +1545,7 @@ oom_adj() {
 EMUPID=$!
 # The exit video starts as soon as the user leaves from the menu, while the game shuts down.
 ( while :; do
-	[ -e "$MARKER" ] && { play_video "$CONFIG/exit.webm"; rm -f "$MARKER"; break; }
+	[ -e "$MARKER" ] && { play_video "$CONFIG/exit.webm"; rm -f "$MARKER"; exit 10; }
 	kill -0 $EMUPID 2>/dev/null || break
 	sleep 0.1
 done ) &
@@ -1534,6 +1559,8 @@ done
 wait $EMUPID
 EMU_STATUS=$?
 wait $WATCH
+[ $? = 10 ] || [ -e "$MARKER" ] && LEFT=1 || LEFT=0 # (the exit video's watcher saw the player leave)
+end_reason "$EMU_STATUS" "$LEFT"
 end_notice
 keep_flips
 # Restart game from the Home menu (see the top): once more as started, unless 3 restarts happened in the last 60 s.

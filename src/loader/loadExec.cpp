@@ -82,7 +82,7 @@ int LoadExec(const char* path, const char* const argv[]) {
 	LOGF("LoadExec failed: %s\n", error.c_str());
 	// The GPU work ended above and does not start again in this process.
 	Libs::Graphics::NativeGpu::EndWithReason(Libs::Graphics::NativeGpu::kExitExecFailed, "The game was stopped",
-	                                         "its next program could not be started: " + error, "The log has the details.");
+	                                         "Its next program could not be started: " + error, "The log has the details.");
 }
 
 } // namespace Emulator

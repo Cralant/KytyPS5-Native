@@ -21,6 +21,7 @@ struct Status {
 	std::string title;
 	std::string text;
 	std::string note;
+	std::string where; // which game, and its log
 };
 
 // KEY=VALUE lines, rewritten whole by the writer (a rename), so a read never sees half a file.
@@ -47,6 +48,8 @@ Status ReadStatus(const char* path) {
 			s.text = value;
 		} else if (key == "note") {
 			s.note = value;
+		} else if (key == "where") {
+			s.where = value;
 		}
 	}
 	return s;
@@ -74,9 +77,10 @@ void Text(SDL_Renderer* r, float x, float y, float scale, const std::string& tex
 } // namespace
 
 // A full-screen window that shows a one-time setup's progress before a game, so nobody looks at a black screen: the
-// launch wrapper writes the status file (title=, text=, note=, percent=, state=running|done|failed). It closes on
+// launch wrapper writes the status file (title=, text=, note=, where=, percent=, state=running|done|failed). It closes on
 // done, a few seconds after failed (the game starts either way), when the file goes away, or when the wrapper ends.
-// state=ended is Kyty's own reason for ending a title (NativeGpu::WriteEndNotice): no bar, 12 seconds to read it.
+// state=ended is the reason a title ended for (NativeGpu::WriteEndNotice, or the wrapper's end_reason after a crash): no bar,
+// 12 seconds to read it.
 // No input is needed.
 int ShowProgressScreen(const char* status_path) {
 	if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -176,6 +180,7 @@ int ShowProgressScreen(const char* status_path) {
 
 		SDL_SetRenderDrawColor(renderer, 140, 148, 160, 255);
 		Text(renderer, 0, fh * 0.62f, unit, status.note, true, fw);
+		Text(renderer, 0, fh * 0.62f + unit * 16, unit, status.where, true, fw);
 		SDL_RenderPresent(renderer);
 	}
 
