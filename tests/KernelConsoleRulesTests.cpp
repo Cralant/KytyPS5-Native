@@ -7,6 +7,7 @@
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "kernel/eventFlag.h"
+#include "kernel/fileSystem.h"
 #include "kernel/pthread.h"
 #include "kernel/semaphore.h"
 #include "kernel/syncOnAddress.h"
@@ -37,6 +38,7 @@ void KernelPollPendingSignalsForCurrentThread();
 namespace {
 
 using namespace Libs::LibKernel;
+namespace FileSystem = Libs::LibKernel::FileSystem;
 
 constexpr uint32_t kFifo = 1;
 
@@ -525,6 +527,21 @@ void AdaptiveStaticUnusedDestroy() {
 	Equal(PthreadMutexDestroy(&mutex), OK, "destroy it used");
 }
 
+// ---- Plain codes ----
+
+// -1 is no descriptor: EBADF (close and read: obSCEne, PS5 12.40, MIT; the others: FreeBSD 11, read(2), write(2), stat(2)). Closing 0 to 2
+// is EPERM (orezraey, PS5 13.60, AnyPS5 PR 10136).
+void BadDescriptors() {
+	char                 buffer[16] {};
+	FileSystem::FileStat st {};
+	Equal(FileSystem::KernelClose(-1), KERNEL_ERROR_EBADF, "close");
+	Equal(static_cast<int>(FileSystem::KernelRead(-1, buffer, sizeof(buffer))), KERNEL_ERROR_EBADF, "read");
+	Equal(static_cast<int>(FileSystem::KernelPread(-1, buffer, sizeof(buffer), 0)), KERNEL_ERROR_EBADF, "pread");
+	Equal(static_cast<int>(FileSystem::KernelPwrite(-1, buffer, sizeof(buffer), 0)), KERNEL_ERROR_EBADF, "pwrite");
+	Equal(FileSystem::KernelFstat(-1, &st), KERNEL_ERROR_EBADF, "fstat");
+	Equal(FileSystem::KernelClose(1), KERNEL_ERROR_EPERM, "the standard ones stay as they are");
+}
+
 // _umtx_op's wait is over with 0 when the value already differs, its wake answers 0.
 void UmtxDiffers() {
 	const auto umtx = Export<int(KYTY_SYSV_ABI*)(volatile void*, int, uint64_t, void*, const void*)>("04AjkP0jO9U");
@@ -603,6 +620,7 @@ const Case kCases[] = {
     {"adaptive_static_unused_destroy", AdaptiveStaticUnusedDestroy, nullptr},
     {"sema_signal_counts", SemaSignalCounts, nullptr},
     {"sema_signal_counts_fastpath", SemaSignalCounts, "KYTY_SYNC_FASTPATH=1"},
+    {"bad_descriptors", BadDescriptors, nullptr},
 };
 
 int RunChild(const Case& c) {
