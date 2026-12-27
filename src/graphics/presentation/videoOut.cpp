@@ -3245,6 +3245,17 @@ static DirectSlot MakeDirectSlot(Graphics::DirectPresenter& direct, Graphics::Pr
 	return slot;
 }
 
+// Why a console refuses to register these buffers, or OK. Under the port's mutex. A slot in use goes before the set in use: registering a set over its own
+// buffers is SLOT_OCCUPIED, one more buffer for a registered set INVALID_VALUE (PS5 12.40, obSCEne's buffer-set-extension).
+static int RegisterRefusalLocked(const VideoOutConfig& cfg, int set_index, int buffer_index_start, int buffer_num) {
+	for (int i = 0; i < buffer_num; i++) {
+		if (cfg.buffers[static_cast<size_t>(buffer_index_start + i)].Occupied()) {
+			return VIDEO_OUT_ERROR_SLOT_OCCUPIED;
+		}
+	}
+	return cfg.groups[static_cast<size_t>(set_index)].occupied ? VIDEO_OUT_ERROR_INVALID_VALUE : OK;
+}
+
 KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer_index_start,
                                            const VideoOutBuffers* buffers, int buffer_num,
                                            const VideoOutBufferAttribute2* attribute, int category,
@@ -3425,13 +3436,8 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 		if (!ctx->opened) {
 			return VIDEO_OUT_ERROR_INVALID_HANDLE;
 		}
-		if (ctx->groups[set_index].occupied) {
-			return VIDEO_OUT_ERROR_INVALID_INDEX;
-		}
-		for (int i = 0; i < buffer_num; i++) {
-			if (ctx->buffers[buffer_index_start + i].Occupied()) {
-				return VIDEO_OUT_ERROR_SLOT_OCCUPIED;
-			}
+		if (const int refusal = RegisterRefusalLocked(*ctx, set_index, buffer_index_start, buffer_num); refusal != OK) {
+			return refusal;
 		}
 
 		ctx->groups[set_index] = group;
@@ -3591,6 +3597,8 @@ KYTY_SYSV_ABI int VideoOutUnregisterBuffers(int handle, int set_index) {
 		if (!ctx->groups[set_index].occupied) {
 			return VIDEO_OUT_ERROR_INVALID_INDEX;
 		}
+		// A console refuses the set whose buffer is on the screen (RESOURCE_BUSY, and it stays registered: PS5 11.60, 12.02, 12.40). Kept as it was here: a title
+		// that runs today and ignores that answer would then fail to register its next buffers (SLOT_OCCUPIED).
 		ctx->groups[set_index] = BufferAttributeGroup {};
 		for (int i = 0; i < VIDEO_OUT_BUFFER_NUM_MAX; i++) {
 			if (ctx->buffers[i].group_index == set_index) {

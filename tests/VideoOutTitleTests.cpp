@@ -674,6 +674,10 @@ void Answers() {
 			options.internalData[i] = 1;
 			CHECK(supported() == VIDEO_OUT_ERROR_INVALID_OPTION);
 		}
+		// Registering over what is registered: set 0 holds buffers 0 to 2 here.
+		const auto refusal = [](int set, int first, int count) { return RegisterRefusalLocked(Game::Port(), set, first, count); };
+		CHECK(refusal(0, 0, 3) == static_cast<int>(0x80290010u) && refusal(0, 2, 2) == static_cast<int>(0x80290010u) && refusal(1, 0, 3) == static_cast<int>(0x80290010u));
+		CHECK(refusal(0, 3, 1) == static_cast<int>(0x80290001u) && refusal(1, 3, 2) == 0);
 	};
 	(void)Play(w, PaceMode::Midway);
 	CHECK(asked == 1);
