@@ -7,9 +7,9 @@
 
 namespace Libs::LibKernel::Semaphore {
 
-class KernelSemaPrivate;
+using KernelSema = int64_t; // kernel/handleTable.h
 
-using KernelSema = KernelSemaPrivate*;
+constexpr KernelSema KERNEL_SEMA_INVALID = 0;
 
 int KYTY_SYSV_ABI KernelCreateSema(KernelSema* sem, const char* name, uint32_t attr, int init,
                                    int max, void* opt);

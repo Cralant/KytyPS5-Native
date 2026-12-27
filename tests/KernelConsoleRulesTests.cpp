@@ -1,0 +1,316 @@
+// libkernel's answers where a PS5's were measured. Each case runs in a child process of its own, so its switches are read
+// fresh and a case that ends the emulator is one failed case.
+//   kernel_console_rules_tests [part of a case's name]
+#include "common/emulatorConfig.h"
+#include "common/logging/log.h"
+#include "common/subsystems.h"
+#include "common/threads.h"
+#include "kernel/eventFlag.h"
+#include "kernel/pthread.h"
+#include "kernel/semaphore.h"
+#include "libs/errno.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace {
+
+using namespace Libs::LibKernel;
+
+constexpr uint32_t kFifo = 1;
+
+void Fail(const char* text, long long got) {
+	std::fprintf(stderr, "    failed: %s (got 0x%llx)\n", text, static_cast<unsigned long long>(got));
+	std::fflush(stderr);
+	std::_Exit(1);
+}
+void Check(bool value, const char* text) {
+	if (!value) {
+		Fail(text, 0);
+	}
+}
+void Equal(int got, int want, const char* text) {
+	if (got != want) {
+		Fail(text, static_cast<unsigned>(got));
+	}
+}
+
+// Handles by their bits, whatever type they have.
+template <typename Handle>
+Handle Bits(uint64_t bits) {
+	static_assert(sizeof(Handle) == sizeof(bits));
+	Handle handle {};
+	std::memcpy(&handle, &bits, sizeof(bits));
+	return handle;
+}
+
+// ---- Semaphores and event flags ----
+
+// ESRCH: an unknown and a null handle in poll, signal, cancel and delete (orezraey, PS5 13.60, AnyPS5 PR 11195), a deleted
+// one in a wait (xXPBSXx, 11.60, PR 33151). A deleted handle is an unknown one in the other calls too.
+void SemaDeleted() {
+	Semaphore::KernelSema sem {};
+	Equal(Semaphore::KernelCreateSema(&sem, "gone", kFifo, 1, 2, nullptr), OK, "create");
+	Equal(Semaphore::KernelDeleteSema(sem), OK, "delete");
+	uint32_t micros = 1000;
+	Equal(Semaphore::KernelPollSema(sem, 1), KERNEL_ERROR_ESRCH, "poll of a deleted semaphore");
+	Equal(Semaphore::KernelSignalSema(sem, 1), KERNEL_ERROR_ESRCH, "signal of a deleted semaphore");
+	Equal(Semaphore::KernelWaitSema(sem, 1, &micros), KERNEL_ERROR_ESRCH, "wait on a deleted semaphore");
+	Check(micros == 1000, "a refused wait leaves the timeout");
+	Equal(Semaphore::KernelCancelSema(sem, 0, nullptr), KERNEL_ERROR_ESRCH, "cancel of a deleted semaphore");
+	Equal(Semaphore::KernelDeleteSema(sem), KERNEL_ERROR_ESRCH, "second delete");
+	for (const uint64_t bits: {uint64_t {0}, uint64_t {0x22}, uint64_t {0x7fffffff}, uint64_t {0x123456789}, ~uint64_t {0}}) {
+		Equal(Semaphore::KernelPollSema(Bits<Semaphore::KernelSema>(bits), 1), KERNEL_ERROR_ESRCH, "poll of an unknown handle");
+		Equal(Semaphore::KernelDeleteSema(Bits<Semaphore::KernelSema>(bits)), KERNEL_ERROR_ESRCH, "delete of an unknown handle");
+	}
+}
+
+// ESRCH: a deleted handle in a wait and a poll, a null one in a set (xXPBSXx, PS5 11.60, AnyPS5 PR 33150). The other calls
+// treat it alike.
+void FlagDeleted() {
+	EventFlag::KernelEventFlag ef {};
+	Equal(EventFlag::KernelCreateEventFlag(&ef, "gone", 0x21, 1, nullptr), OK, "create");
+	Equal(EventFlag::KernelDeleteEventFlag(ef), OK, "delete");
+	uint64_t result = 7;
+	uint32_t micros = 1000;
+	Equal(EventFlag::KernelPollEventFlag(ef, 1, 2, &result), KERNEL_ERROR_ESRCH, "poll of a deleted flag");
+	Equal(EventFlag::KernelWaitEventFlag(ef, 1, 2, &result, &micros), KERNEL_ERROR_ESRCH, "wait on a deleted flag");
+	Equal(EventFlag::KernelSetEventFlag(ef, 1), KERNEL_ERROR_ESRCH, "set of a deleted flag");
+	Equal(EventFlag::KernelClearEventFlag(ef, 0), KERNEL_ERROR_ESRCH, "clear of a deleted flag");
+	Equal(EventFlag::KernelCancelEventFlag(ef, 0, nullptr), KERNEL_ERROR_ESRCH, "cancel of a deleted flag");
+	Equal(EventFlag::KernelDeleteEventFlag(ef), KERNEL_ERROR_ESRCH, "second delete");
+	Check(result == 7 && micros == 1000, "a refused call leaves its outputs");
+	for (const uint64_t bits: {uint64_t {0}, uint64_t {0x22}, uint64_t {0x7fffffff}, uint64_t {0x123456789}, ~uint64_t {0}}) {
+		Equal(EventFlag::KernelSetEventFlag(Bits<EventFlag::KernelEventFlag>(bits), 1), KERNEL_ERROR_ESRCH, "set of an unknown handle");
+	}
+}
+
+// A handle names one kind of object: a flag's is no semaphore.
+void HandleKinds() {
+	Semaphore::KernelSema      sem {};
+	EventFlag::KernelEventFlag ef {};
+	Equal(Semaphore::KernelCreateSema(&sem, "kind", kFifo, 1, 2, nullptr), OK, "create a semaphore");
+	Equal(EventFlag::KernelCreateEventFlag(&ef, "kind", 0x21, 1, nullptr), OK, "create a flag");
+	uint64_t sem_bits = 0, ef_bits = 0;
+	std::memcpy(&sem_bits, &sem, sizeof(sem_bits));
+	std::memcpy(&ef_bits, &ef, sizeof(ef_bits));
+	Equal(Semaphore::KernelPollSema(Bits<Semaphore::KernelSema>(ef_bits), 1), KERNEL_ERROR_ESRCH, "a flag as a semaphore");
+	Equal(EventFlag::KernelSetEventFlag(Bits<EventFlag::KernelEventFlag>(sem_bits), 1), KERNEL_ERROR_ESRCH, "a semaphore as a flag");
+	Equal(Semaphore::KernelPollSema(sem, 1), OK, "the semaphore is as it was");
+}
+
+// An old handle stays dead however often its place is used again.
+void HandleReuse() {
+	std::vector<Semaphore::KernelSema> old;
+	for (int i = 0; i < 20000; i++) {
+		Semaphore::KernelSema sem {};
+		Equal(Semaphore::KernelCreateSema(&sem, "again", kFifo, 1, 1, nullptr), OK, "create");
+		for (const auto& gone: old) {
+			Check(std::memcmp(&gone, &sem, sizeof(sem)) != 0, "a handle is not given out twice");
+		}
+		Equal(Semaphore::KernelDeleteSema(sem), OK, "delete");
+		if (i % 500 == 0) {
+			old.push_back(sem);
+		}
+	}
+	for (const auto& gone: old) {
+		Equal(Semaphore::KernelPollSema(gone, 1), KERNEL_ERROR_ESRCH, "an old handle");
+	}
+}
+
+// "Wait for the worker, then delete": the signal that released the waiter still runs while the object goes. Its answer is
+// OK every time, as it was in time.
+template <typename Make, typename Signal, typename WaitDelete>
+void SignalAgainstDelete(int rounds, Make make, Signal signal, WaitDelete wait_delete) {
+	using Handle = decltype(make());
+	std::atomic<uint64_t> shared {0};
+	std::atomic<int>      go {0}, done {0};
+	std::thread           signaler([&] {
+		for (int i = 1; i <= rounds; i++) {
+			while (go.load(std::memory_order_acquire) != i) {
+			}
+			signal(Bits<Handle>(shared.load(std::memory_order_relaxed)));
+			done.store(i, std::memory_order_release);
+		}
+	});
+	for (int i = 1; i <= rounds; i++) {
+		const Handle handle = make();
+		uint64_t     bits   = 0;
+		std::memcpy(&bits, &handle, sizeof(bits));
+		shared.store(bits, std::memory_order_relaxed);
+		go.store(i, std::memory_order_release);
+		wait_delete(handle);
+		while (done.load(std::memory_order_acquire) != i) {
+		}
+	}
+	signaler.join();
+}
+
+void SemaSignalAgainstDelete() {
+	SignalAgainstDelete(
+	    300000,
+	    [] {
+		    Semaphore::KernelSema sem {};
+		    Equal(Semaphore::KernelCreateSema(&sem, "race", kFifo, 0, 1, nullptr), OK, "create");
+		    return sem;
+	    },
+	    [](Semaphore::KernelSema sem) { Equal(Semaphore::KernelSignalSema(sem, 1), OK, "the signal that released the waiter"); },
+	    [](Semaphore::KernelSema sem) {
+		    Equal(Semaphore::KernelWaitSema(sem, 1, nullptr), OK, "wait");
+		    Equal(Semaphore::KernelDeleteSema(sem), OK, "delete after the wait");
+	    });
+}
+
+void FlagSetAgainstDelete() {
+	SignalAgainstDelete(
+	    300000,
+	    [] {
+		    EventFlag::KernelEventFlag ef {};
+		    Equal(EventFlag::KernelCreateEventFlag(&ef, "race", 0x21, 0, nullptr), OK, "create");
+		    return ef;
+	    },
+	    [](EventFlag::KernelEventFlag ef) { Equal(EventFlag::KernelSetEventFlag(ef, 1), OK, "the set that released the waiter"); },
+	    [](EventFlag::KernelEventFlag ef) {
+		    Equal(EventFlag::KernelWaitEventFlag(ef, 1, 0x12, nullptr, nullptr), OK, "wait");
+		    Equal(EventFlag::KernelDeleteEventFlag(ef), OK, "delete after the wait");
+	    });
+}
+
+// Many threads create, use and delete while others signal whatever handle they saw last: live ones, and ones whose place
+// holds another semaphore by now. A count must not reach a semaphore it was not meant for: each thread has some whose handle
+// it tells nobody, and those stay empty.
+void HandleChurn() {
+	std::atomic<uint64_t>    slots[8] {};
+	std::atomic<bool>        stop {false};
+	std::atomic<uint64_t>    hits {0}, misses {0};
+	std::vector<std::thread> threads;
+	const auto               create = [] {
+		Semaphore::KernelSema sem {};
+		Equal(Semaphore::KernelCreateSema(&sem, "churn", kFifo, 0, 1, nullptr), OK, "create");
+		return sem;
+	};
+	for (int t = 0; t < 4; t++) {
+		threads.emplace_back([&, t] {
+			for (int i = 0; i < 60000; i++) {
+				const auto told   = create();
+				const auto untold = create();
+				uint64_t   bits   = 0;
+				std::memcpy(&bits, &told, sizeof(bits));
+				slots[(t * 2 + i) & 7].store(bits, std::memory_order_release);
+				const int poll = Semaphore::KernelPollSema(told, 1);
+				Check(poll == OK || poll == KERNEL_ERROR_EBUSY, "poll of a live semaphore");
+				Equal(Semaphore::KernelDeleteSema(told), OK, "delete");
+				Equal(Semaphore::KernelPollSema(untold, 1), KERNEL_ERROR_EBUSY, "nobody signaled the one nobody knows");
+				Equal(Semaphore::KernelDeleteSema(untold), OK, "delete");
+			}
+		});
+	}
+	for (int t = 0; t < 3; t++) {
+		threads.emplace_back([&, t] {
+			while (!stop.load(std::memory_order_relaxed)) {
+				const auto sem = Bits<Semaphore::KernelSema>(slots[(t * 3) & 7].load(std::memory_order_acquire));
+				const int  ret = Semaphore::KernelSignalSema(sem, 1);
+				Check(ret == OK || ret == KERNEL_ERROR_ESRCH || ret == KERNEL_ERROR_EINVAL, "signal of whatever is there");
+				(ret == KERNEL_ERROR_ESRCH ? misses : hits).fetch_add(1, std::memory_order_relaxed);
+			}
+		});
+	}
+	for (int t = 0; t < 4; t++) {
+		threads[static_cast<size_t>(t)].join();
+	}
+	stop = true;
+	for (size_t t = 4; t < threads.size(); t++) {
+		threads[t].join();
+	}
+	Check(hits.load() != 0 && misses.load() != 0, "the signals met live and dead handles");
+}
+
+struct Case {
+	const char* name;
+	void (*run)();
+	const char* env; // "NAME=1" or null
+};
+
+const Case kCases[] = {
+    {"sema_deleted", SemaDeleted, nullptr},
+    {"sema_deleted_fastpath", SemaDeleted, "KYTY_SYNC_FASTPATH=1"},
+    {"flag_deleted", FlagDeleted, nullptr},
+    {"flag_deleted_fastpath", FlagDeleted, "KYTY_SYNC_FASTPATH=1"},
+    {"handle_kinds", HandleKinds, nullptr},
+    {"handle_reuse", HandleReuse, nullptr},
+    {"sema_signal_against_delete", SemaSignalAgainstDelete, nullptr},
+    {"sema_signal_against_delete_fastpath", SemaSignalAgainstDelete, "KYTY_SYNC_FASTPATH=1"},
+    {"flag_set_against_delete", FlagSetAgainstDelete, nullptr},
+    {"flag_set_against_delete_fastpath", FlagSetAgainstDelete, "KYTY_SYNC_FASTPATH=1"},
+    {"handle_churn", HandleChurn, nullptr},
+    {"handle_churn_fastpath", HandleChurn, "KYTY_SYNC_FASTPATH=1"},
+};
+
+int RunChild(const Case& c) {
+	Common::InitializeThreads();
+	Common::Subsystems subsystems;
+	subsystems.Initialize<Config::Lifecycle>();
+	Config::ConfigOptions options;
+	options.printf_direction = Config::LogDirection::Silent;
+	Config::Load(options);
+	subsystems.Initialize<Log::Lifecycle>();
+	subsystems.Initialize<PthreadLifecycle>();
+	PthreadInitSelfForMainThread();
+	c.run();
+	std::fflush(stdout);
+	std::_Exit(0);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+	const auto start  = std::chrono::steady_clock::now();
+	int        failed = 0, ran = 0;
+	for (const auto& c: kCases) {
+		if (argc > 1 && std::strstr(c.name, argv[1]) == nullptr) {
+			continue;
+		}
+		ran++;
+		std::fflush(stdout);
+		// A case that hangs costs 30 seconds, all of them together four minutes.
+		const auto left = 240 - std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
+		if (left < 1) {
+			failed++;
+			std::printf("FAILED  %s (not run: the time is up)\n", c.name);
+			continue;
+		}
+		const pid_t child = fork();
+		if (child == 0) {
+			alarm(left < 30 ? static_cast<unsigned>(left) : 30u);
+			if (c.env != nullptr) {
+				putenv(const_cast<char*>(c.env));
+			}
+			return RunChild(c);
+		}
+		int status = 0;
+		if (child < 0 || waitpid(child, &status, 0) != child) {
+			std::perror("KernelConsoleRulesTests: fork");
+			return 1;
+		}
+		const bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+		failed += ok ? 0 : 1;
+		if (ok) {
+			std::printf("ok      %s\n", c.name);
+		} else if (WIFSIGNALED(status)) {
+			std::printf("FAILED  %s (signal %d)\n", c.name, WTERMSIG(status));
+		} else {
+			std::printf("FAILED  %s (exit %d)\n", c.name, WEXITSTATUS(status));
+		}
+	}
+	std::printf("KernelConsoleRulesTests: %d of %d ok\n", ran - failed, ran);
+	return failed == 0 ? 0 : 1;
+}

@@ -29,7 +29,7 @@ void Check(bool value, const char* text) {
 }
 
 Semaphore::KernelSema Make(int init, int max, uint32_t attr = kFifo) {
-	Semaphore::KernelSema sem = nullptr;
+	Semaphore::KernelSema sem = Semaphore::KERNEL_SEMA_INVALID;
 	Check(Semaphore::KernelCreateSema(&sem, "test", attr, init, max, nullptr) == OK, "create a semaphore");
 	return sem;
 }
@@ -274,7 +274,7 @@ void TestSharedAttribute() {
 		Check(Semaphore::KernelDeleteSema(sem) == OK, "delete a shared semaphore");
 	}
 	for (uint32_t attr: {3u, 0x103u, 0x200u}) {
-		Semaphore::KernelSema sem = nullptr;
+		Semaphore::KernelSema sem = Semaphore::KERNEL_SEMA_INVALID;
 		Check(Semaphore::KernelCreateSema(&sem, "odd", attr, 0, 1, nullptr) == KERNEL_ERROR_EINVAL, "refuse an unknown attribute");
 	}
 }
@@ -282,6 +282,7 @@ void TestSharedAttribute() {
 } // namespace
 
 int main(int argc, char** argv) {
+	alarm(60); // a lost wake ends the test, not the build's patience
 	TestSharedAttribute();
 	TestNeedCount();
 	TestTimeouts();
