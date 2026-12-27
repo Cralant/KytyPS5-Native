@@ -12,52 +12,8 @@
 #include <memory>
 #include <thread>
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 #include <sys/syscall.h>
 #include <unistd.h>
-#endif
-
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-#include <windows.h> // IWYU pragma: keep
-// IWYU pragma: no_include <winbase.h>
-constexpr DWORD KYTY_CS_SPIN_COUNT = 4000;
-
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
-#endif
-
-// High-resolution waitable timers need Windows 10 1803, the floor MapViewOfFile3 already sets.
-static void SleepHighResolution100ns(uint64_t units_100ns) {
-	if (units_100ns == 0) {
-		return;
-	}
-	// Closed when the thread exits.
-	thread_local const std::unique_ptr<void, decltype(&CloseHandle)> timer {
-	    CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-		                       TIMER_ALL_ACCESS),
-	    &CloseHandle};
-	LARGE_INTEGER due_time {};
-	due_time.QuadPart = -static_cast<LONGLONG>(units_100ns);
-	if (SetWaitableTimerEx(timer.get(), &due_time, 0, nullptr, nullptr, nullptr, 0) != 0) {
-		WaitForSingleObject(timer.get(), INFINITE);
-	}
-}
-
-// IWYU pragma: no_include <minwindef.h>
-// IWYU pragma: no_include <synchapi.h>
-// IWYU pragma: no_include <minwinbase.h>
-// IWYU pragma: no_include <errhandlingapi.h>
-// IWYU pragma: no_include <winerror.h>
-
-static CRITICAL_SECTION* ToCs(unsigned char* storage) {
-	return reinterpret_cast<CRITICAL_SECTION*>(storage);
-}
-
-static CONDITION_VARIABLE* ToCv(void** storage) {
-	return reinterpret_cast<CONDITION_VARIABLE*>(storage);
-}
-
-#endif
 
 namespace Common {
 
@@ -67,26 +23,18 @@ uint32_t GuestWaitSliceMicros() {
 			const unsigned long us = std::strtoul(v, nullptr, 10);
 			return static_cast<uint32_t>(std::clamp<unsigned long>(us, 1000ul, 3600000000ul));
 		}
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		return 10000u;
-#else
 		return 3600000000u;
-#endif
 	}();
 	return slice;
 }
 
 bool GuestWaitWithoutTimer() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	return false;
-#else
 	static const bool on = [] {
 		const char* v     = std::getenv("KYTY_WAIT_NO_TIMER");
 		const char* slice = std::getenv("KYTY_GUEST_WAIT_SLICE_US");
 		return (v == nullptr || v[0] != '0') && (slice == nullptr || slice[0] == '\0');
 	}();
 	return on;
-#endif
 }
 
 static wait_poll_func_t g_cond_wait_poll_callback = nullptr;
@@ -102,11 +50,6 @@ void Thread::SleepMicro(uint32_t micros) {
 }
 
 void Thread::SleepNano(uint64_t nanos) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	SleepHighResolution100ns((nanos + 99) / 100);
-#elif defined(__APPLE__) // no clock_nanosleep
-	std::this_thread::sleep_for(std::chrono::nanoseconds(nanos));
-#else
 	if (nanos == 0) {
 		return;
 	}
@@ -119,7 +62,6 @@ void Thread::SleepNano(uint64_t nanos) {
 	deadline.tv_nsec = static_cast<long>(target_nsec % NANOS_PER_SEC);
 	while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, nullptr) == EINTR) {
 	}
-#endif
 }
 
 bool Thread::IsMainThread() {
@@ -130,7 +72,6 @@ bool Thread::RunAtTopClock(const char* off_env) {
 	if (const char* v = std::getenv(off_env); v != nullptr && std::strcmp(v, "0") == 0) {
 		return true;
 	}
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 	struct {
 		uint32_t size, policy;
 		uint64_t flags;
@@ -143,9 +84,6 @@ bool Thread::RunAtTopClock(const char* off_env) {
 	attr.flags    = 0x18u | 0x20u; // SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN
 	attr.util_min = 1024;
 	return syscall(SYS_sched_setattr, 0, &attr, 0) == 0;
-#else
-	return true;
-#endif
 }
 
 int Thread::GetThreadIdUnique() {
@@ -154,35 +92,6 @@ int Thread::GetThreadIdUnique() {
 	return tid;
 }
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-Mutex::Mutex() {
-	static_assert(sizeof(CRITICAL_SECTION) == sizeof(m_cs) &&
-	              alignof(CRITICAL_SECTION) <= alignof(Mutex));
-	InitializeCriticalSectionAndSpinCount(ToCs(m_cs), KYTY_CS_SPIN_COUNT);
-}
-
-Mutex::~Mutex() {
-	DeleteCriticalSection(ToCs(m_cs));
-}
-
-void Mutex::Lock() {
-	EnterCriticalSection(ToCs(m_cs));
-}
-
-void Mutex::Unlock() {
-	LeaveCriticalSection(ToCs(m_cs));
-}
-
-void CondVar::Signal() {
-	WakeConditionVariable(ToCv(&m_cv));
-}
-
-void CondVar::SignalAll() {
-	WakeAllConditionVariable(ToCv(&m_cv));
-}
-#endif
-
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 void CondVar::Canceled(void* arg) {
 	const auto sleepers = std::move(*static_cast<std::shared_ptr<Sleepers>*>(arg));
 	sleepers->cv.notify_one(); // a wake that came together with the cancel is another thread's
@@ -207,16 +116,11 @@ bool CondVar::Sleep(Mutex* mutex, const uint32_t* micros) {
 	mutex->Lock();
 	return notified;
 }
-#endif
 
 void CondVar::Wait(Mutex* mutex) {
 	auto* callback = g_cond_wait_poll_callback;
 	if (callback == nullptr) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		SleepConditionVariableCS(ToCv(&m_cv), ToCs(mutex->m_cs), INFINITE);
-#else
 		(void)Sleep(mutex, nullptr);
-#endif
 	} else if (!WaitFor(mutex, GuestWaitSliceMicros())) {
 		mutex->Unlock();
 		callback();
@@ -229,13 +133,7 @@ void CondVar::SetWaitPollCallback(wait_poll_func_t callback) {
 }
 
 bool CondVar::WaitFor(Mutex* mutex, uint32_t micros) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	return SleepConditionVariableCS(ToCv(&m_cv), ToCs(mutex->m_cs),
-	                                micros < 1000 ? 1 : micros / 1000) != 0 ||
-	       GetLastError() != ERROR_TIMEOUT;
-#else
 	return Sleep(mutex, &micros);
-#endif
 }
 
 } // namespace Common
