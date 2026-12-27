@@ -831,7 +831,13 @@ struct CompositeDraw {
 		if (const auto& e = p.last_pass->effects; e.shader != 0) {
 			effects_ps    = Shader(9, e.shader);
 			effects_table = Block(e.bytes);
-			effects_ud.Set(e.user_data, &effects_table, 8);
+			uint64_t named = effects_table;
+			if (e.root_bytes != 0) { // by way of a table of pointers
+				named = Block(e.root_bytes);
+				for (uint32_t i = 0; i < e.root_bytes; i += 8) Poke<uint64_t>(named + i, 0x20000u + i);
+				Poke(named + e.pointer, effects_table);
+			}
+			effects_ud.Set(e.user_data, &named, 8);
 			for (uint32_t i = 0; i < e.bytes; i += 4) Poke<uint32_t>(effects_table + i, 0x1000u + i);
 		}
 		for (uint32_t i = 0; i < 64; i++) Poke<uint32_t>(constants + i * 4u, 0x3f000000u + i);
@@ -1270,6 +1276,23 @@ void CompositeRoots() {
 }
 
 // Two sizes written before the start, one for each of the game's display modes: the route follows the mode.
+// A TAA that applies the exposure: the pass that adds the effects gets a copy of the raw scene that has it.
+void CompositeEffectsExposed() {
+	g_mode_table.status     = 1;
+	g_mode_table.width      = 1920;
+	g_mode_table.height     = 1080;
+	g_mode_table.every_mode = true;
+	CompositeGame g(1920, 1080);
+	g.taa.exposure = 1.25f;
+	g.Start();
+	g.Play(61, "the first one with a helper");
+	g.Play(62, "the next one");
+	g.draw.has_effects = false;
+	g.Play(63, "without that pass: the resolved scene, without jitter");
+	CompositeGame hdr(1920, 1080, true);
+	hdr.taa.exposure = 1.25f;
+	hdr.Play(64, "the last pass for HDR");
+}
 void CompositeTwoSizes() {
 	g_mode_table.status     = 1;
 	g_mode_table.width      = 1920;
@@ -2181,6 +2204,7 @@ const std::vector<Case>& Cases() {
 		    {"composite_old_profile", "a profile from an older Kyty: no mask, no camera, looser checks", table,
 		     With(With(old, {planned[1], planned[2]}), fsr3), CompositeOldProfile},
 		    {"composite_roots", "a composite read through a root of pointers", roots, With(r, With(fsr3, {"KYTY_UPSCALER_RR_COMPOSITE=1"})), CompositeRoots},
+		    {"composite_effects_exposed", "the TAA applies an exposure, and the glow is made from its result", roots, With(r, With(fsr3, {"KYTY_UPSCALER_RR_COMPOSITE=1"})), CompositeEffectsExposed},
 		    {"composite_two_sizes", "the render size follows the display mode", roots, With(r, With(fsr3, {"KYTY_UPSCALER_RR_COMPOSITE=1"})), CompositeTwoSizes},
 
 		    {"raster", "a TAA that is a draw", draw, With(d, fsr3), Raster},
