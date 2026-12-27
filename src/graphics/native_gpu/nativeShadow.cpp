@@ -480,16 +480,18 @@ std::atomic<uint64_t> g_audit_flip {0};
 // A buffer translated a second time is not counted again: LabelPipeline::Translate submits it whole after
 // TranslateChunks already did (one chunk, or its first chunk refused).
 thread_local bool t_audit_retry = false;
-// Command buffers the native path refused while it ran: their draws, dispatches and copies are LOST, though Kyty's
-// command processor still writes their labels and raises their interrupts, so the title goes on as if they had run
-// (G374). Counted always, by queue (graphics, compute, AGR); the refusing place logs the reason.
-std::atomic<uint64_t> g_left_out[3] {};
-void                  NoteLeftOut(uint32_t kind) {
-	static constexpr const char* kNames[] = {"graphics", "compute", "AGR"};
+// Command buffers, or the rest or a stretch of one, the native path refused while it ran: those draws, dispatches and copies
+// are LOST, though Kyty's command processor still writes labels and raises interrupts, so the title goes on as if they had
+// run (G374). (A single packet the translator leaves out of a buffer that runs has a log line of its own and is not counted.)
+// Counted always, by queue (graphics, compute, AGR); the refusing place logs the reason.
+// KYTY_NATIVE_GPU_LEFT_OUT_STOP=1 (off by default): the title ends there with the reason (Shadow::OnLeftOut).
+std::atomic<uint64_t>        g_left_out[3] {};
+constexpr const char* const  kLeftOutNames[] = {"graphics", "compute", "AGR"};
+void                         NoteLeftOut(uint32_t kind) {
 	const uint64_t               n        = g_left_out[kind].fetch_add(1, std::memory_order_relaxed) + 1;
 	if (n <= 8 || (n & (n - 1)) == 0) {
-		std::fprintf(stderr, "native shadow: LEFT OUT: a %s command buffer the native path refuses, its GPU work is lost (%llu so far)\n",
-		             kNames[kind], static_cast<unsigned long long>(n));
+		std::fprintf(stderr, "native shadow: LEFT OUT: a %s command buffer or a part of one cannot run natively, its GPU work is lost (%llu so far)\n",
+		             kLeftOutNames[kind], static_cast<unsigned long long>(n));
 	}
 }
 
@@ -2376,8 +2378,10 @@ public:
 	}
 	// A held segment of a passthrough buffer, about to go to its ring now that its gate has opened (superkeka's
 	// CheckGateSpans): the stretches of the title's memory it calls are hashed again (Pm4Segment::span_checks). A changed
-	// one is not run: its calls in `ib` become NOPs, and from then on a buffer with spans behind a gate is refused.
-	void CheckGateSpans(std::vector<uint32_t>& ib, const Pm4Segment& seg) {
+	// one is not run: its calls in `ib` become NOPs, and from then on a buffer with spans behind a gate is refused. True: calls
+	// were taken out, their work is lost.
+	[[nodiscard]] bool CheckGateSpans(std::vector<uint32_t>& ib, const Pm4Segment& seg) {
+		bool lost = false;
 		for (const Pm4Segment::SpanCheck& c: seg.span_checks) {
 			m_pt_gate_checked.fetch_add(1, std::memory_order_relaxed);
 			if (SpanHash(reinterpret_cast<const uint32_t*>(c.va), c.dw) == c.hash) {
@@ -2397,7 +2401,9 @@ public:
 				std::fprintf(stderr, "native shadow: passthrough: %u dwords at 0x%llx changed behind a gate since the scan: %u calls not run\n",
 				             c.dw, static_cast<unsigned long long>(c.va), nops);
 			}
+			lost = lost || nops != 0;
 		}
+		return lost;
 	}
 	// Per 10 s: what the passthrough took and why the rest went whole.
 	void PassthroughWindowLocked() {
@@ -7157,7 +7163,7 @@ public:
 		                                                .c_str(),
 		             stream_ended ? ", stream chain ended" : "", unfinished, released, idle ? "idle" : "STILL BUSY",
 		             (NowSecShadow() - t0) * 1e3);
-		std::fprintf(stderr, "native shadow: command buffers left out (refused, their GPU work lost): graphics %llu, compute %llu, AGR %llu\n",
+		std::fprintf(stderr, "native shadow: command buffers or parts of them left out (refused, their GPU work lost): graphics %llu, compute %llu, AGR %llu\n",
 		             static_cast<unsigned long long>(g_left_out[0].load()), static_cast<unsigned long long>(g_left_out[1].load()),
 		             static_cast<unsigned long long>(g_left_out[2].load()));
 		VaJournal::PrintSummary("native shadow stop");
@@ -7267,6 +7273,23 @@ public:
 		}
 	}
 
+public:
+	// A command buffer, or a part of one, that the native path refuses while it runs: counted, and with
+	// KYTY_NATIVE_GPU_LEFT_OUT_STOP=1 the title ends as for a submission that was refused. Nothing once the path has ended:
+	// then every buffer is refused. Without m_mutex held.
+	void OnLeftOut(uint32_t kind) {
+		if (!Active()) {
+			return;
+		}
+		NoteLeftOut(kind);
+		static const bool stop = EnvOn("KYTY_NATIVE_GPU_LEFT_OUT_STOP");
+		if (stop) {
+			std::lock_guard<std::mutex> lock(m_mutex);
+			OnRefusedLocked((std::string("a ") + kLeftOutNames[kind] + " command buffer Kyty cannot run").c_str(), 0);
+		}
+	}
+
+private:
 	// L1-L3 and the exit (the watchdog's escalation and OnGpuFailureLocked's): StopGpu in Watch mode until `deadline`,
 	// with the optional wave kill (L2) once L1 has had KYTY_NATIVE_GPU_WATCH_L1_MS; if the rings are still busy and amdgpu
 	// has not reset our job already (`reset_seen`), a last line on where the CP stands (L3) and a wait for amdgpu's reset;
@@ -11142,7 +11165,9 @@ void ShadowSubmitDcb(const uint32_t* dcb, uint32_t size_in_dwords) {
 		return;
 	}
 	NoteChainWaitUnused();
-	Shadow::Instance().Submit(std::span<const uint32_t>(dcb, size_in_dwords));
+	if (!Shadow::Instance().Submit(std::span<const uint32_t>(dcb, size_in_dwords))) {
+		Shadow::Instance().OnLeftOut(0);
+	}
 }
 
 namespace {
@@ -11207,8 +11232,9 @@ private:
 			}
 			const double picked = NowSecShadow();
 			for (auto& job: jobs) {
-				if (job.buffer != nullptr) { // nullptr: only keeps `then` in order
-					Shadow::Instance().Submit(std::span<const uint32_t>(job.buffer, job.size_dw), job.acb);
+				if (job.buffer != nullptr && // nullptr: only keeps `then` in order
+				    !Shadow::Instance().Submit(std::span<const uint32_t>(job.buffer, job.size_dw), job.acb)) {
+					Shadow::Instance().OnLeftOut(job.acb ? 1 : 0);
 				}
 			}
 			Shadow::Instance().FlushBatch();
@@ -12091,8 +12117,8 @@ private:
 			if (Picture::LedgerOn() && job.buffer != nullptr && job.queue == 0) {
 				Picture::TheFlipLedger().Lost(); // nothing records what the buffer would have done
 			}
-			if (translatable && !submitted && Shadow::Instance().Active()) { // (not one that comes after the path has ended)
-				NoteLeftOut(compute ? 1 : job.queue == kGuestAgrQueue ? 2 : 0);
+			if (translatable && !submitted) {
+				Shadow::Instance().OnLeftOut(compute ? 1 : job.queue == kGuestAgrQueue ? 2 : 0);
 			}
 			done->whole = true;
 			queue.push_back(Piece {{}, {}, std::move(done)});
@@ -12242,8 +12268,8 @@ private:
 				if (AuditOn()) {
 					g_audit_to_kyty[1][submitted ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 				}
-				if (!submitted && Shadow::Instance().Active()) {
-					NoteLeftOut(1);
+				if (!submitted) {
+					Shadow::Instance().OnLeftOut(1);
 				}
 				a.done->whole = true;
 				queue.push_back(Piece {{}, {}, std::move(a.done)});
@@ -12508,6 +12534,7 @@ private:
 	void NoteRestLost(PartRest& rest, const char* why) {
 		if (!std::exchange(rest.lost, true)) {
 			Shadow::Instance().NotePassthroughPart(false, true);
+			Shadow::Instance().OnLeftOut(0);
 		}
 		if (m_rest_lost_logged++ < 16) {
 			std::fprintf(stderr, "native shadow: rest of a DCB, read %u: a stretch is left out: %s\n", rest.reads, why);
@@ -12658,6 +12685,7 @@ private:
 				break;
 			}
 			Shadow::Instance().NotePassthroughPart(false, true);
+			Shadow::Instance().OnLeftOut(0);
 			if (m_parts_dropped_logged++ < 8) {
 				std::fprintf(stderr, "native shadow: passthrough part %u of a DCB not laid out or refused; the rest of it is dropped\n", k + 1);
 			}
@@ -13072,6 +13100,7 @@ private:
 				// A SetFlip in the dropped part reserved its flip when it was recorded, and only its release's
 				// interrupt lets the flip go: Kyty's command processor runs those releases (the label, then the
 				// interrupt), so the flip shows what the chunks before rendered instead of holding every later one.
+				Shadow::Instance().OnLeftOut(agr ? 2 : 0);
 				AppendKernelReleases(whole.subspan(cb), &done->tail);
 				queue.push_back(Piece {{}, {}, std::move(done)});
 				return true;
@@ -13507,8 +13536,8 @@ private:
 
 	void Emit(uint32_t queue, Piece& p, Release how) {
 		if (p.seg.held) {
-			if (!p.seg.span_checks.empty()) {
-				Shadow::Instance().CheckGateSpans(p.ib, p.seg);
+			if (!p.seg.span_checks.empty() && Shadow::Instance().CheckGateSpans(p.ib, p.seg)) {
+				Shadow::Instance().OnLeftOut(queue == kGuestAgrQueue ? 2 : IsGuestComputeQueue(queue) ? 1 : 0);
 			}
 			m_held--;
 			if (how == Release::Native) {
@@ -14613,7 +14642,9 @@ void ShadowSubmitAcb(const uint32_t* acb, uint32_t size_in_dwords) {
 	if (acb == nullptr || size_in_dwords == 0) {
 		return;
 	}
-	Shadow::Instance().Submit(std::span<const uint32_t>(acb, size_in_dwords), true);
+	if (!Shadow::Instance().Submit(std::span<const uint32_t>(acb, size_in_dwords), true)) {
+		Shadow::Instance().OnLeftOut(1);
+	}
 }
 
 void ShadowStopGpu(const char* why) {
