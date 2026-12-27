@@ -57,7 +57,12 @@ struct SceHmd2ReprojectionSettingVr3d {
 static_assert(offsetof(SceHmd2ReprojectionSettingVr3d, spread) == 0x58);
 static_assert(offsetof(SceHmd2ReprojectionSettingVr3d, foveated) == 0x1a0);
 
-// The values of `spread`, taken when the title gives the layer: it writes the next frame's over them.
+// Where the tables of `spread` lie in the title's memory: for the left and the right eye the columns' and the rows'.
+struct SpreadSource {
+	std::array<std::array<std::span<const float>, 2>, 2> at;
+};
+
+// Their values.
 struct SpreadTables {
 	std::array<std::vector<float>, 2> columns; // left, right
 	std::array<std::vector<float>, 2> rows;
@@ -72,7 +77,8 @@ struct ReprojectionPicture {
 	uint32_t                               width  = 0;     // of one texture
 	uint32_t                               height = 0;
 	uint64_t                               pixel_format = 0; // SceVideoOutPixelFormat with the textures' bits
-	std::shared_ptr<const SpreadTables>    spread;           // null: the textures are evenly spaced
+	std::optional<SpreadSource>            spread_from;      // set for foveated eyes
+	std::shared_ptr<const SpreadTables>    spread;           // read from it when the picture flips; null: the textures are taken as evenly spaced
 	std::optional<Vr::HeadReading>         head;             // what it was drawn for, when the title asked for this flip
 };
 
@@ -143,26 +149,38 @@ inline void ResampleSpreadTable(std::span<const float> table, std::span<float> o
 	}
 }
 
-// The tables of a VR3D layer. Null without foveation, and, with the reason, for tables that cannot be used.
-[[nodiscard]] inline std::shared_ptr<const SpreadTables> ReadSpreadTables(const SceHmd2ReprojectionSettingVr3d& layer, const char** why) {
+// The tables of a VR3D layer, found but not read: the GPU writes them while it draws the picture. Nothing without
+// foveation, and, with the reason, for tables of a form that is not known.
+[[nodiscard]] inline std::optional<SpreadSource> FindSpreadTables(const SceHmd2ReprojectionSettingVr3d& layer, const char** why) {
 	if (layer.head.layerType != REPROJECTION_LAYER_TYPE_VR3D || layer.foveated != 1) {
-		return nullptr;
+		return std::nullopt;
 	}
-	auto       tables = std::make_shared<SpreadTables>();
-	const auto read   = [&](const uint32_t (&words)[8], std::vector<float>& out) {
-		Graphics::ShaderTextureResource t;
-		std::memcpy(t.fields, words, sizeof(t.fields));
-		if (t.IsNull() || t.Type() != Graphics::Prospero::ImageType::kColor1D || t.TileMode() != Graphics::Prospero::TileMode::kLinear ||
-		    t.Format() != Graphics::Prospero::BufferFormat::k32Float) {
-			return false;
-		}
-		const auto* from = reinterpret_cast<const float*>(t.Base40());
-		out.assign(from, from + t.Width5() + 1u);
-		return ValidSpreadTable(out);
-	};
+	SpreadSource source;
 	for (size_t eye = 0; eye < 2; eye++) {
-		if (!read(layer.spread[eye].textures[0], tables->columns[eye]) || !read(layer.spread[eye].textures[1], tables->rows[eye])) {
-			*why = "foveation tables in a form not known: the picture stays as it was drawn";
+		for (size_t way = 0; way < 2; way++) {
+			Graphics::ShaderTextureResource t;
+			std::memcpy(t.fields, layer.spread[eye].textures[way], sizeof(t.fields));
+			if (t.IsNull() || t.Type() != Graphics::Prospero::ImageType::kColor1D || t.TileMode() != Graphics::Prospero::TileMode::kLinear ||
+			    t.Format() != Graphics::Prospero::BufferFormat::k32Float) {
+				*why = "foveation tables in a form not known: the picture stays as it was drawn";
+				return std::nullopt;
+			}
+			source.at[eye][way] = {reinterpret_cast<const float*>(t.Base40()), t.Width5() + 1u};
+		}
+	}
+	return source;
+}
+
+// Their values, once the picture is drawn. A title uses the same tables again some pictures later (PPSA01317: three), so
+// they are read when it flips: before, they still hold those of an earlier picture. Null, with the reason, when they are no
+// places in a texture.
+[[nodiscard]] inline std::shared_ptr<const SpreadTables> ReadSpreadTables(const SpreadSource& source, const char** why) {
+	auto tables = std::make_shared<SpreadTables>();
+	for (size_t eye = 0; eye < 2; eye++) {
+		tables->columns[eye].assign(source.at[eye][0].begin(), source.at[eye][0].end());
+		tables->rows[eye].assign(source.at[eye][1].begin(), source.at[eye][1].end());
+		if (!ValidSpreadTable(tables->columns[eye]) || !ValidSpreadTable(tables->rows[eye])) {
+			*why = "foveation tables without sense: the picture stays as it was drawn";
 			return nullptr;
 		}
 	}

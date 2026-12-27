@@ -45,7 +45,7 @@ struct ReprojectionPicture; // libs/hmd2Picture.h
 // The headset video-out port registers SceHmd2ReprojectionBuffer objects: the picture of their first layer, shown by a
 // flip the title gives no picture of its own.
 [[nodiscard]] bool GetRegisteredPicture(const void* reprojection_buffer, ReprojectionPicture& out);
-// The picture sceHmd2ReprojectionSetParamWithBuffer gave for this flip, once. Its `count` is 0 when it cannot be shown.
+// At the flip, when the picture is drawn: the picture sceHmd2ReprojectionSetParamWithBuffer gave for it, once. Its `count` is 0 when it cannot be shown.
 [[nodiscard]] bool TakeFlipPicture(int32_t index, int64_t flip_arg, ReprojectionPicture& out);
 // The head the tracker told a title for the picture of `flip_arg` (sceVrTracker2GetResult).
 void KeepHead(int64_t flip_arg, const Vr::HeadReading& head);

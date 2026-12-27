@@ -1132,8 +1132,15 @@ static uint64_t HeadsetPixelsSize(const Hmd2::ReprojectionPicture& picture) {
 // back (the GPU may still use it): a title's first registration is as large as its eyes, so that is not expected.
 static void ReserveHeadsetPlain(int index, const Hmd2::ReprojectionPicture& picture) {
 	constexpr uint64_t align = 65536;
-	const uint64_t     size  = HeadsetPixelsSize(picture) + HeadsetMapSize(picture);
-	auto&              plain = g_headset_plains[static_cast<size_t>(index)];
+	uint64_t           size  = HeadsetPixelsSize(picture) + HeadsetMapSize(picture);
+	if (picture.spread_from && picture.spread == nullptr) {
+		// Whether its tables can be used is only known at the flip: room for both sizes.
+		static const auto any    = std::make_shared<const Hmd2::SpreadTables>();
+		auto              spread = picture;
+		spread.spread            = any;
+		size                     = std::max(size, HeadsetPixelsSize(spread) + HeadsetMapSize(spread));
+	}
+	auto& plain = g_headset_plains[static_cast<size_t>(index)];
 	{
 		std::lock_guard<std::mutex> lock(g_headset_plain_mutex);
 		if (plain.size >= size) {

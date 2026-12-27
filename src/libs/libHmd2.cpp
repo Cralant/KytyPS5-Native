@@ -472,7 +472,7 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParamWithBuffer(int32_t index, i
 		SceHmd2ReprojectionSettingVr3d layer {};
 		std::memcpy(&layer, param->settings, sizeof(layer));
 		const char* problem = nullptr;
-		picture.spread      = ReadSpreadTables(layer, &problem);
+		picture.spread_from = FindSpreadTables(layer, &problem);
 		if (problem != nullptr) {
 			SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", problem);
 		}
@@ -508,7 +508,17 @@ void TraceFrame(const char* what, int64_t flip_arg, uint64_t value) {
 
 bool TakeFlipPicture(int32_t index, int64_t flip_arg, ReprojectionPicture& out) {
 	TraceFrame("Flip", flip_arg);
-	return g_flip_pictures.Take(index, flip_arg, out);
+	if (!g_flip_pictures.Take(index, flip_arg, out)) {
+		return false;
+	}
+	if (out.spread_from) {
+		const char* problem = nullptr;
+		out.spread          = ReadSpreadTables(*out.spread_from, &problem);
+		if (problem != nullptr) {
+			SayNotShown("a headset flip", problem);
+		}
+	}
+	return true;
 }
 
 // No reprojection pass runs on the host, so every status field is zero.

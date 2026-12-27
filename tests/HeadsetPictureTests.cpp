@@ -228,15 +228,25 @@ void Spread() {
 		put(base + 2560, rows.size(), eye.textures[1]);
 	}
 	const char* why = nullptr;
-	const auto  t   = ReadSpreadTables(layer, &why);
+	// The layer is given before the picture is drawn: the tables still hold an earlier picture's, or nothing.
+	std::fill(base, base + columns.size(), 0.0f);
+	const auto source = FindSpreadTables(layer, &why);
+	CHECK(source && why == nullptr);
+	CHECK(source && ReadSpreadTables(*source, &why) == nullptr && why != nullptr);
+	why = nullptr;
+	std::copy(columns.begin(), columns.end(), base); // drawn: what is there at the flip counts
+	const auto t = source ? ReadSpreadTables(*source, &why) : nullptr;
 	CHECK(t != nullptr && why == nullptr && t->columns[0] == columns && t->rows[1] == rows);
-	base[100] = 0.9f; // the title's next frame: what was read stays
+	base[100] = 0.9f; // a later picture's: what was read stays
 	CHECK(t != nullptr && t->columns[0] == columns);
-	CHECK(ReadSpreadTables(layer, &why) == nullptr && why != nullptr); // now it runs backwards
+	CHECK(source && ReadSpreadTables(*source, &why) == nullptr && why != nullptr); // now it runs backwards
 	base[100]      = columns[100];
 	why            = nullptr;
 	layer.foveated = 0;
-	CHECK(ReadSpreadTables(layer, &why) == nullptr && why == nullptr);
+	CHECK(!FindSpreadTables(layer, &why) && why == nullptr);
+	layer.foveated                 = 1;
+	layer.spread[1].textures[0][1] = 0; // another format
+	CHECK(!FindSpreadTables(layer, &why) && why != nullptr);
 	// Another size: the same places, within a pixel's worth.
 	std::vector<float> out(1728);
 	ResampleSpreadTable(columns, out);
