@@ -12,12 +12,12 @@
 namespace Libs::Vr::Link {
 
 inline constexpr uint32_t MAGIC        = 0x4c56594bu; // "KYVL"
-inline constexpr uint16_t VERSION      = 5;
+inline constexpr uint16_t VERSION      = 6;
 inline constexpr uint32_t MAX_MESSAGE  = 32u * 1024u * 1024u;
 inline constexpr uint32_t MAX_EYE_SIZE = 4096; // of a texture for one eye, and of its tables
 inline constexpr uint16_t DEFAULT_PORT = 5290;
 
-enum class Kind : uint16_t { Hello = 1, State = 2, Picture = 3, Received = 4, Vibrate = 5 };
+enum class Kind : uint16_t { Hello = 1, State = 2, Picture = 3, Received = 4, Vibrate = 5, Sound = 6 };
 
 struct Header {
 	uint32_t magic   = MAGIC;
@@ -60,6 +60,14 @@ struct Vibrate {
 	float left = 0.0f, right = 0.0f;
 };
 
+// Emulator to app, while the headset is worn: what the emulator's machine would play. `frames` stereo samples follow, 16
+// bits each, left and right in turn.
+struct Sound {
+	uint32_t rate   = 0; // samples a second
+	uint32_t frames = 0;
+};
+inline constexpr uint32_t MAX_SOUND_FRAMES = 16384;
+
 // App to emulator, first.
 struct Hello {
 	uint32_t eye_width      = 0; // the size of an eye's picture the app makes; for the log
@@ -67,8 +75,9 @@ struct Hello {
 	uint32_t picture_bytes  = 0;    // the most bytes a coded picture may have
 	float    bits_per_pixel = 0.0f; // and how many bits for each pixel of what it shows
 	char     name[64]      = {};
+	uint32_t sound          = 0; // not 0: it plays the title's sound (Sound)
 };
-static_assert(sizeof(Hello) == 80);
+static_assert(sizeof(Hello) == 84);
 
 // App to emulator, for each picture the headset shows.
 struct State {

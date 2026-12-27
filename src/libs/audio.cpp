@@ -1,6 +1,7 @@
 #include "libs/audio.h"
 #include "libs/audioCounts.h"
 #include "libs/audioHeadphones.h"
+#include "libs/audioTap.h"
 
 #include "common/liveFlags.h"
 
@@ -396,6 +397,7 @@ bool Audio::OpenSdlDevice(PortOut* port) {
 		return false;
 	}
 	g_open_streams.fetch_add(1, std::memory_order_relaxed);
+	Tap::Opened(port->stream);
 	if (!SDL_ResumeAudioStreamDevice(port->stream)) {
 		LOGF("AudioOut: SDL_ResumeAudioStreamDevice failed: %s\n", SDL_GetError());
 		CloseSdlDevice(port);
@@ -421,6 +423,7 @@ void Audio::CloseSdlDevice(PortOut* port) {
 	port->haptics = nullptr;
 
 	if (port->stream != nullptr) {
+		Tap::Closing(port->stream);
 		SDL_DestroyAudioStream(port->stream);
 		SDL_QuitSubSystem(SDL_INIT_AUDIO);
 		g_open_streams.fetch_sub(1, std::memory_order_relaxed);
@@ -1166,7 +1169,7 @@ int KYTY_SYSV_ABI AudioOutGetPortState(int handle, AudioOutPortState* state) {
 		case AUDIO_OUT_PORT_TYPE_BGM:
 		case AUDIO_OUT_PORT_TYPE_AUDIO3D:
 			// The headphones switch (libs/audioHeadphones.h), as in AudioOut2PortGetState.
-			state->output          = Libs::Audio::Headphones::On() ? 0x40 : 1;
+			state->output          = Libs::Audio::Headphones::Told() ? 0x40 : 1;
 			state->reroute_counter = Libs::Audio::Headphones::Changes();
 			// The speakers the host really has, so a game on a 5.1/7.1 device mixes for them.
 			state->channel = std::min(channels_num, ReportedOutputChannels());

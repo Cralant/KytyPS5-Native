@@ -573,6 +573,7 @@ target_include_directories(hdr_calibration_tests PRIVATE ${inc_headers})
 # controller_settings_tests' file again, without KYTY_PAD_PLAYERS=all: a second controller joins.
 add_executable(pad_players_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ControllerSettingsTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/padVr.cpp"
 )
 target_compile_definitions(pad_players_tests PRIVATE KYTY_PAD_PLAYERS_TESTS)
 target_link_libraries(pad_players_tests common fmt::fmt SDL3::SDL3-static nlohmann_json::nlohmann_json)

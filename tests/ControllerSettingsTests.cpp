@@ -141,6 +141,7 @@ namespace Libs::Vr {
 VrControllerInput OpenXrGetController(int) {
 	return {};
 }
+void OpenXrVibrateMotors(float, float) {}
 } // namespace Libs::Vr
 
 namespace Libs::Controller::DualSenseHaptics {

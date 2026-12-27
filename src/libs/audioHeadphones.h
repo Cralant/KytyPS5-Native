@@ -34,6 +34,16 @@ inline void Set(bool on) noexcept {
 	g_changes.fetch_add(1, std::memory_order_relaxed);
 }
 
+// The sound plays in a headset the player wears (libs/audioTap.h): the answer is headphones then, whatever the row says.
+inline std::atomic<bool> g_headset {false};
+inline void SetHeadset(bool on) noexcept {
+	const bool was = On() || g_headset.load(std::memory_order_relaxed);
+	g_headset.store(on, std::memory_order_relaxed);
+	if (was != (On() || on)) g_changes.fetch_add(1, std::memory_order_relaxed);
+}
+// What a title is told.
+[[nodiscard]] inline bool Told() noexcept { return On() || g_headset.load(std::memory_order_relaxed); }
+
 // How often the answer changed while running (the reroute counter of a main-output port).
 [[nodiscard]] inline uint16_t Changes() noexcept {
 	return static_cast<uint16_t>(g_changes.load(std::memory_order_relaxed));

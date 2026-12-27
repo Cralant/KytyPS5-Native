@@ -325,9 +325,24 @@ public:
 		header.kind = Kind::Picture;
 		header.size = static_cast<uint32_t>(sizeof(picture) + tables.size_bytes() + packet.size);
 		iovec  parts[4] {{&header, sizeof(header)}, {&picture, sizeof(picture)}, {const_cast<uint16_t*>(tables.data()), tables.size_bytes()}, {m_bits.data() + packet.offset, packet.size}};
-		msghdr message {};
+		return SendParts(parts, 4);
+	}
+
+	bool SendSound(uint32_t rate, std::span<const int16_t> stereo) override {
+		const Sound sound {rate, static_cast<uint32_t>(stereo.size() / 2)};
+		Header      header;
+		header.kind = Kind::Sound;
+		header.size = static_cast<uint32_t>(sizeof(sound) + stereo.size_bytes());
+		iovec parts[3] {{&header, sizeof(header)}, {const_cast<Sound*>(&sound), sizeof(sound)}, {const_cast<int16_t*>(stereo.data()), stereo.size_bytes()}};
+		return SendParts(parts, 3);
+	}
+
+	// One whole message: pictures and sound are sent from threads of their own.
+	bool SendParts(iovec* parts, size_t count) {
+		std::lock_guard lock(m_sending);
+		msghdr          message {};
 		message.msg_iov    = parts;
-		message.msg_iovlen = 4;
+		message.msg_iovlen = count;
 		while (message.msg_iovlen != 0) {
 			auto n = sendmsg(m_fd, &message, MSG_NOSIGNAL);
 			if (n <= 0) {
@@ -355,7 +370,8 @@ public:
 		message.header.size = sizeof(v);
 		message.v           = v;
 		static_assert(sizeof(message) == sizeof(Header) + sizeof(Vibrate));
-		return send(m_fd, &message, sizeof(message), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(message));
+		iovec part {&message, sizeof(message)};
+		return SendParts(&part, 1);
 	}
 
 	void Hang() override {
@@ -376,6 +392,7 @@ private:
 	int                       m_listen = -1;
 	std::mutex                m_mutex; // m_fd's changes, m_received
 	std::condition_variable   m_got;
+	std::mutex                m_sending; // a message goes out whole
 	uint64_t                  m_received = 0; // the last picture the app has
 	int                       m_fd = -1;
 };

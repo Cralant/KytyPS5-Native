@@ -260,6 +260,16 @@ bool SendGamepadEffect(SDL_Gamepad* pad, const void* data, int size) {
 }
 } // namespace Fake
 
+#include "graphics/presentation/vrInput.h"
+
+// No headset here: its controllers are not connected.
+namespace Libs::Vr {
+VrControllerInput OpenXrGetController(int) {
+	return {};
+}
+void OpenXrVibrateSound(float, float) {}
+} // namespace Libs::Vr
+
 #define SDL_GetTicks                Fake::GetTicks
 #define SDL_InitSubSystem           Fake::InitSubSystem
 #define SDL_QuitSubSystem           Fake::QuitSubSystem

@@ -29,6 +29,7 @@
 #include "graphics/presentation/menuEveryGame.h"
 #include "graphics/presentation/vrInput.h"
 #include "libs/audioHeadphones.h"
+#include "libs/audioTap.h"
 #include "libs/hdrCalibrationStore.h"
 #include "loader/padGlyphs.h"
 #include "loader/pssrUnlockFile.h"
@@ -3700,6 +3701,21 @@ void V2ConsoleRows(V2Page& p) {
 		v.activate  = [vr, set] { set(!vr); };
 		v.reset     = [set] { set(true); };
 		p.rows.push_back(std::move(v));
+		const bool both  = Libs::Audio::Tap::PlaysHereToo();
+		const auto sound = [](bool on) {
+			Libs::Audio::Tap::PlayHereToo(on);
+			g_revision.fetch_add(1, std::memory_order_acq_rel);
+		};
+		V2Row t;
+		t.label     = "TV sound with the headset on";
+		t.value     = both ? "On" : "Off";
+		t.can_left  = both;
+		t.can_right = !both;
+		t.desc      = "Off: the sound plays in the headset only while you wear it. On: on the TV as well. Until the game is closed.";
+		t.step      = [both, sound](int d) { sound(d > 0 ? true : d < 0 ? false : !both); };
+		t.activate  = [both, sound] { sound(!both); };
+		t.reset     = [sound] { sound(false); };
+		p.rows.push_back(std::move(t));
 	}
 	// User name: Kyty's own, the Steam name, or the name typed in the Decky plugin (menuUserName.h). Every game; the
 	// run script reads the choice at start.

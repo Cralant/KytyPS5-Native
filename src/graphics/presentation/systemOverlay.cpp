@@ -16,6 +16,7 @@
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include "imgui_internal.h"
+#include "libs/audioTap.h"
 #include "libs/controller.h"
 #include "libs/dialog.h"
 #include "libs/ime.h"
@@ -943,6 +944,9 @@ struct SystemOverlay::Impl {
 	explicit Impl(GraphicContext& context): graphics(context) {}
 
 	~Impl() {
+		if (trophy_sound_stream != nullptr) {
+			Audio::Tap::Closing(trophy_sound_stream);
+		}
 		SDL_DestroyAudioStream(trophy_sound_stream);
 		SDL_free(trophy_sound_data);
 		if (trophy_sound_initialized) {
@@ -1022,6 +1026,7 @@ struct SystemOverlay::Impl {
 				LOGF("[Trophy] could not open audio stream: %s\n", SDL_GetError());
 				return;
 			}
+			Audio::Tap::Opened(trophy_sound_stream);
 		}
 		if (trophy_sound_stream != nullptr &&
 		    (!SDL_PutAudioStreamData(trophy_sound_stream, trophy_sound_data,

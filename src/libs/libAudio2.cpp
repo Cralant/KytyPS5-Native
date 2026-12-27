@@ -1309,7 +1309,7 @@ int KYTY_SYSV_ABI AudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortS
 	// while running as reroutes.
 	if (state->output == 1) {
 		state->reroute_counter = Libs::Audio::Headphones::Changes();
-		if (Libs::Audio::Headphones::On()) {
+		if (Libs::Audio::Headphones::Told()) {
 			state->output = 0x40;
 		}
 	}

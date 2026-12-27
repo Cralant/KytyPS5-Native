@@ -10,6 +10,8 @@
 #include "graphics/presentation/headsetLayout.h"
 #include "graphics/presentation/headsetLinkHost.h"
 #include "graphics/presentation/vrInput.h"
+#include "libs/audioHeadphones.h"
+#include "libs/audioTap.h"
 #include "libs/hmd2.h"
 #include "libs/hmd2Picture.h"
 
@@ -23,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fmt/format.h>
 #include <memory>
 #include <mutex>
@@ -773,6 +776,77 @@ std::vector<uint16_t> LinkTables(const Hmd2::SpreadTables& t) {
 	return out;
 }
 
+// The machine's sound on its way to the app: the audio thread leaves it here and must not wait for the network.
+class SoundSender {
+public:
+	SoundSender() {
+		m_thread = std::thread([this] { Main(); });
+		Audio::Tap::Listen([this](std::span<const float> stereo, int rate) { return Take(stereo, rate); });
+	}
+	~SoundSender() {
+		Audio::Tap::Stop();
+		Audio::Headphones::SetHeadset(false);
+		{
+			std::lock_guard lock(m_mutex);
+			m_run = false;
+		}
+		m_more.notify_all();
+		m_thread.join();
+		LOGF("headset link: %llu ms of sound sent, %llu pieces left out\n", static_cast<unsigned long long>(m_sent_ms), static_cast<unsigned long long>(m_left_out));
+	}
+	SoundSender(const SoundSender&)            = delete;
+	SoundSender& operator=(const SoundSender&) = delete;
+
+private:
+	struct Piece {
+		uint32_t             rate = 0;
+		std::vector<int16_t> stereo;
+	};
+	// Audio thread. The headset gets the sound while the title is in it.
+	bool Take(std::span<const float> stereo, int rate) {
+		if (OpenXrHeadsetState() != HeadsetState::Worn || stereo.size() / 2 > Link::MAX_SOUND_FRAMES) {
+			return false;
+		}
+		Piece piece;
+		piece.rate = static_cast<uint32_t>(rate);
+		piece.stereo.resize(stereo.size());
+		std::transform(stereo.begin(), stereo.end(), piece.stereo.begin(), [](float v) { return static_cast<int16_t>(std::lround(v * 32767.0f)); });
+		{
+			std::lock_guard lock(m_mutex);
+			if (m_pieces.size() >= MOST) {
+				m_pieces.pop_front(); // the network is behind: old sound is worth nothing
+				m_left_out++;
+			}
+			m_pieces.push_back(std::move(piece));
+		}
+		m_more.notify_one();
+		return true;
+	}
+	void Main() {
+		std::unique_lock lock(m_mutex);
+		while (true) {
+			m_more.wait(lock, [this] { return !m_run || !m_pieces.empty(); });
+			if (!m_run) {
+				return;
+			}
+			const Piece piece = std::move(m_pieces.front());
+			m_pieces.pop_front();
+			lock.unlock();
+			const bool ok = g.link->SendSound(piece.rate, piece.stereo); // (a lost connection is noticed by the pictures' side)
+			lock.lock();
+			m_sent_ms += ok ? piece.stereo.size() * 500 / piece.rate : 0;
+		}
+	}
+	static constexpr size_t MOST = 16; // pieces: a tenth to a third of a second
+	std::thread             m_thread;
+	std::mutex              m_mutex;
+	std::condition_variable m_more;
+	std::deque<Piece>       m_pieces;
+	bool                    m_run      = true;
+	uint64_t                m_sent_ms  = 0;
+	uint64_t                m_left_out = 0;
+};
+
 // The headset of an app on another machine: its state comes in on a thread of its own, the pictures go out here, always
 // the newest. Between two apps the title sees no headset tracking, as without a runtime.
 void LinkMain() {
@@ -796,6 +870,10 @@ void LinkMain() {
             g.link->Listen(GotState);
             there = false;
         });
+		std::optional<SoundSender> sound;
+		if (hello.sound != 0) {
+			sound.emplace();
+		}
 		uint64_t      sent = 0, number = 0;
 		Link::Vibrate shaken;
 		float    sum = 0.0f, most = 0.0f;
@@ -808,6 +886,12 @@ void LinkMain() {
 			if (too_small && !LinkImages(slots)) {
 				Log::WriteToConsoleAndLog("headset link: no images for the title's pictures; the headset app is not used\n");
 				break;
+			}
+			if (sound) { // (a title that asks is told headphones)
+				const bool worn = OpenXrHeadsetState() == HeadsetState::Worn;
+				if (worn != Audio::Headphones::g_headset) {
+					Audio::Headphones::SetHeadset(worn);
+				}
 			}
 			if (const auto shake = Shake(); shake.left != shaken.left || shake.right != shaken.right) {
 				shaken = shake;
@@ -852,6 +936,7 @@ void LinkMain() {
 			}
 		}
 		g.link->Hang();
+		sound.reset();
 		listener.join();
 		{
 			std::scoped_lock lock(g.mutex, g.input_mutex);

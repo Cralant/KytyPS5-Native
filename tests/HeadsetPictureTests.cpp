@@ -1,5 +1,6 @@
 // What a title gives the headset to show (libs/hmd2Picture.h), and where a flat picture goes in the eyes' image
 // (graphics/presentation/headsetLayout.h). The structures are those PPSA01317 passed (run of 2026-12-27).
+#include "libs/audioMix.h"
 #include "libs/headsetPad.h"
 #include "graphics/presentation/headsetLayout.h"
 #include "graphics/presentation/vrInput.h"
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
 #include <vector>
 
 using namespace Libs::Hmd2;
@@ -291,6 +293,33 @@ void Spread() {
 	CHECK(exact);
 }
 
+// The sound for the headset: the output's streams in turn, period after period.
+void Mix() {
+	Libs::Audio::StreamMixer        mixer;
+	std::vector<std::vector<float>> out;
+	int                             last_rate = 0;
+	const auto                      done      = [&](std::span<const float> s, int rate) { out.emplace_back(s.begin(), s.end()); last_rate = rate; };
+	const int                       a = 0, b = 0;
+	const std::vector<float>        stereo {0.25f, -0.25f, 0.5f, -0.5f};
+	std::vector<float>              eight(16, 0.0f);
+	eight[0] = 0.25f, eight[2] = 0.2f, eight[3] = 1.0f, eight[5] = 0.1f; // front left, centre, LFE, back right of the first sample
+	mixer.Add(&a, stereo.data(), 2, 2, 48000, done);
+	mixer.Add(&b, eight.data(), 2, 8, 48000, done);
+	CHECK(out.empty()); // the period is not over
+	mixer.Add(&a, stereo.data(), 2, 2, 48000, done);
+	CHECK(out.size() == 1 && out[0].size() == 4 && last_rate == 48000);
+	const auto near = [](float x, float y) { return std::abs(x - y) < 1e-4f; };
+	CHECK(near(out[0][0], 0.5f + 0.2f * 0.70711f) && near(out[0][1], -0.25f + 0.3f * 0.70711f) && near(out[0][2], 0.5f) && near(out[0][3], -0.5f));
+	mixer.Add(&b, stereo.data(), 2, 2, 44100, done); // another rate: a new period
+	CHECK(out.size() == 2 && near(out[1][0], 0.25f));
+	const std::vector<float> loud {0.9f, 0.9f}, mono {0.9f};
+	mixer.Clear();
+	mixer.Add(&a, loud.data(), 1, 2, 48000, done);
+	mixer.Add(&b, mono.data(), 1, 1, 48000, done);
+	mixer.Add(&a, loud.data(), 1, 2, 48000, done);
+	CHECK(out.size() == 3 && out[2].size() == 2 && near(out[2][0], 1.0f) && near(out[2][1], 1.0f)); // held at full scale
+}
+
 } // namespace
 
 int main() {
@@ -301,6 +330,7 @@ int main() {
 	HeadsetAsAPad();
 	Optics();
 	Spread();
+	Mix();
 	std::printf(g_failed == 0 ? "headset picture tests passed\n" : "headset picture tests: %d failed\n", g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

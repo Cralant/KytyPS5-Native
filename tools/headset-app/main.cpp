@@ -2,6 +2,8 @@
 // same source is meant for the headset itself). It receives coded pictures (headsetLink.h), decodes them with PyroWave
 // on the GPU and hands them to the runtime at the head pose they were drawn for; back go head, gaze and optics.
 //   headset-app [--connect host:port] [--record file] [--moves] [--eye <largest width>] [--bits <per pixel>] [--no-headset] [--dump file.bmp] [--seconds n]
+// The title's sound plays on this machine's usual output; [--speaker <part of a name>] picks another, [--no-sound] leaves it to the emulator's
+// machine. [--sound file.wav] keeps what came. With --no-headset nothing is heard: a stand-in output takes the sound at its pace.
 // --no-headset: no OpenXR; a made-up head turns slowly. For tests. With --moves it moves in one way at a time, 5 s each: turns
 // (yaw, pitch, roll: 12 degrees), then shifts (right, up, back: 10 cm), 2.5 s a swing; then the head is still while the gaze
 // jumps every 0.4 s, then while it circles once a second.
@@ -13,6 +15,8 @@
 
 #include "volk.h"
 #include "pyrowave.h"
+#define SDL_MAIN_HANDLED
+#include <SDL3/SDL.h>
 #define XR_USE_GRAPHICS_API_VULKAN
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
@@ -84,6 +88,121 @@ XrPosef Compose(const XrPosef& a, const XrPosef& b) {
 	        {a.position.x + p.x, a.position.y + p.y, a.position.z + p.z}};
 }
 
+// ---- Sound
+
+// Plays what comes with a short store against the network's uneven steps. The two machines' clocks differ a little: the
+// store's level says so, and the playing speed follows it by at most half a percent.
+struct Speaker {
+	static constexpr float TARGET_MS = 40;
+	SDL_AudioStream*     stream = nullptr;
+	uint32_t             rate   = 0;
+	float                level  = TARGET_MS; // ms waiting, smoothed
+	std::string          want;               // --speaker
+	std::string          file;               // --sound
+	std::vector<int16_t> kept;
+	bool                 silent = false; // --no-headset
+	bool                 off    = false; // --no-sound
+	bool                 failed = false; // no output could be opened: said to the emulator at the next greeting, which then plays the sound itself
+	SDL_AudioDeviceID    opened = 0;     // what Pick gave
+	double               looked = 0;     // when the outputs were looked through last
+	std::vector<float>   recent;         // ms waiting at the last pieces
+	int                  drop   = 0;     // pieces to leave out
+	std::mutex           mutex;          // the figures below
+	float                low = 1e9f, high = 0, loud = 0;
+	uint32_t             pieces = 0, gaps = 0, thrown = 0;
+
+	void Start() {
+		if (off) { return; }
+		if (silent) { SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy"); }
+		if (!SDL_Init(SDL_INIT_AUDIO)) { std::printf("no sound: %s\n", SDL_GetError()); off = true; }
+	}
+	// Whether this machine can play now. Before each greeting.
+	bool Ready() { return !off && ((stream != nullptr && !failed) || Open(rate != 0 ? rate : 48000)); }
+	// The output --speaker names, or the usual one.
+	SDL_AudioDeviceID Pick(bool say) {
+		int                n      = 0;
+		SDL_AudioDeviceID  device = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+		SDL_AudioDeviceID* all    = want.empty() ? nullptr : SDL_GetAudioPlaybackDevices(&n);
+		for (int i = 0; i < n; i++) {
+			const char* name = SDL_GetAudioDeviceName(all[i]);
+			if (name != nullptr && std::strstr(name, want.c_str()) != nullptr) { device = all[i]; }
+		}
+		if (say && !want.empty() && device == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
+			std::printf("no output is called '%s': the usual one is used. There are:\n", want.c_str());
+			for (int i = 0; i < n; i++) { std::printf("  %s\n", SDL_GetAudioDeviceName(all[i])); }
+		}
+		SDL_free(all);
+		looked = Now();
+		return device;
+	}
+	bool Open(uint32_t r) {
+		if (stream != nullptr) { SDL_DestroyAudioStream(stream); }
+		opened = Pick(true);
+		const SDL_AudioSpec spec {SDL_AUDIO_S16LE, 2, static_cast<int>(r)};
+		stream = SDL_OpenAudioDeviceStream(opened, &spec, nullptr, nullptr);
+		failed = stream == nullptr || !SDL_ResumeAudioStreamDevice(stream);
+		if (failed) { std::printf("no sound here, it stays on the emulator's machine: %s\n", SDL_GetError()); return false; }
+		const char* name = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream));
+		std::printf("sound: %u Hz on '%s'\n", r, name != nullptr ? name : "?");
+		rate = r;
+		Fill();
+		return true;
+	}
+	void Fill() { // the store, with silence
+		const std::vector<int16_t> silence(size_t(TARGET_MS * static_cast<float>(rate) / 1000) * 2);
+		SDL_PutAudioStreamData(stream, silence.data(), static_cast<int>(silence.size() * 2));
+		level = TARGET_MS;
+		drop  = 0;
+		recent.clear();
+	}
+	// False: it cannot be played here (any more).
+	bool Play(uint32_t r, const std::vector<int16_t>& stereo) {
+		if (off || r < 8000 || r > 192000) { return true; }
+		if (!want.empty() && Now() - looked > 2000 && Pick(false) != opened) { stream = (SDL_DestroyAudioStream(stream), nullptr); } // it has gone, or come back
+		if ((r != rate || stream == nullptr || failed) && !Open(r)) { return false; }
+		if (!file.empty() && kept.size() < size_t(rate) * 2 * 600) { kept.insert(kept.end(), stereo.begin(), stereo.end()); }
+		const float waiting = static_cast<float>(SDL_GetAudioStreamQueued(stream)) * 1000.0f / (4.0f * static_cast<float>(rate));
+		std::lock_guard lock(mutex);
+		pieces++;
+		low = std::min(low, waiting), high = std::max(high, waiting);
+		for (const int16_t v: stereo) { loud = std::max(loud, std::abs(static_cast<float>(v)) / 32768.0f); }
+		if (waiting < 1) { gaps++; SDL_ClearAudioStream(stream); Fill(); } // (a resampler keeps a few samples back)
+		else if (waiting > TARGET_MS + 150) { thrown++; SDL_ClearAudioStream(stream); Fill(); }
+		else if (drop > 0) { drop--; return true; }
+		else {
+			// What is always left waiting is only delay: after a hold-up on the way it is cut at once, not over half a minute.
+			const float piece = static_cast<float>(stereo.size() / 2) * 1000.0f / static_cast<float>(rate);
+			recent.push_back(waiting);
+			if (static_cast<float>(recent.size()) * piece >= 400) {
+				const float least = *std::min_element(recent.begin(), recent.end());
+				recent.clear();
+				if (least > TARGET_MS + 30) { drop = static_cast<int>((least - TARGET_MS) / piece); thrown++; level = TARGET_MS; }
+			}
+			level += (waiting - level) * 0.01f;
+			SDL_SetAudioStreamFrequencyRatio(stream, 1.0f + 0.005f * std::clamp((level - TARGET_MS) / TARGET_MS, -1.0f, 1.0f));
+		}
+		SDL_PutAudioStreamData(stream, stereo.data(), static_cast<int>(stereo.size() * 2));
+		return true;
+	}
+	void Say() {
+		std::lock_guard lock(mutex);
+		if (pieces == 0) { return; }
+		std::printf("      sound: %u pieces, %.0f to %.0f ms waiting (%.0f on average), %u gaps, %u times thrown away, loudest %.2f\n", pieces, low, high, level, gaps, thrown, loud);
+		low = 1e9f, high = loud = 0, pieces = gaps = thrown = 0;
+	}
+	void Keep() const {
+		if (file.empty() || kept.empty()) { return; }
+		if (FILE* f = std::fopen(file.c_str(), "wb")) {
+			const auto     bytes = static_cast<uint32_t>(kept.size() * 2);
+			const uint32_t head[11] {0x46464952u, 36 + bytes, 0x45564157u, 0x20746d66u, 16, 1u | 2u << 16u, rate, rate * 4, 4u | 16u << 16u, 0x61746164u, bytes};
+			std::fwrite(head, 1, sizeof(head), f);
+			std::fwrite(kept.data(), 2, kept.size(), f);
+			std::fclose(f);
+			std::printf("wrote %.1f s of sound to %s\n", static_cast<double>(kept.size()) / 2 / rate, file.c_str());
+		}
+	}
+};
+
 // ---- The wire
 
 struct Received {
@@ -104,9 +223,15 @@ struct Wire {
 	std::atomic_bool up {false};
 	std::atomic<float> shake_left {0}, shake_right {0}; // how the controllers shake now
 	std::atomic<uint32_t> shakes {0};
+	std::atomic<double> shake_at {0}; // the emulator says it at least twice a second
 	std::thread      thread;
+	Speaker          speaker; // the wire's thread, but for its figures
 
 	bool Send(Link::Kind kind, const void* data, uint32_t size) {
+		std::lock_guard lock(mutex);
+		return SendTo(socket, kind, data, size);
+	}
+	static bool SendTo(SOCKET to, Link::Kind kind, const void* data, uint32_t size) {
 		uint8_t      message[sizeof(Link::Header) + 256];
 		static_assert(sizeof(Link::State) <= 256);
 		Link::Header header;
@@ -114,9 +239,8 @@ struct Wire {
 		header.size = size;
 		std::memcpy(message, &header, sizeof(header));
 		std::memcpy(message + sizeof(header), data, size);
-		std::lock_guard lock(mutex);
-		const int       all = static_cast<int>(sizeof(header) + size);
-		return socket != INVALID_SOCKET && ::send(socket, reinterpret_cast<const char*>(message), all, 0) == all;
+		const int all = static_cast<int>(sizeof(header) + size);
+		return to != INVALID_SOCKET && ::send(to, reinterpret_cast<const char*>(message), all, 0) == all;
 	}
 	static bool Read(SOCKET s, void* to, size_t size) {
 		for (auto* p = static_cast<char*>(to); size != 0;) {
@@ -140,6 +264,14 @@ struct Wire {
 			s = INVALID_SOCKET;
 		} else {
 			setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
+			// The emulator sends something twice a second: silence means that it hangs or the way is cut.
+#ifdef _WIN32
+			const DWORD in = 6000, out = 1000;
+#else
+			const timeval in {6, 0}, out {1, 0};
+#endif
+			setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&in), sizeof(in));
+			setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&out), sizeof(out));
 		}
 		freeaddrinfo(found);
 		return s;
@@ -153,22 +285,34 @@ struct Wire {
 				std::this_thread::sleep_for(std::chrono::milliseconds(500));
 				continue;
 			}
+			hello.sound        = speaker.Ready() ? 1 : 0;
+			const bool greeted = SendTo(s, Link::Kind::Hello, &hello, sizeof(hello)); // before anyone else can send on it
 			{ std::lock_guard lock(mutex); socket = s; }
-			const bool greeted = Send(Link::Kind::Hello, &hello, sizeof(hello));
+			bool heard = false;
 			Received   in;
 			while (greeted && g_run) {
 				Link::Header header;
 				if (!Read(s, &header, sizeof(header))) { break; }
 				in.first = Now();
+				heard    = true;
 				if (header.magic == Link::MAGIC && header.version == Link::VERSION && header.kind == Link::Kind::Vibrate && header.size == sizeof(Link::Vibrate)) {
 					Link::Vibrate v;
 					if (!Read(s, &v, sizeof(v))) { break; }
-					shake_left = v.left, shake_right = v.right, shakes++;
+					shakes += v.left != shake_left || v.right != shake_right ? 1 : 0;
+					shake_left = v.left, shake_right = v.right, shake_at = Now();
+					continue;
+				}
+				if (header.magic == Link::MAGIC && header.version == Link::VERSION && header.kind == Link::Kind::Sound) {
+					Link::Sound sound;
+					if (header.size < sizeof(sound) || !Read(s, &sound, sizeof(sound)) || sound.frames > Link::MAX_SOUND_FRAMES || header.size != sizeof(sound) + size_t {sound.frames} * 4) { break; }
+					std::vector<int16_t> stereo(size_t {sound.frames} * 2);
+					if (!Read(s, stereo.data(), stereo.size() * 2)) { break; }
+					if (!speaker.Play(sound.rate, stereo)) { break; } // (the next greeting says so)
 					continue;
 				}
 				if (header.magic != Link::MAGIC || header.version != Link::VERSION || header.kind != Link::Kind::Picture ||
 				    header.size < sizeof(Link::Picture) || header.size > Link::MAX_MESSAGE) {
-					std::printf("the other end speaks another version of the link\n");
+					if (!told) { std::printf("the emulator speaks another version of the link (%u, this is %u)\n", unsigned {header.version}, unsigned {Link::VERSION}); std::fflush(stdout); told = true; }
 					break;
 				}
 				if (!Read(s, &in.info, sizeof(in.info))) { break; }
@@ -187,15 +331,18 @@ struct Wire {
 				std::swap(latest, in);
 				fresh = true;
 			}
-			std::lock_guard lock(mutex);
-			closesocket(s);
-			socket = INVALID_SOCKET;
+			{
+				std::lock_guard lock(mutex);
+				closesocket(s);
+				socket = INVALID_SOCKET;
+				latest.bits.clear(); // black
+				latest.tables.clear();
+				latest.info = {};
+				fresh = true;
+			}
 			shake_left = shake_right = 0;
 			if (up.exchange(false)) { std::printf("connection lost\n"); told = false; }
-			latest.bits.clear(); // black
-			latest.tables.clear();
-			latest.info = {};
-			fresh = true;
+			if (!heard && !told) { std::printf("waiting for the emulator at %s:%s\n", host.c_str(), port.c_str()); std::fflush(stdout); told = true; } // (a tunnel takes the call without one)
 			if (g_run) { std::this_thread::sleep_for(std::chrono::milliseconds(300)); }
 		}
 	}
@@ -651,6 +798,7 @@ struct Figures {
 			if (seen != 0) { std::printf("      eyes seen %3u %%, looking %+.0f to %+.0f degrees sideways, %+.0f to %+.0f up\n", seen * 100 / states, gaze[0], gaze[1], gaze[2], gaze[3]); }
 			else { std::printf("      eyes not seen: the title's sharp part stays in the middle\n"); }
 			if (!across.empty()) { std::printf("      detail where you look: %.0f %% of the title's finest sideways, %.0f %% up and down\n", Mid(across) * 100, Mid(along) * 100); }
+			wire_.speaker.Say();
 			std::fflush(stdout);
 		}
 		auto keep = std::move(sent);
@@ -943,7 +1091,8 @@ struct Headset {
 				running = true;
 			} else if (state == XR_SESSION_STATE_STOPPING) {
 				xrEndSession(session);
-				running = false;
+				running   = false;
+				last_worn = 0;
 			} else if (state == XR_SESSION_STATE_EXITING || state == XR_SESSION_STATE_LOSS_PENDING) {
 				over = true;
 			}
@@ -1071,6 +1220,7 @@ int main(int argc, char** argv) {
 		if (a == "--no-headset") { no_headset = true; continue; }
 		if (a == "--moves") { moves = true; continue; }
 		if (a == "--drive") { drive = true; continue; }
+		if (a == "--no-sound") { wire.speaker.off = true; continue; }
 		i++;
 		if (a == "--connect" && std::strchr(v, ':') != nullptr) { wire.host.assign(v, std::strchr(v, ':')); wire.port = std::strchr(v, ':') + 1; }
 		else if (a == "--eye") { eye_max = static_cast<uint32_t>(std::atoi(v)); }
@@ -1078,6 +1228,8 @@ int main(int argc, char** argv) {
 		else if (a == "--dump") { dump = v; }
 		else if (a == "--off" && std::sscanf(v, "%lf,%lf", &off_from, &off_to) == 2) {}
 		else if (a == "--record") { record = v; }
+		else if (a == "--speaker") { wire.speaker.want = v; }
+		else if (a == "--sound") { wire.speaker.file = v; }
 		else if (a == "--seconds") { seconds = std::atof(v); }
 		else { Die("unknown option " + a + " (see the head of main.cpp)"); }
 	}
@@ -1107,6 +1259,8 @@ int main(int argc, char** argv) {
 	wire.hello.eye_width = w, wire.hello.eye_height = h;
 	wire.hello.bits_per_pixel = static_cast<float>(bits);
 	wire.hello.picture_bytes  = 1600000; // 768 Mbit/s at 60
+	wire.speaker.silent = no_headset;
+	wire.speaker.Start();
 	std::snprintf(wire.hello.name, sizeof(wire.hello.name), "%s", no_headset ? "test" : headset.name.c_str());
 	std::printf("making %ux%u an eye, %.2f bits for each pixel of the title\n", w, h, bits);
 	Decoder decoder(gpu);
@@ -1196,7 +1350,13 @@ int main(int argc, char** argv) {
 			continue;
 		}
 		headset.Events();
-		if (!headset.running) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
+		if (!headset.running) { // stopped by the runtime, as when nobody wears it: the title is told that it is off
+			if (worn != 0) { worn = 0; std::printf("the headset has stopped\n"); std::fflush(stdout); }
+			(void)wire.Send(Link::Kind::State, &state, sizeof(state)); // (not worn, no controllers)
+			figures.Say(wire);
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			continue;
+		}
 		XrFrameState     frame {XR_TYPE_FRAME_STATE};
 		XrFrameWaitInfo  fw {XR_TYPE_FRAME_WAIT_INFO};
 		XrFrameBeginInfo fb {XR_TYPE_FRAME_BEGIN_INFO};
@@ -1205,7 +1365,8 @@ int main(int argc, char** argv) {
 		if (state.worn != worn) { worn = state.worn; std::printf("the headset is %s\n", worn != 0 ? "worn" : "not worn"); }
 		headset.Sit(frame.predictedDisplayTime, worn != 0);
 		headset.Read(frame.predictedDisplayTime, state);
-		headset.ShakeHands(wire.shake_left, wire.shake_right);
+		const bool shake = Now() - wire.shake_at < 2000;
+		headset.ShakeHands(shake ? wire.shake_left.load() : 0.0f, shake ? wire.shake_right.load() : 0.0f);
 		figures.Look(state);
 		if (wire.Send(Link::Kind::State, &state, sizeof(state))) { figures.Sent(sequence); }
 		headset.Check(xrBeginFrame(headset.session, &fb), "xrBeginFrame");
@@ -1253,6 +1414,7 @@ int main(int argc, char** argv) {
 	if (!dump.empty() && have) { decoder.Dump(dump.c_str()); }
 	g_run = false;
 	wire.Stop();
+	wire.speaker.Keep();
 	vkDeviceWaitIdle(gpu.device);
 	if (headset.instance != XR_NULL_HANDLE) { xrDestroyInstance(headset.instance); }
 	std::fflush(stdout);

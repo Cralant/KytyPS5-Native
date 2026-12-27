@@ -41,6 +41,8 @@ public:
 	virtual bool Send(int slot, Picture& picture, std::span<const uint16_t> tables, uint32_t bytes) = 0;
 	// From the thread that sends pictures.
 	virtual bool SendVibrate(const Vibrate& v) = 0;
+	// Stereo samples. From any thread; may wait for a picture that is on its way out.
+	virtual bool SendSound(uint32_t rate, std::span<const int16_t> stereo) = 0;
 	// Ends the connection; Listen and Send return.
 	virtual void Hang() = 0;
 	// Frees the images. Before the device goes.
