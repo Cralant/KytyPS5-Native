@@ -651,6 +651,33 @@ void VrrIsTold() {
 	CHECK(VideoOutGetEventId(&ev) == 16);
 	CHECK(VideoOutGetOutputStatusWithVrr(1, nullptr) == VIDEO_OUT_ERROR_INVALID_ADDRESS);
 }
+// Answers a console was measured to give.
+void Answers() {
+	g_case = "answers";
+	int   asked = 0;
+	World w {.cost = Even(12)};
+	w.at[100] = [&] {
+		asked++;
+		// The output options as the library initializes them are taken back, and so are cleared ones; any value of word 3; nothing else.
+		VideoOutOutputOptions options;
+		std::memset(&options, 0xee, sizeof(options));
+		CHECK(VideoOutInitializeOutputOptions(&options) == 0 && options.internalData[0] == 0x00FF0000u);
+		for (int i = 1; i < 16; i++) CHECK(options.internalData[i] == 0);
+		const auto supported = [&options] { return VideoOutIsOutputSupported(1, 15, &options, nullptr, 0); };
+		CHECK(supported() == 1);
+		options.internalData[3] = 0x12345678u;
+		CHECK(supported() == 1);
+		options.internalData[0] = 0;
+		CHECK(supported() == 1);
+		for (const int i: {0, 1, 2, 4, 15}) {
+			options                 = {};
+			options.internalData[i] = 1;
+			CHECK(supported() == VIDEO_OUT_ERROR_INVALID_OPTION);
+		}
+	};
+	(void)Play(w, PaceMode::Midway);
+	CHECK(asked == 1);
+}
 } // namespace
 
 int main() {
@@ -749,6 +776,7 @@ int main() {
 	VrrComesAndGoes();
 	VrrAndAClosedPort();
 	VrrIsTold();
+	Answers();
 	std::puts("VideoOutTitleTests: ok");
 	return 0;
 }

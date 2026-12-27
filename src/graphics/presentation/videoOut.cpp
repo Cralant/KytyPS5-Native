@@ -102,6 +102,8 @@ constexpr size_t   VIDEO_OUT_FLIP_QUEUE_SUBMIT_DEPTH                     = 2;
 constexpr int      VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX                   = 4;
 constexpr uint64_t VIDEO_OUT_OUTPUT_MODE_DEFAULT                        = 0x0000000000000001ULL;
 constexpr uint64_t VIDEO_OUT_OUTPUT_MODE_119_88HZ                       = 0x000000000000000FULL;
+// The first word of the output options as a console initializes them; the other 15 are 0.
+constexpr uint32_t VIDEO_OUT_OUTPUT_OPTIONS_INITIAL                     = 0x00FF0000u;
 constexpr uint64_t VIDEO_OUT_REFRESH_RATE_59_94HZ                       = 3;
 constexpr uint64_t VIDEO_OUT_REFRESH_RATE_119_88HZ                      = 13;
 constexpr int      VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED     = 0;
@@ -4123,8 +4125,11 @@ static int ValidateOutputConfig(int handle, uint64_t mode, const VideoOutOutputO
 	}
 
 	if (options != nullptr) {
-		for (auto v: options->internalData) {
-			if (v != 0) {
+		// The first word is the one sceVideoOutInitializeOutputOptions writes, or 0 (what Kyty wrote before, and a record a title only cleared); a console takes any
+		// value of word 3. What the other words are for is not known: nothing else is taken.
+		for (size_t i = 0; i < std::size(options->internalData); i++) {
+			const uint32_t v = options->internalData[i];
+			if (v != 0 && i != 3 && !(i == 0 && v == VIDEO_OUT_OUTPUT_OPTIONS_INITIAL)) {
 				return VIDEO_OUT_ERROR_INVALID_OPTION;
 			}
 		}
@@ -4146,6 +4151,7 @@ KYTY_SYSV_ABI int VideoOutInitializeOutputOptions(VideoOutOutputOptions* options
 	}
 
 	memset(options, 0, sizeof(VideoOutOutputOptions));
+	options->internalData[0] = VIDEO_OUT_OUTPUT_OPTIONS_INITIAL;
 
 	return OK;
 }
