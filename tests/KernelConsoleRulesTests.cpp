@@ -3,12 +3,15 @@
 //   kernel_console_rules_tests [part of a case's name]
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/singleton.h"
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "kernel/eventFlag.h"
 #include "kernel/pthread.h"
 #include "kernel/semaphore.h"
+#include "kernel/syncOnAddress.h"
 #include "libs/errno.h"
+#include "loader/runtimeLinker.h"
 #include "loader/symbolDatabase.h"
 
 #include <atomic>
@@ -26,6 +29,9 @@
 
 namespace Libs {
 void InitLibKernel_1(Loader::SymbolDatabase* symbols);
+}
+namespace Libs::LibKernel {
+void KernelPollPendingSignalsForCurrentThread();
 }
 
 namespace {
@@ -57,6 +63,10 @@ Handle Bits(uint64_t bits) {
 	Handle handle {};
 	std::memcpy(&handle, &bits, sizeof(bits));
 	return handle;
+}
+
+void Settle() {
+	std::this_thread::sleep_for(std::chrono::milliseconds(60));
 }
 
 // ---- Semaphores and event flags ----
@@ -371,6 +381,58 @@ void ZoneNow() {
 	}
 }
 
+// ---- Waits on an address ----
+
+struct GuestThread {
+	Pthread              thread = nullptr;
+	std::vector<uint8_t> stack  = std::vector<uint8_t>(1024 * 1024);
+
+	void Start(pthread_entry_func_t entry, void* arg) {
+		Common::Singleton<Loader::RuntimeLinker>::Instance();
+		PthreadAttr attr = nullptr;
+		Equal(PthreadAttrInit(&attr), OK, "thread attribute");
+		Equal(PthreadAttrSetstack(&attr, stack.data(), stack.size()), OK, "thread stack");
+		Equal(PthreadCreate(&thread, &attr, entry, arg, "LockTest"), OK, "create a thread");
+		Equal(PthreadAttrDestroy(&attr), OK, "destroy the attribute");
+	}
+	void Join() { Equal(PthreadJoin(thread, nullptr), OK, "join"); }
+};
+
+uint32_t g_left_word = 0;
+
+void KYTY_SYSV_ABI ExitInHandler(int /*signum*/, void* /*context*/) {
+	PthreadExit(nullptr);
+}
+
+void* KYTY_SYSV_ABI WaitForWord(void* /*arg*/) {
+	(void)SyncOnAddress::Wait32(&g_left_word, 0, nullptr, KernelPollPendingSignalsForCurrentThread);
+	return nullptr;
+}
+
+// A signal handler that ends its thread leaves the wait it interrupted without a wake or a timeout. Nothing of that wait may
+// stay behind: its place in the queue was on the stack that is gone.
+void WaitLeftByExit() {
+	const auto install = Export<int(KYTY_SYSV_ABI*)(int, void*)>("WkwEd3N7w0Y");
+	const auto raise   = Export<int(KYTY_SYSV_ABI*)(Pthread, int)>("il03nluKfMk");
+	Equal(install(30, reinterpret_cast<void*>(ExitInHandler)), OK, "install the handler");
+	GuestThread gone;
+	gone.Start(WaitForWord, nullptr);
+	while (!SyncOnAddress::HasWaiters(&g_left_word)) {
+		std::this_thread::yield();
+	}
+	Settle();
+	Equal(raise(gone.thread, 30), OK, "raise");
+	gone.Join();
+	std::memset(gone.stack.data(), 0xff, gone.stack.size());
+	Check(!SyncOnAddress::HasWaiters(&g_left_word), "nobody waits there");
+	Equal(SyncOnAddress::Wake(&g_left_word, 1), 0, "and nobody is woken");
+	std::thread next([] { Equal(SyncOnAddress::Wait32(&g_left_word, 0, nullptr), OK, "the next wait"); });
+	while (SyncOnAddress::Wake(&g_left_word, 1) == 0) {
+		std::this_thread::yield();
+	}
+	next.join();
+}
+
 struct Case {
 	const char* name;
 	void (*run)();
@@ -395,6 +457,7 @@ const Case kCases[] = {
     {"zone_south", ZoneSouthAndNone, nullptr},
     {"zone_without_daylight", ZoneWithoutDaylight, nullptr},
     {"zone_now", ZoneNow, nullptr},
+    {"wait_left_by_exit", WaitLeftByExit, nullptr},
 };
 
 int RunChild(const Case& c) {

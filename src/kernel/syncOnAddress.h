@@ -23,10 +23,16 @@ int Wait64(volatile uint64_t* address, uint64_t expected, std::chrono::nanosecon
            signal_poll_func_t signal_poll = nullptr);
 // How many threads it woke, or a negative error.
 int Wake(volatile void* address, int32_t count);
-// True when a thread may be sleeping in Wait32/Wait64 on `address` (or an address sharing its
-// counter): a store made before this call is seen by any waiter that is not counted yet, so a caller
-// that publishes a value and finds no waiter can skip the wake syscall.
+// After a store Kyty made for the GPU (a label), which no title call follows: wakes every wait in the 32-bit word at
+// `address`. Costs a fence and a load when nobody waits there: a wait that is not counted yet sees the store.
+void WakeStoredWord(volatile void* address);
+
+// True while a thread waits on `address` or on one that shares its queue.
 bool HasWaiters(volatile void* address);
+
+// The calling thread ends and may be in a wait: a guest signal's handler that calls scePthreadExit leaves it by neither a
+// wake nor a timeout, and its place in the queue is on the stack that goes.
+void LeaveWaits();
 
 } // namespace Libs::LibKernel::SyncOnAddress
 

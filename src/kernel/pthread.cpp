@@ -14,6 +14,7 @@
 #include "common/threads.h"
 #include "common/timer.h"
 #include "kernel/memory.h"
+#include "kernel/syncOnAddress.h"
 #include "libs/errno.h"
 #include "libs/hostZone.h"
 #include "libs/libs.h"
@@ -3969,6 +3970,7 @@ int PthreadGetCurrentPriorityForKernel() {
 static void CleanupThread(void* arg) {
 	auto* thread = static_cast<Pthread>(arg);
 
+	SyncOnAddress::LeaveWaits(); // (canceled in one)
 	LibcInternalExt::RunThreadAtexitDestructors();
 
 	auto thread_dtors = g_pthread_context->GetThreadDtors();
@@ -4416,6 +4418,8 @@ void KYTY_SYSV_ABI PthreadTestcancel() {
 
 void KYTY_SYSV_ABI PthreadExit(void* value) {
 	PRINT_NAME();
+
+	SyncOnAddress::LeaveWaits(); // (called by a signal handler that interrupted one)
 
 #if defined(__x86_64__) || defined(_M_X64)
 	if (g_guest_entry_return_rsp != 0) {

@@ -10,6 +10,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+
 namespace {
 
 using Libs::LibKernel::SyncOnAddress::Wait32;
@@ -85,6 +89,86 @@ void TestByteAndHalfwordWaits() {
   (void)Wake(bytes + 1, INT_MAX);
   waiter.join();
   Check(result.load() == OK, "the byte wait ends with OK");
+}
+
+// Four bytes of one word with a waiter each: a wake of one goes to its own waiter, never to a neighbour's.
+void TestBytesOfOneWord() {
+  using Libs::LibKernel::SyncOnAddress::Wait8;
+  alignas(uint32_t) uint8_t bytes[4] = {};
+  std::atomic<int> returned[4] = {};
+  std::vector<std::thread> waiters;
+  for (int i = 0; i < 4; i++) {
+    waiters.emplace_back([&, i] {
+      uint32_t timeout = 5000000;
+      Check(Wait8(bytes + i, 0, &timeout) == OK, "each byte's waiter is woken");
+      returned[i].store(1);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  for (const int i : {3, 1, 2, 0}) {
+    while (Wake(bytes + i, 1) == 0) {
+      Check(std::chrono::steady_clock::now() < deadline, "a wake of one finds the byte's own waiter");
+      std::this_thread::yield();
+    }
+    while (returned[i].load() == 0) {
+      Check(std::chrono::steady_clock::now() < deadline, "the thread that was meant wakes");
+      std::this_thread::yield();
+    }
+    Check(Wake(bytes + i, INT_MAX) == 0, "and nobody else waits there");
+  }
+  for (auto &waiter : waiters) {
+    waiter.join();
+  }
+}
+
+// Only the upper half of a 64-bit value changes, each time with one wake: a wait that misses it runs into its timeout.
+// Two threads hand each other the turn, so that the change comes at every moment of the other's way to sleep.
+void TestUpperHalfIsNotMissed() {
+  constexpr uint64_t ROUNDS = 200000;
+  alignas(64) uint64_t words[2][8] = {};
+  const auto wait_for = [&](uint64_t *word, uint64_t old) {
+    while (std::atomic_ref<uint64_t>(*word).load(std::memory_order_acquire) == old) {
+      uint32_t timeout = 5000000;
+      Check(Wait64(word, old, &timeout) != Libs::LibKernel::KERNEL_ERROR_ETIMEDOUT, "a change of the upper half is missed");
+    }
+  };
+  const auto turn = [](uint64_t *word, uint64_t round) {
+    Store(word, round << 32u);
+    (void)Wake(word, 1);
+  };
+  std::thread other([&] {
+    for (uint64_t i = 1; i <= ROUNDS; i++) {
+      wait_for(words[0], (i - 1) << 32u);
+      turn(words[1], i);
+    }
+  });
+  for (uint64_t i = 1; i <= ROUNDS; i++) {
+    turn(words[0], i);
+    wait_for(words[1], (i - 1) << 32u);
+  }
+  other.join();
+}
+
+// A store made for the GPU wakes whoever waits in its word.
+void TestStoredWord() {
+  using Libs::LibKernel::SyncOnAddress::WakeStoredWord;
+  uint32_t words[2] = {};
+  std::atomic<bool> finished{false};
+  std::thread waiter([&] {
+    uint32_t timeout = 5000000;
+    Check(Wait32(&words[1], 0, &timeout) == OK, "the stored word's waiter is woken");
+    finished.store(true);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  WakeStoredWord(&words[0]);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  Check(!finished.load(), "the word before it does not matter");
+  while (!finished.load()) {
+    WakeStoredWord(&words[1]);
+    std::this_thread::yield();
+  }
+  waiter.join();
 }
 
 void TestWakeCountsWaiters() {
@@ -350,10 +434,16 @@ void TestWakeZeroIsNoOp() {
 } // namespace
 
 int main() {
+#if defined(__linux__)
+  alarm(60); // a lost wake ends the test, not the build's patience
+#endif
   TestInvalidAddress();
   TestMismatchReturnsImmediately();
   TestTimeout();
   TestByteAndHalfwordWaits();
+  TestBytesOfOneWord();
+  TestUpperHalfIsNotMissed();
+  TestStoredWord();
   TestWakeCountsWaiters();
   TestValueChangeAndWake();
   TestNanosecondTimeout();

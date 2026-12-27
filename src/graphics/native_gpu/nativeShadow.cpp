@@ -60,7 +60,6 @@
 #include <tuple>
 #include <unordered_set>
 #if defined(__linux__)
-#include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -13790,16 +13789,9 @@ private:
 		}
 	}
 
-	// sync-on-address sleeps in FUTEX_WAIT on a label's word. A store alone, the GPU's or the CPU's,
-	// does not wake it; the 10 ms poll would, but the waiter returns as soon as it is woken and then
-	// reads. Most labels have no sleeper: skip the syscall then (~20k per second in ASTRO BOT).
-	static void WakeAddress(uint64_t addr) {
-		if (LibKernel::SyncOnAddress::HasWaiters(reinterpret_cast<void*>(addr))) {
-#if defined(__linux__)
-			syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE_PRIVATE, 0x7fffffff, nullptr, nullptr, 0);
-#endif
-		}
-	}
+	// A thread in sceKernelSyncOnAddressWait on a label sleeps until it is woken: the store alone, the GPU's or the CPU's,
+	// does not do it. Most labels have no sleeper (a title stores ~20k a second): that costs next to nothing.
+	static void WakeAddress(uint64_t addr) { LibKernel::SyncOnAddress::WakeStoredWord(reinterpret_cast<void*>(addr)); }
 
 	void Run(Entry& e) {
 		const TrackerPoint& p = e.point;
