@@ -68,8 +68,9 @@ void TestAbsentQuery(HttpUriParse parse) {
   size_t required = 0;
   CHECK(parse(nullptr, url, nullptr, &required, 0) == 0);
 
+  // Four parts are absent (user, password, query, fragment): one byte each.
   const size_t expected_required =
-      sizeof("http") + sizeof("example.com") + sizeof("/path") + 1;
+      sizeof("http") + sizeof("example.com") + sizeof("/path") + 4;
   CHECK(required == expected_required);
 
   std::array<char, 64> pool{};
@@ -88,9 +89,9 @@ void TestEmptyUri(HttpUriParse parse) {
   constexpr char url[] = "";
   size_t required = 0;
   CHECK(parse(nullptr, url, nullptr, &required, 0) == 0);
-  CHECK(required == 4);
+  CHECK(required == 7);
 
-  std::array<char, 4> pool{};
+  std::array<char, 7> pool{};
   SceHttpUriElement out{};
   size_t parsed_required = 0;
   CHECK(parse(&out, url, pool.data(), &parsed_required, required) == 0);
@@ -163,6 +164,104 @@ void TestBuildHonoursOption(HttpUriParse parse, HttpUriBuild build) {
   CHECK(BuildWith(build, element, 0) == url);
 }
 
+struct Parsed {
+  int result = 0;
+  size_t require = 0;
+  std::array<char, 256> pool{};
+  SceHttpUriElement element{};
+};
+
+Parsed Parse(HttpUriParse parse, const char *url) {
+  Parsed p;
+  p.result = parse(&p.element, url, p.pool.data(), &p.require, p.pool.size());
+  return p;
+}
+
+bool Is(const Parsed &p, const char *scheme, const char *user,
+        const char *password, const char *host, int port, const char *path,
+        const char *query, const char *fragment) {
+  const auto &e = p.element;
+  return p.result == 0 && std::strcmp(e.scheme, scheme) == 0 &&
+         std::strcmp(e.username, user) == 0 &&
+         std::strcmp(e.password, password) == 0 &&
+         std::strcmp(e.hostname, host) == 0 && e.port == port &&
+         std::strcmp(e.path, path) == 0 && std::strcmp(e.query, query) == 0 &&
+         std::strcmp(e.fragment, fragment) == 0;
+}
+
+// Sizes a PS5 asked for in a payload process: the first 11.60 (xXPBSXx, AnyPS5
+// PR 28769), the others 13.60 (orezraey, PR 9058).
+void TestRequiredSizes(HttpUriParse parse) {
+  const auto size = [parse](const char *url) {
+    size_t required = 0;
+    CHECK(parse(nullptr, url, nullptr, &required, 0) == 0);
+    return required;
+  };
+  CHECK(size("http://user@host:81/p?q#f") == 25);
+  CHECK(size("HTTP://Example.com/") == 0x17);
+  CHECK(size("example.com/a") == 0x14);
+  CHECK(size("/path/only?q") == 0x13);
+  CHECK(size("//host/x") == 0xd);
+}
+
+// Parts a PS5 found (13.60, a payload process, orezraey, AnyPS5 PR 9058).
+void TestParts(HttpUriParse parse, HttpUriBuild build) {
+  CHECK(Is(Parse(parse, "https://example.com/"), "https", "", "", "example.com",
+           443, "/", "", ""));
+  CHECK(Is(Parse(parse, "HTTP://example.com"), "HTTP", "", "", "example.com",
+           80, "", "", ""));
+  CHECK(Is(Parse(parse, "httpsx://h/"), "httpsx", "", "", "h", 443, "/", "", ""));
+  CHECK(Is(Parse(parse, "ftp://h:/"), "ftp", "", "", "h", 0, "/", "", ""));
+  CHECK(Is(Parse(parse, "http://h:/"), "http", "", "", "h", 80, "/", "", ""));
+  CHECK(Is(Parse(parse, "not a url"), "", "", "", "not", 0, " a url", "", ""));
+  CHECK(Is(Parse(parse, "http://bad host/"), "http", "", "", "bad", 80, " host/",
+           "", ""));
+  CHECK(Is(Parse(parse, "http://u@h@i/"), "http", "u", "", "h", 80, "@i/", "",
+           ""));
+  CHECK(Is(Parse(parse, "http://h:65536/"), "http", "", "", "h", 0, "/", "", ""));
+  constexpr int InvalidUrl = static_cast<int>(0x80433060u);
+  for (const char *url : {"http://h:65537/", "http://h:123456/", "http://h:8a/",
+                          "http://h:80?q", "http://[::1/"}) {
+    CHECK(Parse(parse, url).result == InvalidUrl);
+  }
+  CHECK(Is(Parse(parse, "-x://h/"), "-x", "", "", "h", 0, "/", "", ""));
+  CHECK(Is(Parse(parse, "-a/b"), "", "", "", "-a", 0, "/b", "", ""));
+  CHECK(Is(Parse(parse, "mailto:x"), "mailto", "", "", "x", 0, "", "", ""));
+  CHECK(Is(Parse(parse, "http://user:pa:ss@h/"), "http", "user", "pa:ss", "h",
+           80, "/", "", ""));
+  CHECK(Is(Parse(parse, "/path/only?q"), "", "", "", "", 0, "/path/only", "?q",
+           ""));
+  CHECK(Parse(parse, "mailto:x").element.opaque == 1);
+  CHECK(Parse(parse, "example.com/a").element.opaque == 1);
+  CHECK(Parse(parse, "//host/x").element.opaque == 0);
+
+  // What was parsed is built again as it was, without the port nobody named.
+  for (const char *url :
+       {"https://example.com/a?b#c", "http://example.com:8080", "mailto:a@b",
+        "mailto:x", "example.com/x", "not a url", "//h/p", "", "file:///x"}) {
+    CHECK(BuildWith(build, Parse(parse, url).element, 0xff) == url);
+  }
+}
+
+// A pool that is too small: an error, and the size stays the caller's (a PS5,
+// 11.60, xXPBSXx, AnyPS5 PR 28769; it also writes the parts that fit).
+void TestSmallPool(HttpUriParse parse) {
+  constexpr char url[] = "http://user@host:81/p?q#f"; // 5 + 5 + 1 + 5 + 3 + 3 + 3
+  std::array<char, 32> pool{};
+  for (const size_t size : {size_t{0}, size_t{1}, size_t{8}, size_t{24}}) {
+    SceHttpUriElement out{};
+    size_t required = 0xabab;
+    pool.fill('x');
+    CHECK(parse(&out, url, pool.data(), &required, size) ==
+          static_cast<int>(0x80431022u));
+    CHECK(required == 0xabab);
+    CHECK(pool[size] == 'x');
+  }
+  SceHttpUriElement out{};
+  size_t required = 0;
+  CHECK(parse(&out, url, pool.data(), &required, 25) == 0 && required == 25);
+}
+
 // Cyberpunk 2077 (PPSA03974) creates a template with a NULL user agent.
 void TestTemplateWithoutUserAgent() {
   using namespace Libs::Network;
@@ -188,6 +287,9 @@ int main() {
   TestAbsentQuery(parse);
   TestEmptyUri(parse);
   TestPresentQuery(parse);
+  TestRequiredSizes(parse);
+  TestParts(parse, build);
+  TestSmallPool(parse);
   TestTemplateWithoutUserAgent();
   return failures == 0 ? 0 : 1;
 }

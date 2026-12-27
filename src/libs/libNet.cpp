@@ -25,6 +25,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Libs {
@@ -340,57 +341,139 @@ struct SceHttpUriElement {
 };
 
 struct UriPart {
-	const char* begin = nullptr;
+	const char* begin = nullptr; // nullptr: the text has no such part
 	size_t      len   = 0;
+};
+
+// What sceHttpUriParse finds in a text. A part the text does not have is empty.
+struct UriPieces {
+	UriPart  scheme;
+	UriPart  username;
+	UriPart  password;
+	UriPart  hostname;
+	UriPart  path;
+	UriPart  query;    // with its '?'
+	UriPart  fragment; // with its '#'
+	uint16_t port   = 0;
+	bool     opaque = true; // no "//"
 };
 
 static bool IsUriSchemeChar(char c, bool first) {
 	const auto ch = static_cast<unsigned char>(c);
-	return first ? std::isalpha(ch) != 0
-	             : (std::isalnum(ch) != 0 || c == '+' || c == '-' || c == '.');
+	return std::isalpha(ch) != 0 || c == '+' || c == '-' || c == '.' || (!first && std::isdigit(ch) != 0);
+}
+
+static bool IsUriHostChar(char c, bool first) {
+	return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '-' || c == '_' || (c == '.' && !first);
+}
+
+// RFC 3986, userinfo
+static bool IsUriUserChar(char c) {
+	return c != '\0' && (std::isalnum(static_cast<unsigned char>(c)) != 0 || std::strchr("-._~!$&'()*+,;=:%", c) != nullptr);
+}
+
+// The port a scheme stands for; the console looks at the scheme's first letters only (httpsx: 443).
+static uint16_t DefaultUriPort(std::string_view scheme) {
+	const auto starts_with = [scheme](std::string_view word) {
+		return scheme.size() >= word.size() &&
+		       std::equal(word.begin(), word.end(), scheme.begin(), [](char w, char c) { return w == (c >= 'A' && c <= 'Z' ? c + 32 : c); });
+	};
+	return starts_with("https") ? 443 : starts_with("http") ? 80 : 0;
+}
+
+// Splits a text as a PS5 does (13.60, a payload process: orezraey's measurements, AnyPS5 PR 9058). Scheme and "//" may both be missing; what
+// follows is a user, a host and a port in any case (mailto:a@b has the user a), and the first byte that cannot be in a host name starts the
+// path, so "not a url" is the host "not" and the path " a url".
+// Not followed: the console takes "/./" and "/../" out of the path and the brackets off an IPv6 host; both stay here.
+static bool SplitUri(const char* text, UriPieces* uri) {
+	const char* cursor = text;
+
+	if (IsUriSchemeChar(*cursor, true)) {
+		const char* end = cursor;
+		while (IsUriSchemeChar(*end, false)) {
+			end++;
+		}
+		if (*end == ':') {
+			uri->scheme = {cursor, static_cast<size_t>(end - cursor)};
+			cursor      = end + 1;
+		}
+	}
+
+	if (cursor[0] == '/' && cursor[1] == '/') {
+		uri->opaque = false;
+		cursor += 2;
+	}
+
+	const char* user_end = cursor;
+	while (IsUriUserChar(*user_end)) {
+		user_end++;
+	}
+	if (*user_end == '@') {
+		const auto* colon = static_cast<const char*>(std::memchr(cursor, ':', static_cast<size_t>(user_end - cursor)));
+		uri->username     = {cursor, static_cast<size_t>((colon != nullptr ? colon : user_end) - cursor)};
+		if (colon != nullptr) {
+			uri->password = {colon + 1, static_cast<size_t>(user_end - colon - 1)};
+		}
+		cursor = user_end + 1;
+	}
+
+	const char* host = cursor;
+	if (*cursor == '[') {
+		while (*cursor != '\0' && *cursor != ']' && *cursor != '/' && *cursor != '?' && *cursor != '#') {
+			cursor++;
+		}
+		if (*cursor != ']') {
+			return false;
+		}
+		cursor++;
+	} else {
+		while (IsUriHostChar(*cursor, cursor == host)) {
+			cursor++;
+		}
+	}
+	if (cursor != host) {
+		uri->hostname = {host, static_cast<size_t>(cursor - host)};
+	}
+
+	uri->port = DefaultUriPort({uri->scheme.begin != nullptr ? uri->scheme.begin : "", uri->scheme.len});
+	if (*cursor == ':') {
+		// At most five digits up to a '/' or the end; 65536 is taken and becomes 0; none is the default.
+		const char* digits = ++cursor;
+		uint32_t    port   = 0;
+		while (std::isdigit(static_cast<unsigned char>(*cursor)) != 0 && cursor - digits < 5) {
+			port = port * 10u + static_cast<uint32_t>(*cursor++ - '0');
+		}
+		if ((*cursor != '/' && *cursor != '\0') || port > 65536u) {
+			return false;
+		}
+		if (cursor != digits) {
+			uri->port = static_cast<uint16_t>(port);
+		}
+	}
+
+	const auto part_until = [&cursor](const char* ends) {
+		const char* begin = cursor;
+		while (*cursor != '\0' && std::strchr(ends, *cursor) == nullptr) {
+			cursor++;
+		}
+		return cursor != begin ? UriPart {begin, static_cast<size_t>(cursor - begin)} : UriPart {};
+	};
+	uri->path = part_until("?#");
+	if (*cursor == '?') {
+		uri->query = part_until("#");
+	}
+	uri->fragment = part_until("");
+	return true;
 }
 
 static char* CopyUriPart(char*& dst, const UriPart& part) {
-	if (part.begin == nullptr) {
-		return nullptr;
-	}
-
 	auto* out = dst;
-	std::memcpy(out, part.begin, part.len);
+	if (part.len != 0) {
+		std::memcpy(out, part.begin, part.len);
+	}
 	out[part.len] = '\0';
 	dst += part.len + 1;
 	return out;
-}
-
-static int ParseEmptyUri(SceHttpUriElement* out, void* pool, size_t* require, size_t prepare) {
-	constexpr size_t needed = 4;
-
-	if (require != nullptr) {
-		*require = needed;
-	}
-
-	if (out != nullptr) {
-		std::memset(out, 0, sizeof(*out));
-		out->opaque = 1;
-	}
-
-	if (out != nullptr && pool != nullptr) {
-		if (prepare != 0 && prepare < needed) {
-			return HTTP_ERROR_OUT_OF_MEMORY;
-		}
-
-		auto* dst        = static_cast<char*>(pool);
-		out->scheme      = dst++;
-		out->hostname    = dst++;
-		out->path        = dst++;
-		out->query       = dst;
-		out->scheme[0]   = '\0';
-		out->hostname[0] = '\0';
-		out->path[0]     = '\0';
-		out->query[0]    = '\0';
-	}
-
-	return 0;
 }
 
 static int KYTY_SYSV_ABI HttpUriParse(SceHttpUriElement* out, const char* src_url, void* pool,
@@ -411,145 +494,18 @@ static int KYTY_SYSV_ABI HttpUriParse(SceHttpUriElement* out, const char* src_ur
 		return HTTP_ERROR_INVALID_VALUE;
 	}
 
-	if (src_url[0] == '\0') {
-		return ParseEmptyUri(out, pool, require, prepare);
-	}
-
-	UriPart  scheme {};
-	UriPart  username {};
-	UriPart  password {};
-	UriPart  hostname {};
-	UriPart  path {};
-	UriPart  query {};
-	UriPart  fragment {};
-	auto     opaque = false;
-	uint16_t port   = 0;
-
-	const char* cursor = src_url;
-	if (!IsUriSchemeChar(*cursor, true)) {
+	UriPieces uri;
+	if (!SplitUri(src_url, &uri)) {
 		return HTTP_ERROR_INVALID_URL;
 	}
 
-	while (*cursor != '\0' && *cursor != ':') {
-		if (!IsUriSchemeChar(*cursor, false)) {
-			return HTTP_ERROR_INVALID_URL;
-		}
-		cursor++;
-	}
-
-	if (*cursor != ':') {
-		return HTTP_ERROR_INVALID_URL;
-	}
-
-	scheme = {src_url, static_cast<size_t>(cursor - src_url)};
-	cursor++;
-
-	if (cursor[0] == '/' && cursor[1] == '/') {
-		cursor += 2;
-		const char* authority     = cursor;
-		const char* authority_end = authority;
-		while (*authority_end != '\0' && *authority_end != '/' && *authority_end != '?' &&
-		       *authority_end != '#') {
-			authority_end++;
-		}
-
-		const char* host_begin = authority;
-		for (const char* p = authority; p < authority_end; p++) {
-			if (*p == '@') {
-				const char* colon = static_cast<const char*>(
-				    std::memchr(authority, ':', static_cast<size_t>(p - authority)));
-				if (colon != nullptr) {
-					username = {authority, static_cast<size_t>(colon - authority)};
-					password = {colon + 1, static_cast<size_t>(p - colon - 1)};
-				} else {
-					username = {authority, static_cast<size_t>(p - authority)};
-				}
-				host_begin = p + 1;
-			}
-		}
-
-		const char* host_end   = authority_end;
-		const char* port_begin = nullptr;
-		if (host_begin < authority_end && *host_begin == '[') {
-			const char* close = static_cast<const char*>(
-			    std::memchr(host_begin, ']', static_cast<size_t>(authority_end - host_begin)));
-			if (close == nullptr) {
-				return HTTP_ERROR_INVALID_URL;
-			}
-			host_end = close + 1;
-			if (host_end < authority_end && *host_end == ':') {
-				port_begin = host_end + 1;
-			}
-		} else {
-			for (const char* p = host_begin; p < authority_end; p++) {
-				if (*p == ':') {
-					host_end   = p;
-					port_begin = p + 1;
-					break;
-				}
-			}
-		}
-
-		if (host_begin < host_end) {
-			hostname = {host_begin, static_cast<size_t>(host_end - host_begin)};
-		}
-
-		if (port_begin != nullptr) {
-			if (port_begin == authority_end) {
-				return HTTP_ERROR_INVALID_URL;
-			}
-
-			uint32_t port_value = 0;
-			for (const char* p = port_begin; p < authority_end; p++) {
-				if (std::isdigit(static_cast<unsigned char>(*p)) == 0) {
-					return HTTP_ERROR_INVALID_URL;
-				}
-				port_value = port_value * 10u + static_cast<uint32_t>(*p - '0');
-				if (port_value > 65535u) {
-					return HTTP_ERROR_INVALID_URL;
-				}
-			}
-			port = static_cast<uint16_t>(port_value);
-		}
-
-		cursor = authority_end;
-	} else {
-		opaque = true;
-	}
-
-	const char* path_begin = cursor;
-	while (*cursor != '\0' && *cursor != '?' && *cursor != '#') {
-		cursor++;
-	}
-	if (cursor > path_begin) {
-		path = {path_begin, static_cast<size_t>(cursor - path_begin)};
-	}
-
-	if (*cursor == '?') {
-		const char* query_begin = cursor;
-		cursor++;
-		while (*cursor != '\0' && *cursor != '#') {
-			cursor++;
-		}
-		query = {query_begin, static_cast<size_t>(cursor - query_begin)};
-	}
-
-	if (*cursor == '#') {
-		const char* fragment_begin = cursor;
-		while (*cursor != '\0') {
-			cursor++;
-		}
-		fragment = {fragment_begin, static_cast<size_t>(cursor - fragment_begin)};
-	}
-
+	// Every part has its place in the pool, an absent one the byte of its end.
 	size_t needed = 0;
-	for (const auto& part: {scheme, username, password, hostname, path, query, fragment}) {
-		if (part.begin != nullptr) {
-			needed += part.len + 1;
-		}
+	for (const auto& part: {uri.scheme, uri.username, uri.password, uri.hostname, uri.path, uri.query, uri.fragment}) {
+		needed += part.len + 1;
 	}
-	if (query.begin == nullptr) {
-		needed += 1;
+	if (pool != nullptr && prepare < needed) {
+		return HTTP_ERROR_OUT_OF_MEMORY; // require keeps its value, as on a PS5
 	}
 
 	if (require != nullptr) {
@@ -558,28 +514,19 @@ static int KYTY_SYSV_ABI HttpUriParse(SceHttpUriElement* out, const char* src_ur
 
 	if (out != nullptr) {
 		std::memset(out, 0, sizeof(*out));
-		out->opaque = opaque ? 1 : 0;
-		out->port   = port;
+		out->opaque = uri.opaque ? 1 : 0;
+		out->port   = uri.port;
 	}
 
 	if (out != nullptr && pool != nullptr) {
-		if (prepare != 0 && prepare < needed) {
-			return HTTP_ERROR_OUT_OF_MEMORY;
-		}
-
 		auto* dst     = static_cast<char*>(pool);
-		out->scheme   = CopyUriPart(dst, scheme);
-		out->username = CopyUriPart(dst, username);
-		out->password = CopyUriPart(dst, password);
-		out->hostname = CopyUriPart(dst, hostname);
-		out->path     = CopyUriPart(dst, path);
-		if (query.begin == nullptr) {
-			out->query    = dst++;
-			out->query[0] = '\0';
-		} else {
-			out->query = CopyUriPart(dst, query);
-		}
-		out->fragment = CopyUriPart(dst, fragment);
+		out->scheme   = CopyUriPart(dst, uri.scheme);
+		out->username = CopyUriPart(dst, uri.username);
+		out->password = CopyUriPart(dst, uri.password);
+		out->hostname = CopyUriPart(dst, uri.hostname);
+		out->path     = CopyUriPart(dst, uri.path);
+		out->query    = CopyUriPart(dst, uri.query);
+		out->fragment = CopyUriPart(dst, uri.fragment);
 	}
 
 	return 0;
@@ -672,12 +619,14 @@ static int KYTY_SYSV_ABI HttpUriBuild(char* out, size_t* require, size_t prepare
 
 	// No component bits preserves the legacy full-URI build.
 	const uint32_t parts         = (option & BUILD_WITH_ALL) == 0 ? BUILD_WITH_ALL : option;
+	const auto     present       = [](const char* part) { return part != nullptr && part[0] != '\0'; };
 	const bool     hierarchical  = src_element->opaque == 0 && src_element->hostname != nullptr;
-	const bool     with_hostname = (parts & BUILD_WITH_HOSTNAME) != 0 && hierarchical;
+	const bool     has_host      = hierarchical || present(src_element->hostname);
+	const bool     with_hostname = (parts & BUILD_WITH_HOSTNAME) != 0 && has_host;
 
 	std::string uri;
 	if ((parts & BUILD_WITH_SCHEME) != 0) {
-		if (src_element->scheme != nullptr) {
+		if (present(src_element->scheme)) {
 			uri.append(src_element->scheme);
 			uri.push_back(':');
 		}
@@ -687,8 +636,8 @@ static int KYTY_SYSV_ABI HttpUriBuild(char* out, size_t* require, size_t prepare
 		}
 	}
 
-	const bool with_username = (parts & BUILD_WITH_USERNAME) != 0 && src_element->username != nullptr;
-	const bool with_password = (parts & BUILD_WITH_PASSWORD) != 0 && src_element->password != nullptr;
+	const bool with_username = (parts & BUILD_WITH_USERNAME) != 0 && present(src_element->username);
+	const bool with_password = (parts & BUILD_WITH_PASSWORD) != 0 && present(src_element->password);
 	if (with_username) {
 		uri.append(src_element->username);
 	}
@@ -704,7 +653,9 @@ static int KYTY_SYSV_ABI HttpUriBuild(char* out, size_t* require, size_t prepare
 		}
 		uri.append(src_element->hostname);
 	}
-	if ((parts & BUILD_WITH_PORT) != 0 && hierarchical && src_element->port != 0) {
+	// sceHttpUriParse fills in the scheme's own port when the text names none; the built text does not name it either.
+	const auto default_port = DefaultUriPort(src_element->scheme != nullptr ? src_element->scheme : "");
+	if ((parts & BUILD_WITH_PORT) != 0 && has_host && src_element->port != 0 && src_element->port != default_port) {
 		if (with_hostname) {
 			uri.push_back(':');
 		}
