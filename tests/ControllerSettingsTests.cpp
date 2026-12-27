@@ -1107,7 +1107,7 @@ void TestVrControllerInformation() {
 			return PadVrControllerGetTriggerEffectStates(left, right, &triggers) == OK &&
 			       triggers.state[0] == 0 && triggers.state[1] == 0;
 		};
-		Check(info_is(left, 1, 30) && info_is(right, 2, 30) && triggers_off(),
+		Check(info_is(left, 1, 13) && info_is(right, 2, 13) && triggers_off(),
 		      "connected Sense controllers reported the wrong information");
 		Check(PadVrControllerGetDeviceInformation(1, nullptr) == PAD_ERROR_INVALID_ARG &&
 		          info_rejected(1) &&

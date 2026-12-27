@@ -2095,7 +2095,7 @@ int KYTY_SYSV_ABI PadResetOrientation(int handle) {
 
 // How far from the centre, of 128, a title should take a stick to be at rest. 13 is second-hand: a PS5 (13.40) was seen to give it, in
 // AnyPS5's notes, read in Project Ariel's. KYTY_PAD_DEAD_ZONE=30 is what Kyty gave before, a value without a source.
-static uint8_t StickDeadZone() {
+uint8_t StickDeadZone() {
 	static const uint8_t zone = [] {
 		const char* v = std::getenv("KYTY_PAD_DEAD_ZONE");
 		return static_cast<uint8_t>(v == nullptr || v[0] == '\0' ? 13 : std::clamp(std::atoi(v), 0, 127));

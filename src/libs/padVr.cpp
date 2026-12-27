@@ -161,7 +161,7 @@ int KYTY_SYSV_ABI PadVrControllerGetDeviceInformation(int                       
 	info->connected_count = data.connected_count;
 	if (data.connected) {
 		info->hand_type       = PadVrHand(handle) + 1;
-		info->stick_dead_zone = PAD_STICK_DEAD_ZONE;
+		info->stick_dead_zone = StickDeadZone();
 		info->connected       = true;
 	}
 	return OK;

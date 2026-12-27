@@ -73,7 +73,7 @@ inline int controller_get_trigger(int value) {
 	return value <= 0 ? 0 : value >= 32767 ? 255 : value >> 7;
 }
 
-constexpr int controller_get_axis(int min, int max, int value) {
+inline int controller_get_axis(int min, int max, int value) {
 	int v = (255 * (value - min)) / (max - min);
 	if (v < 0) {
 		return 0;
@@ -84,8 +84,8 @@ constexpr int controller_get_axis(int min, int max, int value) {
 	return v;
 }
 
-// The stick dead zone around the 0x80 center that controller information reports.
-constexpr uint8_t PAD_STICK_DEAD_ZONE = controller_get_axis(-32768, 32767, 8000) - 128;
+// The stick dead zone around the 0x80 center that controller information reports (KYTY_PAD_DEAD_ZONE).
+uint8_t StickDeadZone();
 
 void Connect(int id);
 void Disconnect(int id);
