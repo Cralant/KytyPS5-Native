@@ -62,6 +62,13 @@ TEST_F(UserService, InitializeOnceWithAValidPriority) {
 	EXPECT_EQ(terminate(), OK);
 }
 
+// obSCEne's log of a PS5 (12.40). It ended the emulator.
+TEST_F(UserService, NoEventRecordIsAnError) {
+	const auto get_event = Find<int(KYTY_SYSV_ABI*)(void*)>("yH17Q6NWtVg");
+
+	EXPECT_EQ(get_event(nullptr), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+}
+
 TEST_F(UserService, NoOutputIsAnErrorNotTheEnd) {
 	EXPECT_EQ(Find<int(KYTY_SYSV_ABI*)(int*)>("fPhymKNvK-A")(nullptr), USER_SERVICE_ERROR_INVALID_ARGUMENT);
 	EXPECT_EQ(Find<int(KYTY_SYSV_ABI*)(int*)>("CdWp0oHWGr0")(nullptr), USER_SERVICE_ERROR_INVALID_ARGUMENT);
