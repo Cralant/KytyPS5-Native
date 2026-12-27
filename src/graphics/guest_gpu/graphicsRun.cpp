@@ -1108,6 +1108,9 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 
 void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
 	EXIT_NOT_IMPLEMENTED(IsAsyncComputeQueue());
+	if (NativeGpu::NativeOwnsGraphics()) {
+		return; // its inputs are in guest memory only: the draws around it were not Kyty's either
+	}
 	m_renderer.GetRenderExecutor().ProcessPssr(CurrentBuffer(), request);
 }
 

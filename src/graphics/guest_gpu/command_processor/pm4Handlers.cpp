@@ -537,7 +537,8 @@ KYTY_CP_OP_PARSER(CpOpGetLodStats) {
 	if (NativeGpu::NativeLodStats() && NativeGpu::PrimaryRendering()) {
 		return 4;
 	}
-	if (Config::LodStatsEnabled()) {
+	// The renderer's own counters (--lod-stats) count its draws: all zero when the native path runs them.
+	if (Config::LodStatsEnabled() && !NativeGpu::NativeOwnsGraphics()) {
 		// Bit 18 or 19 resets the counters after the report.
 		cp.GetLodStats(static_cast<volatile uint32_t*>(dst), buffer_size, (buffer[3] & 0xc0000u) != 0);
 		return 4;
