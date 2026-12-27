@@ -23,6 +23,9 @@ namespace Libs {
 void InitPad_1(Loader::SymbolDatabase* symbols);
 void InitSystemService_1(Loader::SymbolDatabase* symbols);
 void InitWebBrowserDialog_1(Loader::SymbolDatabase* symbols);
+namespace LibVoiceQoS {
+void InitAudio_1_VoiceQoS(Loader::SymbolDatabase* symbols);
+} // namespace LibVoiceQoS
 namespace LibNetCtl {
 void InitNet_1_NetCtl(Loader::SymbolDatabase* symbols);
 } // namespace LibNetCtl
@@ -219,6 +222,17 @@ TEST_F(LibraryAnswers, NoWebBrowser) {
 	EXPECT_LT(open(param.data()), 0);
 	EXPECT_LT(open_for(param.data(), param.data()), 0);
 	EXPECT_NE(status(), 2); // not running
+}
+
+TEST_F(LibraryAnswers, NoVoicePacket) {
+	Libs::LibVoiceQoS::InitAudio_1_VoiceQoS(&m_symbols);
+	const auto read = Find<int(KYTY_SYSV_ABI*)(int32_t, void*, uint32_t*)>("PWokFqab5q4");
+	ASSERT_NE(read, nullptr);
+
+	std::array<uint8_t, 64> data {};
+	uint32_t                size = 0x2000;
+	EXPECT_EQ(read(1, data.data(), &size), OK);
+	EXPECT_EQ(size, 0u);
 }
 
 } // namespace

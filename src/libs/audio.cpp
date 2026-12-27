@@ -1359,6 +1359,22 @@ int KYTY_SYSV_ABI VoiceQoSInit(void* mem_block, uint32_t mem_size, int32_t app_t
 	return OK;
 }
 
+// The next packet of voice to send to another player. There is no other player and no microphone, so there never is one: size 0, which two
+// titles' code takes for "nothing now". Before the call the size holds the buffer's room; left there, it was a packet full of garbage.
+int KYTY_SYSV_ABI VoiceQoSReadPacket(int32_t connection, void* data, uint32_t* size) {
+	PRINT_NAME();
+
+	LOGF("\t connection = %" PRId32 "\n"
+	     "\t data       = %016" PRIx64 "\n",
+	     connection, reinterpret_cast<uint64_t>(data));
+
+	if (size != nullptr) {
+		*size = 0;
+	}
+
+	return OK;
+}
+
 } // namespace VoiceQoS
 
 } // namespace Libs::Audio
