@@ -4449,33 +4449,26 @@ int KYTY_SYSV_ABI PthreadSetcancelstate(int state, int* old_state) {
 	return KERNEL_ERROR_EINVAL;
 }
 
+// The cancel type the calling thread set: 0 deferred, 2 asynchronous. Only recorded and reported back. The host thread stays
+// deferred: a host thread of the asynchronous type is canceled at any instruction, also where it holds one of Kyty's own locks
+// or the allocator's, and nothing would release that again (common/cancelWait.h).
+static thread_local int g_guest_cancel_type = 0;
+
 int KYTY_SYSV_ABI PthreadSetcanceltype(int type, int* old_type) {
 	PRINT_NAME();
 
-	int ptype = PTHREAD_CANCEL_DEFERRED;
-
-	switch (type) {
-		case 0: ptype = PTHREAD_CANCEL_DEFERRED; break;
-		case 2: ptype = PTHREAD_CANCEL_ASYNCHRONOUS; break;
-		default: return KERNEL_ERROR_EINVAL;
+	if (type != 0 && type != 2) {
+		return KERNEL_ERROR_EINVAL;
 	}
-
-	int result = pthread_setcanceltype(ptype, old_type);
-
-	LOGF("\tthread setcanceltype: %d\n", result);
 
 	if (old_type != nullptr) {
-		switch (*old_type) {
-			case PTHREAD_CANCEL_DEFERRED: *old_type = 0; break;
-			case PTHREAD_CANCEL_ASYNCHRONOUS: *old_type = 2; break;
-			default: EXIT("unknown type: %d", *old_type);
-		}
+		*old_type = g_guest_cancel_type;
 	}
+	g_guest_cancel_type = type;
 
-	if (result == 0) {
-		return OK;
-	}
-	return KERNEL_ERROR_EINVAL;
+	LOGF("\tguest cancel type: %d (host thread stays deferred)\n", type);
+
+	return OK;
 }
 
 int KYTY_SYSV_ABI PthreadGetprio(Pthread thread, int* prio) {
@@ -5155,28 +5148,11 @@ int KYTY_SYSV_ABI pthread_setcancelstate(int state, int* old_state) {
 	return POSIX_PTHREAD_CALL(LibKernel::PthreadSetcancelstate(state, old_state));
 }
 
-// Cancel type this guest thread set through the Posix export (2dEhvvjlq30, registered only with
-// KYTY_POSIX_SETCANCELTYPE=1): 0 deferred (the POSIX default), 2 asynchronous. Only recorded and reported back:
-// the host thread stays PTHREAD_CANCEL_DEFERRED, so PthreadCancel never interrupts HLE code asynchronously (for
-// example while it holds the malloc lock or another lock that a cancel would never release). The libkernel export
-// (sCJd99Phct0, PthreadSetcanceltype) still sets the host type, as before the port; this record does not see it.
-static thread_local int g_guest_cancel_type = 0;
-
+// Registered only with KYTY_POSIX_SETCANCELTYPE=1.
 int KYTY_SYSV_ABI pthread_setcanceltype(int type, int* old_type) {
 	PRINT_NAME();
 
-	if (type != 0 && type != 2) {
-		return POSIX_EINVAL;
-	}
-
-	if (old_type != nullptr) {
-		*old_type = g_guest_cancel_type;
-	}
-	g_guest_cancel_type = type;
-
-	LOGF("\tguest cancel type: %d (host thread stays deferred)\n", type);
-
-	return 0;
+	return POSIX_PTHREAD_CALL(LibKernel::PthreadSetcanceltype(type, old_type));
 }
 
 int KYTY_SYSV_ABI pthread_setprio(LibKernel::Pthread thread, int prio) {

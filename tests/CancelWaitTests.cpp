@@ -6,6 +6,7 @@
 // Each case is a child process with a time limit of its own. If the child's main thread hangs in a lock, the test tells which
 // thread holds it.
 //   cancel_wait_tests [part of a case's name]
+// With KYTY_TEST_HOST_CANCEL_TYPE=1 the cases named asynchronous give the host's thread that type: they must fail then.
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
@@ -462,6 +463,58 @@ void CancelPendingAtSemWait() {
 	Check(Export<int(KYTY_SYSV_ABI*)(void*, int*)>("Bq+LRV-N6Hk")(o.posix_sem, &value) == 0 && value == 1, "the count is still there");
 }
 
+// The thread asks for the asynchronous cancel type, which may not reach the host's thread: that one would be canceled anywhere,
+// also while it holds the object's own lock.
+void AskForAsynchronousCancel() {
+	if (std::getenv("KYTY_TEST_HOST_CANCEL_TYPE") != nullptr) {
+		(void)pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, nullptr);
+		return;
+	}
+	int old = -1;
+	Check(PthreadSetcanceltype(2, &old) == OK && (old == 0 || old == 2), "ask for the asynchronous type");
+	Check(PthreadSetcanceltype(2, &old) == OK && old == 2, "it is told back");
+}
+
+const Kind* g_asked_kind = nullptr;
+
+void CancelAsynchronousInWait() {
+	static Kind kind = *g_kind;
+	g_asked_kind     = g_kind;
+	kind.wait        = [] {
+                AskForAsynchronousCancel();
+                return g_asked_kind->wait();
+	};
+	g_kind = &kind;
+	CancelInWait();
+}
+
+// Takes the lock and gives it back until it is canceled, which may only happen where it does not hold it.
+void* KYTY_SYSV_ABI LockAndUnlock(void* arg) {
+	AskForAsynchronousCancel();
+	static_cast<GuestThread*>(arg)->started = true;
+	for (;;) {
+		Check(g_kind->wait() == OK, "lock and unlock");
+		PthreadTestcancel();
+	}
+}
+
+// Canceled at every moment from the end of a wait on.
+void CancelAsynchronousAfterWait() {
+	SetUp();
+	for (int round = 0; round < 300; round++) {
+		GuestThread guest;
+		guest.Start(LockAndUnlock);
+		guest.UntilAsleep();
+		g_canceled_tid = PthreadGetHostThreadId(guest.thread);
+		Check(PthreadRwlockUnlock(&o.rwlock) == OK, "unlock");
+		for (volatile int i = 0; i < round * 100; i = i + 1) {
+		}
+		Check(PthreadCancel(guest.thread) == OK, "cancel");
+		Check(guest.Join(), "the thread was canceled");
+		Check(PthreadRwlockTrywrlock(&o.rwlock) == OK, "nobody holds the lock");
+	}
+}
+
 struct Mode {
 	const char* name;
 	const char* env[3];
@@ -482,7 +535,9 @@ struct Test {
 	bool race;
 };
 const Test kTests[] = {{"cancel_", CancelInWait, 5, false}, {"race_", CancelAgainstRelease, 20, true}, {"cancel_in_routine_of_", CancelInOnceRoutine, 5, false},
-                       {"cancel_pending_at_", CancelPendingAtSemWait, 5, false}};
+                       {"cancel_pending_at_", CancelPendingAtSemWait, 5, false},
+                       {"cancel_asynchronous_in_", CancelAsynchronousInWait, 5, false},
+                       {"cancel_asynchronous_after_", CancelAsynchronousAfterWait, 10, false}};
 
 void RunChild(const Mode& mode, const Kind& kind, const Test& test) {
 	alarm(static_cast<unsigned>(test.seconds));
@@ -516,7 +571,9 @@ int main(int argc, char** argv) {
 			for (const auto& kind: kKinds) {
 				const std::string name = std::string(test.name) + kind.name + mode.name;
 				if ((test.run == CancelInOnceRoutine && std::string(kind.name) != "once") ||
-				    (test.run == CancelPendingAtSemWait && std::string(kind.name) != "sem_wait")) {
+				    (test.run == CancelPendingAtSemWait && std::string(kind.name) != "sem_wait") ||
+				    ((test.run == CancelAsynchronousInWait || test.run == CancelAsynchronousAfterWait) &&
+				     !std::string(kind.name).starts_with("rwlock"))) {
 					continue;
 				}
 				if ((argc > 1 && name.find(argv[1]) == std::string::npos) || (test.race && !kind.one_at_a_time)) {
