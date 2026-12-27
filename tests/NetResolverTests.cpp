@@ -288,6 +288,31 @@ TEST_F(NetResolverTest, AddressesOfBothFamiliesBecomeText) {
   }
 }
 
+// obSCEne's log of a PS5 (12.40), for libSceNet's call only.
+TEST_F(NetResolverTest, AddressTextWithBlanksOrWithoutOutput) {
+  using Pton = int(KYTY_SYSV_ABI *)(int, const char *, void *);
+  Libs::InitLibKernel_1(&symbols);
+  const auto net_pton = Function<Pton>("8Kcp5d-q1Uo");
+  const auto posix_pton = Function<Pton>("4n51s0zEf0c");
+  ASSERT_NE(net_pton, nullptr);
+  ASSERT_NE(posix_pton, nullptr);
+
+  std::array<uint8_t, 5> address;
+  address.fill(0xa5);
+  EXPECT_EQ(net_pton(2, "1.2.3.4 ", address.data()), 1);
+  EXPECT_EQ(address, (std::array<uint8_t, 5>{1, 2, 3, 4, 0xa5}));
+  EXPECT_EQ(net_pton(2, "192.168.1.1", nullptr), 1);
+  EXPECT_EQ(net_pton(2, "256.1.1.1", nullptr), 0);
+  address.fill(0xa5);
+  for (const char *text : {"", " ", " 1.2.3.4", "1.2.3", "1.2.3.4 x"}) {
+    EXPECT_EQ(net_pton(2, text, address.data()), 0) << text;
+  }
+  EXPECT_EQ(address[0], 0xa5);
+  EXPECT_LT(net_pton(2, nullptr, address.data()), 0);
+  EXPECT_EQ(posix_pton(2, "1.2.3.4 ", address.data()), 0);
+  EXPECT_EQ(posix_pton(2, "1.2.3.4", address.data()), 1);
+}
+
 TEST_F(NetResolverTest, TheLastLookupsErrorCanBeAsked) {
   const auto get_error = Function<int(KYTY_SYSV_ABI *)(int, int *)>("J5i3hiLJMPk");
   ASSERT_NE(get_error, nullptr);

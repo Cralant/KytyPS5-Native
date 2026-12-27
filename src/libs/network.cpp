@@ -1773,7 +1773,7 @@ static int ResolveIpv4(int rid, const char* hostname, NetResolverInfo* info, int
 	}
 
 	*info = {};
-	if ((flags & 0x00010000) == 0 && NetInetPton(2, hostname, &info->addrs[0].addr) == 1) {
+	if ((flags & 0x00010000) == 0 && InetPton(2, hostname, &info->addrs[0].addr) == 1) {
 		info->addrs[0].af = 2;
 		info->records     = 1;
 		info->dns4records = 1;
@@ -1861,9 +1861,7 @@ int KYTY_SYSV_ABI NetResolverStartNtoa(int rid, const char* hostname, void* addr
 	return ret;
 }
 
-int KYTY_SYSV_ABI NetInetPton(int af, const char* src, void* dst) {
-	PRINT_NAME();
-
+int InetPton(int af, const char* src, void* dst) {
 	if (src == nullptr || dst == nullptr) {
 		return NET_ERROR_EINVAL;
 	}
@@ -1881,6 +1879,26 @@ int KYTY_SYSV_ABI NetInetPton(int af, const char* src, void* dst) {
 	const int result = ::inet_pton(host_family, src, dst);
 #endif
 	return result < 0 ? NET_ERROR_EINVAL : result;
+}
+
+// Two things a PS5 (12.40) does here: blanks behind an IPv4 address are let pass, and the output may be missing.
+int KYTY_SYSV_ABI NetInetPton(int af, const char* src, void* dst) {
+	PRINT_NAME();
+
+	if (src == nullptr) {
+		return NET_ERROR_EINVAL;
+	}
+	constexpr int GUEST_AF_INET = 2;
+	std::string   text(src);
+	if (af == GUEST_AF_INET) {
+		text.erase(text.find_last_not_of(' ') + 1);
+	}
+	uint8_t   address[16] = {};
+	const int result      = InetPton(af, text.c_str(), address);
+	if (result == 1 && dst != nullptr) {
+		std::memcpy(dst, address, af == GUEST_AF_INET ? 4 : sizeof(address));
+	}
+	return result;
 }
 
 const char* KYTY_SYSV_ABI NetInetNtop(int af, const void* src, char* dst, uint32_t size) {

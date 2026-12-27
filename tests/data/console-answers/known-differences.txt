@@ -10,8 +10,6 @@ dialog-initialize-again | G345 | a second initialize is refused there
 
 # ---- Network ----
 netctl-check-calls-nobody | G342 | on purpose: a new callback is told the state at the first check; a title may learn it only there
-address-v4-trailing-space | G342 | a blank behind an IPv4 address is accepted there
-address-null-output | G342 | a null output is not an error there
 text-of-ipv6-loopback | G336 | zeros fill the room behind the text there
 
 # ---- Sound jobs ----

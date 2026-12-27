@@ -2378,7 +2378,7 @@ int64_t KYTY_SYSV_ABI recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 int KYTY_SYSV_ABI inet_pton(int af, const char* src, void* dst) {
 	PRINT_NAME();
 
-	const int result = Network::Net::NetInetPton(af, src, dst);
+	const int result = Network::Net::InetPton(af, src, dst);
 	if (result < 0) {
 		*GetErrorAddr() = Network::NetToPosix(result);
 		return -1;
