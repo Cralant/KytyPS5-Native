@@ -454,6 +454,15 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParamWithBuffer(int32_t index, i
 	if (!ReadReprojectionPicture(head.layerType, head.textures, picture, &why)) {
 		SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", why);
 	}
+	if (picture.count == 2) {
+		SceHmd2ReprojectionSettingVr3d layer {};
+		std::memcpy(&layer, param->settings, sizeof(layer));
+		const char* problem = nullptr;
+		picture.spread      = ReadSpreadTables(layer, &problem);
+		if (problem != nullptr) {
+			SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", problem);
+		}
+	}
 	VideoOut::ReserveHeadsetPicture(index, picture);
 	g_flip_pictures.Set(index, flip_arg, picture); // (without textures when it cannot be shown: the flip is black)
 	return OK;

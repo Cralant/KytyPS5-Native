@@ -4,10 +4,14 @@
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/shader/shaderBindings.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <span>
+#include <vector>
 
 // What a title gives the headset's reprojection to show, read from its structures.
 namespace Libs::Hmd2 {
@@ -34,6 +38,28 @@ struct SceHmd2ReprojectionSettingHead {
 };
 static_assert(offsetof(SceHmd2ReprojectionSettingHead, textures) == 8);
 
+// The start of a VR3D layer there (observed in PPSA01317). A foveated eye is drawn with its pixels closer together where
+// the title wants detail; `spread` says how to undo that: for each eye two 1D textures of floats, one value a column and
+// one a row of the evenly spaced picture, the place in the eye texture it comes from (0 to 1).
+struct SceHmd2ReprojectionSettingVr3d {
+	SceHmd2ReprojectionSettingHead head;
+	uint32_t                       sampler[4];
+	struct {
+		uint32_t textures[2][8]; // columns, rows
+		uint32_t reserved[8];
+	} spread[2]; // left, right
+	uint32_t reserved[34];
+	uint32_t foveated; // 1 with `spread`
+};
+static_assert(offsetof(SceHmd2ReprojectionSettingVr3d, spread) == 0x58);
+static_assert(offsetof(SceHmd2ReprojectionSettingVr3d, foveated) == 0x1a0);
+
+// The values of `spread`, taken when the title gives the layer: it writes the next frame's over them.
+struct SpreadTables {
+	std::array<std::vector<float>, 2> columns; // left, right
+	std::array<std::vector<float>, 2> rows;
+};
+
 // What a flip of the headset port shows. The textures are kept as the title described them: the layer (the eyes can be
 // two layers of one array) and the DCC are in the descriptor.
 struct ReprojectionPicture {
@@ -43,6 +69,7 @@ struct ReprojectionPicture {
 	uint32_t                               width  = 0;     // of one texture
 	uint32_t                               height = 0;
 	uint64_t                               pixel_format = 0; // SceVideoOutPixelFormat with the textures' bits
+	std::shared_ptr<const SpreadTables>    spread;           // null: the textures are evenly spaced
 };
 
 // `textures` points to the layer's descriptors. False, with the reason, for what cannot be shown.
@@ -87,6 +114,55 @@ struct ReprojectionPicture {
 	}
 	out = p;
 	return true;
+}
+
+// Places in a texture, one for each pixel of an evenly spaced picture: from 0 to 1, never backwards.
+[[nodiscard]] inline bool ValidSpreadTable(std::span<const float> table) {
+	if (table.size() < 2 || !(table.front() >= 0.0f) || !(table.back() <= 1.0f) || !(table.back() - table.front() > 0.5f)) {
+		return false;
+	}
+	for (size_t i = 1; i < table.size(); i++) {
+		if (!(table[i] >= table[i - 1])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// A table for a picture of another size: `out.size()` pixels over the same extent.
+inline void ResampleSpreadTable(std::span<const float> table, std::span<float> out) {
+	const float step = static_cast<float>(table.size()) / static_cast<float>(out.size());
+	for (size_t i = 0; i < out.size(); i++) {
+		const float at = std::clamp((static_cast<float>(i) + 0.5f) * step - 0.5f, 0.0f, static_cast<float>(table.size() - 1));
+		const auto  k  = std::min(static_cast<size_t>(at), table.size() - 2);
+		out[i]         = table[k] + (table[k + 1] - table[k]) * (at - static_cast<float>(k));
+	}
+}
+
+// The tables of a VR3D layer. Null without foveation, and, with the reason, for tables that cannot be used.
+[[nodiscard]] inline std::shared_ptr<const SpreadTables> ReadSpreadTables(const SceHmd2ReprojectionSettingVr3d& layer, const char** why) {
+	if (layer.head.layerType != REPROJECTION_LAYER_TYPE_VR3D || layer.foveated != 1) {
+		return nullptr;
+	}
+	auto       tables = std::make_shared<SpreadTables>();
+	const auto read   = [&](const uint32_t (&words)[8], std::vector<float>& out) {
+		Graphics::ShaderTextureResource t;
+		std::memcpy(t.fields, words, sizeof(t.fields));
+		if (t.IsNull() || t.Type() != Graphics::Prospero::ImageType::kColor1D || t.TileMode() != Graphics::Prospero::TileMode::kLinear ||
+		    t.Format() != Graphics::Prospero::BufferFormat::k32Float) {
+			return false;
+		}
+		const auto* from = reinterpret_cast<const float*>(t.Base40());
+		out.assign(from, from + t.Width5() + 1u);
+		return ValidSpreadTable(out);
+	};
+	for (size_t eye = 0; eye < 2; eye++) {
+		if (!read(layer.spread[eye].textures[0], tables->columns[eye]) || !read(layer.spread[eye].textures[1], tables->rows[eye])) {
+			*why = "foveation tables in a form not known: the picture stays as it was drawn";
+			return nullptr;
+		}
+	}
+	return tables;
 }
 
 // The pictures given for flips to come, by buffer index and flip argument. Bounded: the oldest is overwritten. A title

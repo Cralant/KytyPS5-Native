@@ -152,7 +152,11 @@ bool ShadowDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* plain);
 // writes the plain texels side by side into `plain`.
 struct NativeEyePicture {
 	std::span<const std::array<uint32_t, 8>> eyes; // one or two texture descriptors, the left eye first
-	uint32_t                                 width = 0; // of one texture
+	uint32_t                                 width = 0; // of one eye in `plain`
+	// For foveated textures: where each pixel of the picture lies in the texture, as normalized coordinates, `width` columns
+	// then `plain.height` rows, an eye after the other. Empty: pixel for pixel. `map_at`: guest memory for them.
+	std::span<const float>                   map;
+	uint64_t                                 map_at = 0;
 	NativeDisplaySurface                     plain;     // `plain`, `size`, `width` (of all textures), `height`, `format`, `tile_mode`
 };
 // Runs the pass and waits for it (up to 1 s). Null when the picture is there, else why it is not.

@@ -1728,6 +1728,7 @@ Host& HostCallbacks() {
 #if KYTY_GEM_BACKING_SUPPORTED
 #include "graphics/native_gpu/displayCopyShader.inc"
 #include "graphics/native_gpu/eyeCopyShader.inc"
+#include "graphics/native_gpu/eyeSpreadShader.inc"
 
 // A texture descriptor of a video-out buffer's layout at `base`, for the display copy: a 2D image of one level, the
 // channels as they lie in memory, no DCC (the pass gives the source its DCC dwords itself).
@@ -4328,15 +4329,29 @@ public:
 		}
 		volatile uint8_t*           area = m_submitter->DisplayCopyCpu();
 		const uint64_t              va   = m_submitter->DisplayCopyVa();
-		static_assert(sizeof(kEyeCopyShader) <= NativeSubmitter::kEyeCopyTables - NativeSubmitter::kEyeCopyCode);
+		static_assert(sizeof(kEyeCopyShader) <= NativeSubmitter::kEyeSpreadCode - NativeSubmitter::kEyeCopyCode);
+		static_assert(sizeof(kEyeSpreadShader) <= NativeSubmitter::kEyeCopyTables - NativeSubmitter::kEyeSpreadCode);
 		if (!m_eye_copy_code) {
-			auto* code = reinterpret_cast<volatile uint32_t*>(area + NativeSubmitter::kEyeCopyCode);
-			for (size_t i = 0; i < std::size(kEyeCopyShader); i++) {
-				code[i] = kEyeCopyShader[i];
-			}
+			const auto put = [&](uint64_t at, std::span<const uint32_t> shader) {
+				auto* code = reinterpret_cast<volatile uint32_t*>(area + at);
+				for (size_t i = 0; i < shader.size(); i++) {
+					code[i] = shader[i];
+				}
+			};
+			put(NativeSubmitter::kEyeCopyCode, kEyeCopyShader);
+			put(NativeSubmitter::kEyeSpreadCode, kEyeSpreadShader);
 			m_eye_copy_code = true;
 		}
-		const uint64_t        code = va + NativeSubmitter::kEyeCopyCode;
+		const bool   spread  = !p.map.empty();
+		const size_t map_eye = p.width + p.plain.height;
+		if (spread) {
+			if (p.map.size() < map_eye * p.eyes.size() || p.map_at < p.plain.plain || p.map_at + p.map.size_bytes() > p.plain.plain + p.plain.size) {
+				return "its foveation map does not fit";
+			}
+			// (the job of the flip before has ended: DisplayCopyDone above)
+			std::memcpy(reinterpret_cast<void*>(p.map_at), p.map.data(), p.map.size_bytes());
+		}
+		const uint64_t        code = va + (spread ? NativeSubmitter::kEyeSpreadCode : NativeSubmitter::kEyeCopyCode);
 		std::vector<uint32_t> ib;
 		auto                  set = [&](uint32_t off, std::initializer_list<uint32_t> v) {
             ib.push_back((3u << 30u) | (static_cast<uint32_t>(v.size()) << 16u) | (0x76u << 8u) | 2u); // SET_SH_REG, compute
@@ -4350,9 +4365,16 @@ public:
 		set(0x204u, {0u, 0u, 0u, 8u, 8u, 1u});
 		set(0x215u, {0u, 0xffffffffu, 0xffffffffu, 0u, 0xffffffffu, 0xffffffffu});
 		for (size_t eye = 0; eye < p.eyes.size(); eye++) {
-			uint32_t d[16] = {};
+			uint32_t d[NativeSubmitter::kEyeCopyTable / 4] = {};
 			std::copy(p.eyes[eye].begin(), p.eyes[eye].end(), d);
 			DisplayDescriptor(d + 8, p.plain, p.plain.plain);
+			// A sampler (clamped to the edge, bilinear, no mipmaps: the one PPSA01317 gives with its layers), then the map.
+			const uint64_t map = p.map_at + sizeof(float) * map_eye * eye;
+			d[16] = 0x92u;
+			d[17] = 0x00fff000u;
+			d[18] = 0x05500000u;
+			d[20] = static_cast<uint32_t>(map);
+			d[21] = static_cast<uint32_t>(map >> 32u);
 			const uint64_t at = NativeSubmitter::kEyeCopyTables + sizeof(d) * eye; // rewritten for each flip: the job starts with a cache invalidate
 			auto*          to = reinterpret_cast<volatile uint32_t*>(area + at);
 			for (size_t i = 0; i < std::size(d); i++) {
@@ -4375,8 +4397,8 @@ public:
 		m_eye_copy_ms += ms;
 		m_eye_copy_max_ms = std::max(m_eye_copy_max_ms, ms);
 		if (m_eye_copies == 1 || m_eye_copies % 3600 == 0) {
-			std::fprintf(stderr, "native shadow: headset picture %llu: %zu texture(s) of %ux%u copied plain; submit to done %.2f ms on average, %.2f at most\n",
-			             static_cast<unsigned long long>(m_eye_copies), p.eyes.size(), p.width, p.plain.height,
+			std::fprintf(stderr, "native shadow: headset picture %llu: %zu texture(s) of %ux%u %s; submit to done %.2f ms on average, %.2f at most\n",
+			             static_cast<unsigned long long>(m_eye_copies), p.eyes.size(), p.width, p.plain.height, spread ? "spread out from their foveation" : "copied plain",
 			             m_eye_copy_ms / static_cast<double>(m_eye_copies), m_eye_copy_max_ms);
 		}
 		return nullptr;

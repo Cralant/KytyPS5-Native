@@ -32,6 +32,9 @@ void OpenXrStartSession(Graphics::GraphicContext& graphics);
 // Stops the headset thread and destroys the session. Call before the device is destroyed.
 void OpenXrShutdown();
 
+// The size of an eye's picture the headset asks for; zero without a headset.
+[[nodiscard]] vk::Extent2D OpenXrEyeSize();
+
 // Render thread, headset flips only: scales the picture into a staging image for the headset thread. It holds both
 // eyes side by side, or (`flat`) one picture for both, which hangs in front of the head (headsetLayout.h). The source
 // is in transfer-source layout.

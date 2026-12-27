@@ -844,6 +844,10 @@ static VrGaze TestGaze() {
 	return {true, {x / length, y / length, -1.0f / length}};
 }
 
+vk::Extent2D OpenXrEyeSize() {
+	return g.running ? g.eye : vk::Extent2D {};
+}
+
 VrGaze OpenXrGetGaze() {
 	if (const auto test = TestGaze(); test.valid) {
 		return test;

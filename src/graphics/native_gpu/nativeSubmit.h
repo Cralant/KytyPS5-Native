@@ -306,8 +306,10 @@ public:
 	}
 	// The headset picture's pass (Shadow::CopyEyes), behind that IB: its code, then two pairs of descriptors.
 	static constexpr uint64_t kEyeCopyCode   = 3328;
-	static constexpr uint64_t kEyeCopyTables = 3584;
-	static_assert(kDisplayCopyIbOffset + 4 * kDisplayCopyIbDwords <= kEyeCopyCode && kEyeCopyTables + 128 <= kDisplayCopySize);
+	static constexpr uint64_t kEyeSpreadCode = 3584; // the pass for a foveated texture
+	static constexpr uint64_t kEyeCopyTables = 3840;
+	static constexpr uint64_t kEyeCopyTable  = 96; // bytes an eye
+	static_assert(kDisplayCopyIbOffset + 4 * kDisplayCopyIbDwords <= kEyeCopyCode && kEyeCopyTables + 2 * kEyeCopyTable <= kDisplayCopySize);
 	// `mem_sync`: the job starts with amdgpu's cache invalidate, for descriptors the CPU has rewritten.
 	bool RunDisplayCopy(std::span<const uint32_t> ib, const std::vector<uint32_t>& bo_handles, double timeout_sec, bool mem_sync = false) {
 		if (ib.empty() || ib.size() > kDisplayCopyIbDwords || (ib.size() & 7u) != 0 || !DisplayCopyDone()) {

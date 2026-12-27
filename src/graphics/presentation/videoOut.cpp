@@ -1060,12 +1060,24 @@ static void AddNativeDisplayCopy(const BufferAttributeGroup& group, const VideoO
 	(void)Graphics::NativeGpu::ShadowAddDisplayCopy(s);
 }
 
+// The size of one texture's part in a headset picture's plain copy. Foveated eyes are spread out, at the size the headset
+// asks for; without a headset, and for all others, it is the texture's.
+static vk::Extent2D HeadsetEyeSize(const Hmd2::ReprojectionPicture& picture) {
+	if (picture.spread != nullptr) {
+		if (const auto wanted = Vr::OpenXrEyeSize(); wanted.width != 0 && wanted.height != 0) {
+			return wanted;
+		}
+	}
+	return {picture.width, picture.height};
+}
+
 // The attributes of a headset picture's plain copy: its textures side by side.
 static VideoOutBufferAttribute2 HeadsetAttribute(const Hmd2::ReprojectionPicture& picture) {
+	const auto               eye = HeadsetEyeSize(picture);
 	VideoOutBufferAttribute2 attribute {};
 	attribute.pixel_format = picture.pixel_format;
-	attribute.width        = picture.width * picture.count;
-	attribute.height       = picture.height;
+	attribute.width        = eye.width * picture.count;
+	attribute.height       = eye.height;
 	return attribute;
 }
 
@@ -1078,14 +1090,21 @@ struct HeadsetPlain {
 static std::mutex                                         g_headset_plain_mutex;
 static std::array<HeadsetPlain, VIDEO_OUT_BUFFER_NUM_MAX> g_headset_plains;
 
-// The bytes a picture's plain copy takes, 0 for a picture that cannot be shown.
-static uint64_t HeadsetPlainSize(const Hmd2::ReprojectionPicture& picture) {
+// Behind the pixels: where each column and row of the eyes comes from in their textures (NativeEyePicture::map).
+static uint64_t HeadsetMapSize(const Hmd2::ReprojectionPicture& picture) {
+	const auto eye = HeadsetEyeSize(picture);
+	return picture.spread != nullptr ? sizeof(float) * (eye.width + eye.height) * picture.count : 0;
+}
+
+// The bytes a picture's plain copy takes, without its map; 0 for a picture that cannot be shown.
+static uint64_t HeadsetPixelsSize(const Hmd2::ReprojectionPicture& picture) {
 	Graphics::VideoOutPixelFormatInfo format {};
 	if (picture.count == 0 || !Graphics::DecodeVideoOutPixelFormat(picture.pixel_format, format)) {
 		return 0;
 	}
 	Graphics::TileSizeAlign size {};
-	Graphics::TileGetTextureTotalSize(format.guest_format, picture.width * picture.count, picture.height, 1, 1,
+	const auto eye = HeadsetEyeSize(picture);
+	Graphics::TileGetTextureTotalSize(format.guest_format, eye.width * picture.count, eye.height, 1, 1,
 	                                  Graphics::Prospero::TileMode::kRenderTarget, false, size);
 	return size.size;
 }
@@ -1096,7 +1115,7 @@ static uint64_t HeadsetPlainSize(const Hmd2::ReprojectionPicture& picture) {
 // back (the GPU may still use it): a title's first registration is as large as its eyes, so that is not expected.
 static void ReserveHeadsetPlain(int index, const Hmd2::ReprojectionPicture& picture) {
 	constexpr uint64_t align = 65536;
-	const uint64_t     size  = HeadsetPlainSize(picture);
+	const uint64_t     size  = HeadsetPixelsSize(picture) + HeadsetMapSize(picture);
 	auto&              plain = g_headset_plains[static_cast<size_t>(index)];
 	{
 		std::lock_guard<std::mutex> lock(g_headset_plain_mutex);
@@ -1124,9 +1143,10 @@ static bool ComposeHeadsetPicture(int index, const Hmd2::ReprojectionPicture& pi
 	const char*                 why = nullptr;
 	std::lock_guard<std::mutex> lock(g_headset_plain_mutex);
 	const auto&                 plain = g_headset_plains[static_cast<size_t>(index)];
-	if (const uint64_t need = HeadsetPlainSize(picture); need == 0) {
+	const uint64_t              pixels = HeadsetPixelsSize(picture);
+	if (pixels == 0) {
 		why = "the title described none that can be shown";
-	} else if (plain.size < need) {
+	} else if (plain.size < pixels + HeadsetMapSize(picture)) {
 		why = "no memory for its plain copy";
 	}
 	if (why == nullptr) {
@@ -1142,7 +1162,19 @@ static bool ComposeHeadsetPicture(int index, const Hmd2::ReprojectionPicture& pi
 		}
 		Graphics::NativeGpu::NativeEyePicture eyes {};
 		eyes.eyes            = std::span(textures).first(picture.count);
-		eyes.width           = picture.width;
+		eyes.width           = info.extent.width / picture.count;
+		std::vector<float> map;
+		if (picture.spread != nullptr) {
+			const size_t w = eyes.width, h = info.extent.height;
+			map.resize((w + h) * picture.count);
+			for (size_t eye = 0; eye < picture.count; eye++) {
+				const auto part = std::span(map).subspan((w + h) * eye, w + h);
+				Hmd2::ResampleSpreadTable(picture.spread->columns[eye], part.first(w));
+				Hmd2::ResampleSpreadTable(picture.spread->rows[eye], part.subspan(w));
+			}
+			eyes.map    = map;
+			eyes.map_at = plain.address + pixels;
+		}
 		eyes.plain.plain     = plain.address;
 		eyes.plain.size      = plain.size; // (all of it is made resident at the first flip, whatever that shows)
 		eyes.plain.width     = info.extent.width;
@@ -1155,8 +1187,9 @@ static bool ComposeHeadsetPicture(int index, const Hmd2::ReprojectionPicture& pi
 	static std::string told;
 	static int         tells = 0;
 	const std::string  now   = why != nullptr ? fmt::format("black: {}", why)
-	                                          : fmt::format("{} texture(s) of {}x{}, {}, format 0x{:016x}", picture.count, picture.width, picture.height,
-	                                                        picture.stereo ? "both eyes" : "flat", picture.pixel_format);
+	                                          : fmt::format("{} texture(s) of {}x{}, {}, format 0x{:016x}{}", picture.count, picture.width, picture.height,
+	                                                        picture.stereo ? "both eyes" : "flat", picture.pixel_format,
+	                                                        picture.spread != nullptr ? fmt::format(", spread out to {}x{} an eye", info.extent.width / picture.count, info.extent.height) : "");
 	if (now != told && tells < 64) {
 		told = now;
 		tells++;

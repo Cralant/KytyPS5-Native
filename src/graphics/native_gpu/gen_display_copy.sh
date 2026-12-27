@@ -1,6 +1,5 @@
 #!/bin/sh
-# Regenerates displayCopyShader.inc from displayCopy.s and eyeCopyShader.inc from eyeCopy.s. Needs llvm-mc and
-# llvm-objcopy (LLVM 17+).
+# Regenerates the .inc files of displayCopy.s, eyeCopy.s and eyeSpread.s. Needs llvm-mc and llvm-objcopy (LLVM 17+).
 set -e
 cd "$(dirname "$0")"
 LLVM_BIN=${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}
@@ -18,4 +17,5 @@ gen() { # source, output, array
 }
 gen displayCopy displayCopyShader.inc kDisplayCopyShader
 gen eyeCopy eyeCopyShader.inc kEyeCopyShader
+gen eyeSpread eyeSpreadShader.inc kEyeSpreadShader
 rmdir "$TMP"

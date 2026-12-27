@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 using namespace Libs::Hmd2;
 
@@ -152,6 +153,75 @@ void Optics() {
 	CHECK(!GazeOf({}).valid);
 }
 
+// The tables that undo a title's foveation.
+void Spread() {
+	// Dense in the middle: the texture's middle half holds the picture's middle quarter.
+	std::vector<float> columns(2400), rows(2040);
+	const auto         fill = [](std::vector<float>& t) {
+		for (size_t i = 0; i < t.size(); i++) {
+			const float u = (static_cast<float>(i) + 0.5f) / static_cast<float>(t.size());
+			t[i]          = u < 0.375f ? u * 0.25f / 0.375f : u < 0.625f ? 0.25f + (u - 0.375f) * 2.0f : 1.0f - (1.0f - u) * 0.25f / 0.375f;
+		}
+	};
+	fill(columns);
+	fill(rows);
+	CHECK(ValidSpreadTable(columns));
+	const auto describe = [](const std::vector<float>& t, uint32_t (&w)[8]) {
+		const uint64_t at = reinterpret_cast<uint64_t>(t.data());
+		const uint32_t n  = static_cast<uint32_t>(t.size()) - 1u;
+		w[0] = static_cast<uint32_t>(at >> 8u);
+		w[1] = static_cast<uint32_t>((at >> 40u) & 0xffu) | (0x016u << 20u) | ((n & 3u) << 30u);
+		w[2] = n >> 2u;
+		w[3] = 0x80000004u;
+	};
+	// (a descriptor holds an address in units of 256 bytes)
+	std::vector<float> memory(2 * 2560 + 64);
+	auto*              base = reinterpret_cast<float*>((reinterpret_cast<uint64_t>(memory.data()) + 255u) & ~255ull);
+	std::copy(columns.begin(), columns.end(), base);
+	std::copy(rows.begin(), rows.end(), base + 2560);
+	SceHmd2ReprojectionSettingVr3d layer {};
+	layer.head.layerType = 0x10;
+	layer.foveated       = 1;
+	const auto put       = [&](const float* t, size_t n, uint32_t (&w)[8]) {
+		std::vector<float> dummy(n);
+		describe(dummy, w);
+		const uint64_t at = reinterpret_cast<uint64_t>(t);
+		w[0]              = static_cast<uint32_t>(at >> 8u);
+		w[1]              = (w[1] & ~0xffu) | static_cast<uint32_t>((at >> 40u) & 0xffu);
+	};
+	for (auto& eye: layer.spread) {
+		put(base, columns.size(), eye.textures[0]);
+		put(base + 2560, rows.size(), eye.textures[1]);
+	}
+	const char* why = nullptr;
+	const auto  t   = ReadSpreadTables(layer, &why);
+	CHECK(t != nullptr && why == nullptr && t->columns[0] == columns && t->rows[1] == rows);
+	base[100] = 0.9f; // the title's next frame: what was read stays
+	CHECK(t != nullptr && t->columns[0] == columns);
+	CHECK(ReadSpreadTables(layer, &why) == nullptr && why != nullptr); // now it runs backwards
+	base[100]      = columns[100];
+	why            = nullptr;
+	layer.foveated = 0;
+	CHECK(ReadSpreadTables(layer, &why) == nullptr && why == nullptr);
+	// Another size: the same places, within a pixel's worth.
+	std::vector<float> out(1728);
+	ResampleSpreadTable(columns, out);
+	bool near = true;
+	for (size_t i = 0; i < out.size(); i++) {
+		const float u    = (static_cast<float>(i) + 0.5f) / 1728.0f;
+		const float want = u < 0.375f ? u * 0.25f / 0.375f : u < 0.625f ? 0.25f + (u - 0.375f) * 2.0f : 1.0f - (1.0f - u) * 0.25f / 0.375f;
+		near             = near && std::abs(out[i] - want) < 0.0006f;
+	}
+	CHECK(near && ValidSpreadTable(out));
+	std::vector<float> same(2400);
+	ResampleSpreadTable(columns, same);
+	bool exact = true;
+	for (size_t i = 0; i < same.size(); i++) {
+		exact = exact && std::abs(same[i] - columns[i]) < 1e-5f;
+	}
+	CHECK(exact);
+}
+
 } // namespace
 
 int main() {
@@ -159,6 +229,7 @@ int main() {
 	Flips();
 	FlatRect();
 	Optics();
+	Spread();
 	std::printf(g_failed == 0 ? "headset picture tests passed\n" : "headset picture tests: %d failed\n", g_failed);
 	return g_failed == 0 ? 0 : 1;
 }
