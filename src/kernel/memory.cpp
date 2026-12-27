@@ -4989,6 +4989,8 @@ static void RetypeMemory(uint64_t vaddr, uint64_t size, int type) {
 #endif
 }
 
+constexpr uint32_t MEMORY_TYPES = 21;
+
 int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int prot) {
 	PRINT_NAME();
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
@@ -5011,7 +5013,7 @@ int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int
 	// The type and protection of direct memory in one call: types 0 to 20, no execute bit, type 10 only readable.
 	const auto     vaddr = reinterpret_cast<uint64_t>(addr);
 	const uint64_t last  = vaddr + len;
-	if (last < vaddr || ((last + 0x3fffu) & ~uint64_t {0x3fff}) < last || static_cast<uint32_t>(type) >= 21u ||
+	if (last < vaddr || ((last + 0x3fffu) & ~uint64_t {0x3fff}) < last || static_cast<uint32_t>(type) >= MEMORY_TYPES ||
 	    (prot & 0xfc08) != 0) {
 		return KERNEL_ERROR_EINVAL;
 	}
@@ -5203,8 +5205,21 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 				result = UnmapMemory(reinterpret_cast<uint64_t>(entry->start), entry->length);
 				break;
 			case MAP_OP_PROTECT:
-			case MAP_OP_TYPE_PROTECT:
 				result = ProtectMemory(entry->start, entry->length, entry->protection);
+				break;
+			case MAP_OP_TYPE_PROTECT:
+				// (sceKernelMtypeprotect refuses flexible memory; here only its protection is taken, as before)
+				if (static_cast<uint32_t>(entry->type) >= MEMORY_TYPES) {
+					result = KERNEL_ERROR_EINVAL;
+					break;
+				}
+				result = ProtectMemory(entry->start, entry->length, entry->protection);
+				if (result == OK) {
+					constexpr uint64_t PAGE_MASK = 0x3fff;
+					const auto         start     = reinterpret_cast<uint64_t>(entry->start);
+					const uint64_t     first     = start & ~PAGE_MASK;
+					RetypeMemory(first, ((start + entry->length + PAGE_MASK) & ~PAGE_MASK) - first, entry->type);
+				}
 				break;
 			case MAP_OP_MAP_FLEXIBLE:
 				result = MapFlexibleMemory(&entry->start, entry->length, entry->protection, flags,

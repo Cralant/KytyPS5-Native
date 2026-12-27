@@ -2755,6 +2755,16 @@ void TestBatchMappingOperationsAndPartialFailure() {
 	            0, 1, 0, 1, "anon", physical);
 	ExpectRange(test, Query(test, base + page), base + page, base + page * 2, SceKernelProtCpuRead,
 	            1, 0, 0, 1, "anon");
+	// Operation 4 sets the type as well as the protection.
+	const int           type_before = Query(test, base).memory_type;
+	KernelBatchMapEntry retype {reservation, 0, page, SceKernelProtCpuRw, 2, 0, 4};
+	Check(test, type_before != 2, "the test needs another memory type to change to");
+	CheckOk(test, KernelBatchMap(&retype, 1, &processed), "KernelBatchMap(type and protection)");
+	Check(test, Query(test, base).memory_type == 2 && Query(test, base).protection == SceKernelProtCpuRw,
+	      "a batch type-protect left the memory type");
+	retype.type = 21;
+	Check(test, KernelBatchMap(&retype, 1, &processed) == Libs::LibKernel::KERNEL_ERROR_EINVAL && processed == 0 &&
+	                Query(test, base).memory_type == 2, "an unknown memory type was accepted");
 	std::array<KernelBatchMapEntry, 3> partial {{
 	    {reservation, 0, page, 0, 0, 0, 1},
 	    {nullptr, static_cast<uint64_t>(physical), page, SceKernelProtCpuRw, 0, 0, 0},
