@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <libatrac9.h>
 #include <opus.h>
 
@@ -48,7 +49,7 @@ struct Batch {
 
 	void Reset() { Check(AjmBatchInitialize(data.data(), data.size(), &info) == OK, "initialize batch"); }
 
-	void Start() { Check(AjmBatchStart(1, &info, 0, nullptr, &id) == OK, "start batch"); }
+	void Start() { Check(AjmBatchStart(1, &info, 60, nullptr, &id) == OK, "start batch"); }
 	void Wait() const { Check(AjmBatchWait(1, id, 0xffffffffu, nullptr) == OK, "wait for batch"); }
 	void Run() {
 		Start();
@@ -433,6 +434,9 @@ std::vector<std::vector<uint8_t>> DecodeVoices(int workers, int in_flight, doubl
 			voice.offset = end;
 			more         = true;
 		}
+		if (!more) {
+			break; // (a batch without a job is refused)
+		}
 		const auto start = Clock::now();
 		next.batch->Start();
 		busy += Seconds(start);
@@ -685,7 +689,61 @@ void RawAacLayoutIsTheStreams() {
 
 } // namespace
 
+// Codecs are registered in a context, and what a console answers about it (PS5 13.590.001, AnyPS5's libSceAjm notes).
+void CodecsBelongToAContext() {
+	constexpr int registered = static_cast<int>(0x80930009u), unregistered = static_cast<int>(0x8093000Au), in_use = static_cast<int>(0x8093000Du);
+	uint32_t      a = 0, b = 0, id = 0;
+	Check(AjmInitialize(0, &a) == OK && AjmInitialize(0, &b) == OK && a != b && a != 0 && b != 0, "two contexts");
+	// An instance of a codec that is not registered is made, unlike on a console, also of one that cannot be registered.
+	for (const uint32_t codec: {CODEC_OPUS, 5u, 7u, 19u, 31u}) {
+		Check(AjmInstanceCreate(a, codec, 2, &id) == OK, "an instance of a codec that is not registered");
+		AjmInstanceDestroy(a, id);
+	}
+	for (const uint32_t codec: {32u, 0xffffffffu}) Check(AjmInstanceCreate(a, codec, 2, &id) == unregistered, "an instance of an id that is none is refused");
+	Check(AjmModuleRegister(a, CODEC_OPUS, 0) == OK && AjmModuleRegister(a, CODEC_OPUS, 0) == registered, "a codec is registered once");
+	Check(AjmModuleUnregister(b, CODEC_OPUS) == unregistered, "a codec is registered in its context only");
+	Check(AjmModuleRegister(b, CODEC_OPUS, 0) == OK, "and can be in another one");
+	Check(AjmInstanceCreate(a, CODEC_OPUS, 2, &id) == OK, "an instance of a registered codec");
+	Check(AjmModuleUnregister(a, CODEC_OPUS) == in_use && AjmModuleUnregister(b, CODEC_OPUS) == OK, "a live instance keeps its context's codec");
+	AjmInstanceDestroy(a, id);
+	Check(AjmModuleUnregister(a, CODEC_OPUS) == OK && AjmModuleUnregister(a, CODEC_OPUS) == unregistered, "a codec is unregistered once");
+	for (uint32_t codec = 0; codec < 40; codec++) {
+		const bool valid  = codec <= 4 || (codec >= 12 && codec <= 14) || (codec >= 22 && codec <= 24);
+		const int  result = AjmModuleRegister(a, codec, 0);
+		Check(valid ? result == OK || result == AJM_ERROR_CODEC_NOT_SUPPORTED : result == AJM_ERROR_INVALID_PARAMETER, "the codecs there are");
+	}
+	// One without a decoder here: the title gets its instance, and its jobs say that they failed.
+	Check(AjmInstanceCreate(a, 23, 2, &id) == OK, "an instance without a decoder");
+	AjmInstanceDestroy(a, id);
+	AjmFinalize(b);
+	Check(AjmModuleRegister(b, CODEC_OPUS, 0) == AJM_ERROR_INVALID_CONTEXT && AjmInstanceCreate(b, CODEC_OPUS, 2, &id) == AJM_ERROR_INVALID_CONTEXT &&
+	          AjmModuleUnregister(b, CODEC_OPUS) == AJM_ERROR_INVALID_CONTEXT,
+	      "a finalized context is none");
+	AjmFinalize(a);
+	// A batch has something in it; its priority is the title's business (FMOD passes 10).
+	Batch    batch;
+	uint32_t started = 77;
+	Check(AjmBatchStart(1, &batch.info, 60, nullptr, &started) == AJM_ERROR_INVALID_PARAMETER && AjmBatchStart(1, &batch.info, 0, nullptr, &started) == AJM_ERROR_INVALID_PARAMETER,
+	      "an empty batch is refused");
+	Check(started == 77, "a refused start leaves the batch id alone");
+	const auto           voice  = CreateInstance(CODEC_OPUS, 2, AjmSampleEncoding::S16);
+	const auto           stream = EncodeOpus(2, OPUS_APPLICATION_AUDIO, 64000, 960, 1, 5);
+	std::vector<uint8_t> pcm(960 * 4);
+	for (const int priority: {10, 20, 60, 100, -1, 0, 19, 101, std::numeric_limits<int>::max(), std::numeric_limits<int>::min()}) {
+		batch.Reset();
+		DecodeResult result {};
+		result.stream.size_produced = -1;
+		Check(AjmBatchJobDecode(&batch.info, voice, stream.data(), stream.size(), pcm.data(), pcm.size(), &result) == OK, "a job");
+		Check(AjmBatchStart(1, &batch.info, priority, nullptr, &started) == OK && AjmBatchWait(1, started, 0xffffffffu, nullptr) == OK, "a batch of any priority starts");
+		Check((result.result.result & ~AJM_RESULT_PARTIAL_INPUT) == 0 && result.stream.size_produced == static_cast<int>(pcm.size()), "and decodes");
+	}
+	AjmInstanceDestroy(1, voice);
+}
+
 int main(int argc, char** argv) {
+	uint32_t context = 0;
+	Check(AjmInitialize(0, &context) == OK && context == 1, "the first context"); // (the one the tests name)
+	for (const uint32_t codec: {0u, 1u, 2u, CODEC_OPUS}) Check(AjmModuleRegister(context, codec, 0) == OK, "register a codec");
 	AjmSetWorkerCount(0);
 	Atrac9JobsSayWhatRanOut(); // first: before any thread and any other ATRAC9 instance
 	for (uint32_t channels: {1u, 2u}) {
@@ -705,6 +763,7 @@ int main(int argc, char** argv) {
 	JobsRunWhenTheBatchStarts();
 	ParallelBatchesMatchSequential();
 	InstanceIds();
+	CodecsBelongToAContext();
 	Atrac9BlocksOutsideTheTables();
 	RawAacLayoutIsTheStreams();
 	if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {
