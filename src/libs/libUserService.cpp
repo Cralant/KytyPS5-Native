@@ -9,6 +9,7 @@
 #include "loader/symbolDatabase.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -69,20 +70,33 @@ static void ListLoggedInUsers(std::span<int> user_ids) {
 	std::ranges::fill(user_ids.subspan(count), -1);
 }
 
-static KYTY_SYSV_ABI int UserServiceInitialize(const void* /*params*/) {
-	PRINT_NAME();
+static std::atomic_bool g_initialized {false};
 
-	return OK;
+// The priority of the library's thread, which Kyty does not have. A PS5 (13.60, olegon85's measurement, AnyPS5 PR 25405) looks at it
+// first, also when the library is up already, and has no error for no parameter at all.
+static int Initialize(int priority) {
+	if (priority < 256 || priority > 767) {
+		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+	}
+	return g_initialized.exchange(true) ? USER_SERVICE_ERROR_ALREADY_INITIALIZED : OK;
 }
 
-static KYTY_SYSV_ABI int UserServiceInitialize2() {
+static KYTY_SYSV_ABI int UserServiceInitialize(const int32_t* priority) {
 	PRINT_NAME();
 
-	return OK;
+	return Initialize(priority != nullptr ? *priority : 700);
+}
+
+static KYTY_SYSV_ABI int UserServiceInitialize2(int priority) {
+	PRINT_NAME();
+
+	return Initialize(priority);
 }
 
 static KYTY_SYSV_ABI int UserServiceTerminate() {
 	PRINT_NAME();
+
+	g_initialized = false;
 
 	return OK;
 }
@@ -102,7 +116,9 @@ static KYTY_SYSV_ABI int UserServiceGetForegroundUser(int* user_id) {
 static KYTY_SYSV_ABI int UserServiceGetInitialUser(int* user_id) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(user_id == nullptr);
+	if (user_id == nullptr) {
+		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+	}
 
 	*user_id = Config::GetUserId();
 
@@ -132,7 +148,9 @@ static KYTY_SYSV_ABI int UserServiceGetEvent(SceUserServiceEvent* event) {
 static KYTY_SYSV_ABI int UserServiceGetLoginUserIdList(UserServiceLoginUserIdList* user_id_list) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(user_id_list == nullptr);
+	if (user_id_list == nullptr) {
+		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+	}
 
 	ListLoggedInUsers(user_id_list->user_id);
 
