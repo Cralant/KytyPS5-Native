@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include "graphics/native_gpu/nativeSampleAdjust.h"
 #include "graphics/native_gpu/nativeShaderPatches.h"
 #include "graphics/native_gpu/shaderIntegerPatcher.h"
+#include "graphics/native_gpu/shaderScan.h"
 
 #include <array>
 #include <bit>
@@ -222,8 +224,46 @@ void RefusalsAndBoundaries() {
 	Check(!p.patched_sites && p.unsupported_sites && p.code == bad,
 	      "long branch refuses atomically");
 }
+// The sample opcodes with the adjustment flag (nativeSampleAdjust.h).
+void SampleAdjust() {
+	bool unknown = false;
+	Check(ParseSampleAdjust(nullptr) == SampleAdjustForms::FromA8 && ParseSampleAdjust("") == SampleAdjustForms::FromA8 &&
+	          ParseSampleAdjust("0") == SampleAdjustForms::None &&
+	          ParseSampleAdjust("1") == SampleAdjustForms::FromA8 && ParseSampleAdjust("all", &unknown) == SampleAdjustForms::All && !unknown,
+	      "sample adjust: the forms from 0xa8 up unless told otherwise");
+	Check(ParseSampleAdjust("yes", &unknown) == SampleAdjustForms::FromA8 && unknown, "sample adjust: an unknown value is the default and said so");
+
+	// The 32 opcodes as they were listed one by one.
+	constexpr uint8_t kAdjust[] = {0xa0, 0xa1, 0xa5, 0xa6, 0xa8, 0xa9, 0xad, 0xae, 0xb0, 0xb1, 0xb5, 0xb6, 0xb8, 0xb9, 0xbd, 0xbe,
+	                               0xc0, 0xc1, 0xc5, 0xc6, 0xc8, 0xc9, 0xcd, 0xce, 0xd0, 0xd1, 0xd5, 0xd6, 0xd8, 0xd9, 0xdd, 0xde};
+	for (uint32_t op = 0; op < 256u; ++op) {
+		bool listed = false;
+		for (const uint32_t a: kAdjust) listed |= a == op;
+		Check(IsSampleAdjustOpcode(op) == listed, "sample adjust: the opcodes");
+		Check(SampleAdjustWanted(op, SampleAdjustForms::FromA8) == (listed && op >= 0xa8u) && SampleAdjustWanted(op, SampleAdjustForms::All) == listed &&
+		          !SampleAdjustWanted(op, SampleAdjustForms::None),
+		      "sample adjust: the set of each value");
+	}
+
+	// Two samples (0xa0, 0xa8), an ordinary one, and after the end a word that looks like a sample.
+	const auto mimg = [](uint32_t op) { return 0xf0000108u | ((op & 0x7fu) << 18u) | (op >> 7u); };
+	const std::vector<uint32_t> code {mimg(0xa0), 0x00820a06u, mimg(0xa8), 0x00820a05u, mimg(0x20), 0x00820a06u, End, mimg(0xa8)};
+	ShaderScanOptions options;
+	options.known_dwords = options.max_dwords = static_cast<uint32_t>(code.size());
+	const auto scan  = ScanShader(code, options);
+	const auto start = [&](uint32_t dw) { return scan.IsStart(dw); };
+	auto       some = code, all = code, none = code;
+	Check(CountHangingSamples(code, start) == 1, "sample adjust: the forms that hung, not 0xa0 and not data");
+	Check(RewriteSampleAdjust(some, SampleAdjustForms::FromA8, start) == 1 && some[0] == code[0] && some[2] == mimg(0x28) && some[7] == code[7],
+	      "sample adjust: 1 leaves 0xa0 and data alone");
+	Check(RewriteSampleAdjust(all, SampleAdjustForms::All, start) == 2 && all[0] == mimg(0x20) && all[2] == mimg(0x28) && all[4] == code[4] &&
+	          all[1] == code[1] && all[7] == code[7],
+	      "sample adjust: all rewrites every form, operands kept");
+	Check(RewriteSampleAdjust(none, SampleAdjustForms::None, start) == 0 && none == code, "sample adjust: off changes nothing");
+}
 } // namespace
 int main() {
+	SampleAdjust();
 	for (uint32_t wave: {32u, 64u}) {
 		const uint32_t granule = wave == 32 ? 8 : 4;
 		auto           plan    = PlanNativeVgprs(0x12c00003u, wave, 4);
