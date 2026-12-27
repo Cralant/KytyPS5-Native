@@ -40,7 +40,7 @@ std::array<int, 2> steam_triggers {};
 
 namespace Fake {
 SDL_Gamepad* GetGamepadFromID(SDL_JoystickID id) {
-	return id >= 1 && id <= 3 ? reinterpret_cast<SDL_Gamepad*>(static_cast<uintptr_t>(id))
+	return id >= 1 && id <= 4 ? reinterpret_cast<SDL_Gamepad*>(static_cast<uintptr_t>(id))
 	                          : nullptr;
 }
 Uint16 GetGamepadVendor(SDL_Gamepad* pad) {
@@ -55,12 +55,19 @@ SDL_GamepadType GetGamepadType(SDL_Gamepad* pad) {
 	const auto id = reinterpret_cast<uintptr_t>(pad);
 	return id == 3 ? SDL_GAMEPAD_TYPE_STANDARD : id == 2 ? SDL_GAMEPAD_TYPE_PS5 : SDL_GAMEPAD_TYPE_XBOX360;
 }
-// The Xbox pad has no touch pad, the DualSense one and the Steam Controller two.
+// The Xbox pad has no touch pad, the DualSense one and the Steam Controller two. Pad 4 has the click but reports no touch
+// pad, as SDL maps some pads.
 int GetNumGamepadTouchpads(SDL_Gamepad* pad) {
-	return static_cast<int>(reinterpret_cast<uintptr_t>(pad)) - 1;
+	const auto id = reinterpret_cast<uintptr_t>(pad);
+	return id == 4 ? 0 : static_cast<int>(id) - 1;
 }
 bool GamepadHasButton(SDL_Gamepad* pad, SDL_GamepadButton button) {
-	return button != SDL_GAMEPAD_BUTTON_TOUCHPAD || GetNumGamepadTouchpads(pad) > 0;
+	return button != SDL_GAMEPAD_BUTTON_TOUCHPAD || reinterpret_cast<uintptr_t>(pad) != 1;
+}
+// The DualSense and the Steam Controller have a gyro.
+bool GamepadHasSensor(SDL_Gamepad* pad, SDL_SensorType) {
+	const auto id = reinterpret_cast<uintptr_t>(pad);
+	return id == 2 || id == 3;
 }
 Sint16 GetGamepadAxis(SDL_Gamepad*, SDL_GamepadAxis axis) {
 	return physical_stick[axis == SDL_GAMEPAD_AXIS_LEFTY ? 1 : 0];
@@ -91,6 +98,7 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
 #define SDL_GetGamepadAxis   Fake::GetGamepadAxis
 #define SDL_GetNumGamepadTouchpads Fake::GetNumGamepadTouchpads
 #define SDL_GamepadHasButton       Fake::GamepadHasButton
+#define SDL_GamepadHasSensor       Fake::GamepadHasSensor
 #define SDL_GetTicks         Fake::GetTicks
 #define SDL_WaitEventTimeout Fake::WaitEventTimeout
 #define SDL_HideCursor       Fake::HideCursor
@@ -104,6 +112,7 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
 #undef SDL_GetGamepadAxis
 #undef SDL_GetNumGamepadTouchpads
 #undef SDL_GamepadHasButton
+#undef SDL_GamepadHasSensor
 #undef SDL_GetTicks
 #undef SDL_WaitEventTimeout
 #undef SDL_HideCursor
@@ -373,12 +382,39 @@ void TestViewButtonWithoutTouchPad() {
 	const auto back = InputMap::SourceFromButton(SDL_GAMEPAD_BUTTON_BACK);
 	Check(GetInputMap().CustomPad() && KeymapPadControl(GetInputMap(), 1, back) == GetInputMap().PadControl(back),
 	      "the player's own keymap was changed");
+	Config::ConfigOptions own;
+	own.keymap = {"Pad:GyroToggle=Back"};
+	Config::Load(own);
+	Check(KeymapPadControl(InputMap(), 1, back) == ControlFromName("GyroToggle"), "the player's own gyro toggle on View was replaced");
 	Config::Load({}); // last: the other tests' keymap goes
 	const InputMap defaults;
 	Check(!defaults.CustomPad(), "a keymap of the player's own is left");
 	Check(KeymapPadControl(defaults, 1, back) == ControlFromName("TouchPad"), "View did not click the touch pad on an Xbox pad");
 	Check(KeymapPadControl(defaults, 2, back) == ControlFromName("GyroToggle"), "a DualSense lost its gyro toggle");
 	Check(KeymapPadControl(defaults, 3, back) == ControlFromName("GyroToggle"), "a Steam Controller lost its gyro toggle");
+	Check(!PadLacksTouchPad(4) && KeymapPadControl(defaults, 4, back) == ControlFromName("GyroToggle"),
+	      "a pad with a touch pad click of its own got a second one");
+}
+
+// The menu names the default of the pad at hand, from the same rule the button follows.
+void TestDefaultNames() {
+	Config::Load({});
+	const InputMap defaults;
+	Check(PadDefaultName(defaults, 1, "Back") == "TouchPad" && PadDefaultName(defaults, 4, "Back") == "GyroToggle",
+	      "View's default is named wrongly");
+	Check(PadDefaultName(defaults, 2, "Back") == "Disabled" && PadDefaultName(defaults, 3, "Back") == "Disabled",
+	      "the gyro toggle is named on a pad with a gyro, where it does nothing");
+	Check(PadDefaultName(defaults, 1, "South") == "Cross" && PadDefaultName(defaults, 1, "LeftTrigger") == "L2" &&
+	          PadDefaultName(defaults, 1, "LeftPaddle1") == "Disabled",
+	      "a default is named wrongly");
+	Check(HostInputPadHasGyro(2) && HostInputPadHasGyro(3) && !HostInputPadHasGyro(1) && !HostInputPadHasGyro(9), "which pads have a gyro");
+	Check(PadDefaultName(defaults, 9, "Back").empty() && PadDefaultName(defaults, 1, "Nope").empty(),
+	      "an unknown pad or source has a default");
+	for (const auto& item: PAD_DEFAULTS) { // every default has a name in the menu
+		const auto* end = Libs::Controller::PadProfiles::kTargets + Libs::Controller::PadProfiles::kTargetCount;
+		Check(std::any_of(Libs::Controller::PadProfiles::kTargets, end, [&item](const auto& t) { return item.control == t.target; }),
+		      "a default is no target of the menu");
+	}
 }
 
 // title-defaults/<title id>.json "controllers": the running game's block for the pad's kind applies under the user's
@@ -520,6 +556,7 @@ int main() {
 	TestProfileStore();
 	TestMenuLists();
 	TestViewButtonWithoutTouchPad();
+	TestDefaultNames();
 	std::filesystem::remove_all(g_profile_dir);
 	Config::Shutdown();
 	return 0;

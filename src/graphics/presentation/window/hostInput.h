@@ -2,6 +2,8 @@
 #define KYTY_GRAPHICS_PRESENTATION_WINDOW_HOST_INPUT_H_
 
 #include <cstdint>
+#include <string>
+#include <string_view>
 
 struct SDL_Window;
 union SDL_Event;
@@ -26,6 +28,11 @@ void               HostInputMouseTouchPad(bool down, float x, float y);
 void               HostInputMouseMotion(float x, float y);
 void               HostInputPadButton(int id, int sdl_button, bool down);
 void               HostInputPadTrigger(int id, bool left, int value);
+// What a pad's source (a keymap source name) does without a mapping line, for the menu: a control name as in
+// PadProfiles::kTargets, "Disabled" when nothing. "" when the pad or the source is not known.
+[[nodiscard]] std::string HostInputPadDefault(int id, std::string_view source);
+// The pad reports a gyro of its own: the gyro emulation does nothing on it.
+[[nodiscard]] bool HostInputPadHasGyro(int id);
 void               HostInputDisconnectGamepad(int id);
 void               HostInputRemapGamepad(int id);
 void               HostInputSetTouchPadMode(bool enabled);
