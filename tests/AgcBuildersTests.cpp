@@ -146,6 +146,28 @@ void TestInterpolants() {
 	}
 }
 
+// NOT CONFIRMED on a console (G348): pins that ours writes the Create's values and nothing past the inputs. Only the plain one without
+// inputs was seen on a console (12.40, obSCEne's 166-agc/update-interpolant-mapping): 0, and the first four registers left alone.
+void TestUpdates() {
+	ShaderSemantic in = SemanticOf(0x00400020u), out = SemanticOf(0x220u | 0x20u);
+	Shader         gs {}, ps {};
+	gs.output_semantics     = &out;
+	gs.num_output_semantics = 1;
+	ps.input_semantics      = &in;
+	ps.num_input_semantics  = 1;
+	std::array<ShaderRegister, 32> regs {}, update {};
+	for (const auto& [create, change]: {std::pair {&Gen5::AgcCreateInterpolantMappingFlat, &Gen5::AgcUpdateInterpolantMappingFlat},
+	                                    std::pair {&Gen5::AgcCreateInterpolantMapping, &Gen5::AgcUpdateInterpolantMapping},
+	                                    std::pair {&Gen5::AgcCreateInterpolantMapping2, &Gen5::AgcUpdateInterpolantMapping2}}) {
+		update.fill({0xaaaau, 0xbbbbu});
+		Check(create(regs.data(), &gs, &ps) == 0 && change(update.data(), &gs, &ps) == 0 && update[0].offset == regs[0].offset &&
+		          update[0].value == regs[0].value && update[1].offset == 0xaaaau,
+		      "an update writes the create's values and no tail");
+		update.fill({0xaaaau, 0xbbbbu});
+		Check(change(update.data(), nullptr, nullptr) == 0 && update[0].offset == 0xaaaau, "an update without inputs writes nothing");
+	}
+}
+
 // A PS5 12.40 (obSCEne, 166-agc/dcb-set-cf-reg) wrote header, offset and value like this for its own register; the offset field is 16
 // bits wide (Mesa).
 void TestSetCfRegister() {
@@ -223,6 +245,7 @@ int main() {
 	unsetenv("KYTY_AGC_WORDS");
 	InitSubsystems();
 	TestInterpolants();
+	TestUpdates();
 	TestSetCfRegister();
 	TestCondExecNull();
 	TestPrimeUtcl2();

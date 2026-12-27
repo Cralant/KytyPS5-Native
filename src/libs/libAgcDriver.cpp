@@ -32,7 +32,10 @@ namespace Gen5 = Graphics::Gen5;
 
 // Exports libs/agcWords.cpp has no copy of: libs/agc.cpp's in either mode.
 static void InitAgcShared(Loader::SymbolDatabase* s) {
+	AGC_FUNC("k0E7vkgqAuE", Gen5::AgcUpdateInterpolantMapping);     // sceAgcUpdateInterpolantMapping_0100
+	AGC_FUNC("vieBRwlh1Lw", Gen5::AgcUpdateInterpolantMapping2);    // sceAgcUpdateInterpolantMapping_10000
 	AGC_FUNC("pdEV7bI6COI", Gen5::AgcCreateInterpolantMappingFlat); // sceAgcCreateInterpolantMapping
+	AGC_FUNC("SbuY2jN+axQ", Gen5::AgcUpdateInterpolantMappingFlat); // sceAgcUpdateInterpolantMapping
 	AGC_FUNC("MqAdbRMdNz4", Gen5::AgcLinkShaders);
 	AGC_FUNC("AAeX-U5-P3M", Gen5::AgcGetDefaultCxStateFlat);
 }

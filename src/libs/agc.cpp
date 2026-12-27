@@ -1528,6 +1528,13 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMapping(ShaderRegister* regs, const Shader
 	return interpolant_mapping(regs, gs, ps, false, true);
 }
 
+// NOT CONFIRMED on a console (G348): assumed to be the Create of its version without the registers past the inputs.
+int KYTY_SYSV_ABI AgcUpdateInterpolantMapping(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
+	PRINT_NAME();
+
+	return interpolant_mapping(regs, gs, ps, false, false);
+}
+
 // The Create without a version, which sceAgcLinkShaders shares. A PS5 (13.00, a homebrew program; aKazm1, AnyPS5 PR 27327)
 // gave both times, for an input linked to slot 0: smooth 0x000, flat 0x420, custom 0x420, flat and custom 0x420; flat linked
 // to slot 2: 0x422. Flat 16-bit inputs were not measured: they stay as the versioned exports have them.
@@ -1535,6 +1542,15 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMappingFlat(ShaderRegister* regs, const Sh
 	PRINT_NAME();
 
 	return interpolant_mapping(regs, gs, ps, true, true);
+}
+
+// A PS5 12.40 answered 0 to this call with a pixel shader without inputs and left the first four registers alone (obSCEne,
+// 166-agc/update-interpolant-mapping), where the Create writes them. NOT CONFIRMED on a console (G348): with inputs it is
+// assumed to write the Create's values, and nothing past them.
+int KYTY_SYSV_ABI AgcUpdateInterpolantMappingFlat(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
+	PRINT_NAME();
+
+	return interpolant_mapping(regs, gs, ps, true, false);
 }
 
 // sceAgcLinkShaders: the whole link state of a vertex and a pixel shader. Context registers: the 32 of the interpolants,
@@ -1570,22 +1586,15 @@ static uint32_t apply_interpolant_final_mask(uint32_t flags, uint32_t source,
 	return flags;
 }
 
-int KYTY_SYSV_ABI AgcCreateInterpolantMapping2(ShaderRegister* regs, const Shader* gs,
-                                               const Shader* ps) {
-	PRINT_NAME();
-
-	AgcTrace("\t regs = 0x%016" PRIx64 "\n"
-	         "\t gs   = 0x%016" PRIx64 "\n"
-	         "\t ps   = 0x%016" PRIx64 "\n",
-	         reinterpret_cast<uint64_t>(regs), reinterpret_cast<uint64_t>(gs),
-	         reinterpret_cast<uint64_t>(ps));
-
+static int interpolant_mapping2(ShaderRegister* regs, const Shader* gs, const Shader* ps, bool identity_tail) {
 	EXIT_NOT_IMPLEMENTED(regs == nullptr);
 	EXIT_NOT_IMPLEMENTED(ps != nullptr && ps->num_input_semantics != 0 &&
 	                     ps->input_semantics == nullptr);
 
 	if (ps == nullptr || ps->num_input_semantics == 0) {
-		set_identity_interpolant_registers(regs, 0);
+		if (identity_tail) {
+			set_identity_interpolant_registers(regs, 0);
+		}
 		return OK;
 	}
 
@@ -1639,11 +1648,31 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMapping2(ShaderRegister* regs, const Shade
 		set_interpolant_register(regs, i, flags);
 	}
 
-	if (ps->num_input_semantics < 32u) {
+	if (identity_tail && ps->num_input_semantics < 32u) {
 		set_identity_interpolant_registers(regs, ps->num_input_semantics);
 	}
 
 	return OK;
+}
+
+int KYTY_SYSV_ABI AgcCreateInterpolantMapping2(ShaderRegister* regs, const Shader* gs,
+                                               const Shader* ps) {
+	PRINT_NAME();
+
+	AgcTrace("\t regs = 0x%016" PRIx64 "\n"
+	         "\t gs   = 0x%016" PRIx64 "\n"
+	         "\t ps   = 0x%016" PRIx64 "\n",
+	         reinterpret_cast<uint64_t>(regs), reinterpret_cast<uint64_t>(gs),
+	         reinterpret_cast<uint64_t>(ps));
+
+	return interpolant_mapping2(regs, gs, ps, true);
+}
+
+// NOT CONFIRMED on a console (G348): assumed to be the Create of its version without the registers past the inputs.
+int KYTY_SYSV_ABI AgcUpdateInterpolantMapping2(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
+	PRINT_NAME();
+
+	return interpolant_mapping2(regs, gs, ps, false);
 }
 
 int KYTY_SYSV_ABI AgcGetDataPacketPayloadAddress(uint32_t** addr, uint32_t* cmd, int type) {
