@@ -5,7 +5,8 @@ arguments, and what it wrote. The test makes the same calls in our libraries.
 
 - `obscene.txt`: from the logs of obSCEne (MIT, `LICENSES/obSCEne-MIT.txt`), PS5 12.40.
 - `single-values.txt`: single answers of other consoles, typed in by hand; each names its source.
-- `with-switches.txt`: groups of these two once more, with a switch on that is off by default.
+- `ps5-pro-probe.txt`: answers of a PS5 Pro 11.60 to our own probe.
+- `with-switches.txt`: groups of these files once more, with a switch on that is off by default.
 - `known-differences.txt`: rows we answer differently today, with the gap and the reason.
 
 The test fails on a difference that is not listed, and on a listed one that is gone. **After a fix, remove the row's line from
