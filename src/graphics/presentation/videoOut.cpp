@@ -72,6 +72,8 @@ constexpr int      VIDEO_OUT_EVENT_FLIP                                 = 0;
 constexpr int      VIDEO_OUT_EVENT_VBLANK                               = 1;
 constexpr int      VIDEO_OUT_EVENT_PRE_VBLANK_START                     = 2;
 constexpr int      VIDEO_OUT_EVENT_SET_MODE                             = 8;
+// The id of the VRR status event: from a title that sorts its events by sceVideoOutGetEventId and reads the VRR state again at this one.
+constexpr int      VIDEO_OUT_EVENT_VRR_STATUS                           = 16;
 constexpr int      VIDEO_OUT_TRUE                                       = 1;
 constexpr int      VIDEO_OUT_FALSE                                      = 0;
 constexpr int      VIDEO_OUT_BUS_TYPE_MAIN                              = 0;
@@ -113,6 +115,7 @@ enum class VideoOutEventKind : uintptr_t {
 	Vblank         = VIDEO_OUT_EVENT_VBLANK,
 	PreVblankStart = VIDEO_OUT_EVENT_PRE_VBLANK_START,
 	OutputMode     = VIDEO_OUT_EVENT_SET_MODE,
+	VrrStatus      = VIDEO_OUT_EVENT_VRR_STATUS,
 };
 
 enum class FlipRequestSource { Cpu, GpuEop };
@@ -134,6 +137,7 @@ struct VideoOutEventState {
 	VideoOutEventQueues pre_vblank;
 	VideoOutEventQueues vblank;
 	VideoOutEventQueues output_mode;
+	VideoOutEventQueues vrr_status;
 };
 
 struct VideoOutBufferAttribute2 {
@@ -507,6 +511,8 @@ public:
 
 	void VblankBegin();
 	void VblankEnd();
+	// The present thread, once a vblank: a change of what titles are told of VRR (Vrr::TitleSees) sends its event on every open port.
+	void TellVrrChange();
 	void PresentThread(std::stop_token token);
 	// VRR: waits for the vblank after one at monotonic second `last_vblank` (Vrr::NextVblank) and
 	// returns its time; `for_flip` tells whether it comes for a flip rather than one period after the last.
@@ -546,6 +552,7 @@ private:
 	uint64_t                     m_overlay_ready_serial = 0;
 	uint64_t                     m_overlay_shown_serial = 0;
 	uint64_t                     m_vrr_skip_serial      = ~uint64_t {0}; // see VrrWaitForVblank
+	bool                         m_vrr_told             = false;         // see TellVrrChange
 	std::jthread             m_present_thread;
 };
 
@@ -567,6 +574,7 @@ static VideoOutEventQueues& VideoOutEventQueuesFor(VideoOutEventState& state,
 		case VideoOutEventKind::Vblank: return state.vblank;
 		case VideoOutEventKind::PreVblankStart: return state.pre_vblank;
 		case VideoOutEventKind::OutputMode: return state.output_mode;
+		case VideoOutEventKind::VrrStatus: return state.vrr_status;
 	}
 	EXIT("unsupported video-out event kind\n");
 	return state.flip;
@@ -1139,6 +1147,7 @@ int VideoOutDriver::Impl::Open(int bus_type, int index) {
 		EXIT_IF(!config.events->pre_vblank.empty());
 		EXIT_IF(!config.events->vblank.empty());
 		EXIT_IF(!config.events->output_mode.empty());
+		EXIT_IF(!config.events->vrr_status.empty());
 	}
 	EXIT_IF(config.title_flip_rate != -1);
 	for (const auto& buffer: config.buffers) {
@@ -1181,6 +1190,7 @@ bool VideoOutDriver::Impl::Close(int handle) {
 		VideoOutEventQueues pre_vblank_events;
 		VideoOutEventQueues vblank_events;
 		VideoOutEventQueues output_mode_events;
+		VideoOutEventQueues vrr_status_events;
 		VideoOutConfig* master = nullptr;
 		{
 			Common::LockGuard config_lock(config.mutex);
@@ -1196,6 +1206,7 @@ bool VideoOutDriver::Impl::Close(int handle) {
 				pre_vblank_events  = std::move(config.events->pre_vblank);
 				vblank_events      = std::move(config.events->vblank);
 				output_mode_events = std::move(config.events->output_mode);
+				vrr_status_events  = std::move(config.events->vrr_status);
 			}
 			if (std::exchange(config.title_flip_rate, -1) >= 0) {
 				g_title_flip_rate.store(-1, std::memory_order_relaxed);
@@ -1236,6 +1247,7 @@ bool VideoOutDriver::Impl::Close(int handle) {
 		DeleteVideoOutEvents(pre_vblank_events, VideoOutEventKind::PreVblankStart);
 		DeleteVideoOutEvents(vblank_events, VideoOutEventKind::Vblank);
 		DeleteVideoOutEvents(output_mode_events, VideoOutEventKind::OutputMode);
+		DeleteVideoOutEvents(vrr_status_events, VideoOutEventKind::VrrStatus);
 		return true;
 	}();
 	// Outside VideoOut's locks: freeing a pixmap talks to the X server, and the carve's release takes
@@ -1296,6 +1308,24 @@ void VideoOutDriver::Impl::VblankBegin() {
 			TriggerVideoOutEvents(ctx, VideoOutEventKind::PreVblankStart,
 			                      reinterpret_cast<void*>(++ctx.pre_vblanks));
 			ctx.mutex.Unlock();
+		}
+	}
+}
+
+void VideoOutDriver::Impl::TellVrrChange() {
+	const bool sees = Vrr::TitleSees();
+	if (sees == m_vrr_told) {
+		return;
+	}
+	m_vrr_told = sees;
+	std::fprintf(stderr, "video out: the title is told that VRR is %s\n", sees ? "in use" : "no longer in use");
+	Common::LockGuard lock(m_mutex);
+	for (int i = 1; i < VIDEO_OUT_NUM_MAX; i++) {
+		auto& ctx = m_video_out_ctx[i];
+		if (ctx.opened) {
+			Common::LockGuard ctx_lock(ctx.mutex);
+			// (what a console puts into the event's data is not known; the title that takes it asks for the state again)
+			TriggerVideoOutEvents(ctx, VideoOutEventKind::VrrStatus, reinterpret_cast<void*>(static_cast<uintptr_t>(sees ? 1 : 0)));
 		}
 	}
 }
@@ -1390,6 +1420,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			}
 			last_output = output;
 		}
+		TellVrrChange();
 		// VRR (Vrr::Active): the vblank comes when a flip is ready and due, or one period after the
 		// last (longer while a flip is pending, up to the display's lowest refresh).
 		// It follows gamescope's VRR as it turns on and off; either way the next vblank comes at once.
@@ -3051,6 +3082,11 @@ KYTY_SYSV_ABI int VideoOutSetFlipRate(int handle, int rate) {
 	}
 
 	Common::LockGuard lock(ctx->mutex);
+	// Said at every change (the first 200 of a run), as the title's peg and unpeg are: these three show what pacing a title chose.
+	if (static std::atomic<int> said {0}; ctx->title_flip_rate != rate && said.load(std::memory_order_relaxed) < 200) {
+		std::fprintf(stderr, "video out: the title sets flip rate %d (a flip every %d vblanks, %u a second)%s\n", rate, rate + 1, TitleVblankHzNow(),
+		             said.fetch_add(1, std::memory_order_relaxed) == 199 ? "; further changes are not logged" : "");
+	}
 	ctx->title_flip_rate = rate;
 	g_title_flip_rate.store(rate, std::memory_order_relaxed);
 	if (const int holds = FlipRateOf(*ctx); holds != rate) {
@@ -3094,6 +3130,16 @@ KYTY_SYSV_ABI int VideoOutAddPreVblankStartEvent(LibKernel::EventQueue::KernelEq
                                                  void* udata) {
 	PRINT_NAME();
 	return RegisterVideoOutEvent(handle, eq, VideoOutEventKind::PreVblankStart, udata);
+}
+
+KYTY_SYSV_ABI int VideoOutAddVrrStatusEvent(LibKernel::EventQueue::KernelEqueue eq, int handle, void* udata) {
+	PRINT_NAME();
+	return Vrr::TellsTitle() ? RegisterVideoOutEvent(handle, eq, VideoOutEventKind::VrrStatus, udata) : OK;
+}
+
+KYTY_SYSV_ABI int VideoOutDeleteVrrStatusEvent(LibKernel::EventQueue::KernelEqueue eq, int handle) {
+	PRINT_NAME();
+	return Vrr::TellsTitle() ? DeleteVideoOutEvent(handle, eq, VideoOutEventKind::VrrStatus) : OK;
 }
 
 KYTY_SYSV_ABI int VideoOutAddOutputModeEvent(LibKernel::EventQueue::KernelEqueue eq, int handle,
@@ -3873,6 +3919,9 @@ KYTY_SYSV_ABI int VideoOutGetVblankStatus(int handle, VideoOutVblankStatus* stat
 	ctx->mutex.Lock();
 	*status = ctx->vblank_status;
 	ctx->mutex.Unlock();
+	if (Vrr::TitleSees()) {
+		status->flags |= Vrr::VBLANK_FLAG_VRR;
+	}
 	if (LogFlips()) {
 		static uint64_t last = ~0ull;
 		if (status->count != last) {
@@ -3899,7 +3948,8 @@ KYTY_SYSV_ABI int VideoOutGetEventId(const EventQueue::KernelEvent* ev) {
 		case VIDEO_OUT_EVENT_FLIP:
 		case VIDEO_OUT_EVENT_VBLANK:
 		case VIDEO_OUT_EVENT_PRE_VBLANK_START:
-		case VIDEO_OUT_EVENT_SET_MODE: return static_cast<int>(ev->ident);
+		case VIDEO_OUT_EVENT_SET_MODE:
+		case VIDEO_OUT_EVENT_VRR_STATUS: return static_cast<int>(ev->ident);
 		default: return VIDEO_OUT_ERROR_INVALID_EVENT;
 	}
 }
@@ -4001,12 +4051,29 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || TitleVblankHzNow() >= Vrr::HIGH_RATE_HZ
 	         ? VIDEO_OUT_REFRESH_RATE_119_88HZ
 	         : VIDEO_OUT_REFRESH_RATE_59_94HZ);
-	status->flags       = 0;
+	status->flags       = Vrr::TitleSees() ? Vrr::OUTPUT_FLAG_VRR : 0;
 	status->reserved[0] = 0;
 	status->reserved[1] = 0;
 	status->reserved[2] = 0;
 	ctx->mutex.Unlock();
 
+	return OK;
+}
+
+KYTY_SYSV_ABI int VideoOutGetOutputStatusWithVrr(int handle, void* status) {
+	PRINT_NAME();
+
+	VideoOutOutputStatus output {};
+	const int            result = VideoOutGetOutputStatus(handle, status != nullptr ? &output : nullptr);
+	if (result != OK) {
+		return result;
+	}
+	// (from the same look: the range is there exactly when the bit is)
+	const auto range = Vrr::RangeFor((output.flags & Vrr::OUTPUT_FLAG_VRR) != 0, output.refreshRate == VIDEO_OUT_REFRESH_RATE_119_88HZ);
+	auto*      bytes = static_cast<uint8_t*>(status);
+	std::memcpy(bytes, &output, sizeof(output));
+	std::memset(bytes + sizeof(output), 0, 8);
+	std::memcpy(bytes + sizeof(output), &range, sizeof(range));
 	return OK;
 }
 

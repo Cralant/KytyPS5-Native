@@ -24,7 +24,10 @@ export interface Flag {
   needs?: string;
   // Does nothing unless this other switch is on (1): greyed out until it is. One that has a value can still be changed.
   with?: string;
+  // Does nothing on a screen without this (get_flags' "screen"): greyed out, with the reason. One that has a value can still be changed.
+  screen?: keyof typeof SCREEN_NEEDS;
 }
+export const SCREEN_NEEDS = { vrr: "Needs a VRR screen" };
 export interface Section {
   title: string;
   flags: Flag[];
@@ -256,6 +259,11 @@ export const FLAG_TABS: FlagTab[] = [
               ["0", "Log only"],
             ]),
             needs: "vrr_anchor",
+          },
+          {
+            ...f("KYTY_VRR_TELL_TITLE", "Tell the game about VRR", "Off", "On a VRR screen the game is told that VRR is in use, as on a console, and can choose its pacing for it: some games then offer a VRR option, or a higher frame rate in their 120 Hz mode. A game may also ask for a fixed rate then. Not measured yet"),
+            needs: "vrr_tell",
+            screen: "vrr",
           },
           f("KYTY_MENU_PAUSE", "Pause in menu", "Off", "While the Home menu is open the game is told the system's menu covers it, as on a console. A game that checks this pauses itself and goes on when the menu closes; one that does not check keeps running. Online games usually keep running by design. The Home menu has the same choice (Settings, Console), where it takes effect at once; both change the same setting for every game, and a value on a game's own page wins for that game"),
           {

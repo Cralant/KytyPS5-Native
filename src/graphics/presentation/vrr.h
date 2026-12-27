@@ -118,6 +118,26 @@ inline double NextVblank(double last_vblank, double flip_due, bool flip_pending,
 // gamescope has VRR in use on its display, whether flips are timed for it or not (KYTY_VRR=0, a title that pegs the output): its vblanks then follow
 // the pictures.
 [[nodiscard]] bool InUseOnDisplay();
+// KYTY_VRR_TELL_TITLE=1 (off; read once): whether the title is told of VRR at all. On a PS5 it is: bit 0x10 of the output status' flags with the range behind
+// them, bit 0x04 of the vblank status' flags, and an event when that changes. Titles read these to choose their own pacing.
+[[nodiscard]] bool TellsTitle();
+[[nodiscard]] bool TellsTitleFrom(const char* value); // the variable's; null: not set
+// Whether a title asking now is told that VRR is in use: with KYTY_VRR_TELL_TITLE=1 while flips can be timed for it (gamescope has it in use, or KYTY_VRR=1;
+// never with KYTY_VRR=0). Unlike Active() it does not end when the title pegs the output: a title that finds VRR gone does not unpeg any more, and would stay
+// at the fixed rate it only wanted for a while.
+[[nodiscard]] bool TitleSees();
+// The bits and the range. From the code of titles that read them and one reading of a console (48, 60, 60 on a 120 Hz TV at 59.94 Hz; Adam Franke, PS5 13.40,
+// AnyPS5 PR 7965); what a console gives in the 119.88 Hz mode is only known from the numbers a title compares with.
+constexpr uint64_t OUTPUT_FLAG_VRR = 0x10;
+constexpr uint8_t  VBLANK_FLAG_VRR = 0x04;
+struct TitleRange {
+	uint16_t min_hz = 0, max_hz = 0, output_hz = 0;
+	bool     operator==(const TitleRange&) const = default;
+};
+constexpr TitleRange RangeFor(bool sees, bool high_rate) {
+	const uint16_t hz = high_rate ? 120 : 60;
+	return sees ? TitleRange {static_cast<uint16_t>(MIN_REFRESH_HZ), hz, hz} : TitleRange {};
+}
 // The display's refresh rate as gamescope reports it (GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK), its
 // highest under VRR; without gamescope the one the window system names for the window's display
 // (NoteWindowDisplayHz); 0 when neither is known.

@@ -216,6 +216,17 @@ bool InUseOnDisplay() {
 	return g_gamescope_vrr.load(std::memory_order_relaxed);
 }
 
+bool TellsTitleFrom(const char* value) {
+	return value != nullptr && value[0] == '1';
+}
+bool TellsTitle() {
+	static const bool tells = TellsTitleFrom(std::getenv("KYTY_VRR_TELL_TITLE"));
+	return tells;
+}
+bool TitleSees() {
+	return TellsTitle() && (Mode() == 1 || (Mode() < 0 && g_gamescope_vrr.load(std::memory_order_relaxed)));
+}
+
 uint32_t DisplayHz() {
 	return KnownHz(g_display_hz.load(std::memory_order_relaxed), g_window_hz.load(std::memory_order_relaxed));
 }
@@ -239,9 +250,10 @@ void NoteWindowDisplayHz(float hz) {
 }
 
 void SetPegged(bool pegged) {
-	if (g_pegged.exchange(pegged, std::memory_order_relaxed) != pegged && Mode() != 0) {
-		std::fprintf(stderr, "video out: the title %s the output %s a fixed rate\n", pegged ? "pegs" : "unpegs",
-		             pegged ? "to" : "from");
+	static std::atomic<int> said {0}; // (the first 200 changes of a run, as of the flip rate)
+	if (g_pegged.exchange(pegged, std::memory_order_relaxed) != pegged && said.load(std::memory_order_relaxed) < 200) {
+		std::fprintf(stderr, "video out: the title %s the output %s a fixed rate%s\n", pegged ? "pegs" : "unpegs", pegged ? "to" : "from",
+		             said.fetch_add(1, std::memory_order_relaxed) == 199 ? "; further changes are not logged" : "");
 	}
 }
 
@@ -249,6 +261,9 @@ void Start() {
 	std::call_once(g_started, [] {
 		if (Mode() == 1) {
 			std::fprintf(stderr, "video out: KYTY_VRR=1: flips are timed for VRR\n");
+		}
+		if (TellsTitle()) {
+			std::fprintf(stderr, "video out: KYTY_VRR_TELL_TITLE=1: the title is told whether VRR is in use%s\n", Mode() == 0 ? " (KYTY_VRR=0: never)" : "");
 		}
 #if defined(KYTY_DIRECT_PRESENT) && KYTY_DIRECT_PRESENT
 		if (std::getenv("DISPLAY") != nullptr || std::getenv("KYTYPS5_ROOT_DISPLAY") != nullptr) {

@@ -138,6 +138,9 @@ CINEMATIC_SCALE_MARK = b"would scale it too"
 # Rows of switches newer than a Kyty may be: a log format each brings.
 PRESENT_DIRECT_DETILE_MARK = b"presenter: KYTY_PRESENT_DIRECT_DETILE: "
 VRR_ANCHOR_MARK = b"counted from their due time (KYTY_VRR_ANCHOR="
+VRR_TELL_MARK = b"KYTY_VRR_TELL_TITLE=1: the title is told"
+# What amdgpu says of each connector's variable refresh range (its debug files, which root may read).
+VRR_RANGE_FILES = "/sys/kernel/debug/dri/*/*/vrr_range"
 VBLANK_FOLLOW_MARK = b"KYTY_VBLANK_FOLLOW"
 DISPLAY_PACE_MARK = b"KYTY_DISPLAY_PACE"
 PRESENT_TILED_IMPORT_MARK = b"presenter: KYTY_PRESENT_TILED_IMPORT: "
@@ -2444,6 +2447,24 @@ def _flag_values(keys):
     return _names_now({str(k): str(v) for k, v in keys.items() if FLAG_NAME.fullmatch(str(k))})
 
 
+def _screen_vrr():
+    """Whether a connected screen takes a variable refresh rate: amdgpu's vrr_range of each connector ("Min: 48", "Max: 120"; no range: both 0 or
+    the same; not connected: the read fails). None when nothing says it (another driver, debugfs not mounted)."""
+    known = False
+    for path in glob.glob(VRR_RANGE_FILES):
+        try:
+            with open(path, encoding="ascii", errors="replace") as f:
+                said = dict(re.findall(r"^(Min|Max):\s*(\d+)", f.read(256), re.M))
+        except OSError:
+            continue
+        if len(said) != 2:
+            continue
+        known = True
+        if 0 < int(said["Min"]) < int(said["Max"]):
+            return True
+    return False if known else None
+
+
 def _flags(tid):
     """The flag manager's view: Kyty switches for every game (env-default), and with a title id the game's
     own (its env file) and its title defaults' ("env" of title-defaults/<title id>.json)."""
@@ -2471,7 +2492,7 @@ def _flags(tid):
                      "rr_composite": _binary_has(_emulator(), RR_COMPOSITE_MARK),
                      "cinematic_scale": _binary_has(_emulator(), CINEMATIC_SCALE_MARK),
                      "present_direct_detile": _binary_has(_emulator(), PRESENT_DIRECT_DETILE_MARK),
-                     "vrr_anchor": _binary_has(_emulator(), VRR_ANCHOR_MARK), "vblank_follow": _binary_has(_emulator(), VBLANK_FOLLOW_MARK),
+                     "vrr_anchor": _binary_has(_emulator(), VRR_ANCHOR_MARK), "vrr_tell": _binary_has(_emulator(), VRR_TELL_MARK), "vblank_follow": _binary_has(_emulator(), VBLANK_FOLLOW_MARK),
                      "display_pace": _binary_has(_emulator(), DISPLAY_PACE_MARK),
                      "present_tiled_import": _binary_has(_emulator(), PRESENT_TILED_IMPORT_MARK),
                      "present_dcc_import": _binary_has(_emulator(), PRESENT_DCC_IMPORT_MARK),
@@ -2494,6 +2515,8 @@ def _flags(tid):
                      "mako_fg": _binary_has(_emulator(), MAKO_FG_MARK), "fg_pace": _binary_has(_emulator(), FG_PACE_MARK)},
         # HLX FSR 4's skip list (the Upscaler tab's row while there is one).
         "hlx_skip": _hlx_skip(),
+        # What a row needs of the screen (flagcatalog.ts "screen"): false greys it out; None (not known) does not.
+        "screen": {"vrr": _screen_vrr()},
     }
     # Title gates: on a game's page only for their titles; on the page for every game with their titles.
     gates = _flag_titles()

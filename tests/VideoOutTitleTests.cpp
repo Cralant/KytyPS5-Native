@@ -59,6 +59,7 @@ struct World {
 World*                         g = nullptr;
 std::atomic<int64_t>           g_now {0};
 std::atomic<bool>              g_waits {false}, g_go {false}, g_end {false}, g_follows {false};
+std::atomic<bool>              g_sees {false}; // the title is told of VRR (Vrr::TitleSees)
 Libs::VideoOut::VideoOutDriver* g_driver = nullptr;
 const char*                    g_case   = "";
 alignas(64) std::byte          g_nothing[1 << 16]; // stands for the parts that are only passed on
@@ -217,9 +218,13 @@ LedgerMode             ReadLedgerMode() { return LedgerMode::Off; }
 namespace Picture::Run {
 FrameGenMode FrameGen() { return FrameGenMode::Off; }
 void         FgNoteFlip(int) {}
+void         NoteTitleHdr(bool) {}
 uint64_t     FgFlipGuides(uint64_t, int) { return 0; }
 void         FgAddDisplayBuffer(uint64_t, uint64_t) {}
 } // namespace Picture::Run
+namespace Loader {
+bool SystemContentParamSfoGetInt(const char*, int32_t*) { return false; }
+} // namespace Loader
 namespace Loader::TimeStep {
 bool Active() { return true; }
 void Keep(double frame) { g->frame_told.push_back(frame); }
@@ -229,6 +234,8 @@ namespace Vrr {
 void     Start() {}
 bool     Active() { return g_follows; }
 bool     InUseOnDisplay() { return g->vrr || g_follows; }
+bool     TellsTitle() { return true; }
+bool     TitleSees() { return g_sees; }
 uint32_t DisplayHz() { return g->display_hz; }
 bool     ByDisplay() { return g->by_display; }
 double   PictureHz() { return PictureHz(g->display_hz, ByDisplay() ? g->limit : 0, InUseOnDisplay()); } // (vrr.cpp: VideoOutGamescopeTests)
@@ -318,6 +325,7 @@ void Open() {
 	listen(cfg.events->flip, 11, VideoOutEventKind::Flip);
 	listen(cfg.events->vblank, 12, VideoOutEventKind::Vblank);
 	listen(cfg.events->pre_vblank, 13, VideoOutEventKind::PreVblankStart);
+	listen(cfg.events->vrr_status, 14, VideoOutEventKind::VrrStatus);
 	if (g->rate >= 0) CHECK(VideoOutSetFlipRate(1, g->rate) == 0);
 }
 World Play(World w, PaceMode mode) {
@@ -327,6 +335,7 @@ World Play(World w, PaceMode mode) {
 	g_now  = 1000 * kMs;
 	g_waits = g_go = g_end = false;
 	g_follows              = w.follows;
+	g_sees                 = false;
 	Graphics::Presenter          presenter(*reinterpret_cast<Graphics::WindowContext*>(g_nothing));
 	{
 		// (the present thread's first vblank comes at once; it then waits in SleepNano until the port is open)
@@ -592,6 +601,56 @@ void VrrAndAClosedPort() {
 		for (size_t i = 5; i < vblanks.at.size(); i++) CHECK(vblanks.at[i] - vblanks.at[i - 5] > 2 * kPeriod);
 	}
 }
+// The title is told of VRR as it comes and goes (KYTY_VRR_TELL_TITLE): the event once a change, both flags and the range with it, in the refresh of the
+// port's output mode. A title that pegs the output (its vblanks then no longer follow the frames) is told the same as before: it has to find VRR to let go.
+void VrrIsTold() {
+	g_case = "VRR is told";
+	struct Answer {
+		uint64_t               flags = 0;
+		std::array<uint16_t, 4> range {};
+		uint8_t                vblank = 0;
+	};
+	const auto ask = [] {
+		Answer                    a;
+		std::array<uint8_t, 0x40> with;
+		with.fill(0xee);
+		VideoOutOutputStatus status;
+		VideoOutVblankStatus vblank;
+		CHECK(VideoOutGetOutputStatus(1, &status) == 0 && VideoOutGetOutputStatusWithVrr(1, with.data()) == 0 && VideoOutGetVblankStatus(1, &vblank) == 0);
+		CHECK(std::memcmp(&status, with.data(), sizeof(status)) == 0 && with[0x38] == 0xee); // (nothing is written behind the range)
+		std::memcpy(a.range.data(), with.data() + 0x30, sizeof(a.range));
+		a.flags  = status.flags;
+		a.vblank = vblank.flags;
+		return a;
+	};
+	const auto is = [&ask](bool sees, uint16_t hz) {
+		const Answer a = ask();
+		CHECK(a.flags == (sees ? 0x10u : 0u) && a.vblank == (sees ? 0x04 : 0));
+		CHECK((a.range == std::array<uint16_t, 4> {static_cast<uint16_t>(sees ? 48 : 0), static_cast<uint16_t>(sees ? hz : 0), static_cast<uint16_t>(sees ? hz : 0), 0}));
+	};
+	int   asked = 0;
+	World w {.follows = true, .cost = Even(12)};
+	w.at[100]  = [&] { is(false, 60), asked++; };
+	w.at[500]  = [&] { g_sees = true, is(true, 60), asked++; };
+	w.at[900]  = [&] { g_follows = false, is(true, 60), asked++; }; // it pegs
+	w.at[1200] = [&] {
+		CHECK(VideoOutConfigureOutput(1, 15, nullptr, nullptr, 0) == 0);
+		is(true, 120), asked++;
+	};
+	w.at[1500] = [&] {
+		CHECK(VideoOutConfigureOutput(1, 1, nullptr, nullptr, 0) == 0);
+		is(true, 60), asked++;
+	};
+	w.at[1900] = [&] { g_sees = false, is(false, 60), asked++; };
+	const Events events = Of(Play(w, PaceMode::Midway), 14);
+	CHECK(asked == 6 && events.at.size() == 2);
+	CHECK(events.what[0] == 1 && events.at[0] - 1500 * kMs < 2 * kPeriod && events.what[1] == 0);
+	EventQueue::KernelEvent ev {};
+	ev.ident  = VideoOutEventId(VideoOutEventKind::VrrStatus);
+	ev.filter = EventQueue::KERNEL_EVFILT_VIDEO_OUT;
+	CHECK(VideoOutGetEventId(&ev) == 16);
+	CHECK(VideoOutGetOutputStatusWithVrr(1, nullptr) == VIDEO_OUT_ERROR_INVALID_ADDRESS);
+}
 } // namespace
 
 int main() {
@@ -689,6 +748,7 @@ int main() {
 	VrrAndTheLimit();
 	VrrComesAndGoes();
 	VrrAndAClosedPort();
+	VrrIsTold();
 	std::puts("VideoOutTitleTests: ok");
 	return 0;
 }
