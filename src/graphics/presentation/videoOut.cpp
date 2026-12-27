@@ -1106,6 +1106,12 @@ static void ReserveHeadsetPlain(int index, const Hmd2::ReprojectionPicture& pict
 	}
 }
 
+void ReserveHeadsetPicture(int index, const Hmd2::ReprojectionPicture& picture) {
+	if (g_video_out_driver != nullptr && index >= 0 && index < VIDEO_OUT_BUFFER_NUM_MAX) {
+		ReserveHeadsetPlain(index, picture);
+	}
+}
+
 // The picture of a headset flip as plain pixels, both eyes in one image: `info` describes it. The title's textures stay as
 // they are, with their DCC, and are read as it describes them (NativeGpu::ShadowCopyEyes), as the console's reprojection
 // reads them. False when the picture cannot be made, with the reason in the log.
@@ -1368,6 +1374,7 @@ bool VideoOutDriver::Impl::Close(int handle) {
 		m_flip_queue.Cancel(config);
 		if (config.bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN) {
 			g_headset_mirror = false;
+			Hmd2::DropFlipPictures();
 		}
 		m_presenter.ClearLayer(config.bus);
 		DeleteVideoOutEvents(flip_events, VideoOutEventKind::Flip);
@@ -2029,6 +2036,7 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	int                         index        = 0;
 	Graphics::Presenter::Frame* ahead        = nullptr; // copied by PrepareAhead
 	uint64_t                    ahead_source = 0;
+	int64_t                     flip_arg     = 0;
 	{
 		Common::LockGuard lock(m_mutex);
 		// A GPU request is already in m_requests: reserved just before by SubmitFlipFromGpu, or by
@@ -2062,6 +2070,7 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		index          = request->index;
 		ahead          = request->frame;
 		ahead_source   = request->ahead_source;
+		flip_arg       = request->flip_arg;
 	}
 
 	bool                special = IsSpecialBufferIndex(index);
@@ -2108,7 +2117,11 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	auto                        picture = Graphics::HeadsetPicture::None;
 	bool                        black   = false;
 	if (headset && !special) {
-		const Hmd2::ReprojectionPicture& eyes = registered_picture;
+		// What this flip shows, not what the buffer was registered as: the title describes it anew for each flip.
+		Hmd2::ReprojectionPicture eyes;
+		if (!Hmd2::TakeFlipPicture(index, flip_arg, eyes)) {
+			eyes = registered_picture;
+		}
 		black            = !ComposeHeadsetPicture(index, eyes, source_info); // (waits for the GPU: not under the port's lock)
 		picture          = eyes.stereo ? Graphics::HeadsetPicture::SideBySide : Graphics::HeadsetPicture::Flat;
 		video_out_format = eyes.pixel_format;
@@ -3516,7 +3529,7 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 		return VIDEO_OUT_ERROR_INVALID_OPTION;
 	}
 	// The headset port takes reprojection buffers with a zeroed attribute. Each names its eye textures; the slot holds
-	// the first one's address, and a flip shows them through a plain copy
+	// the first one's address, and a flip shows them, or what the title gives for it, through a plain copy
 	// (ComposeHeadsetPicture).
 	const bool headset = ctx->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
 	if (headset != (category == VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_HMD2)) {

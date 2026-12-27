@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
 // What a title gives the headset's reprojection to show, read from its structures.
 namespace Libs::Hmd2 {
@@ -23,6 +24,15 @@ struct SceHmd2ReprojectionSource {
 };
 static_assert(sizeof(SceHmd2ReprojectionSource) == 304);
 static_assert(offsetof(SceHmd2ReprojectionSource, option) == 296);
+
+// The start of a layer as sceHmd2ReprojectionSetParamWithBuffer takes it (observed in PPSA01317): the textures lie 4
+// bytes further than in a registered one. After them come the sampler, sizes and matrices, not read here.
+struct SceHmd2ReprojectionSettingHead {
+	uint32_t layerType;
+	uint32_t reserved;
+	uint32_t textures[2][8]; // VR3D: left, right; VR2D: the first one only
+};
+static_assert(offsetof(SceHmd2ReprojectionSettingHead, textures) == 8);
 
 // What a flip of the headset port shows. The textures are kept as the title described them: the layer (the eyes can be
 // two layers of one array) and the DCC are in the descriptor.
@@ -78,6 +88,53 @@ struct ReprojectionPicture {
 	out = p;
 	return true;
 }
+
+// The pictures given for flips to come, by buffer index and flip argument. Bounded: the oldest is overwritten. A title
+// has at most 16 flips pending.
+class FlipPictures {
+public:
+	void Set(int32_t index, int64_t flip_arg, const ReprojectionPicture& picture) {
+		std::scoped_lock lock {m_mutex};
+		Entry*           to = nullptr;
+		for (auto& e: m_entries) {
+			if (e.order != 0 && e.index == index && e.flip_arg == flip_arg) {
+				to = &e;
+				break;
+			}
+			if (to == nullptr || e.order < to->order) {
+				to = &e;
+			}
+		}
+		*to = {++m_order, index, flip_arg, picture};
+	}
+	// The picture of this flip, given once: a later flip with the same argument needs its own.
+	[[nodiscard]] bool Take(int32_t index, int64_t flip_arg, ReprojectionPicture& out) {
+		std::scoped_lock lock {m_mutex};
+		for (auto& e: m_entries) {
+			if (e.order != 0 && e.index == index && e.flip_arg == flip_arg) {
+				out = e.picture;
+				e   = {};
+				return true;
+			}
+		}
+		return false;
+	}
+	void Clear() {
+		std::scoped_lock lock {m_mutex};
+		m_entries = {};
+	}
+
+private:
+	struct Entry {
+		uint64_t            order    = 0; // 0: free
+		int32_t             index    = 0;
+		int64_t             flip_arg = 0;
+		ReprojectionPicture picture;
+	};
+	std::mutex            m_mutex;
+	std::array<Entry, 32> m_entries;
+	uint64_t              m_order = 0;
+};
 
 } // namespace Libs::Hmd2
 

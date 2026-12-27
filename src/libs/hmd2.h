@@ -38,8 +38,13 @@ struct SceFVector3 {
 
 struct ReprojectionPicture; // libs/hmd2Picture.h
 
-// The headset video-out port registers SceHmd2ReprojectionBuffer objects: the picture of their first layer.
+// The headset video-out port registers SceHmd2ReprojectionBuffer objects: the picture of their first layer, shown by a
+// flip the title gives no picture of its own.
 [[nodiscard]] bool GetRegisteredPicture(const void* reprojection_buffer, ReprojectionPicture& out);
+// The picture sceHmd2ReprojectionSetParamWithBuffer gave for this flip, once. Its `count` is 0 when it cannot be shown.
+[[nodiscard]] bool TakeFlipPicture(int32_t index, int64_t flip_arg, ReprojectionPicture& out);
+// The headset port was closed: the pictures of flips that never came are dropped.
+void DropFlipPictures();
 
 } // namespace Libs::Hmd2
 

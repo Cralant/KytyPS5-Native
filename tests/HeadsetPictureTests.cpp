@@ -1,7 +1,9 @@
-// What a title gives the headset to show (libs/hmd2Picture.h). The structure is the one PPSA01317 registered (run of
-// 2026-12-27).
+// What a title gives the headset to show (libs/hmd2Picture.h), and where a flat picture goes in the eyes' image
+// (graphics/presentation/headsetLayout.h). The structures are those PPSA01317 passed (run of 2026-12-27).
+#include "graphics/presentation/headsetLayout.h"
 #include "libs/hmd2Picture.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -29,6 +31,17 @@ SceHmd2ReprojectionSource Registered() {
 	return s;
 }
 
+// The layer of a flip that shows the film: one 3840x2160 texture in the same memory.
+SceHmd2ReprojectionSettingHead Film() {
+	SceHmd2ReprojectionSettingHead s {};
+	s.layerType             = 0x12;
+	const uint32_t words[8] = {0x1203c000, 0xc3200000, 0x021bc3bf, 0x91b00fac, 0, 0x00700000, 0x207b0000, 0x00120017};
+	std::memcpy(s.textures[0], words, sizeof(words));
+	s.textures[1][0] = 0x92; // the sampler: not a texture
+	s.textures[1][1] = 0x00fff000;
+	return s;
+}
+
 void Pictures() {
 	const char*         why = nullptr;
 	ReprojectionPicture p;
@@ -38,6 +51,11 @@ void Pictures() {
 	// The right eye keeps its layer and its DCC.
 	CHECK(p.textures[1][4] == 0x00010001 && p.textures[1][6] == 0x207b0000 && p.textures[1][7] == 0x00120017);
 	CHECK(p.pixel_format != 0);
+
+	const auto film = Film();
+	CHECK(ReadReprojectionPicture(film.layerType, film.textures, p, &why));
+	CHECK(p.count == 1 && !p.stereo && p.width == 3840 && p.height == 2160);
+	CHECK(p.textures[1][0] == 0); // the sampler was not taken for a texture
 
 	// Two separate textures.
 	auto two = Registered();
@@ -63,10 +81,59 @@ void Pictures() {
 	CHECK(!ReadReprojectionPicture(0x11, reg.data, p, &why) && why != nullptr);
 }
 
+void Flips() {
+	FlipPictures        flips;
+	ReprojectionPicture a, b, out;
+	a.width = 1;
+	b.width = 2;
+	// Given ahead, three flips deep, as the title does; each flip gets its own.
+	flips.Set(2, 3, a);
+	flips.Set(0, 4, b);
+	CHECK(flips.Take(0, 4, out) && out.width == 2);
+	CHECK(flips.Take(2, 3, out) && out.width == 1);
+	CHECK(!flips.Take(2, 3, out)); // once
+	CHECK(!flips.Take(2, 4, out)); // another flip's
+	// Given again before the flip: the last one holds.
+	flips.Set(1, 5, a);
+	flips.Set(1, 5, b);
+	CHECK(flips.Take(1, 5, out) && out.width == 2 && !flips.Take(1, 5, out));
+	flips.Set(1, 6, a);
+	flips.Clear(); // the port was closed
+	CHECK(!flips.Take(1, 6, out));
+	// Never taken: the oldest goes, the last 32 stay.
+	for (int i = 0; i < 100; i++) {
+		a.width = static_cast<uint32_t>(i);
+		flips.Set(i % 3, i, a);
+	}
+	CHECK(!flips.Take(67 % 3, 67, out));
+	CHECK(flips.Take(68 % 3, 68, out) && out.width == 68);
+	CHECK(flips.Take(99 % 3, 99, out) && out.width == 99);
+}
+
+void FlatRect() {
+	using namespace Libs::Vr;
+	constexpr EyeTangents fov {1.428f, 0.916f, 1.244f, 1.244f};
+	const auto            l = FlatPictureRect(0, 3840, 2160, 2000, 2040, fov, 0.0315f);
+	const auto            r = FlatPictureRect(1, 3840, 2160, 2000, 2040, fov, 0.0315f);
+	// The eyes mirror each other, each inside its half, with the picture's shape.
+	CHECK(l.x0 > 0 && l.x1 <= 2000 && r.x0 >= 2000 && r.x1 < 4000);
+	CHECK(std::abs((2000 - l.x1) - (r.x0 - 2000)) <= 1 && std::abs(l.x0 - (4000 - r.x1)) <= 1);
+	CHECK(l.y0 == r.y0 && l.y1 == r.y1 && std::abs((l.y0 + l.y1) / 2 - 1020) <= 1);
+	const float per_x = 2000.0f / (1.428f + 0.916f);
+	const float per_y = 2040.0f / (2 * 1.244f);
+	CHECK(std::abs((l.x1 - l.x0) / per_x / ((l.y1 - l.y0) / per_y) - 16.0f / 9.0f) < 0.01f);
+	// The eyes meet: seen from its eye, each centre lies half the eye distance inwards at the picture's distance.
+	const float left_centre  = (l.x0 + l.x1) / 2.0f / per_x - 1.428f;
+	const float right_centre = (r.x0 + r.x1 - 4000) / 2.0f / per_x - 0.916f;
+	CHECK(std::abs(left_centre - 0.0315f / FLAT_DISTANCE_M) < 0.002f && std::abs(right_centre + 0.0315f / FLAT_DISTANCE_M) < 0.002f);
+}
+
 } // namespace
 
 int main() {
 	Pictures();
+	Flips();
+	FlatRect();
 	std::printf(g_failed == 0 ? "headset picture tests passed\n" : "headset picture tests: %d failed\n", g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

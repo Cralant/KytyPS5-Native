@@ -2,6 +2,7 @@
 #include "common/emulatorConfig.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
+#include "graphics/presentation/videoOut.h"
 #include "graphics/shader/shaderBindings.h"
 #include "kernel/pthread.h"
 #include "libs/agc.h"
@@ -358,6 +359,8 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetRenderConfig(SceHmd2Reprojection
 	return option != nullptr ? ERROR_PARAMETER_INVALID : OK;
 }
 
+static FlipPictures g_flip_pictures;
+
 static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParam(int32_t index, int64_t flip_arg,
                                                       const SceHmd2ReprojectionParam* param,
                                                       const void*                     option) {
@@ -370,6 +373,9 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParam(int32_t index, int64_t fli
 	}
 	LOGF("\t index = %d, flip_arg = %" PRId64 ", layers = %d\n", index, flip_arg,
 	     param->settingCount);
+	// Without textures: the flip shows the registered ones, not what an earlier flip with this argument was given.
+	ReprojectionPicture dropped;
+	(void)g_flip_pictures.Take(index, flip_arg, dropped);
 	return option != nullptr ? ERROR_PARAMETER_INVALID : OK;
 }
 
@@ -379,6 +385,45 @@ static void SayNotShown(const char* where, const char* why) {
 	if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
 		Log::WriteToConsoleAndLog(fmt::format("Hmd2: {}: not shown: {}\n", where, why));
 	}
+}
+
+// As SetParam, with the layers' textures: what the flip of buffer `index` with this argument shows. PPSA01317 gives
+// its film and menus this way, as one flat texture in the memory it registered as eye textures.
+static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParamWithBuffer(int32_t index, int64_t flip_arg,
+                                                                const SceHmd2ReprojectionParam* param,
+                                                                const void*                     option) {
+	PRINT_NAME();
+	if (GetReprojectionState() == nullptr) {
+		return ERROR_REPROJECTION_NOT_INITIALIZED;
+	}
+	if (param == nullptr || param->settings == nullptr) {
+		return ERROR_PARAMETER_NULL;
+	}
+	LOGF("\t index = %d, flip_arg = %" PRId64 ", layers = %d\n", index, flip_arg, param->settingCount);
+	if (option != nullptr || param->settingCount < 1) {
+		return ERROR_PARAMETER_INVALID;
+	}
+	if (param->settingCount > 1) {
+		SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", "layers after the first one");
+	}
+	SceHmd2ReprojectionSettingHead head {};
+	std::memcpy(&head, param->settings, sizeof(head));
+	ReprojectionPicture picture;
+	const char*         why = "";
+	if (!ReadReprojectionPicture(head.layerType, head.textures, picture, &why)) {
+		SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", why);
+	}
+	VideoOut::ReserveHeadsetPicture(index, picture);
+	g_flip_pictures.Set(index, flip_arg, picture); // (without textures when it cannot be shown: the flip is black)
+	return OK;
+}
+
+void DropFlipPictures() {
+	g_flip_pictures.Clear();
+}
+
+bool TakeFlipPicture(int32_t index, int64_t flip_arg, ReprojectionPicture& out) {
+	return g_flip_pictures.Take(index, flip_arg, out);
 }
 
 // No reprojection pass runs on the host, so every status field is zero.
@@ -474,6 +519,7 @@ LIB_DEFINE(InitHmd2_1) {
 	LIB_FUNC("SVEG+1D7qHA", Hmd2::Hmd2ReprojectionGetPredictedDisplayTime);
 	LIB_FUNC("hA9LshbSkzw", Hmd2::Hmd2ReprojectionSetRenderConfig);
 	LIB_FUNC("xMo9ENEu2E0", Hmd2::Hmd2ReprojectionSetParam);
+	LIB_FUNC("QxBJF-G2v5k", Hmd2::Hmd2ReprojectionSetParamWithBuffer);
 	LIB_FUNC("8GkaY2B7opM", Hmd2::Hmd2ReprojectionGetStatus);
 	LIB_FUNC("lAoFUedcfqA", Hmd2::Hmd2GazeGetResult);
 	LIB_FUNC("retc+-uRMhk", Hmd2::Hmd2GazeGetResultForFoveatedRendering);
