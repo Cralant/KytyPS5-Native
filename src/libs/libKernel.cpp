@@ -2540,6 +2540,7 @@ LIB_DEFINE(InitLibKernel_1_Posix) {
 	LIB_FUNC("ttHNfU+qDBU", Posix::pthread_mutex_init);
 	LIB_FUNC("dQHWEsJtoE4", Posix::pthread_mutexattr_init);
 	LIB_FUNC("mDmgMOGVUqg", Posix::pthread_mutexattr_settype);
+	LIB_FUNC("GZFlI7RhuQo", Posix::pthread_mutexattr_gettype);
 	LIB_FUNC("5txKfcMUAok", Posix::pthread_mutexattr_setprotocol);
 	LIB_FUNC("HF7lK46xzjY", Posix::pthread_mutexattr_destroy);
 	LIB_FUNC("ltCfaGr2JGE", Posix::pthread_mutex_destroy);
@@ -3597,6 +3598,7 @@ LIB_DEFINE(InitLibKernel_1_Pthread) {
 	LIB_FUNC("smWEktiyyG0", LibKernel::PthreadMutexattrDestroy);
 	LIB_FUNC("F8bUHwAG284", LibKernel::PthreadMutexattrInit);
 	LIB_FUNC("iMp8QpE+XO4", LibKernel::PthreadMutexattrSettype);
+	LIB_FUNC("gquEhBrS2iw", LibKernel::PthreadMutexattrGettype);
 	LIB_FUNC("1FGvU0i9saQ", LibKernel::PthreadMutexattrSetprotocol);
 
 	LIB_FUNC("aI+OeCz8xrQ", LibKernel::PthreadSelf);

@@ -33,11 +33,6 @@ ajm-register-3 | G345 | on purpose: Kyty has no decoder for this codec and says 
 # takes them out.
 
 # ---- Kernel: locks ----
-mutexattr-default-type | G343 | scePthreadMutexattrGettype is missing: the type is never written
-mutexattr-type-1 | G343 | scePthreadMutexattrGettype is missing: the type is never written
-mutexattr-type-2 | G343 | scePthreadMutexattrGettype is missing: the type is never written
-mutexattr-type-3 | G343 | scePthreadMutexattrGettype is missing: the type is never written
-mutexattr-type-4 | G343 | scePthreadMutexattrGettype is missing: the type is never written
 mutex-4-trylock-by-its-holder | G331 | EINVAL there for an adaptive mutex, EBUSY here
 barrier-init | G343 | thread barriers are missing
 gone-condition-signal | G330 | a destroyed condition is made new by the next call

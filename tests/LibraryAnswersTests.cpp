@@ -20,6 +20,7 @@
 // Answers of the system libraries that are known from a console or from titles' own code, asked for through the exports.
 
 namespace Libs {
+void InitLibKernel_1(Loader::SymbolDatabase* symbols);
 void InitPad_1(Loader::SymbolDatabase* symbols);
 void InitSystemService_1(Loader::SymbolDatabase* symbols);
 void InitWebBrowserDialog_1(Loader::SymbolDatabase* symbols);
@@ -233,6 +234,35 @@ TEST_F(LibraryAnswers, NoVoicePacket) {
 	uint32_t                size = 0x2000;
 	EXPECT_EQ(read(1, data.data(), &size), OK);
 	EXPECT_EQ(size, 0u);
+}
+
+// obSCEne's log of a PS5 (12.40): 1 is the default, and each type set is the type read.
+TEST_F(LibraryAnswers, MutexAttributeType) {
+	Libs::InitLibKernel_1(&m_symbols);
+	using Attribute    = void*;
+	const auto init    = Find<int(KYTY_SYSV_ABI*)(Attribute*)>("F8bUHwAG284");
+	const auto destroy = Find<int(KYTY_SYSV_ABI*)(Attribute*)>("smWEktiyyG0");
+	const auto set     = Find<int(KYTY_SYSV_ABI*)(Attribute*, int)>("iMp8QpE+XO4");
+	const auto get     = Find<int(KYTY_SYSV_ABI*)(const Attribute*, int*)>("gquEhBrS2iw");
+	ASSERT_NE(get, nullptr);
+
+	Attribute attribute = nullptr;
+	int       type      = -1;
+	EXPECT_EQ(get(nullptr, &type), Libs::LibKernel::KERNEL_ERROR_EINVAL);
+	EXPECT_EQ(get(&attribute, &type), Libs::LibKernel::KERNEL_ERROR_EINVAL);
+	EXPECT_EQ(type, -1);
+	ASSERT_EQ(init(&attribute), OK);
+	EXPECT_EQ(get(&attribute, &type), OK);
+	EXPECT_EQ(type, 1);
+	for (const int wanted: {2, 3, 4, 1}) {
+		EXPECT_EQ(set(&attribute, wanted), OK);
+		EXPECT_EQ(get(&attribute, &type), OK);
+		EXPECT_EQ(type, wanted);
+	}
+	EXPECT_EQ(set(&attribute, 5), Libs::LibKernel::KERNEL_ERROR_EINVAL);
+	EXPECT_EQ(get(&attribute, &type), OK);
+	EXPECT_EQ(type, 1);
+	EXPECT_EQ(destroy(&attribute), OK);
 }
 
 } // namespace

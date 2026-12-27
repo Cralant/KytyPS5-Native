@@ -2413,6 +2413,14 @@ int KYTY_SYSV_ABI PthreadMutexattrSettype(PthreadMutexattr* attr, int type) {
 	return KERNEL_ERROR_EINVAL;
 }
 
+int KYTY_SYSV_ABI PthreadMutexattrGettype(const PthreadMutexattr* attr, int* type) {
+	if (attr == nullptr || *attr == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	*type = (*attr)->type;
+	return OK;
+}
+
 int KYTY_SYSV_ABI PthreadMutexattrSetprotocol([[maybe_unused]] PthreadMutexattr* attr,
                                               int                                protocol) {
 	// PRINT_NAME();
@@ -5433,6 +5441,10 @@ int KYTY_SYSV_ABI pthread_mutexattr_settype(LibKernel::PthreadMutexattr* attr, i
 	PRINT_NAME();
 
 	return POSIX_PTHREAD_CALL(LibKernel::PthreadMutexattrSettype(attr, type));
+}
+
+int KYTY_SYSV_ABI pthread_mutexattr_gettype(const LibKernel::PthreadMutexattr* attr, int* type) {
+	return POSIX_PTHREAD_CALL(LibKernel::PthreadMutexattrGettype(attr, type));
 }
 
 int KYTY_SYSV_ABI pthread_mutexattr_setprotocol(LibKernel::PthreadMutexattr* attr, int protocol) {
