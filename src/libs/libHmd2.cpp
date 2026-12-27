@@ -15,12 +15,18 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <string>
 
 namespace Libs {
 
@@ -387,6 +393,36 @@ static void SayNotShown(const char* where, const char* why) {
 	}
 }
 
+// KYTY_VR_TRACE=1: the layers a title gives, as they lie in memory: at each change of the layer type and every 300th
+// call, at most 60 a run. 472 bytes are what PPSA01317 fills.
+static void TraceLayer(int32_t index, int64_t flip_arg, const void* layer) {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_VR_TRACE");
+		return e != nullptr && e[0] == '1';
+	}();
+	if (!on) {
+		return;
+	}
+	std::array<uint32_t, 118> w {};
+	std::memcpy(w.data(), layer, sizeof(w));
+	static std::mutex mutex;
+	static uint32_t   type = 0, calls = 0, lines = 0;
+	std::scoped_lock  lock {mutex};
+	if ((w[0] == type && ++calls % 300 != 0) || lines >= 60) {
+		return;
+	}
+	type = w[0];
+	lines++;
+	std::string text = fmt::format("vr trace: buffer {} flip_arg {}:", index, flip_arg);
+	for (size_t i = 0; i < w.size(); i++) {
+		if (w[i] != 0) {
+			const float f = std::bit_cast<float>(w[i]);
+			text += std::abs(f) > 1e-5f && std::abs(f) < 1e6f ? fmt::format(" +{:x}={:08x}({:.5g})", i * 4, w[i], f) : fmt::format(" +{:x}={:08x}", i * 4, w[i]);
+		}
+	}
+	std::fprintf(stderr, "%s\n", text.c_str());
+}
+
 // As SetParam, with the layers' textures: what the flip of buffer `index` with this argument shows. PPSA01317 gives
 // its film and menus this way, as one flat texture in the memory it registered as eye textures.
 static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParamWithBuffer(int32_t index, int64_t flip_arg,
@@ -406,6 +442,7 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParamWithBuffer(int32_t index, i
 	if (param->settingCount > 1) {
 		SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", "layers after the first one");
 	}
+	TraceLayer(index, flip_arg, param->settings);
 	SceHmd2ReprojectionSettingHead head {};
 	std::memcpy(&head, param->settings, sizeof(head));
 	ReprojectionPicture picture;
