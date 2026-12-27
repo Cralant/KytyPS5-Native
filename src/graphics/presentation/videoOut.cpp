@@ -695,6 +695,7 @@ static int RegisterVideoOutEvent(int handle, EventQueue::KernelEqueue eq, VideoO
 	}
 	auto        event_state         = video_out->events;
 	auto&       queues              = VideoOutEventQueuesFor(*event_state, kind);
+	// A PS5 (11.60, two runs) sends no output mode event at first. Kept here: a title that waits for the first one would wait for good.
 	const bool  initially_triggered = kind == VideoOutEventKind::OutputMode;
 	void* const initial_trigger_data =
 	    initially_triggered ? reinterpret_cast<void*>(video_out->output_mode) : nullptr;
@@ -3079,6 +3080,7 @@ KYTY_SYSV_ABI int VideoOutSetFlipRate(int handle, int rate) {
 		return VIDEO_OUT_ERROR_INVALID_HANDLE;
 	}
 
+	// (a PS5, 11.60, answers OK to 3 as well; how many vblanks that is was not measured, so it is not taken for one)
 	if (rate < 0 || rate > 2) {
 		return VIDEO_OUT_ERROR_INVALID_VALUE;
 	}
@@ -4122,6 +4124,23 @@ KYTY_SYSV_ABI int VideoOutVrrUnpegFromFixedRate(int handle) {
 	return OK;
 }
 
+// The answer for a mode that is not to be had. A console tells modes it knows but does not offer from selectors that are none: measured for 0 to 63 on a base PS5
+// (PS5_Vulkan, R92) and on 13.40 and 11.60 (AnyPS5's libSceVideoOut notes). The consoles disagree about 18, which is taken as none, as on two of three.
+static int OutputModeRefusal(uint64_t mode) {
+	switch (mode) {
+		case 4:
+		case 7:
+		case 8:
+		case 12:
+		case 13:
+		case 14:
+		case 16:
+		case 17:
+		case 19: return VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE;
+		default: return VIDEO_OUT_ERROR_UNKNOWN_OUTPUT_MODE;
+	}
+}
+
 static int ValidateOutputConfig(int handle, uint64_t mode, const VideoOutOutputOptions* options,
                                 void* reserved_ptr, uint64_t reserved) {
 	if (DriverState().Get(handle) == nullptr) {
@@ -4145,7 +4164,7 @@ static int ValidateOutputConfig(int handle, uint64_t mode, const VideoOutOutputO
 
 	if (mode != VIDEO_OUT_OUTPUT_MODE_DEFAULT && mode != VIDEO_OUT_OUTPUT_MODE_119_88HZ &&
 	    mode != Hmd2::OUTPUT_MODE_89_91HZ && mode != Hmd2::OUTPUT_MODE_119_88HZ) {
-		return VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE;
+		return OutputModeRefusal(mode);
 	}
 
 	return OK;

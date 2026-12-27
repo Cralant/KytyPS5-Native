@@ -674,6 +674,14 @@ void Answers() {
 			options.internalData[i] = 1;
 			CHECK(supported() == VIDEO_OUT_ERROR_INVALID_OPTION);
 		}
+		// Modes a console knows but does not have, and numbers that are none.
+		for (uint64_t mode = 0; mode < 64; mode++) {
+			const bool known = mode == 4 || mode == 7 || mode == 8 || (mode >= 12 && mode <= 14) || mode == 16 || mode == 17 || mode == 19;
+			const int  is    = mode == 1 || mode == 15 ? 1 : static_cast<int>(known ? 0x80290016u : 0x8029001Eu);
+			CHECK(VideoOutIsOutputSupported(1, mode, nullptr, nullptr, 0) == is);
+			if (is != 1) CHECK(VideoOutConfigureOutput(1, mode, nullptr, nullptr, 0) == is);
+		}
+		CHECK(VideoOutIsOutputSupported(1, 0xd000000a, nullptr, nullptr, 0) == static_cast<int>(0x8029001Eu));
 		// Registering over what is registered: set 0 holds buffers 0 to 2 here.
 		const auto refusal = [](int set, int first, int count) { return RegisterRefusalLocked(Game::Port(), set, first, count); };
 		CHECK(refusal(0, 0, 3) == static_cast<int>(0x80290010u) && refusal(0, 2, 2) == static_cast<int>(0x80290010u) && refusal(1, 0, 3) == static_cast<int>(0x80290010u));
