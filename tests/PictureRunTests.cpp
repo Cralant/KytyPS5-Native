@@ -2,6 +2,7 @@
 // the same time. The run is the real one, made for each test over an emulator of the test's own (run/emulator.h); there is no GPU, no game and no helper
 // program; the upscaler that starts is a made-up server (fakeBoard.h). What the run does for a frame, word for word, is in picture_golden_tests.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -1673,7 +1674,7 @@ struct Menu {
 		CHECK(Soon([&] { return room.Now().budget_mib == mib; }));
 	}
 	[[nodiscard]] Control::RowSetters Sets() const {
-		return {.render   = [this](const RenderResolution::Choice& c) { run.changes.SetRenderSize(c, run.choices.Now().upscaler == UpscalerKind::Game); }, // (RrLive)
+		return {.render   = [this](const RenderResolution::Choice& c) { run.changes.SetRenderSize(c, true); }, // (RrLive)
 		        .upscaler = [this](UpscalerKind u) { run.changes.Apply({.upscaler = u}); },
 		        .framegen = [this](FrameGenMode m) { run.changes.SetFrameGen(m); },
 		        .variant  = [](Control::MakoVariant::Kind) {}};

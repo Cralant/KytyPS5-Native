@@ -29,6 +29,7 @@ public:
 		int      entry  = 0;
 		int      level  = kNoLevel; // kNoLevel: not a size of the table
 		bool     steady = false;    // false: the size kept changing for as long as was waited
+		bool     asked  = false;    // FindBest's answer. Else the game was seen to stay below the level that it is held at
 	};
 	// Told on the game's thread. Answers the level wanted from now on.
 	using OnBest = std::function<int(const Best&)>;

@@ -60,8 +60,8 @@ bool                          RenderTableMapped();
 // best level its current graphics mode allows. Scale needs that best level: a probe asks for level 0 for a few frames
 // and reads back the size the game takes (at start, at a Scale choice, and from RenderResolutionReprobe).
 RenderResolutionInfo          RenderResolutionState();
-// `now`: apply it now and make it the choice in effect (the game's own FSR3 at the 4K output: the level override alone
-// changes, no helper restarts); otherwise only logged (the menu file has it for the next start).
+// `now`: apply it now and make it the choice in effect (at the 4K output: the level override changes, and an upscaler of Kyty's
+// starts again for that size); otherwise only logged (the menu file has it for the next start).
 void                          RenderResolutionSet(int kind, int value, bool now);
 void                          RenderResolutionReprobe(); // Scale in effect: find the mode's best level again
 // A title with render presets gets its render size at start: the preset's when it starts with HLX, its own native

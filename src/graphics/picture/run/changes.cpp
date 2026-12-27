@@ -139,7 +139,7 @@ void Changes::SetRenderSize(const RenderResolution::Choice& row, bool now) {
 		c.row       = row.kind;
 		c.row_value = row.value;
 	});
-	if (row.kind == RenderResolution::Kind::Scale) { // (Frames::BestSizeFound applies it)
+	if (row.kind == RenderResolution::Kind::Scale) { // (Frames::BestSizeFound applies it. Until then a frame can be larger than the images of an upscaler of Kyty's: it goes without)
 		title_.Table().FindBest();
 		LogJson("{\"event\":\"render_resolution\",\"choice\":\"%s\",\"applies\":\"now, after a probe\"}", key.c_str());
 		return;
@@ -149,7 +149,9 @@ void Changes::SetRenderSize(const RenderResolution::Choice& row, bool now) {
 	ApplyNow({.render = {{.preset = s.preset, .level = s.level}}});
 }
 void Changes::FindBestAgain() {
-	if (choices_.TableMapped() && choices_.Now().row == RenderResolution::Kind::Scale) title_.Table().FindBest();
+	const auto now = choices_.Now();
+	if (now.upscaler != UpscalerKind::Game) return; // (it would lose the picture for as long as is looked: SetRenderSize)
+	if (choices_.TableMapped() && now.row == RenderResolution::Kind::Scale) title_.Table().FindBest();
 }
 
 void Changes::SetSharpen(int step) {

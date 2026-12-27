@@ -212,7 +212,6 @@ PICTURE_TEST(OptionRoomWhateverThereIs) {
 		b.own_mib        = any(0, 200);
 		b.render_counts  = c.backend == Backend::Table;
 		if (random() % 3 == 0) b.upscaler = static_cast<UpscalerKind>(1 + random() % 4);
-		if (c.backend == Backend::Table) c.backend_live = b.upscaler == UpscalerKind::Game;
 		ImageSettings s;
 		s.output = any(0, 0, 1440, 1800);
 		if (random() % 2 == 0) s.render = Fixed(any(2160, 1440, 1080)), s.render_h = s.render.value;

@@ -475,7 +475,7 @@ bool TableAt4k() {
 bool RrLive(RrBackend b) {
 	return (b == RrBackend::Live && Loader::LiveRenderScale::Changes()) || b == RrBackend::Step || b == RrBackend::Bounds ||
 	       (b == RrBackend::Tier && Loader::RenderFixedTier::State().plan_h == 0) ||
-	       (b == RrBackend::Table && NativeUpscaler::CurrentSettings().upscaler == NativeUpscaler::UpscalerKind::Game && TableAt4k());
+	       (b == RrBackend::Table && TableAt4k());
 }
 
 // What a backend offers now, and what a choice comes to.
@@ -1128,8 +1128,7 @@ std::string UpscalingNote(UpscalingItem item) {
 			n += "The game's resolution is dynamic: the value is an upper limit, and its graphics mode can allow less; Scale follows the "
 			     "mode. ";
 			n += v.live ? "Changes now." :
-			     !TableAt4k() ? "Applies at the 4K output only." :
-			                    "With HLX or FSR 3.1.4 (Kyty) it applies at the next start: a change during play would restart the upscaler.";
+			                 "Applies at the 4K output only.";
 		}
 		return n;
 	}
