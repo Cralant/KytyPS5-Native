@@ -8,6 +8,7 @@
 #include "libs/ajm/decoder.h"
 #include "libs/ajm/mp3_decoder.h"
 #include "libs/ajm/opus_decoder.h"
+#include "libs/ajm/pcm_decoder.h"
 #include "libs/ajm/resampler.h"
 #include "kernel/longWait.h"
 #include "libs/audio.h"
@@ -89,6 +90,7 @@ enum class AjmCodec : uint32_t {
 	DecAt9           = 1,
 	DecM4aac         = 2,
 	DecUnknownNewABI = 14,
+	DecPcm           = 23, // (the name is ours)
 	DecOpus          = 24,
 };
 
@@ -160,7 +162,7 @@ static const char* AjmCodecName(uint32_t codec) {
 		case 12: return "CELP16 decoder";
 		case 13: return "CELP16 encoder";
 		case 22: return "HE-VAG decoder";
-		case 23: return "LPCM decoder";
+		case static_cast<uint32_t>(AjmCodec::DecPcm): return "PCM";
 		case static_cast<uint32_t>(AjmCodec::DecOpus): return "Opus decoder";
 		default: return "unknown";
 	}
@@ -242,6 +244,7 @@ static bool AjmCodecIsSupported(uint32_t codec) {
 	return codec == static_cast<uint32_t>(AjmCodec::DecMp3) ||
 	       codec == static_cast<uint32_t>(AjmCodec::DecAt9) ||
 	       codec == static_cast<uint32_t>(AjmCodec::DecM4aac) ||
+	       codec == static_cast<uint32_t>(AjmCodec::DecPcm) ||
 	       codec == static_cast<uint32_t>(AjmCodec::DecOpus) ||
 	       codec == static_cast<uint32_t>(AjmCodec::DecUnknownNewABI);
 }
@@ -273,6 +276,16 @@ static std::unique_ptr<AjmDecoder> AjmCreateDecoder(uint32_t codec, uint64_t fla
 		channels = 2;
 	}
 
+	if (codec == static_cast<uint32_t>(AjmCodec::DecPcm)) {
+		const auto output = (flags >> AJM_INSTANCE_FLAG_FORMAT_OFFSET) & AJM_INSTANCE_FLAG_FORMAT_MASK;
+		if (output > static_cast<uint32_t>(AjmSampleEncoding::Float)) {
+			if (static std::atomic_bool said {false}; !said.exchange(true, std::memory_order_relaxed)) {
+				std::printf("AJM: PCM (codec 23) with output encoding %" PRIu64 " (flags 0x%" PRIx64 ") is refused: it is not known\n", output, flags);
+			}
+			return {};
+		}
+	}
+
 	const auto encoding = AjmGetFlagSampleEncoding(flags);
 	switch (codec) {
 		case static_cast<uint32_t>(AjmCodec::DecMp3):
@@ -292,6 +305,8 @@ static std::unique_ptr<AjmDecoder> AjmCreateDecoder(uint32_t codec, uint64_t fla
 			return std::make_unique<AjmAacDecoder>(channels, 48000, encoding, flags);
 		case static_cast<uint32_t>(AjmCodec::DecOpus):
 			return std::make_unique<AjmOpusDecoder>(channels, encoding);
+		case static_cast<uint32_t>(AjmCodec::DecPcm):
+			return std::make_unique<AjmPcmDecoder>(channels, encoding);
 		default: break;
 	}
 
@@ -469,7 +484,7 @@ static bool AjmCodecIsValid(uint32_t codec) {
 		case 13:
 		case static_cast<uint32_t>(AjmCodec::DecUnknownNewABI):
 		case 22:
-		case 23:
+		case static_cast<uint32_t>(AjmCodec::DecPcm):
 		case static_cast<uint32_t>(AjmCodec::DecOpus): return true;
 		default: return false;
 	}
@@ -514,11 +529,20 @@ static AjmDecodeResult AjmDecodeInstance(uint32_t instance, AjmInstanceState* st
 		return AjmInvalidInstanceResult();
 	}
 
+	const bool pcm = state->codec == static_cast<uint32_t>(AjmCodec::DecPcm);
+	multiple_frames |= pcm; // PCM has no frames: a job for a single one takes what it can too
 	// The resampler requires one complete decoded packet per decoder call.
-	if (state->codec == static_cast<uint32_t>(AjmCodec::DecOpus) &&
+	if ((pcm || state->codec == static_cast<uint32_t>(AjmCodec::DecOpus)) &&
 	    (state->flags & AJM_INSTANCE_FLAG_RESAMPLE) != 0) {
 		auto resampled = state->resampler.Decode(*state->decoder, state->flags, input, input_size, output,
-		                                         output_size, multiple_frames, &state->gapless);
+		                                         output_size, multiple_frames, &state->gapless, pcm);
+		if (pcm) {
+			// Behind the last sample of a trimmed stream the input is taken without sound, as without the resampler (pcm_decoder.h).
+			if (input != nullptr && state->gapless.IsEnd()) {
+				resampled.input_consumed = input_size;
+			}
+			resampled.frames = resampled.input_consumed != 0 ? 1 : 0; // (the decoder's blocks are Kyty's own)
+		}
 		AjmLogDecodeFailure(instance, resampled, input, input_size, output_size);
 		return resampled;
 	}
@@ -579,6 +603,14 @@ static AjmDecodeResult AjmDecodeSplitInstance(uint32_t instance, AjmInstanceStat
 	return result;
 }
 
+// A PCM (codec 23) instance is initialized or reset: its resampler begins at the first sample of what follows. The one title known (PPSA21480) initializes for every
+// block, and after a block that came short once more with the same input. The other codecs' resampler keeps what it holds. NOT CONFIRMED on a console (G348).
+static void AjmRestartPcm(AjmInstanceState* state) {
+	if (state->codec == static_cast<uint32_t>(AjmCodec::DecPcm)) {
+		state->resampler.Restart();
+	}
+}
+
 static AjmDecodeResult AjmInitializeInstance(AjmInstanceState* state, const void* codec_parameters,
                                              size_t codec_parameters_size) {
 	if (!AjmIsValid(state)) {
@@ -586,6 +618,7 @@ static AjmDecodeResult AjmInitializeInstance(AjmInstanceState* state, const void
 	}
 
 	state->gapless.Reset();
+	AjmRestartPcm(state);
 	return state->decoder->Initialize(codec_parameters, codec_parameters_size);
 }
 
@@ -607,6 +640,9 @@ static AjmDecodeResult AjmControlInstance(AjmInstanceState* state, uint64_t flag
 		                   (flags & AJM_FLAG_CONTROL_RESET) != 0);
 		sideband_input = static_cast<const uint8_t*>(sideband_input) + AJM_SIDEBAND_GAPLESS_SIZE;
 		sideband_input_size -= AJM_SIDEBAND_GAPLESS_SIZE;
+	}
+	if ((flags & (AJM_FLAG_CONTROL_RESET | AJM_FLAG_CONTROL_INITIALIZE)) != 0) {
+		AjmRestartPcm(state); // (before the same job's resample parameters, which can say the end of what now begins)
 	}
 	for (const auto flag : {AJM_FLAG_CONTROL_RESAMPLE, AJM_FLAG_CONTROL_RESAMPLE_EX}) {
 		if ((flags & flag) == 0) {
