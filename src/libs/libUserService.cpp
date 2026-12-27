@@ -189,6 +189,11 @@ static KYTY_SYSV_ABI int UserServiceGetUserName(int user_id, char* name, size_t 
 		return USER_SERVICE_ERROR_BUFFER_TOO_SHORT;
 	}
 	std::memcpy(name, user_name.c_str(), user_name.size() + 1);
+	// A PS5 (12.40) clears the rest of the 17 bytes a name can have. A title that gives more room keeps what is behind them.
+	constexpr size_t NAME_SIZE = 17;
+	for (size_t i = user_name.size() + 1; i < std::min(size, NAME_SIZE); i++) {
+		name[i] = '\0';
+	}
 
 	return OK;
 }

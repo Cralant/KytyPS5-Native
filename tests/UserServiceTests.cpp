@@ -8,8 +8,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace Libs {
 void InitUserService_1(Loader::SymbolDatabase* symbols);
@@ -72,6 +74,23 @@ TEST_F(UserService, NoEventRecordIsAnError) {
 TEST_F(UserService, NoOutputIsAnErrorNotTheEnd) {
 	EXPECT_EQ(Find<int(KYTY_SYSV_ABI*)(int*)>("fPhymKNvK-A")(nullptr), USER_SERVICE_ERROR_INVALID_ARGUMENT);
 	EXPECT_EQ(Find<int(KYTY_SYSV_ABI*)(int*)>("CdWp0oHWGr0")(nullptr), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+}
+
+// obSCEne's log of a PS5 (12.40), asked with room for 17 bytes.
+TEST_F(UserService, TheRestOfTheNameIsCleared) {
+	const auto get_name = Find<int(KYTY_SYSV_ABI*)(int, char*, size_t)>("1xxcMiGu2fo");
+	const auto length   = Config::GetUserName().size();
+	ASSERT_LT(length, 17u);
+
+	for (const size_t size: {length + 1, size_t {17}, size_t {32}}) {
+		char name[40];
+		std::memset(name, 0x5a, sizeof(name));
+		ASSERT_EQ(get_name(Config::GetUserId(), name, size), OK);
+		EXPECT_EQ(std::string(name), Config::GetUserName());
+		for (size_t i = length; i < sizeof(name); i++) {
+			EXPECT_EQ(name[i], i <= length || i < std::min<size_t>(size, 17) ? 0 : 0x5a) << size << " " << i;
+		}
+	}
 }
 
 TEST_F(UserService, NoParentalRestriction) {

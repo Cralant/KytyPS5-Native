@@ -5,7 +5,6 @@
 # row | gap | reason
 
 # ---- User and system service ----
-user-name-is-padded | G345 | the whole buffer is cleared behind the name there
 dialog-initialize-again | G345 | a second initialize is refused there
 
 # ---- Network ----
