@@ -4433,10 +4433,7 @@ bool AgcIsInternalDataPacket(uint32_t cmd_id, const uint32_t* payload) {
 	    (KYTY_PM4_LEN(cmd_id) == AGC_INTERNAL_DATA_PACKET_SIZE_DW || KYTY_PM4_LEN(cmd_id) == 4u)) {
 		return true;
 	}
-	if (KYTY_PM4_R(cmd_id) != 1u) {
-		return false;
-	}
-
+	// The wait and semaphore markers, header bit 2 set (a DCB's waits) or clear (an ACB's).
 	const auto size_dw = KYTY_PM4_LEN(cmd_id);
 	if (size_dw == AGC_WAIT_USER_DATA_BEGIN_DW) {
 		const auto tag = payload[1] & 0xffff0000u;

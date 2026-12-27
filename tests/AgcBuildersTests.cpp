@@ -145,6 +145,18 @@ void TestInterpolants() {
 	}
 }
 
+// An ACB's wait carries its marker without header bit 2, a DCB's with it (a PS5 12.40, obSCEne's 166-agc/acb-wait-reg-mem and
+// dcb-wait-reg-mem); the patch calls refused the ACB's.
+void TestPatchAcbWait() {
+	for (const uint8_t size: {uint8_t {0}, uint8_t {1}}) {
+		Buffer b;
+		auto*  cmd = Gen5::AgcAcbWaitRegMem(b(), size, 3, 0, At(0x1000u), 1u, ~0ull, 0);
+		Check(cmd != nullptr && cmd[0] == 0xc0027900u && Gen5::AgcWaitRegMemPatchAddress(cmd, At(0x200002000ull)) == 0 && cmd[3] == 0x2000u &&
+		          cmd[6] == 0x2000u && cmd[7] == 2u && Gen5::AgcWaitRegMemPatchReference(cmd, 9u) == 0 && cmd[8] == 9u,
+		      "an ACB's wait takes a new address and reference");
+	}
+}
+
 void TestQueues() {
 	for (uint32_t queue = 0; queue < 0x200u; queue++) {
 		const auto want = queue == 0u ? GuestQueueKind::Graphics : queue >= 0x20u && queue <= 0x58u ? GuestQueueKind::Compute : GuestQueueKind::Unknown;
@@ -174,6 +186,7 @@ int main() {
 	unsetenv("KYTY_AGC_WORDS");
 	InitSubsystems();
 	TestInterpolants();
+	TestPatchAcbWait();
 	TestQueues();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "AgcBuildersTests: %d failed\n", g_failures);
