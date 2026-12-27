@@ -1875,10 +1875,9 @@ static bool context_state_save_restore(CommandBuffer* buf, uint32_t operation, c
 // AgcDcbContextStateOp as libSceAgc writes it: 0 clear (the default context loaded), 1 push, 2 pop (the
 // save/restore piece, CONTEXT_CONTROL with shadowing, CLEAR_STATE with the operation: the CP's
 // PUSH_STATE / POP_STATE), 3 push then clear (a push, then the default context loaded).
-uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operation) {
-	PRINT_NAME();
-	AgcTrace("\t operation = 0x%08" PRIx32 "\n", operation);
-
+// `save`: with the save/restore piece around a push or pop. Without it, for the export without a version, a push is
+// CONTEXT_CONTROL and CLEAR_STATE 1 alone.
+static uint32_t* agc_context_state_op(CommandBuffer* buf, uint32_t operation, bool save) {
 	if (buf == nullptr || context_state_op_size_dw(operation) == 0) {
 		return nullptr;
 	}
@@ -1908,9 +1907,11 @@ uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operat
 		}
 		case 1:
 		case 3: {
-			mark_first();
+			if (save) {
+				mark_first();
+			}
 			// The push's kernel context id carries the operation (libSceAgc passes 3 for a push then clear).
-			if (!context_state_save_restore(buf, operation, mem)) {
+			if (save && !context_state_save_restore(buf, operation, mem)) {
 				return nullptr;
 			}
 			break;
@@ -1921,7 +1922,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operat
 				return nullptr;
 			}
 			context_state_control(cmd, 0x80018003u);
-			if (!context_state_save_restore(buf, 2, mem)) {
+			if (save && !context_state_save_restore(buf, 2, mem)) {
 				return nullptr;
 			}
 			auto* clear = buf->AllocateDW(2);
@@ -1934,7 +1935,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operat
 		}
 		default: return nullptr;
 	}
-	auto* cmd = buf->AllocateDW(3);
+	auto* cmd = put(3);
 	if (cmd == nullptr) {
 		return nullptr;
 	}
@@ -1955,6 +1956,14 @@ uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operat
 	return first;
 }
 
+uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operation) {
+	PRINT_NAME();
+
+	AgcTrace("\t operation = 0x%08" PRIx32 "\n", operation);
+
+	return agc_context_state_op(buf, operation, true);
+}
+
 // NOT CONFIRMED on a console (G348): assumed to write the packet with the mode cut to 4 bits.
 uint32_t* KYTY_SYSV_ABI AgcDcbClearState(CommandBuffer* buf, uint32_t mode) {
 	PRINT_NAME();
@@ -1966,6 +1975,18 @@ uint32_t* KYTY_SYSV_ABI AgcDcbClearState(CommandBuffer* buf, uint32_t mode) {
 	cmd[0] = KYTY_PM4(2, Pm4::IT_CLEAR_STATE, 0u);
 	cmd[1] = mode & 0xfu;
 	return cmd;
+}
+
+// The export without a version. NOT CONFIRMED on a console (G348): assumed to be the versioned one without the save
+// and restore piece, and above 3 a CLEAR_STATE alone with null as the answer.
+uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOpNoSave(CommandBuffer* buf, uint32_t operation) {
+	PRINT_NAME();
+
+	if (operation > 3u) {
+		AgcDcbClearState(buf, operation);
+		return nullptr;
+	}
+	return agc_context_state_op(buf, operation, false);
 }
 
 uint64_t KYTY_SYSV_ABI AgcDcbContextStateOpGetSize(uint32_t operation) {

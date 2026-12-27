@@ -205,6 +205,25 @@ void TestClearState() {
 	}
 }
 
+// NOT CONFIRMED on a console (G348): pins what ours writes.
+void TestContextState() {
+	{
+		Buffer b;
+		Check(Gen5::AgcDcbContextStateOpNoSave(b(), 1) == b.mem.data(), "ContextStateOp 1 returns its first packet");
+		Words(b, {0xc0012800u, 0u, 0x80018001u, 0xc0001200u, 1u}, "ContextStateOp 1 without the save piece");
+	}
+	{
+		Buffer b;
+		Check(Gen5::AgcDcbContextStateOpNoSave(b(), 0x25u) == nullptr, "ContextStateOp above 3 answers null");
+		Words(b, {0xc0001200u, 5u}, "ContextStateOp above 3");
+	}
+	{
+		// The versioned export keeps the save piece: COND_EXEC first, 27 dwords.
+		Buffer b;
+		Check(Gen5::AgcDcbContextStateOp(b(), 1) == b.mem.data() && b.Used() == 27u && b.mem[0] == 0xc0032200u, "ContextStateOp_0100 as before");
+	}
+}
+
 // An ACB's wait carries its marker without header bit 2, a DCB's with it (a PS5 12.40, obSCEne's 166-agc/acb-wait-reg-mem and
 // dcb-wait-reg-mem); the patch calls refused the ACB's.
 void TestPatchAcbWait() {
@@ -260,6 +279,7 @@ int main() {
 	TestPrimeUtcl2();
 	TestPatchAcbWait();
 	TestClearState();
+	TestContextState();
 	TestQueues();
 	TestOnceTable();
 	if (g_failures != 0) {

@@ -83,6 +83,7 @@ LIB_DEFINE(InitAgcDriver_1) {
 	AGC_FUNC("2BS4EtAaF28", Gen5::AgcJumpPatchSetTarget);
 	AGC_FUNC("h9z6+0hEydk", Gen5::AgcSuspendPoint);
 	AGC_FUNC("qj7QZpgr9Uw", Gen5::AgcDcbContextStateOp);
+	AGC_FUNC("HabmgqPwPw0", Gen5::AgcDcbContextStateOpNoSave); // sceAgcDcbContextStateOp, qj7QZpgr9Uw the _0100 one
 	AGC_FUNC("H6vHS5cidSA", Gen5::AgcDcbContextStateOpGetSize);
 	AGC_FUNC("PxEFhy0d5v8", Gen5::AgcDcbClearState);
 	AGC_FUNC("73ZZdojLIgs", Gen5::AgcDcbSetCfRegisterDirect);
