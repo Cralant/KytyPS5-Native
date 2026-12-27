@@ -124,9 +124,7 @@ public:
 	QueueLock& operator=(const QueueLock&) = delete;
 
 private:
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	Common::HostException::GuestSignalDispatchBlock m_block; // first: blocked before the lock, unblocked after it
-#endif
 	std::lock_guard<std::mutex> m_lock;
 };
 
