@@ -203,6 +203,7 @@ public:
 	bool     AudioOutValid(Id handle);
 	bool     AudioOutHasDevice(Id handle);
 	bool     AudioOutSetVolume(Id handle, uint32_t bitflag, const int* volume);
+	int      AudioOutSetMixLevelPadSpk(Id handle, int level);
 	uint32_t AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking = true);
 	bool     AudioOutGetStatus(Id handle, int* type, int* channels_num);
 
@@ -226,6 +227,7 @@ private:
 		bool        queue_primed    = false;
 		int         channels_num    = 0;
 		int         volume[12]      = {};
+		int         pad_mix_level   = -1; // sceAudioOutSetMixLevelPadSpk, of 32768; -1: the title has set none. Kept only
 		double      device_period_s = 1024.0 / 48000.0; // the frames the device takes at once
 		int         after_put       = 0; // queued bytes before the last put, plus what it put
 		uint64_t    taken_time      = 0; // when the device was last seen taking audio
@@ -727,6 +729,28 @@ bool Audio::AudioOutGetStatus(Id handle, int* type, int* channels_num) {
 	return false;
 }
 
+// How much of a controller speaker port's sound the main output gets as well, while a controller plays it. Kyty plays no such copy: a controller that plays the
+// sound has it alone. So the level is taken and kept, and changes nothing that is heard yet. It must not be put on the sound that AudioOutOutputs plays on the main
+// output when no controller can: that is all the player hears of it, and a title that wants it on the controller only (level 0) would lose it.
+int Audio::AudioOutSetMixLevelPadSpk(Id handle, int level) {
+	Common::LockGuard lock(m_mutex);
+	if (!AudioOutValid(handle)) {
+		return AUDIO_OUT_ERROR_INVALID_PORT;
+	}
+	auto& port = m_out_ports[handle.GetId()];
+	if (port.type != AUDIO_OUT_PORT_TYPE_PADSPK) {
+		return AUDIO_OUT_ERROR_INVALID_PORT_TYPE;
+	}
+	if (port.pad_mix_level < 0) { // (the first of a port only: a title can fade it, on its sound thread)
+		char key[48], line[160];
+		std::snprintf(key, sizeof(key), "padmix:%d", handle.GetId());
+		std::snprintf(line, sizeof(line), "[audio-api] port %d: controller speaker's level on the main output, first set to %d of 32768 (kept, not applied)", handle.GetId(), level);
+		Common::Live::StatOnce(key, line);
+	}
+	port.pad_mix_level = std::clamp(level, 0, 32768); // (32768 is whole; what a console does with more or less than there is, is not known)
+	return OK;
+}
+
 bool Audio::AudioOutSetVolume(Id handle, uint32_t bitflag, const int* volume) {
 	Common::LockGuard lock(m_mutex);
 
@@ -785,7 +809,7 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 		}
 		if (controller_queued_us == 0) {
 			// No DualSense took it (e.g. it was unplugged); a pad speaker port plays on the main
-			// output instead, and a vibration port has none.
+			// output instead, whole whatever its AudioOutSetMixLevelPadSpk, and a vibration port has none.
 			if (QueueSdlAudio(&port, params[i].data, blocking, gain, params[i].gains)) {
 				any_device = true;
 				paced[i]   = port.queue_primed;
@@ -1208,6 +1232,18 @@ int KYTY_SYSV_ABI AudioOutSetVolume(int handle, uint32_t flag, int* vol) {
 	}
 
 	return OK;
+}
+
+int KYTY_SYSV_ABI AudioOutSetMixLevelPadSpk(int handle, int level) {
+	PRINT_NAME();
+
+	LOGF("\t handle = %d\n"
+	     "\t level  = %d\n",
+	     handle, level);
+
+	EXIT_IF(g_audio == nullptr);
+
+	return g_audio->AudioOutSetMixLevelPadSpk(Audio::Id(handle), level);
 }
 
 int KYTY_SYSV_ABI AudioOutOutputs(AudioOutOutputParam* param, uint32_t num) {
