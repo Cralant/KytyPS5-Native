@@ -321,12 +321,28 @@ uint64_t KernelGuestTscMultiplier() {
 	return multiplier;
 }
 
+// The guest's clock in one number, for some titles read it several hundred thousand times a second: 0, it is the host's TSC;
+// else host TSC * number >> 32. It follows from the command line and is the same whoever works it out, so the first to need it
+// does, and nobody reads the clock with it missing: a reading at the wrong rate would put the clock back later.
+static constexpr uint64_t                TSC_SCALE_UNKNOWN = UINT64_MAX; // (a real one is 2^32 at a host rate of 1.6 GHz)
+static constinit std::atomic<uint64_t>   g_tsc_scale {TSC_SCALE_UNKNOWN};
+
+[[gnu::noinline, gnu::cold]] static uint64_t FindTscScale() {
+	const uint64_t scale = Config::GuestTscEnabled() ? KernelGuestTscMultiplier() : 0;
+	g_tsc_scale.store(scale, std::memory_order_relaxed);
+	return scale;
+}
+
 static uint64_t KernelReadTscNative() {
-	if (!Config::GuestTscEnabled()) {
+	uint64_t scale = g_tsc_scale.load(std::memory_order_relaxed);
+	if (scale == 0) [[likely]] {
 		return KernelHostTsc();
 	}
-	return static_cast<uint64_t>(
-	    (static_cast<unsigned __int128>(KernelHostTsc()) * KernelGuestTscMultiplier()) >> 32u);
+	if (scale == TSC_SCALE_UNKNOWN) [[unlikely]] {
+		scale = FindTscScale();
+	}
+	const uint64_t tsc = KernelHostTsc();
+	return scale == 0 ? tsc : static_cast<uint64_t>((static_cast<unsigned __int128>(tsc) * scale) >> 32u);
 }
 
 static uint64_t KernelGetTscFrequencyNative() {
