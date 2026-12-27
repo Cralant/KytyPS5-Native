@@ -5,6 +5,7 @@
 
 #include "common/dipRecorder.h"
 #include "common/assert.h"
+#include "common/cancelWait.h"
 #include "common/common.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -495,16 +496,12 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 	     (timo == nullptr ? "inf" : fmt::format("{}", *timo).c_str()),
 	     Common::Thread::GetThreadIdUnique());
 
-	if (timo == nullptr) {
-		*out = owner->WaitForEvents(ev, num, 0);
-	}
-
-	if (timo != nullptr) {
-		if (*timo == 0) {
-			*out = owner->GetTriggeredEvents(ev, num);
-		} else {
-			*out = owner->WaitForEvents(ev, num, *timo);
-		}
+	if (timo != nullptr && *timo == 0) {
+		*out = owner->GetTriggeredEvents(ev, num);
+	} else {
+		// A cancellation point, as FreeBSD's kevent(2) is. A canceled thread gives back its share of the queue.
+		Common::SleepOrCancel([&] { *out = owner->WaitForEvents(ev, num, timo == nullptr ? 0 : *timo); },
+		                      [](void* arg) { static_cast<KernelEqueueRef*>(arg)->reset(); }, &owner);
 	}
 
 	if (*out == KERNEL_ERROR_EBADF) {

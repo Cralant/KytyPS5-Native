@@ -2,7 +2,7 @@
 // - does the host's kernel get a timeout for the sleep (as /proc shows the system call)?
 // - does a guest signal run its handler on the sleeping thread, and does the wait go on after it?
 // - does the wait end when it is released, once and with OK?
-// - does a cancel end the waits it ends without the switch?
+// - does a cancel end the waits it ends without the switch? (What it leaves behind: CancelWaitTests.cpp.)
 // Each case is a child process, as the switches are read once.
 //   endless_wait_tests [part of a case's name]
 #include "common/emulatorConfig.h"
@@ -21,7 +21,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -130,7 +129,7 @@ const Kind kKinds[] = {
 	     const int result = PthreadRwlockRdlock(&g_objects.rwlock);
 	     return result == OK ? PthreadRwlockUnlock(&g_objects.rwlock) : result;
      },
-     [] { Check(PthreadRwlockUnlock(&g_objects.rwlock) == OK, "unlock"); }, true},
+     [] { Check(PthreadRwlockUnlock(&g_objects.rwlock) == OK, "unlock"); }, false},
     {"barrier", [] { return PthreadBarrierWait(&g_objects.barrier); },
      [] { Check(PthreadBarrierWait(&g_objects.barrier) != OK, "the last one is told so"); }, false},
     {"posix_semaphore", [] { return Export<SemCall>("YCV5dGGBcCo")(g_objects.posix_sem); },
@@ -150,7 +149,6 @@ void SetUp() {
 const Kind*       g_kind = nullptr;
 std::atomic<int>  g_result {1}, g_handled {0};
 std::atomic<bool> g_started {false}, g_finished {false};
-constexpr int     kNotApplicable = 77;
 
 void KYTY_SYSV_ABI Handler(int /*signum*/, void* /*context*/) {
 	g_handled++;
@@ -280,17 +278,6 @@ void Cancel() {
 	Check(value == reinterpret_cast<void*>(-1) && !g_finished, "the thread was canceled in the wait");
 }
 
-// The object after a thread was canceled in a wait on it: is it still of use to others, or does the call hang? Told, not asked
-// for: what matters here is that the switch does not change it.
-void AfterCancel() {
-	if (!g_kind->cancel_ends_it) {
-		std::_Exit(kNotApplicable);
-	}
-	Cancel();
-	alarm(3);
-	g_kind->release();
-}
-
 struct Mode {
 	const char* name;
 	const char* no_timer;
@@ -351,25 +338,6 @@ int main(int argc, char** argv) {
 				}
 			}
 		}
-	}
-	for (const auto& kind: kKinds) {
-		int status[2] {};
-		for (int mode = 0; mode < 2; mode++) {
-			std::fflush(stdout);
-			const pid_t child = fork();
-			if (child == 0) {
-				RunChild(kModes[mode], kind, {"after_cancel", AfterCancel});
-			}
-			Check(child > 0 && waitpid(child, &status[mode], 0) == child, "run a child");
-		}
-		if (WIFEXITED(status[0]) && WEXITSTATUS(status[0]) == kNotApplicable) {
-			continue;
-		}
-		const auto told = [](int s) { return s == 0 ? "goes on" : WIFSIGNALED(s) && WTERMSIG(s) == SIGALRM ? "hangs" : "fails"; };
-		ran++;
-		failed += status[0] == status[1] ? 0 : 1;
-		std::printf("%s after_cancel_%s: a release by another thread %s without the switch, %s with it\n", status[0] == status[1] ? "ok     " : "FAILED ",
-		            kind.name, told(status[0]), told(status[1]));
 	}
 	std::printf("EndlessWaitTests: %d of %d ok\n", ran - failed, ran);
 	return failed == 0 ? 0 : 1;

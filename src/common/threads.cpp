@@ -1,5 +1,7 @@
 #include "common/threads.h"
 
+#include "common/cancelWait.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -180,13 +182,40 @@ void CondVar::SignalAll() {
 }
 #endif
 
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+void CondVar::Canceled(void* arg) {
+	const auto sleepers = std::move(*static_cast<std::shared_ptr<Sleepers>*>(arg));
+	sleepers->cv.notify_one(); // a wake that came together with the cancel is another thread's
+	sleepers->mutex.unlock();
+}
+
+bool CondVar::Sleep(Mutex* mutex, const uint32_t* micros) {
+	auto             sleepers = m_sleepers;
+	std::unique_lock lock(sleepers->mutex);
+	mutex->Unlock();
+	bool notified = true;
+	SleepOrCancel(
+	    [&] {
+		    if (micros == nullptr) {
+			    pthread_cond_wait(sleepers->cv.native_handle(), sleepers->mutex.native_handle());
+		    } else {
+			    notified = sleepers->cv.wait_for(lock, std::chrono::microseconds(*micros)) == std::cv_status::no_timeout;
+		    }
+	    },
+	    Canceled, &sleepers);
+	lock.unlock();
+	mutex->Lock();
+	return notified;
+}
+#endif
+
 void CondVar::Wait(Mutex* mutex) {
 	auto* callback = g_cond_wait_poll_callback;
 	if (callback == nullptr) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		SleepConditionVariableCS(ToCv(&m_cv), ToCs(mutex->m_cs), INFINITE);
 #else
-		m_cv.wait(mutex->m_mutex);
+		(void)Sleep(mutex, nullptr);
 #endif
 	} else if (!WaitFor(mutex, GuestWaitSliceMicros())) {
 		mutex->Unlock();
@@ -205,8 +234,7 @@ bool CondVar::WaitFor(Mutex* mutex, uint32_t micros) {
 	                                micros < 1000 ? 1 : micros / 1000) != 0 ||
 	       GetLastError() != ERROR_TIMEOUT;
 #else
-	return m_cv.wait_for(mutex->m_mutex, std::chrono::microseconds(micros)) ==
-	       std::cv_status::no_timeout;
+	return Sleep(mutex, &micros);
 #endif
 }
 

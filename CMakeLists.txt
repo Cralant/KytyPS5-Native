@@ -912,6 +912,8 @@ if(NOT WIN32)
 	add_kyty_full_emulator_test(kernel_console_rules_tests "${KYTY_TESTS_DIR}/KernelConsoleRulesTests.cpp")
 	# Guest waits without a timeout: what ends them, what a signal and a cancel do. Each case is a child process.
 	add_kyty_full_emulator_test(endless_wait_tests "${KYTY_TESTS_DIR}/EndlessWaitTests.cpp")
+	# Guest threads canceled in a wait. Each case is a child process.
+	add_kyty_full_emulator_test(cancel_wait_tests "${KYTY_TESTS_DIR}/CancelWaitTests.cpp")
 	# What KYTY_WAIT_NO_TIMER saves, and what a clock read and a label's wake cost: run by hand.
 	add_kyty_full_emulator_test(kernel_savings_bench "${KYTY_TESTS_DIR}/KernelSavingsBench.cpp")
 	# The cost of the kernel objects' calls: run by hand.
@@ -1104,6 +1106,7 @@ if(BUILD_TESTING)
 	if(TARGET kernel_console_rules_tests)
 		add_test(NAME kernel_console_rules COMMAND $<TARGET_FILE:kernel_console_rules_tests>)
 		add_test(NAME endless_wait COMMAND $<TARGET_FILE:endless_wait_tests>)
+		add_test(NAME cancel_wait COMMAND $<TARGET_FILE:cancel_wait_tests>)
 	endif()
 	add_test(NAME sync_on_address COMMAND $<TARGET_FILE:sync_on_address_tests>)
 	if(TARGET guest_signal_dispatch_block_tests)

@@ -6,6 +6,7 @@
 #include "kernel/waitSlot.h"
 
 #include "common/assert.h"
+#include "common/cancelWait.h"
 #include "common/dipRecorder.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -521,7 +522,11 @@ public:
 		SyncGuest(flags);
 	}
 
+	// A cancellation point, also when it does not have to wait (as in FreeBSD 11's sem_new.c).
 	int Wait(uint32_t* micros) {
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+		pthread_testcancel();
+#endif
 		std::unique_lock lock(m_mutex);
 
 		uint32_t      elapsed    = 0;
@@ -537,11 +542,15 @@ public:
 			m_waiters++;
 			SyncGuest();
 
-			if (timed_wait) {
-				m_cond_var.wait_for(lock, std::chrono::microseconds(*micros - elapsed));
-			} else {
-				LibKernel::EndlessSleep(m_cond_var, lock);
-			}
+			Common::SleepOrCancel(
+			    [&] {
+				    if (timed_wait) {
+					    m_cond_var.wait_for(lock, std::chrono::microseconds(*micros - elapsed));
+				    } else {
+					    LibKernel::EndlessSleep(m_cond_var, lock);
+				    }
+			    },
+			    WaitCanceled, this);
 
 			lock.unlock();
 			LibKernel::KernelPollPendingSignalsForCurrentThread();
@@ -592,6 +601,16 @@ public:
 	}
 
 private:
+	static void WaitCanceled(void* arg) {
+		auto* sem = static_cast<PosixSemPrivate*>(arg);
+		sem->m_waiters--;
+		sem->SyncGuest();
+		if (sem->m_count > 0) {
+			sem->m_cond_var.notify_one(); // a post that came together with the cancel is another waiter's
+		}
+		sem->m_mutex.unlock();
+	}
+
 	void SyncGuest(uint32_t flags = std::numeric_limits<uint32_t>::max()) {
 		if (m_guest != nullptr) {
 			m_guest->magic       = POSIX_SEM_MAGIC;

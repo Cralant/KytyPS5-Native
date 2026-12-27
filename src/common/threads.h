@@ -5,6 +5,7 @@
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #endif
 
@@ -78,8 +79,14 @@ public:
 	void Signal();
 	void SignalAll();
 #else
-	void Signal() { m_cv.notify_one(); }
-	void SignalAll() { m_cv.notify_all(); }
+	void Signal() {
+		std::lock_guard lock(m_sleepers->mutex);
+		m_sleepers->cv.notify_one();
+	}
+	void SignalAll() {
+		std::lock_guard lock(m_sleepers->mutex);
+		m_sleepers->cv.notify_all();
+	}
 #endif
 
 	static void SetWaitPollCallback(wait_poll_func_t callback);
@@ -91,7 +98,16 @@ private:
 	// A CONDITION_VARIABLE, whose initial state is zero.
 	void* m_cv = nullptr;
 #else
-	std::condition_variable_any m_cv;
+	// What std::condition_variable_any does, for any mutex, but a thread canceled in the wait leaves nothing locked: neither
+	// `mutex` of the call, nor the one in here. The last thread to leave a wait may outlive the CondVar.
+	struct Sleepers {
+		std::mutex              mutex;
+		std::condition_variable cv;
+	};
+	static void Canceled(void* arg);
+	bool        Sleep(Mutex* mutex, const uint32_t* micros);
+
+	std::shared_ptr<Sleepers> m_sleepers = std::make_shared<Sleepers>();
 #endif
 };
 
