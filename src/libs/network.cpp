@@ -119,6 +119,8 @@ public:
 	int  ResolverCreate(const char* name, int memid);
 	bool ResolverDestroy(int rid);
 	bool ResolverValid(int rid);
+	void ResolverSetError(int rid, int error);
+	bool ResolverGetError(int rid, int* error);
 
 	Id   SslInit(uint64_t pool_size);
 	bool SslTerm(Id ssl_ctx_id);
@@ -182,6 +184,7 @@ private:
 		bool        used = false;
 		std::string name;
 		int         memid = 0;
+		int         error = 0; // how its last lookup ended
 	};
 
 	struct Http {
@@ -349,6 +352,24 @@ bool Network::ResolverDestroy(int rid) {
 	}
 
 	return false;
+}
+
+void Network::ResolverSetError(int rid, int error) {
+	Common::LockGuard lock(m_mutex);
+
+	if (rid >= 0 && rid < RESOLVERS_MAX && m_resolvers[rid].used) {
+		m_resolvers[rid].error = error;
+	}
+}
+
+bool Network::ResolverGetError(int rid, int* error) {
+	Common::LockGuard lock(m_mutex);
+
+	if (rid < 0 || rid >= RESOLVERS_MAX || !m_resolvers[rid].used) {
+		return false;
+	}
+	*error = m_resolvers[rid].error;
+	return true;
 }
 
 bool Network::ResolverValid(int rid) {
@@ -1727,11 +1748,19 @@ int KYTY_SYSV_ABI NetResolverAbort(int rid, int flags) {
 	return OK;
 }
 
-int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostname,
-                                                      NetResolverInfo* info, int timeout, int retry,
-                                                      int flags) {
+// How the resolver's last lookup ended: 0 or the error the lookup returned (one title reads it, and looks at 0 or not 0).
+int KYTY_SYSV_ABI NetResolverGetError(int rid, int* result) {
 	PRINT_NAME();
 
+	if (result == nullptr) {
+		return NET_ERROR_EINVAL;
+	}
+
+	EXIT_IF(g_net == nullptr);
+	return g_net->ResolverGetError(rid, result) ? OK : NET_ERROR_EBADF;
+}
+
+static int ResolveIpv4(int rid, const char* hostname, NetResolverInfo* info, int timeout, int retry, int flags) {
 	LOGF("\t rid      = %d\n"
 	     "\t hostname = %s\n"
 	     "\t timeout  = %d\n"
@@ -1809,6 +1838,17 @@ int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostn
 	return info->records > 0 ? OK : NET_ERROR_RESOLVER_ENORECORD;
 }
 
+int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostname,
+                                                      NetResolverInfo* info, int timeout, int retry,
+                                                      int flags) {
+	PRINT_NAME();
+
+	const int result = ResolveIpv4(rid, hostname, info, timeout, retry, flags);
+	EXIT_IF(g_net == nullptr);
+	g_net->ResolverSetError(rid, result);
+	return result;
+}
+
 int KYTY_SYSV_ABI NetResolverStartNtoa(int rid, const char* hostname, void* addr, int timeout,
                                        int retry, int flags) {
 	PRINT_NAME();
@@ -1855,17 +1895,18 @@ const char* KYTY_SYSV_ABI NetInetNtop(int af, const void* src, char* dst, uint32
 		return nullptr;
 	}
 
-	if (af != 2 && af != 28) {
+	// The guest's number for IPv6 is not the host's.
+	const int host_family = ConvertFamily(af);
+	if (host_family < 0) {
 		return nullptr;
 	}
 
 #if defined(_WIN32)
-	const int win_af = (af == 28 ? AF_INET6 : AF_INET);
-	if (::InetNtopA(win_af, const_cast<void*>(src), dst, size) == nullptr) {
+	if (::InetNtopA(host_family, const_cast<void*>(src), dst, size) == nullptr) {
 		return nullptr;
 	}
 #else
-	if (::inet_ntop(af, src, dst, size) == nullptr) {
+	if (::inet_ntop(host_family, src, dst, size) == nullptr) {
 		return nullptr;
 	}
 #endif
@@ -4020,6 +4061,7 @@ constexpr int NET_CTL_ERROR_INVALID_CODE  = -2143215354; /* 0x80412106 */
 constexpr int NET_CTL_ERROR_INVALID_ADDR  = -2143215353; /* 0x80412107 */
 constexpr int NET_CTL_ERROR_NOT_CONNECTED = -2143215352; /* 0x80412108 */
 constexpr int NET_CTL_ERROR_INVALID_TYPE  = -2143215345; /* 0x8041210f */
+constexpr int NET_CTL_ERROR_INVALID_SIZE  = -2143215343; /* 0x80412111 */
 
 struct NetInAddr {
 	uint32_t s_addr = 0;
@@ -4264,8 +4306,13 @@ void KYTY_SYSV_ABI NetCtlTerm() {
 int KYTY_SYSV_ABI NetCtlGetNatInfo(NetCtlNatInfo* nat_info) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(nat_info == nullptr);
-	EXIT_NOT_IMPLEMENTED(nat_info->size != sizeof(NetCtlNatInfo));
+	// A PS5 (11.60, 12.40) answers these two with an error and leaves the record as it is.
+	if (nat_info == nullptr) {
+		return NET_CTL_ERROR_INVALID_ADDR;
+	}
+	if (nat_info->size != sizeof(NetCtlNatInfo)) {
+		return NET_CTL_ERROR_INVALID_SIZE;
+	}
 
 	nat_info->stunStatus        = 0;
 	nat_info->natType           = 0;

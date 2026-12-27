@@ -976,6 +976,10 @@ if (NOT WIN32)
 	target_compile_definitions(console_answer_tests PRIVATE KYTY_CONSOLE_ANSWERS="${KYTY_TESTS_DIR}/data/console-answers")
 endif()
 
+# Small answers of the system libraries, called as a title calls them.
+add_kyty_full_emulator_test(library_answers_tests "${KYTY_TESTS_DIR}/LibraryAnswersTests.cpp")
+target_link_libraries(library_answers_tests kyty_test_gtest)
+
 add_executable(dlss_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DlssTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlss.cpp")
@@ -1120,6 +1124,7 @@ if(BUILD_TESTING)
 	if (TARGET console_answer_tests)
 		add_test(NAME console_answers COMMAND $<TARGET_FILE:console_answer_tests>)
 	endif()
+	add_test(NAME library_answers COMMAND $<TARGET_FILE:library_answers_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	add_test(NAME shader_recompiler_tessellation
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --tessellation-only)
@@ -1278,6 +1283,7 @@ if(BUILD_TESTING)
 		playgo_tests
 		psml_tests
 		user_service_tests
+		library_answers_tests
 	)
 	if(TARGET save_data_transaction_tests)
 		add_dependencies(kyty_tests save_data_transaction_tests)

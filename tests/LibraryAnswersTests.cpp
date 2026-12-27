@@ -1,0 +1,252 @@
+#include "common/abi.h"
+#include "common/emulatorConfig.h"
+#include "common/logging/log.h"
+#include "common/subsystems.h"
+#include "common/threads.h"
+#include "kernel/fileSystem.h"
+#include "libs/controller.h"
+#include "libs/errno.h"
+#include "loader/symbolDatabase.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+// Answers of the system libraries that are known from a console or from titles' own code, asked for through the exports.
+
+namespace Libs {
+void InitPad_1(Loader::SymbolDatabase* symbols);
+void InitSystemService_1(Loader::SymbolDatabase* symbols);
+void InitWebBrowserDialog_1(Loader::SymbolDatabase* symbols);
+namespace LibVoiceQoS {
+void InitAudio_1_VoiceQoS(Loader::SymbolDatabase* symbols);
+} // namespace LibVoiceQoS
+namespace LibNetCtl {
+void InitNet_1_NetCtl(Loader::SymbolDatabase* symbols);
+} // namespace LibNetCtl
+namespace LibNpWebApi2 {
+void InitNet_1_NpWebApi2(Loader::SymbolDatabase* symbols);
+} // namespace LibNpWebApi2
+} // namespace Libs
+
+namespace {
+
+class LibraryAnswers: public testing::Test {
+protected:
+	template <typename F>
+	F Find(const char* nid) {
+		const auto* symbol = m_symbols.FindByNid(nid, Loader::SymbolType::Func);
+		EXPECT_NE(symbol, nullptr) << nid;
+		return symbol != nullptr ? reinterpret_cast<F>(symbol->vaddr) : nullptr;
+	}
+
+	Loader::SymbolDatabase m_symbols;
+};
+
+// A PS5 (13.59) refuses this for a DualSense opened the normal way.
+TEST_F(LibraryAnswers, ExtControllerInformationIsNotForANormalController) {
+	Libs::InitPad_1(&m_symbols);
+	const auto init = Find<int(KYTY_SYSV_ABI*)()>("hv1luiJrqQM");
+	const auto open = Find<int(KYTY_SYSV_ABI*)(int, int, int, const void*)>("xk0AcarP3V4");
+	const auto ext  = Find<int(KYTY_SYSV_ABI*)(int, void*)>("hGbf2QTBmqc");
+
+	std::array<uint8_t, 64> info;
+	info.fill(0xcc);
+	const auto untouched = info;
+	ASSERT_EQ(init(), OK);
+	const int handle = open(Config::GetUserId(), 0, 0, nullptr);
+	ASSERT_GT(handle, 0);
+	EXPECT_EQ(ext(handle, info.data()), static_cast<int>(0x80920101u));
+	EXPECT_EQ(info, untouched);
+	EXPECT_EQ(ext(0x7fffffff, info.data()), Libs::Controller::PAD_ERROR_INVALID_HANDLE);
+}
+
+// A PS5 (11.60, 12.40): a record of another size is refused and left alone. It ended the emulator.
+TEST_F(LibraryAnswers, NatInfoOfAnotherSize) {
+	Libs::LibNetCtl::InitNet_1_NetCtl(&m_symbols);
+	const auto get_nat_info = Find<int(KYTY_SYSV_ABI*)(uint32_t*)>("JO4yuTuMoKI");
+
+	EXPECT_EQ(get_nat_info(nullptr), static_cast<int>(0x80412107u));
+	for (const uint32_t size: {0u, 4u, 12u, 20u}) {
+		std::array<uint32_t, 8> info;
+		info.fill(0xcccccccc);
+		info[0]              = size;
+		const auto untouched = info;
+		EXPECT_EQ(get_nat_info(info.data()), static_cast<int>(0x80412111u));
+		EXPECT_EQ(info, untouched);
+	}
+	std::array<uint32_t, 4> info {16};
+	EXPECT_EQ(get_nat_info(info.data()), OK);
+}
+
+// A PS5 (11.60, a payload process: xXPBSXx, AnyPS5 PR 16546).
+TEST_F(LibraryAnswers, PlayerDialogParameter) {
+	Libs::InitSystemService_1(&m_symbols);
+	const auto initialize = Find<void(KYTY_SYSV_ABI*)(void*)>("m5CYKX20wfg");
+
+	std::array<uint32_t, 20> param;
+	param.fill(0xaaaaaaaa);
+	initialize(param.data());
+	EXPECT_EQ(param[0], 0x40u);
+	EXPECT_EQ(param[3], 0xffffffffu);
+	for (size_t i = 1; i < 16; i++) {
+		if (i != 3) {
+			EXPECT_EQ(param[i], 0u) << i;
+		}
+	}
+	EXPECT_EQ(param[16], 0xaaaaaaaau);
+	initialize(nullptr);
+}
+
+// A PS5 (13.40 inside a retail title: frankea, AnyPS5 PR 10077; 12.40 agrees on 1000 and 1001: obSCEne's log): an unknown id is an error and writes nothing.
+TEST_F(LibraryAnswers, SystemParameters) {
+	Libs::InitSystemService_1(&m_symbols);
+	const auto get_int = Find<int(KYTY_SYSV_ABI*)(int, int*)>("fZo48un7LK4");
+
+	for (const int id: {1, 2, 3, 4, 5, 100, 208, 300, 400}) {
+		int value = 0x5a5a5a5a;
+		EXPECT_EQ(get_int(id, &value), OK) << id;
+		EXPECT_NE(value, 0x5a5a5a5a) << id;
+	}
+	int value = 0;
+	EXPECT_EQ(get_int(210, &value), OK);
+	EXPECT_EQ(value, 71);
+	value = 0x5a5a5a5a;
+	for (const int id: {0, 6, 7, 8, 112, 199, 214, 401, 999, 1000, 1001, 2048}) {
+		EXPECT_EQ(get_int(id, &value), Libs::SystemService::SYSTEM_SERVICE_ERROR_PARAMETER) << id;
+	}
+	EXPECT_EQ(value, 0x5a5a5a5a);
+	EXPECT_EQ(get_int(100, nullptr), Libs::SystemService::SYSTEM_SERVICE_ERROR_PARAMETER);
+}
+
+// KYTY_DEVLOG: emptied at start, writable, and bounded by what is written in all of its files together.
+TEST_F(LibraryAnswers, DevLogFolder) {
+	namespace FileSystem = Libs::LibKernel::FileSystem;
+	using namespace Libs::LibKernel;
+	constexpr int WRITE_CREATE = 0x0201, READ_WRITE_CREATE = 0x0202, READ = 0;
+
+	const auto root   = std::filesystem::temp_directory_path() / ("kyty_devlog_" + std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
+	const auto folder = root / "PPSA00000";
+	const auto beside = root / "keep.txt";
+	std::filesystem::remove_all(root);
+	std::filesystem::create_directories(folder / "old");
+	std::ofstream(folder / "old" / "last.log") << "last run";
+	std::ofstream(beside) << "keep";
+
+	EXPECT_EQ(FileSystem::KernelOpen("/devlog/app/a.log", WRITE_CREATE, 0777), KERNEL_ERROR_ENOENT);
+	ASSERT_TRUE(FileSystem::MountDevLog(folder, 100)); // (mounted again below with a new hundred)
+	EXPECT_TRUE(std::filesystem::is_empty(folder));
+	EXPECT_TRUE(std::filesystem::exists(beside));
+
+	const std::string text(60, 'x');
+	const int         first = FileSystem::KernelOpen("/devlog/app/a.log", WRITE_CREATE, 0777);
+	ASSERT_GE(first, 3);
+	EXPECT_EQ(FileSystem::KernelWrite(first, text.data(), 60), 60);
+	EXPECT_EQ(FileSystem::KernelWrite(first, text.data(), 41), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelPwrite(first, text.data(), 20, 0), 20); // written over, and counted
+	const int second = FileSystem::KernelOpen("/devlog/app/sub/b.log", READ_WRITE_CREATE, 0777);
+	ASSERT_GE(second, 3);
+	const FileSystem::KernelIovec parts[2] {{const_cast<char*>(text.data()), 10}, {const_cast<char*>(text.data()), 11}};
+	EXPECT_EQ(FileSystem::KernelWritev(second, parts, 2), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelWritev(second, parts, 1), 10);
+	EXPECT_EQ(FileSystem::KernelPwrite(second, text.data(), 11, 0), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelWrite(second, text.data(), 10), 10); // the last ones
+	EXPECT_EQ(FileSystem::KernelWrite(second, text.data(), 1), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelClose(first), 0);
+	EXPECT_EQ(FileSystem::KernelClose(second), 0);
+	EXPECT_EQ(std::filesystem::file_size(folder / "a.log"), 60u);
+
+	// Another mount has no bound of its own, and a full log can still be opened.
+	FileSystem::Mount(root, "/temp0");
+	const int other = FileSystem::KernelOpen("/temp0/other.dat", WRITE_CREATE, 0777);
+	ASSERT_GE(other, 3);
+	EXPECT_EQ(FileSystem::KernelWrite(other, text.data(), 60), 60);
+	EXPECT_EQ(FileSystem::KernelWrite(other, text.data(), 60), 60);
+	EXPECT_EQ(FileSystem::KernelClose(other), 0);
+	const int again = FileSystem::KernelOpen("/devlog/app/a.log", READ, 0);
+	ASSERT_GE(again, 3);
+	EXPECT_EQ(FileSystem::KernelLseek(again, 0, 2), 60);
+	EXPECT_EQ(FileSystem::KernelClose(again), 0);
+
+	// A file that grows without being written counts too: truncated longer, by descriptor or by name, or written behind its end.
+	ASSERT_TRUE(FileSystem::MountDevLog(folder, 100));
+	const int grown = FileSystem::KernelOpen("/devlog/app/c.log", READ_WRITE_CREATE, 0777);
+	ASSERT_GE(grown, 3);
+	EXPECT_EQ(FileSystem::KernelFtruncate(grown, 101), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelFtruncate(grown, 40), 0); // 60 left
+	EXPECT_EQ(FileSystem::KernelFtruncate(grown, 10), 0); // shorter: free, and nothing comes back
+	EXPECT_EQ(FileSystem::KernelTruncate("/devlog/app/c.log", 71), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelTruncate("/devlog/app/c.log", 30), 0); // 40 left
+	EXPECT_EQ(FileSystem::KernelPwrite(grown, text.data(), 10, 61), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelPwrite(grown, text.data(), 10, 50), 10); // 10 left
+	EXPECT_EQ(FileSystem::KernelLseek(grown, 65, 0), 65);
+	EXPECT_EQ(FileSystem::KernelWrite(grown, text.data(), 6), KERNEL_ERROR_ENOSPC);
+	EXPECT_EQ(FileSystem::KernelWrite(grown, text.data(), 5), 5);
+	EXPECT_EQ(FileSystem::KernelTruncate("/temp0/other.dat", 4096), 0); // no bound there
+	EXPECT_EQ(FileSystem::KernelClose(grown), 0);
+	EXPECT_EQ(std::filesystem::file_size(folder / "c.log"), 70u);
+
+	std::ofstream(root / "file") << "";
+	EXPECT_FALSE(FileSystem::MountDevLog(root / "file" / "below", 100));
+	std::filesystem::remove_all(root);
+}
+
+// Without PSN there is no push context: an error, not a success with nothing written.
+TEST_F(LibraryAnswers, NoPushContextWithoutPsn) {
+	Libs::LibNpWebApi2::InitNet_1_NpWebApi2(&m_symbols);
+	const auto create = Find<int(KYTY_SYSV_ABI*)(int, char*)>("NNVf18SlbT8");
+	ASSERT_NE(create, nullptr);
+
+	std::array<char, 64> id;
+	id.fill('x');
+	const auto untouched = id;
+	EXPECT_LT(create(1001, id.data()), 0);
+	EXPECT_EQ(id, untouched);
+	EXPECT_LT(create(1001, nullptr), 0);
+}
+
+TEST_F(LibraryAnswers, NoWebBrowser) {
+	Libs::InitWebBrowserDialog_1(&m_symbols);
+	const auto open     = Find<int(KYTY_SYSV_ABI*)(const void*)>("FraP7debcdg");
+	const auto open_for = Find<int(KYTY_SYSV_ABI*)(const void*, const void*)>("O7dIZQrwVFY");
+	const auto status   = Find<int(KYTY_SYSV_ABI*)()>("h1dR-t5ISgg");
+	ASSERT_NE(open, nullptr);
+	ASSERT_NE(open_for, nullptr);
+
+	const std::array<uint8_t, 256> param {};
+	EXPECT_LT(open(param.data()), 0);
+	EXPECT_LT(open_for(param.data(), param.data()), 0);
+	EXPECT_NE(status(), 2); // not running
+}
+
+TEST_F(LibraryAnswers, NoVoicePacket) {
+	Libs::LibVoiceQoS::InitAudio_1_VoiceQoS(&m_symbols);
+	const auto read = Find<int(KYTY_SYSV_ABI*)(int32_t, void*, uint32_t*)>("PWokFqab5q4");
+	ASSERT_NE(read, nullptr);
+
+	std::array<uint8_t, 64> data {};
+	uint32_t                size = 0x2000;
+	EXPECT_EQ(read(1, data.data(), &size), OK);
+	EXPECT_EQ(size, 0u);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+	Common::InitializeThreads();
+	Common::Subsystems subsystems;
+	subsystems.Initialize<Config::Lifecycle>();
+	Config::ConfigOptions options;
+	options.printf_direction = Config::LogDirection::Silent;
+	Config::Load(options);
+	subsystems.Initialize<Log::Lifecycle>();
+	subsystems.Initialize<Libs::Controller::Lifecycle>();
+	subsystems.Initialize<Libs::LibKernel::FileSystem::Lifecycle>();
+	testing::InitGoogleTest(&argc, argv);
+	return RUN_ALL_TESTS();
+}

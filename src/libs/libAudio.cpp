@@ -280,6 +280,7 @@ namespace VoiceQoS = Audio::VoiceQoS;
 
 LIB_DEFINE(InitAudio_1_VoiceQoS) {
 	LIB_FUNC("U8IfNl6-Css", VoiceQoS::VoiceQoSInit);
+	LIB_FUNC("PWokFqab5q4", VoiceQoS::VoiceQoSReadPacket);
 }
 
 } // namespace LibVoiceQoS

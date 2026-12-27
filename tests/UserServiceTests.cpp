@@ -40,6 +40,33 @@ TEST_F(UserService, TerminateIgnoresArguments) {
 	EXPECT_EQ(terminate(Config::GetUserId(), nullptr), OK);
 }
 
+// A PS5's answers (13.60, a payload process: olegon85, AnyPS5 PR 25405; the second initialise also 12.40, obSCEne's log).
+TEST_F(UserService, InitializeOnceWithAValidPriority) {
+	const auto initialize  = Find<int(KYTY_SYSV_ABI*)(const int32_t*)>("j3YMu1MVNNo");
+	const auto initialize2 = Find<int(KYTY_SYSV_ABI*)(int)>("az-0R6eviZ0");
+	const auto terminate   = Find<int(KYTY_SYSV_ABI*)()>("bwFjS+bX9mA");
+
+	EXPECT_EQ(terminate(), OK);
+	EXPECT_EQ(initialize(nullptr), OK);
+	EXPECT_EQ(initialize(nullptr), USER_SERVICE_ERROR_ALREADY_INITIALIZED);
+	for (const int32_t priority: {256, 700, 767}) {
+		EXPECT_EQ(initialize(&priority), USER_SERVICE_ERROR_ALREADY_INITIALIZED);
+		EXPECT_EQ(initialize2(priority), USER_SERVICE_ERROR_ALREADY_INITIALIZED);
+	}
+	for (const int32_t priority: {0, 1, -1, 255, 768}) {
+		EXPECT_EQ(initialize(&priority), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+		EXPECT_EQ(initialize2(priority), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+	}
+	EXPECT_EQ(terminate(), OK);
+	EXPECT_EQ(initialize2(700), OK);
+	EXPECT_EQ(terminate(), OK);
+}
+
+TEST_F(UserService, NoOutputIsAnErrorNotTheEnd) {
+	EXPECT_EQ(Find<int(KYTY_SYSV_ABI*)(int*)>("fPhymKNvK-A")(nullptr), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+	EXPECT_EQ(Find<int(KYTY_SYSV_ABI*)(int*)>("CdWp0oHWGr0")(nullptr), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+}
+
 TEST_F(UserService, NoParentalRestriction) {
 	const auto get_age   = Find<int(KYTY_SYSV_ABI*)(int, uint32_t*)>("woNpu+45RLk");
 	const auto get_focus = Find<int(KYTY_SYSV_ABI*)(int, int32_t*)>("O6IW1-Dwm-w");
@@ -51,6 +78,19 @@ TEST_F(UserService, NoParentalRestriction) {
 	EXPECT_EQ(age, 0xffffffffu);
 	EXPECT_EQ(get_focus(Config::GetUserId(), &focus), OK);
 	EXPECT_EQ(focus, 1);
+}
+
+// Data collection: what the title's variable held before must not be taken for the user's consent.
+TEST_F(UserService, DataCollectionIsNotAllowed) {
+	const auto get_privacy = Find<int(KYTY_SYSV_ABI*)(int, int32_t*)>("D-CzAxQL0XI");
+
+	int32_t allowed = 0x5a5a5a5a;
+	EXPECT_EQ(get_privacy(Config::GetUserId(), &allowed), OK);
+	EXPECT_EQ(allowed, 0);
+	EXPECT_EQ(get_privacy(Config::GetUserId(), nullptr), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+	allowed = 1;
+	EXPECT_EQ(get_privacy(-1, &allowed), USER_SERVICE_ERROR_NOT_LOGGED_IN);
+	EXPECT_EQ(allowed, 0);
 }
 
 TEST_F(UserService, ForegroundUserIsThePrimaryUser) {

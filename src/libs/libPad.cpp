@@ -126,16 +126,24 @@ static int KYTY_SYSV_ABI PadSetTiltCorrectionState(int handle, bool enabled) {
 	return Controller::PadCheckHandle(handle);
 }
 
-// PPSA02385
-static int KYTY_SYSV_ABI PadGetExtControllerInformationStub(int handle, void* info) {
+// About a controller opened by its vendor and product (scePadOpenExt: wheels, sticks), of which none is ever there (PadOpenExt). A DualSense
+// that scePadOpen opened is refused: a PS5 (13.59) did so for two of them, measured by the pad probe of the homebrew title PPSA99500.
+// For the special port (type 2) the same is assumed. The title's buffer is not touched.
+static int KYTY_SYSV_ABI PadGetExtControllerInformation(int handle, void* info) {
 	PRINT_NAME();
-	Common::Live::StatOnce("pad:extinfo", "[pad-api] scePadGetExtControllerInformation: a stub, the title's buffer is left as it was");
+
+	constexpr int pad_error_not_permitted = -2137915135; /* 0x80920101 */
 
 	LOGF("\t handle = %d\n"
 	     "\t info   = 0x%016" PRIx64 "\n",
 	     handle, reinterpret_cast<uint64_t>(info));
 
-	return Controller::PadCheckHandle(handle);
+	if (const auto error = Controller::PadCheckHandle(handle); error != OK) {
+		return error;
+	}
+	Common::Live::StatOnce("pad:extinfo", "[pad-api] scePadGetExtControllerInformation on a normal controller: refused, as on a PS5");
+
+	return pad_error_not_permitted;
 }
 
 static int KYTY_SYSV_ABI PadUnknownN3kSX62fgNo(uint64_t arg0, uint64_t arg1, uint64_t arg2,
@@ -168,7 +176,7 @@ LIB_DEFINE(InitPad_1) {
 	LIB_FUNC("vDLMoJLde8I", PadSetTiltCorrectionState);
 	LIB_FUNC("gjP9-KQzoUk", Controller::PadGetControllerInformation);
 	LIB_FUNC("fCWdlnmB1Ks", Controller::PadIsRemoteController);
-	LIB_FUNC("hGbf2QTBmqc", PadGetExtControllerInformationStub);
+	LIB_FUNC("hGbf2QTBmqc", PadGetExtControllerInformation);
 	LIB_FUNC("2JgFB2n9oUM", Controller::PadSetTriggerEffect);
 	LIB_FUNC("YndgXqQVV7c", Controller::PadReadState);
 	LIB_FUNC("q1cHNfGycLI", ::Libs::LibKernel::OnHostStack<&Controller::PadRead>::Call);

@@ -122,6 +122,7 @@ int KYTY_SYSV_ABI AudioInGetSilentState(int handle);
 namespace VoiceQoS {
 
 int KYTY_SYSV_ABI VoiceQoSInit(void* mem_block, uint32_t mem_size, int32_t app_type);
+int KYTY_SYSV_ABI VoiceQoSReadPacket(int32_t connection, void* data, uint32_t* size);
 
 } // namespace VoiceQoS
 

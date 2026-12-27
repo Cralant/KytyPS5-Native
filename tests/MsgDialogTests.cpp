@@ -121,6 +121,15 @@ void Unseen() {
 	Check(Msg::MsgDialogInitialize() == 0 && Status() == INITIALIZED, "initialize");
 	OpenUser(1, "Delete the saved game?");
 	Check(Status() == FINISHED && Button() == 1 && Hidden(), "unseen: over at once, first button");
+	for (const int type: {4, 7, 8}) {
+		OpenUser(type, "Delete the saved game?");
+		Check(Status() == FINISHED && Button() == 2 && Hidden(), "unseen: the focus is on the second button, and so is the answer");
+	}
+	for (const int type: {5, 6}) {
+		OpenUser(type, "Please wait");
+		Check(Status() == RUNNING && Hidden() && Msg::MsgDialogClose() == 0 && Status() == FINISHED && Button() == 1,
+		      "unseen: a wait box runs until the title closes it");
+	}
 	OpenBar("Copying");
 	Check(Status() == RUNNING && Hidden(), "unseen: a bar runs until the title closes it");
 	Check(Msg::MsgDialogProgressBarSetValue(0, 50) == 0 && Msg::MsgDialogClose() == 0 && Status() == FINISHED, "unseen: the title closes it");
@@ -138,7 +147,7 @@ void Buttons() {
 		int         focus;
 	};
 	for (const Case& c: {Case {0, 1, "OK", "OK", 0}, Case {1, 2, "Yes", "No", 0}, Case {3, 2, "OK", "Cancel", 0}, Case {4, 2, "Yes", "No", 1},
-	                     Case {77, 1, "OK", "OK", 0}}) {
+	                     Case {7, 2, "Yes", "No", 1}, Case {8, 2, "OK", "Cancel", 1}, Case {77, 1, "OK", "OK", 0}}) {
 		for (int answer = 0; answer <= static_cast<int>(c.count); answer++) {
 			OpenUser(c.type, "Line one\nLine two");
 			const auto box = Shown();
@@ -162,9 +171,25 @@ void Buttons() {
 }
 
 void WithoutButtons() {
-	OpenUser(2, "Please wait");
-	Check(Shown().buttons.empty() && !Host::HostAnswer(Shown().generation, 0) && !Host::HostAnswer(Shown().generation, 1), "nothing to press");
-	Check(Msg::MsgDialogClose() == 0 && Status() == FINISHED && Hidden(), "the title closes it");
+	for (const int type: {2, 5}) {
+		OpenUser(type, "Please wait");
+		Check(Shown().buttons.empty() && !Host::HostAnswer(Shown().generation, 0) && !Host::HostAnswer(Shown().generation, 1), "nothing to press");
+		Check(Status() == RUNNING && Msg::MsgDialogClose() == 0 && Status() == FINISHED && Hidden(), "the title closes it");
+	}
+
+	// A wait box that can be stopped: the title closes it when it is done, or the player presses its one button, which is no OK.
+	OpenUser(6, "Please wait");
+	Check(Shown().buttons == std::vector<std::string> {"Cancel"} && Status() == RUNNING && Msg::MsgDialogClose() == 0 && Button() == 1,
+	      "the title is done first");
+	for (const int answer: {0, 1}) {
+		OpenUser(6, "Please wait");
+		Result result {-1, -1, -1, {}};
+		Check(Host::HostAnswer(Shown().generation, answer) && Status() == FINISHED && Msg::MsgDialogGetResult(&result) == 0 &&
+		          result.result == 1 && result.button == 0,
+		      "the player stops it");
+	}
+	OpenUser(1, "?");
+	Check(Host::HostAnswer(Shown().generation, 1) && Button() == 1, "the next box is not cancelled");
 
 	OpenBar("Copying");
 	const auto start = Host::GetVisualState().revision;

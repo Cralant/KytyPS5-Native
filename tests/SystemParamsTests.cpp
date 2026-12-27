@@ -89,6 +89,25 @@ TEST(SystemParamsHost, LocaleConf) {
 	EXPECT_EQ(Host::LocaleConfValue("", "LANG"), "");
 }
 
+TEST(SystemParamsConsole, MeasuredValues) {
+	namespace Console = Libs::SystemService::ConsoleParams;
+	EXPECT_EQ(Console::ValueOf(100), 0); // captions off
+	EXPECT_EQ(Console::ValueOf(208), 0); // screen reader off
+	EXPECT_EQ(Console::ValueOf(101), 1);
+	EXPECT_EQ(Console::ValueOf(102), 2);
+	EXPECT_EQ(Console::ValueOf(103), 100);
+	EXPECT_EQ(Console::ValueOf(104), 0x20202);
+	EXPECT_EQ(Console::ValueOf(209), 1);
+	EXPECT_EQ(Console::ValueOf(210), 71);
+	int answered = 0;
+	for (int id = 0; id <= 2048; id++) {
+		answered += Console::ValueOf(id).has_value() ? 1 : 0;
+	}
+	EXPECT_EQ(answered, 27); // 100 to 111, 200 to 213, 300
+	EXPECT_FALSE(Console::ValueOf(112));
+	EXPECT_FALSE(Console::ValueOf(214));
+}
+
 int main(int argc, char** argv) {
 	::testing::InitGoogleTest(&argc, argv);
 	return RUN_ALL_TESTS();
