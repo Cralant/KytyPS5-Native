@@ -33,11 +33,12 @@ bool SkipFsr3Dispatch(uint64_t) { return false; }
 uint32_t CompositeUserData() { return 0; }
 bool CompositeDrawCount(uint32_t) { return false; }
 bool TakeComposite(uint64_t, uint64_t, const uint32_t*, uint32_t, Boundary*, uint64_t*) { return false; }
-bool TakeEffectsPass(uint64_t, const uint32_t*, uint32_t, uint32_t*, uint64_t*) { return false; }
+bool TakeEffectsPass(uint64_t, const uint32_t*, uint32_t, EffectsDraw*) { return false; }
 bool PssrPacket(uint64_t, const uint32_t*, uint32_t, bool, bool, bool, Boundary*) { return false; }
 void PssrObserveDispatch(uint64_t, uint64_t) {}
 uint64_t RefDoneAddr(uint64_t) { return 0; }
 uint64_t EarlyCopiesDoneAddr(uint64_t) { return 0; }
+uint64_t EffectsDrawDoneAddr(uint64_t) { return 0; }
 uint64_t StallStampAddr(uint64_t, unsigned) { return 0; }
 UpscaleCalls UpscaleCallsBy() { return UpscaleCalls::None; }
 bool StartsUpscaleCall(uint64_t) { return false; }

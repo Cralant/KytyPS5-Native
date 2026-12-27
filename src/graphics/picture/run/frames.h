@@ -86,7 +86,7 @@ public:
 	                        WrittenNow written);
 	bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t have, Boundary* out, uint64_t* replacement_ud, WrittenNow written);
 	// Whether that draw is given another table: its address, for the pair of registers that the profile names.
-	bool TakeEffectsPass(uint64_t ps, const uint32_t* ud, uint32_t have, uint64_t* table, WrittenNow written);
+	bool TakeEffectsPass(uint64_t ps, const uint32_t* ud, uint32_t have, EffectsDraw* out, WrittenNow written);
 	bool TakePacket(uint64_t packet, const uint32_t* body, uint32_t count, const Adapters::Pssr::Place& place, Boundary* out, WrittenNow written);
 	bool SkipDispatch(uint64_t packet, WrittenNow written);
 	// takeBack.cpp: these commands never go to the GPU; and the buffer they were of is through.
@@ -243,6 +243,7 @@ private:
 	Adapters::Composite::RenderSizeFollower render_size_;
 	Adapters::Composite::Handover           handover_;
 	Adapters::Composite::OtherPass          other_pass_;
+	std::atomic<bool>                       no_last_pass_ {false}; // OtherPass::Missing, for other threads
 	Adapters::Composite::LastPassShaders    last_pass_shaders_;
 	Adapters::Composite::LastPassReader     last_pass_reader_;
 	Adapters::Composite::EffectsPassShader  effects_pass_;

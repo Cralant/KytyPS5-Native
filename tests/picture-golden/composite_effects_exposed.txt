@@ -81,6 +81,7 @@ title PPSA01341 01.007.000
 [frame 61: composite, the first one with a helper]
   gives the pass that adds the effects the raw scene: yes
   its user data 0: control+0x445c0
+  it reads the upscaler's image of TAA run 61
   inserts work at the composite: yes
   the picture comes from: the work behind the gate; the game's pass is dropped: yes; guides for frame generation: no
   id 1, gate gates+4, opens at 1, skip_dispatch 1, reads_later 1, retire_id 0, reads_images 0, early_copies 0
@@ -181,6 +182,7 @@ title PPSA01341 01.007.000
 [frame 62: composite, the next one]
   gives the pass that adds the effects the raw scene: yes
   its user data 0: control+0x44ac0
+  it reads the upscaler's image of TAA run 62
   inserts work at the composite: yes
   the picture comes from: the work behind the gate; the game's pass is dropped: yes; guides for frame generation: no
   id 2, gate gates+8, opens at 2, skip_dispatch 1, reads_later 1, retire_id 0, reads_images 0, early_copies 0
@@ -369,6 +371,7 @@ title PPSA01341 01.007.000
 [frame 64: composite, the last pass for HDR]
   gives the pass that adds the effects the raw scene: yes
   its user data 0: control+0x314c0
+  it reads the upscaler's image of TAA run 64
   inserts work at the composite: yes
   the picture comes from: the work behind the gate; the game's pass is dropped: yes; guides for frame generation: no
   id 4, gate gates+16, opens at 4, skip_dispatch 1, reads_later 1, retire_id 0, reads_images 0, early_copies 0

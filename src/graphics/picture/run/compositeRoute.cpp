@@ -65,7 +65,7 @@ bool Frames::TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uin
 // The game's TAA has run for the effects, and this draw puts them and the scene together: it gets the TAA's input, the raw scene. (That nothing draws over it
 // in between is a fact of the title, which its profile vouches for by naming the pass.) It stays as it is where it reads something else than the TAA's result or
 // cannot be read; the upscaler then gets the resolved scene. So it does when the upscaler has stopped: nobody would smooth the raw one.
-bool Frames::TakeEffectsPass(uint64_t ps, const uint32_t* ud, uint32_t have, uint64_t* table, WrittenNow written) {
+bool Frames::TakeEffectsPass(uint64_t ps, const uint32_t* ud, uint32_t have, EffectsDraw* out, WrittenNow written) {
 	const auto& last = title_.Profile().last_pass;
 	if (!last || !choices_.UpscalesAtLastPass() || !effects_pass_.Is(ps, last->effects)) return false;
 	const QuietLock lock(mutex_);
@@ -82,10 +82,17 @@ bool Frames::TakeEffectsPass(uint64_t ps, const uint32_t* ud, uint32_t have, uin
 		}
 		return false;
 	}
-	*table = Composite::WriteEffectsTable(page_.Page(), static_cast<uint32_t>(taa->id % Gpu::kSlots), *read, last->effects, handover_.RawImage());
+	out->user_data = last->effects.user_data;
+	out->table     = Composite::WriteEffectsTable(page_.Page(), static_cast<uint32_t>(taa->id % Gpu::kSlots), *read, last->effects, handover_.RawImage());
 	if (told_.effects()) {
 		LogJson("{\"event\":\"effects_from_taa\",\"invocation\":%llu,\"raw\":\"0x%llx\",\"taa_output\":\"0x%llx\"}", Ull(taa->id),
 		        Ull(handover_.RawImage().Base40()), Ull(made.Base40()));
+	}
+	if (handover_.RawImage().Base40() != taa->res[kColor].t.Base40()) { // Kyty's copy of it, in the upscaler's image: that stays until the draw has read it
+		out->images_of = taa->id;
+		upscaler_.UsesImages(Upscale::ImageWork::EffectsDraw, taa->id);
+		upscaler_.Session().NoteUse();
+		if (written) written->effects_draws.push_back(taa->id);
 	}
 	handover_.RawSceneTaken();
 	return true;

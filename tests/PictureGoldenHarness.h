@@ -495,6 +495,7 @@ inline uint64_t LastNoted(Upscale::ImageWork work) { // of the frames whose work
 	for (uint64_t id = 1; id < 1000; id++) last = Noted(SharedOf(NU::g_run.upscaler), work, id) ? id : last;
 	return last;
 }
+inline bool WaitsFor(Upscale::ImageWork work, uint64_t id) { return Noted(SharedOf(NU::g_run.upscaler), work, id); } // a stop does, before it frees the images
 inline int HelperState() { // 0 none, 1 starting, 2 running, -1 its start has failed
 	const auto m = NU::g_run.upscaler.Session().Now();
 	return m.phase == Upscale::Phase::Starting ? 1 : Upscale::IsUp(m) ? 2 : m.failed == Upscale::FailedAt::Start ? -1 : 0;

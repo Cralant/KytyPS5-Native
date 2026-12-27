@@ -181,17 +181,14 @@ bool CompositeDrawCount(uint32_t count) {
 bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud_have, Boundary* out, uint64_t* replacement_ud) {
 	return g_run.frames.TakeComposite(packet, ps, ud, ud_have, out, replacement_ud, Now());
 }
-bool TakeEffectsPass(uint64_t ps, const uint32_t* ud, uint32_t ud_have, uint32_t* user_data, uint64_t* table) {
-	if (!g_run.frames.TakeEffectsPass(ps, ud, ud_have, table, Now())) return false;
-	*user_data = g_run.title.Profile().last_pass->effects.user_data;
-	return true;
-}
+bool TakeEffectsPass(uint64_t ps, const uint32_t* ud, uint32_t ud_have, EffectsDraw* out) { return g_run.frames.TakeEffectsPass(ps, ud, ud_have, out, Now()); }
 bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool compute_ring, bool cond_exec, bool barrier, Boundary* out) {
 	return g_run.frames.TakePacket(packet, body, count, {compute_ring, cond_exec, barrier}, out, Now());
 }
 void PssrObserveDispatch(uint64_t shader, uint64_t table) { g_run.frames.PacketDispatch(shader, table); }
 uint64_t RefDoneAddr(uint64_t id) { return g_run.upscaler.ImagesDoneAt(Upscale::ImageWork::Frame, id); }
 uint64_t EarlyCopiesDoneAddr(uint64_t id) { return g_run.upscaler.ImagesDoneAt(Upscale::ImageWork::EarlyCopies, id); }
+uint64_t EffectsDrawDoneAddr(uint64_t id) { return g_run.upscaler.ImagesDoneAt(Upscale::ImageWork::EffectsDraw, id); }
 uint64_t StallStampAddr(uint64_t id, unsigned which) { return g_run.frames.StallStampAt(id, which); }
 UpscaleCalls UpscaleCallsBy() { return g_run.frames.CallsBy(); }
 bool StartsUpscaleCall(uint64_t shader) { return g_run.frames.BeginsCall(shader); }

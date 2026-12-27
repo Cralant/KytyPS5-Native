@@ -379,7 +379,7 @@ std::optional<bool> Frames::HandOver(const std::shared_ptr<const Frame>& taa, bo
 	const bool     asked_for  = KeepTaa().NextFrame() || s.keep_taa;
 	// (the filter needs a copy of the scene, and that is made in the TAA's place)
 	const bool     effects    = rank == 0 && !compute_ring && title_.Switches().taa.steady_effects && title_.Profile().last_pass->effects.shader != 0;
-	const auto     raw        = effects ? Composite::RawSceneOf(s, upscaler_.Images().region) : Composite::RawScene::None;
+	const auto     raw        = effects && f.fits ? Composite::RawSceneOf(s, upscaler_.Images().region) : Composite::RawScene::None;
 	f.game_resolves           = f.fits && (asked_for || effects);
 	const WriterChoice choice = ChooseWriter(f);
 	hud_.LastPassShows(choice.writer == Writer::LaterPass);
@@ -519,7 +519,8 @@ bool Frames::UpscalerAhead(const Upscale::Machine& run) {
 	if (!busy || !Upscale::MayStart(run)) return busy;
 	// Still to be asked for. Not one that cannot come here, or not in this scene: frame generation would wait for it for ever.
 	if (title_.PssrSession()) return guides_.Chosen().maker == FrameGen::Maker::None || guides_.ForPackets(); // (Pssr::Reason::Settings)
-	return !InputUnusable() && !(title_.OnlySdrIsKnown() && title_.WasToldHdr()) && !(choices_.UpscalesAtLastPass() && render_size_.RefusedSize() != Size {});
+	return !InputUnusable() && !(title_.OnlySdrIsKnown() && title_.WasToldHdr()) && 
+	       !(choices_.UpscalesAtLastPass() && (render_size_.RefusedSize() != Size {} || no_last_pass_.load(std::memory_order_relaxed)));
 }
 
 FrameGen::Stage::Facts Frames::StageFacts() {

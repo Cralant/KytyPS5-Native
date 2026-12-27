@@ -855,11 +855,12 @@ struct CompositeDraw {
 	void Effects() {
 		if (effects_ps == 0 || !has_effects) return;
 		Poke(effects_table + Inside::Profile().last_pass->effects.scene, effects_read ? *effects_read : taa->output);
-		uint32_t    pair  = 0;
-		uint64_t    table_va = 0;
-		const auto& seen  = readable ? effects_ud : Nowhere();
-		if (Answer("gives the pass that adds the effects the raw scene", NU::TakeEffectsPass(effects_ps, seen.r, seen.have, &pair, &table_va))) {
-			Line("  its user data %u: %s", pair, InControl(table_va).c_str());
+		NU::EffectsDraw effects;
+		const auto&     seen = readable ? effects_ud : Nowhere();
+		if (Answer("gives the pass that adds the effects the raw scene", NU::TakeEffectsPass(effects_ps, seen.r, seen.have, &effects))) {
+			Line("  its user data %u: %s", effects.user_data, InControl(effects.table).c_str());
+			if (effects.images_of != 0) Line("  it reads the upscaler's image of TAA run %llu%s", static_cast<unsigned long long>(effects.images_of),
+			                                 Inside::WaitsFor(Picture::Upscale::ImageWork::EffectsDraw, effects.images_of) ? "" : ", AND NO STOP WAITS FOR IT");
 		}
 	}
 	bool Draw(uint64_t n) {
