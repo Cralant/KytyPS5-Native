@@ -13,10 +13,10 @@ namespace Picture::Adapters::Composite {
 // it says any thread.
 class RenderSizeFollower {
 public:
-	// The player has changed the render size in the game. Followed after kFramesToFollow frames of it in a row, if it is at or below the
-	// size the upscaler writes (level `highest`) and the TAA works at it throughout (`whole`).
+	// The player has changed the render size in the game. Followed after kFramesToFollow frames of it in a row, if the TAA works at it
+	// throughout (`whole`). Also above the output he has chosen: the upscaler then writes 4K (upscale/imageLayout.cpp, KeptForRender).
 	static constexpr unsigned kFramesToFollow = 30;
-	std::optional<int>        Live(int seen, int current, int highest, bool whole);
+	std::optional<int>        Live(int seen, int current, bool whole);
 
 	// A frame of a size the upscaler was not made for goes without it. After kFramesToSay of them in a row the player is told. The row ends
 	// with a frame of the right size, taken or not, and while the game's passes are not checked yet.

@@ -179,6 +179,12 @@ void WriteStub(uint64_t base, uint64_t at, uint64_t after) {
 } // namespace
 
 void Setup(uint64_t base, uint64_t size) {
+	struct Decided { // (whichever way it returns, and last)
+		~Decided() {
+			std::scoped_lock lock(g_mutex);
+			g_info.decided = true;
+		}
+	} const decided;
 	const char* off = std::getenv("KYTY_RENDER_MODE_TABLE");
 	if (base == 0 || (off != nullptr && std::strcmp(off, "0") == 0)) return;
 	const std::string title = TitleOfMenu();

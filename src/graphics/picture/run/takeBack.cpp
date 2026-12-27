@@ -74,6 +74,7 @@ void Frames::TakeBack(Written::Taken& taken) {
 void Frames::TakeBack(Written& written) {
 	const QuietLock lock(mutex_);
 	for (auto it = written.frames.rbegin(); it != written.frames.rend(); ++it) TakeBack(*it);
+	for (const uint64_t id: written.effects_draws) upscaler_.TakeUseBack(Upscale::ImageWork::EffectsDraw, id);
 	strays_.insert(strays_.end(), written.strays.begin(), written.strays.end());
 	FramesWait();
 	for (const auto& s: written.runs) {

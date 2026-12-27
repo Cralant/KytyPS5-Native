@@ -48,10 +48,9 @@ struct TitleCaps {
 
 	int              output_h = 2160;            // the title's output height
 	int              pass_output_h = 0;          // what a Kyty upscaler makes here whatever `output` says: it takes the place of a pass that writes this height. 0: not so
-	std::vector<int> outputs_kyty;               // output heights a Kyty upscaler takes here (1800, 1440)
+	std::vector<int> outputs_kyty;               // output heights a Kyty upscaler takes here (of RenderResolution::kReducedOutputs)
 	std::vector<int> outputs_game;               // output heights checked with the game's own upscaler (1080)
 	bool             output_live        = false; // the size changes during play
-	int              output_now         = 0;     // output_live: the size the engine writes at now
 	bool             output_caps_render = false; // the engine keeps the render size at or below the output (loader/renderDrsBounds)
 
 	bool pssr_path = false; // the executable has a PSSR path that Kyty opens (loader/pssrUnlock.h)
@@ -84,6 +83,7 @@ struct TitleCaps {
 struct ImageSettings {
 	RenderResolution::Choice render {};    // Default shows as Game
 	int                      render_h = 0; // the height the choice comes to (0: not known)
+	bool                     render_follows = false; // it is a title default's share of the output: another "Upscale to" brings another height
 
 	UpscalerKind upscaler   = UpscalerKind::Game;
 	Source   source     = Source::Standard;

@@ -14,6 +14,7 @@ namespace Loader::RenderModeTable {
 enum class Game : int { None = 0, DemonsSouls = 1, Gt7 = 2 };
 
 struct Info {
+	bool decided = false;       // Setup has run: until then the rest says nothing
 	int  status = 0;            // 1 this game (rows offered); -1 the game in another version (the rows say so); 0 not one of them
 	Game game   = Game::None;
 	int  base_h = 0;            // the size Scale is a percent of (Demon's Souls 1440: its Performance mode; GT7 2160)

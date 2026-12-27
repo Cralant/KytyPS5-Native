@@ -639,6 +639,7 @@ UPSCALER_LABEL = {
     'hlx_fsr4_full': 'HLX FSR 4.1.2 Full',
     'hlx_dlss_e': 'HLX DLSS (Model E)',
 }
+KYTY_OUTPUTS = ('1800', '1440', '1080')  # the outputs below 4K that Kyty's upscalers can fill
 # END image-options
 FALLBACKS = []
 def fallback(row, asked, running, why, detail=''):
@@ -1182,15 +1183,15 @@ if shipped and rp.get('patch') and not E.get('KYTY_RENDER_PRESET_PATCH') and (hl
         asked_size, has_preset = asked_size or OWN_SIZE, bool(preset)
     if preset not in fixed: preset = 'quality'
     patch = os.path.join(os.path.dirname(shipped), rp['patch'].replace('<preset>', preset))
-    # KYTY_RENDER_PRESET_SCALED=1 (env file; off by default): with HLX at an output below 4K (KYTY_UPSCALE_OUTPUT 1800 or
-    # 1440), the preset renders at its size for that output instead of for 4K (quality at 1440: 1664x936, not 2560x1440), where the
+    # KYTY_RENDER_PRESET_SCALED=1 (env file; off by default): with HLX at an output below 4K (KYTY_UPSCALE_OUTPUT, one of
+    # KYTY_OUTPUTS), the preset renders at its size for that output instead of for 4K (quality at 1440: 1664x936, not 2560x1440), where the
     # profile names a generator for its plans (PPSA38500: dmorazasanchez's, his fork 7cd7f8f1e; at 2160 it writes the shipped
     # plans' bytes). It writes into $CONFIG/render-presets (one file per preset and height, rewritten); Kyty reads its
     # render_preset_reference_height (picture/titles/startPlan.h). A render size above the game's own, for which it plans its render
     # memory (dlaa at 1800), keeps the shipped plan, as without the switch.
     out_req = E.get('KYTY_UPSCALE_OUTPUT', '').lower().removesuffix('p')
     gen = os.path.join(os.path.dirname(shipped), os.path.basename(str(rp.get('generator') or '')))
-    if E.get('KYTY_RENDER_PRESET_SCALED') == '1' and hlx_run and out_req in ('1800', '1440') and patch and own_h and os.path.isfile(gen):
+    if E.get('KYTY_RENDER_PRESET_SCALED') == '1' and hlx_run and out_req in KYTY_OUTPUTS and patch and own_h and os.path.isfile(gen):
         dest = os.path.join(config, 'render-presets', os.path.basename(rp['patch']).replace('<preset>', '%s-%sp' % (preset, out_req)))
         try:
             os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -1229,7 +1230,7 @@ if shipped and rp.get('patch') and not E.get('KYTY_RENDER_PRESET_PATCH') and (hl
 # Render and output resolution per game: what this title offers, for the Upscaling page's two rows (choices for the next
 # start, written to the menu file) and the Decky plugin. title-defaults "resolution" lists what a check run showed to work:
 # {"presets": [...], "output_game": [2160, 1080]}. Without it: the render presets this profile ships patches for (Kyty adds
-# its own for a title whose dynamic-resolution table is mapped), output 1800 / 1440 with HLX, and with the game's own
+# its own for a title whose dynamic-resolution table is mapped), the outputs of KYTY_OUTPUTS with HLX, and with the game's own
 # upscaler only the 4K the PS5 reports.
 res = (defaults.get('resolution') if isinstance(defaults, dict) else None) or {}
 presets = [p for p in res.get('presets', []) if p in fixed] or offered
@@ -1257,14 +1258,17 @@ export('KYTY_MENU_PROFILE_UNTESTED', '1' if title in untested else '', force=Tru
 # render patches with the profile's final composite (PPSA38500: HLX's output is the composite's scene; an output at or
 # above the preset's render height applies, one below it keeps 4K and logs hlx_output_kept).
 # A profile with neither (PPSA03671's) leaves the render size to the game: HLX keeps 4K.
-hlx_comp = bool(taa.get('startup_render_presets') and (taa.get('upscale_composite') or {}).get('shader_hash'))
+# (written: the size that Kyty writes into the game's mode table counts as such a patch, picture/run/title.cpp Written)
+written = E.get('KYTY_UPSCALER_RR_COMPOSITE') == '1' and E.get('KYTY_RENDER_MODE_TABLE') != '0'
+hlx_comp = bool((taa.get('startup_render_presets') or written) and (taa.get('upscale_composite') or {}).get('shader_hash'))
 hlx_out = bool(E.get('KYTY_UPSCALER_PROFILE') and (hlx_comp or mapped))
-# (a title with a PSSR route: the route's HLX output takes 1800 / 1440, nativeUpscaler.cpp InitDevice)
+# (a title with a PSSR route: the route's packets are upscaled to that size and stretched, picture/upscale/imageLayout.cpp)
 # (a profile that names the engine's upsampling TAA shader: the engine's TAA step writes at that size, renderDrsBounds.cpp,
 #  unless one of that backend's switches is off: then nothing applies the size)
 eng_prof = bool(E.get('KYTY_UPSCALER_PROFILE') and taa.get('upsampling_shader_hashes'))
 eng_out = eng_prof and E.get('KYTY_RENDER_DRS_UPSAMPLING') != '0' and E.get('KYTY_RENDER_DRS_BOUNDS') != '0'
-export('KYTY_MENU_OUTPUT_HLX', '1800,1440' if hlx_out or _route is not None or eng_out else '', force=True)
+out_kyty = KYTY_OUTPUTS if hlx_out or _route is not None or eng_out else ()
+export('KYTY_MENU_OUTPUT_HLX', ','.join(out_kyty), force=True)
 # The menu's HLX DLSS backend row (next start) needs a helper with the Vulkan route: 1, or "built" when HelixSR's
 # Vulkan kernels are built already (helixsr_setup.json beside the DLL, as helix_dlss_first_start checks below).
 try:
@@ -1277,19 +1281,18 @@ except OSError: hlx_vk_built = False
 export('KYTY_MENU_HLX_VULKAN', ('built' if hlx_vk_built else '1') if hlx_vk else '', force=True)
 # The player's output resolution with the game's own upscaler: the title is told of a 1080p output
 # (KYTY_VIDEO_OUT_RESOLUTION, videoOut.cpp) and sizes its frame for it. Only for a title checked at 1080; the env file's
-# KYTY_VIDEO_OUT_RESOLUTION wins. With HLX the emulator reads KYTY_UPSCALE_OUTPUT itself (1800, 1440; 2160 = 4K).
+# KYTY_VIDEO_OUT_RESOLUTION wins. With HLX the emulator reads KYTY_UPSCALE_OUTPUT itself (KYTY_OUTPUTS; 2160 = 4K).
 out_h = user_output.lower().removesuffix('p')
-if out_h == '1080' and not hlx_run:
-    if '1080' in out_game and not E.get('KYTY_VIDEO_OUT_RESOLUTION'):
-        export('KYTY_VIDEO_OUT_RESOLUTION', '1080', force=True)
-        print('kytyps5-run: output 1080p (the player\'s, the game\'s own upscaler)', file=sys.stderr)
-    elif '1080' not in out_game:
-        fallback('output', "1080p (game's upscaler)", '4K', '1080p is not tested with this game')
-elif out_h == '1080':
-    fallback('output', "1080p (game's upscaler)", '4K', "it works only with Upscaler: Game's own")
-if eng_prof and not eng_out and not hlx_out and _route is None and hlx_run and E.get('KYTY_UPSCALE_OUTPUT', '') in ('1800', '1440'):
+if eng_prof and not eng_out and not hlx_out and _route is None and hlx_run and E.get('KYTY_UPSCALE_OUTPUT', '') in KYTY_OUTPUTS:
     fallback('output', E['KYTY_UPSCALE_OUTPUT'] + 'p', '4K', 'a flag switches it off (Decky, Flags)',
              'KYTY_RENDER_DRS_UPSAMPLING or KYTY_RENDER_DRS_BOUNDS is 0')
+    export('KYTY_UPSCALE_OUTPUT', '', force=True)
+elif out_h == '1080' and '1080' in out_game and not hlx_run:
+    if not E.get('KYTY_VIDEO_OUT_RESOLUTION'):
+        export('KYTY_VIDEO_OUT_RESOLUTION', '1080', force=True)
+        print('kytyps5-run: output 1080p (the player\'s, the game\'s own upscaler)', file=sys.stderr)
+elif out_h == '1080' and out_h not in out_kyty:  # (else it is Kyty's upscaler's, or waits for one)
+    fallback('output', '1080p', '4K', "it works only with Upscaler: Game's own" if '1080' in out_game else 'it is not available for this game')
     export('KYTY_UPSCALE_OUTPUT', '', force=True)
 # E1: HDR asked for and not given (the shell part above)
 if E.get('HDR_FB'): fallback('hdr', 'HDR', 'SDR', E['HDR_FB'], E.get('HDR_FB_DETAIL', ''))

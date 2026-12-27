@@ -357,6 +357,18 @@ class Launch(unittest.TestCase):
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["outputs_hlx"], [])
         self.put("kyty/kytyps5-run.sh", six + "export('KYTY_MENU_OUTPUT_HLX', '1800,1440')\nhlx_comp = bool(x)\n")
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["outputs_hlx"], ["1800", "1440"])
+        with open(os.path.join(REPO, "tools/kytyps5-native/kytyps5-run.sh")) as f:  # and all of them with one that has the list: this Kyty's
+            self.put("kyty/kytyps5-run.sh", f.read())
+        self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["outputs_hlx"], ["1800", "1440", "1080"])
+        self.put("kyty/kytyps5-run.sh", six + "export('KYTY_MENU_OUTPUT_HLX', '1800,1440')\n")
+        # The size written into the game's mode table in place of a patch, where the title's defaults or the env file ask for that way.
+        with open(os.path.join(REPO, "tools/kytyps5-native/kytyps5-run.sh")) as f:
+            self.put("kyty/kytyps5-run.sh", f.read())
+        taa = {"taa": {"upscale_composite": {"shader_hash": "2d23dad5f93f9b1c"}}}
+        facts, on = ("folder", taa["taa"], {}, False), {"env": {"KYTY_UPSCALER_RR_COMPOSITE": "1"}}
+        offer = lambda defaults, env: main._resolution_offer(facts, defaults, main.RENDER_PRESETS, env)[1]
+        self.assertEqual((offer({}, {}), offer(on, {}), offer(on, {"KYTY_UPSCALER_RR_COMPOSITE": "0"}), offer({}, on["env"])),
+                         ([], ["1800", "1440", "1080"], [], ["1800", "1440", "1080"]))
         self.put("kyty/kytyps5-run.sh", six + "export('KYTY_MENU_OUTPUT_HLX', '1800,1440')\n")
         # A profile with neither render patches nor a mapped table (Wolverine): no HLX output sizes.
         q = {"schema": "kyty-upscaler-profile", "game": {"title_id": "PPSA00003", "version": "01.000.000"},

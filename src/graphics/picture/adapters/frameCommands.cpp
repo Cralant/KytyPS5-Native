@@ -122,6 +122,12 @@ void EmitSceneCopy(Gpu::Words& out, const FrameTables& at, const CapturedFrame& 
 	Copy(out, at, glint_rank != 0 ? ProgramId::Despeckle4gs : ProgramId::Copy4Scale, table, s.res[kColor].t, s.res[kOutput].t, 0, s.n.render);
 }
 
+void EmitExposedScene(Gpu::Words& out, const FrameTables& at, const CapturedFrame& s, const UpscalerImages& to) {
+	const TableRef table     = at.Own(SetId::Passthrough);
+	at.page.Table(table)[16] = std::bit_cast<uint32_t>(s.n.output_scale);
+	Copy(out, at, ProgramId::Copy4Scale, table, s.res[kColor].t, to.image[kColor], to.plane[kColor].pitch, s.n.render);
+}
+
 void EmitPlainScale(Gpu::Words& out, const FrameTables& at, TableRef table, const Gpu::Texture& scene, const Upscale::FrameNumbers& n, const Gpu::Texture& output,
                     Size size) {
 	Scale(out, at, table, SceneOf(scene, n), output, size, 0);

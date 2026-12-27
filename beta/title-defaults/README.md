@@ -12,7 +12,7 @@ menu's Upscaling page (rows for the next start) and the Decky plugin: `"resoluti
 "balanced"], "output_game": [2160, 1080]}`. `presets`: render presets (names of `KYTY_UPSCALE_PRESET`); without it, the
 presets the game's upscaler profile ships patches for (a mapped dynamic-resolution table takes all of Kyty's).
 `output_game`: output heights the game handles with its own upscaler (1080: it is told of a 1080p output,
-`KYTY_VIDEO_OUT_RESOLUTION`); without it only the 4K a PS5 reports. With HLX the output is HLX's (1800, 1440), offered where a mapped table sets the render size (not with startup render patches yet). Nothing
+`KYTY_VIDEO_OUT_RESOLUTION`); without it only the 4K a PS5 reports. With Kyty's upscalers the outputs below 4K are theirs, offered where Kyty sets the size the upscaler writes; no entry here. Nothing
 listed here is a default: the player picks it (`KYTY_UPSCALE_PRESET` / `KYTY_UPSCALE_OUTPUT` in the menu file).
 
 `addcont` names entitlements without extra data that the game asks for by labels of its own and is to be told it owns, read by the

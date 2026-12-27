@@ -236,8 +236,18 @@ void ReadHdrPass(Fields& composite, Facts::LastPass* pass) {
 Facts::EffectsPass ReadEffectsPass(Fields& composite) {
 	Fields             f = composite.In("effects_pass");
 	Facts::EffectsPass pass;
-	const bool         read = f.Number("table_ud", 0, 14, &pass.user_data) && f.Number("table_bytes", kDescriptorBytes, pass.kMostTable, &pass.bytes, 4) &&
-	                  f.Number("scene_offset", 0, pass.kMostTable - kDescriptorBytes, &pass.scene, 4) && f.Hash("shader_hash", &pass.shader);
+	Gpu::Path          scene;
+	bool               read = f.Hash("shader_hash", &pass.shader) && f.Number("table_bytes", kDescriptorBytes, pass.kMostTable, &pass.bytes, 4);
+	if (f.Path("scene", &scene)) { // by way of a table of pointers; Kyty's copy has both, one behind the other
+		read = read && f.Number("root_bytes", kPointerBytes, pass.kMostRoot, &pass.root_bytes, 4) && scene.offs.size() == 2 && scene.ud <= 14 &&
+		       scene.offs[0] % kPointerBytes == 0 && scene.offs[0] + kPointerBytes <= pass.root_bytes && scene.offs[1] % 4 == 0 && pass.bytes <= pass.kMostTable - pass.kMostRoot;
+		if (!read) return {};
+		pass.user_data = scene.ud;
+		pass.pointer   = scene.offs[0];
+		pass.scene     = scene.offs[1];
+	} else {
+		read = read && f.Number("table_ud", 0, 14, &pass.user_data) && f.Number("scene_offset", 0, pass.kMostTable - kDescriptorBytes, &pass.scene, 4);
+	}
 	return read && pass.scene + kDescriptorBytes <= pass.bytes ? pass : Facts::EffectsPass {};
 }
 
@@ -246,14 +256,13 @@ std::optional<Facts::LastPass> ReadLastPass(Fields& taa) {
 	const int       kind  = f.Word("kind", {"scene_ui_bicubic_v1", "table_bicubic_v1"});
 	Facts::LastPass pass;
 	if (kind < 0 || !f.Hash("shader_hash", &pass.sdr.shader)) return std::nullopt;
-	if (kind == 0) return ReadRoot(f, &pass) ? std::optional(pass) : std::nullopt;
-	if (!ReadTable(f, &pass)) return std::nullopt;
+	if (kind == 0 ? !ReadRoot(f, &pass) : !ReadTable(f, &pass)) return std::nullopt;
+	pass.effects = ReadEffectsPass(f);
 	f.Number("scene_format", 1, 127, &pass.sdr.scene_format);
 	f.Flag("display_referred", &pass.sdr.display_colours);
 	if (auto counts = f.Numbers<uint32_t>("draw_counts", 3, 6); !counts.empty()) pass.vertex_counts = std::move(counts);
 	ReadHdrPass(f, &pass);
-	pass.keep_taa = f.Hashes("keep_taa_shader_hashes");
-	pass.effects  = ReadEffectsPass(f);
+	if (kind == 1) pass.keep_taa = f.Hashes("keep_taa_shader_hashes"); // (KeepTaa is for that kind)
 	return pass;
 }
 

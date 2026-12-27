@@ -242,6 +242,20 @@ PICTURE_TEST(ProfileOfTheLastPass) {
 		pass["effects_pass"][key] = value;
 		CHECK(Read(r).last_pass && Read(r).last_pass->effects.shader == 0);
 	}
+	const Json by_pointer = Parse(R"({"shader_hash": "e2", "scene": [0, 8, 192], "root_bytes": 24, "table_bytes": 416})");
+	pass["effects_pass"]  = by_pointer; // by way of a table of pointers
+	const auto e2         = Read(r).last_pass->effects;
+	CHECK(e2.shader == 0xe2 && e2.user_data == 0 && e2.pointer == 8 && e2.root_bytes == 24 && e2.scene == 192 && e2.bytes == 416);
+	for (const auto& [key, value]: std::vector<std::pair<const char*, Json>> {{"root_bytes", 12}, {"root_bytes", 68}, {"table_bytes", 1220}, {"table_bytes", 220},
+	                                                                          {"scene", Parse("[0, 4, 192]")}, {"scene", Parse("[0, 192]")}, {"scene", Parse("[15, 8, 192]")}}) {
+		pass["effects_pass"]      = by_pointer;
+		pass["effects_pass"][key] = value;
+		CHECK(Read(r).last_pass && Read(r).last_pass->effects.shader == 0);
+	}
+	pass                 = root_kind(); // the other kind of last pass has them too: the pass for HDR and this one
+	pass["hdr"]          = Parse(R"({"shader_hash": "c3", "scene_format": 71})");
+	pass["effects_pass"] = by_pointer;
+	CHECK(Read(r).last_pass->hdr && Read(r).last_pass->hdr->shader == 0xc3 && Read(r).last_pass->effects.shader == 0xe2);
 	pass = TableAtLastPass();
 	pass["hdr"].erase("scene_format");
 	CHECK(Read(r).last_pass && !Read(r).last_pass->hdr && Read(r).last_pass->keep_taa_hdr.empty());

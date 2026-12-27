@@ -527,12 +527,16 @@ RENDER_PRESETS_WRAPPER_MARK = "'dlaa', 'ultra_quality', 'quality', 'balanced', '
 # Render and output resolution per game (the per-game-resolution change): the wrapper reads KYTY_UPSCALE_OUTPUT from
 # the menu file and works out what each title offers (title-defaults "resolution", the profile's render patches,
 # Ghost of Yotei's mapped table). "dynamic" is Ghost of Yotei's own scaling. Output heights: 4K (no line) is the
-# game's own; 1800 and 1440 with HLX; 1080 with the game's own upscaler where a check run showed it works.
+# game's own; the ones below it with Kyty's upscalers; 1080 with the game's own upscaler where a check run showed it works.
 RESOLUTION_WRAPPER_MARK = "KYTY_MENU_OUTPUT_HLX"
 # A wrapper that offers HLX output sizes with startup render patches (PPSA38500; Kyty sizes HLX's output on the
 # composite route at or above the render height).
 RESOLUTION_COMPOSITE_MARK = "hlx_comp = bool("
-UPSCALE_OUTPUTS = ("1080", "1440", "1800")
+# ... and one that does so where Kyty writes the size into the game's mode table.
+RESOLUTION_WRITTEN_MARK = "written = E.get('KYTY_UPSCALER_RR_COMPOSITE')"
+UPSCALE_OUTPUTS = tuple(v for v in IMAGE_ROWS["KYTY_UPSCALE_OUTPUT"] if v)
+# With one of Kyty's upscalers: all of them with a wrapper that has the list, else what the wrappers before it took.
+KYTY_OUTPUTS_MARK = "KYTY_OUTPUTS = ('1800', '1440', '1080')"
 # What the game page's rows write to the menu file (image-pipeline-design.md): IMAGE_ROWS, but None for the two that are set another way.
 # Kyty writes what its resolver decided for a game to PLAN_DIR/<title id>.json (graphics/presentation/gameMenu.cpp
 # PlanFileTick); the page greys options from it and, without it, asks to start the game once.
@@ -2341,12 +2345,16 @@ def _resolution_offer(size_facts, defaults, fixed, env):
     if mapped:  # Kyty offers every preset, and the game's own scaling
         presets = ["dynamic"] + list(fixed)
     comp = taa.get("upscale_composite") if isinstance(taa.get("upscale_composite"), dict) else {}
-    composite = bool(srp and comp.get("shader_hash")) and _wrapper_has(RESOLUTION_COMPOSITE_MARK)
+    # (KYTY_UPSCALER_RR_COMPOSITE=1, a title default or the env file's: the size written into the game's mode table counts as a patch.)
+    title_env = defaults.get("env") if isinstance(defaults.get("env"), dict) else {}
+    written = str(env.get("KYTY_UPSCALER_RR_COMPOSITE", title_env.get("KYTY_UPSCALER_RR_COMPOSITE", ""))) == "1" and _wrapper_has(RESOLUTION_WRITTEN_MARK)
+    composite = bool((srp or written) and comp.get("shader_hash")) and _wrapper_has(RESOLUTION_COMPOSITE_MARK)
     # (a profile that names the engine's upsampling TAA shader, with a Kyty that sets the engine's upscale target, and
     # neither of that backend's switches off)
     engine = (bool(taa.get("upsampling_shader_hashes")) and _binary_has(_emulator(), RR_UPSCALE_TARGET_MARK)
               and "0" not in (str(env.get("KYTY_RENDER_DRS_UPSAMPLING", "")), str(env.get("KYTY_RENDER_DRS_BOUNDS", ""))))
-    hlx = ["1800", "1440"] if folder and (mapped or composite or engine) else []
+    kytys = list(reversed(UPSCALE_OUTPUTS)) if _wrapper_has(KYTY_OUTPUTS_MARK) else ["1800", "1440"]
+    hlx = kytys if folder and (mapped or composite or engine) else []
     game = [str(h) for h in (res.get("output_game") or []) if str(h) == "1080"]
     return presets, hlx, game
 

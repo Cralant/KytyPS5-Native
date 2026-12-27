@@ -40,8 +40,7 @@ struct Sizing {
 	int  plan_lines = kFullLines; // at_start: the output height that size was chosen for
 	[[nodiscard]] bool Known() const { return table || at_start; }
 };
-// The outputs below 4K an upscaler of Kyty's can fill, in lines (the player's Upscale to). 0: `lines` is none of them.
-constexpr int ReducedOutput(int lines) { return lines == 1800 || lines == 1440 ? lines : 0; }
+using RenderResolution::ReducedOutput; // an output below 4K that an upscaler of Kyty's can fill (the player's Upscale to), else 0
 // The output an upscaler fills: one of those when it is Kyty's and the player asks for it, else the game's own.
 int TargetLines(bool kyty_upscaler, int output_h, int games_own);
 // The level a preset comes to at a target. kNoLevel for Dynamic and Custom, and for every preset where nobody can set the size.
