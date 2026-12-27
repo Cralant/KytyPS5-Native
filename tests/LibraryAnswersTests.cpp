@@ -11,11 +11,15 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 // Answers of the system libraries that are known from a console or from titles' own code, asked for through the exports.
 
@@ -263,6 +267,127 @@ TEST_F(LibraryAnswers, MutexAttributeType) {
 	EXPECT_EQ(get(&attribute, &type), OK);
 	EXPECT_EQ(type, 1);
 	EXPECT_EQ(destroy(&attribute), OK);
+}
+
+// A barrier of one lets its thread through every time (obSCEne's log of a PS5, 12.40) and tells it that it was the last with -1
+// (11.60, AnyPS5's notes). The errors are FreeBSD 11's (thr_barrier.c).
+TEST_F(LibraryAnswers, BarrierAnswers) {
+	Libs::InitLibKernel_1(&m_symbols);
+	using Barrier           = void*;
+	const auto init         = Find<int(KYTY_SYSV_ABI*)(Barrier*, const void*, uint32_t, const char*)>("5dgOEPsEGqw");
+	const auto wait         = Find<int(KYTY_SYSV_ABI*)(Barrier*)>("t9vVyTglqHQ");
+	const auto destroy      = Find<int(KYTY_SYSV_ABI*)(Barrier*)>("HudB2Jv2MPY");
+	const auto posix_init   = Find<int(KYTY_SYSV_ABI*)(Barrier*, const void*, uint32_t)>("ZsXLFtd2jqQ");
+	const auto posix_wait   = Find<int(KYTY_SYSV_ABI*)(Barrier*)>("CawZgCYqXWk");
+	const auto posix_destroy = Find<int(KYTY_SYSV_ABI*)(Barrier*)>("+Pqub9HZCPo");
+	ASSERT_FALSE(HasFailure());
+	using Libs::LibKernel::KERNEL_ERROR_EINVAL;
+
+	Barrier barrier = nullptr;
+	EXPECT_EQ(init(nullptr, nullptr, 1, "test"), KERNEL_ERROR_EINVAL);
+	EXPECT_EQ(init(&barrier, nullptr, 0, "test"), KERNEL_ERROR_EINVAL);
+	EXPECT_EQ(barrier, nullptr);
+	EXPECT_EQ(wait(&barrier), KERNEL_ERROR_EINVAL);
+	EXPECT_EQ(destroy(&barrier), KERNEL_ERROR_EINVAL);
+	ASSERT_EQ(init(&barrier, nullptr, 1, nullptr), OK);
+	EXPECT_NE(barrier, nullptr);
+	EXPECT_EQ(wait(&barrier), -1);
+	EXPECT_EQ(wait(&barrier), -1);
+	EXPECT_EQ(destroy(&barrier), OK);
+	EXPECT_EQ(wait(&barrier), KERNEL_ERROR_EINVAL);
+
+	EXPECT_EQ(posix_init(&barrier, nullptr, 0), Libs::Posix::POSIX_EINVAL);
+	ASSERT_EQ(posix_init(&barrier, nullptr, 1), 0);
+	EXPECT_EQ(posix_wait(&barrier), -1);
+	EXPECT_EQ(posix_destroy(&barrier), 0);
+	EXPECT_EQ(posix_wait(&barrier), Libs::Posix::POSIX_EINVAL);
+
+	void*      attribute = nullptr;
+	const auto attr_init = Find<int(KYTY_SYSV_ABI*)(void**)>("4nqCnLJSvck");
+	const auto attr_set  = Find<int(KYTY_SYSV_ABI*)(void**, int)>("jqrGJJxFhmU");
+	const auto attr_get  = Find<int(KYTY_SYSV_ABI*)(void* const*, int*)>("a5JZMyjFV68");
+	const auto attr_done = Find<int(KYTY_SYSV_ABI*)(void**)>("AsCQCYTbe80");
+	int        shared    = -1;
+	EXPECT_EQ(attr_set(&attribute, 0), Libs::Posix::POSIX_EINVAL);
+	ASSERT_EQ(attr_init(&attribute), 0);
+	EXPECT_EQ(attr_get(&attribute, &shared), 0);
+	EXPECT_EQ(shared, 0);
+	EXPECT_EQ(attr_set(&attribute, 2), Libs::Posix::POSIX_EINVAL);
+	EXPECT_EQ(attr_set(&attribute, 1), 0);
+	EXPECT_EQ(attr_get(&attribute, &shared), 0);
+	EXPECT_EQ(shared, 1);
+	EXPECT_EQ(attr_done(&attribute), 0);
+	EXPECT_EQ(attr_done(&attribute), Libs::Posix::POSIX_EINVAL);
+}
+
+// No thread leaves a round before the last one came to it, one thread of each round is told, and the thread that is told may
+// destroy the barrier at once.
+TEST_F(LibraryAnswers, BarrierKeepsThreadsInStep) {
+	Libs::InitLibKernel_1(&m_symbols);
+	using Barrier      = void*;
+	const auto init    = Find<int(KYTY_SYSV_ABI*)(Barrier*, const void*, uint32_t, const char*)>("5dgOEPsEGqw");
+	const auto wait    = Find<int(KYTY_SYSV_ABI*)(Barrier*)>("t9vVyTglqHQ");
+	const auto destroy = Find<int(KYTY_SYSV_ABI*)(Barrier*)>("HudB2Jv2MPY");
+	ASSERT_FALSE(HasFailure());
+
+	constexpr int THREADS = 6;
+	constexpr int ROUNDS  = 2000;
+	Barrier       barrier = nullptr;
+
+	std::array<std::atomic<int>, ROUNDS> came {};
+	std::atomic<int>                     told {0};
+	std::atomic<int>                     early {0};
+	std::atomic<int>                     wrong {0};
+	ASSERT_EQ(init(&barrier, nullptr, THREADS, "test"), OK);
+	std::vector<std::thread> threads;
+	for (int i = 0; i < THREADS; i++) {
+		threads.emplace_back([&] {
+			for (int round = 0; round < ROUNDS; round++) {
+				came[round]++;
+				const int result = wait(&barrier);
+				early += came[round] != THREADS ? 1 : 0;
+				told += result == -1 ? 1 : 0;
+				wrong += result != 0 && result != -1 ? 1 : 0;
+			}
+		});
+	}
+	for (auto& thread: threads) {
+		thread.join();
+	}
+	EXPECT_EQ(early, 0);
+	EXPECT_EQ(wrong, 0);
+	EXPECT_EQ(told, ROUNDS);
+	EXPECT_EQ(destroy(&barrier), OK);
+
+	ASSERT_EQ(init(&barrier, nullptr, 2, "busy"), OK);
+	std::atomic<bool> started {false};
+	std::thread       waiter([&] {
+		started = true;
+		wait(&barrier);
+	});
+	while (!started) {
+		std::this_thread::yield();
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(200)); // it is in its wait by then
+	EXPECT_EQ(destroy(&barrier), Libs::LibKernel::KERNEL_ERROR_EBUSY);
+	EXPECT_EQ(wait(&barrier), -1);
+	waiter.join();
+	EXPECT_EQ(destroy(&barrier), OK);
+
+	for (int round = 0; round < 500; round++) {
+		Barrier once = nullptr;
+		ASSERT_EQ(init(&once, nullptr, 2, "once"), OK);
+		std::atomic<int> destroyed {0};
+		const auto       go = [&] {
+			if (wait(&once) == -1) {
+				destroyed += destroy(&once) == OK ? 1 : 0;
+			}
+		};
+		std::thread other(go);
+		go();
+		other.join();
+		ASSERT_EQ(destroyed, 1);
+	}
 }
 
 } // namespace

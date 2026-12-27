@@ -10,6 +10,7 @@
 #include "common/singleton.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "kernel/barrier.h"
 #include "kernel/eventFlag.h"
 #include "kernel/eventQueue.h"
 #include "kernel/fileSystem.h"
@@ -2543,6 +2544,13 @@ LIB_DEFINE(InitLibKernel_1_Posix) {
 	LIB_FUNC("GZFlI7RhuQo", Posix::pthread_mutexattr_gettype);
 	LIB_FUNC("5txKfcMUAok", Posix::pthread_mutexattr_setprotocol);
 	LIB_FUNC("HF7lK46xzjY", Posix::pthread_mutexattr_destroy);
+	LIB_FUNC("ZsXLFtd2jqQ", Posix::pthread_barrier_init);
+	LIB_FUNC("+Pqub9HZCPo", Posix::pthread_barrier_destroy);
+	LIB_FUNC("CawZgCYqXWk", Posix::pthread_barrier_wait);
+	LIB_FUNC("4nqCnLJSvck", Posix::pthread_barrierattr_init);
+	LIB_FUNC("AsCQCYTbe80", Posix::pthread_barrierattr_destroy);
+	LIB_FUNC("a5JZMyjFV68", Posix::pthread_barrierattr_getpshared);
+	LIB_FUNC("jqrGJJxFhmU", Posix::pthread_barrierattr_setpshared);
 	LIB_FUNC("ltCfaGr2JGE", Posix::pthread_mutex_destroy);
 	LIB_FUNC("mkx2fVhNMsg", Posix::pthread_cond_broadcast);
 	LIB_FUNC("2MOy+rUfuhQ", Posix::pthread_cond_signal);
@@ -3600,6 +3608,10 @@ LIB_DEFINE(InitLibKernel_1_Pthread) {
 	LIB_FUNC("iMp8QpE+XO4", LibKernel::PthreadMutexattrSettype);
 	LIB_FUNC("gquEhBrS2iw", LibKernel::PthreadMutexattrGettype);
 	LIB_FUNC("1FGvU0i9saQ", LibKernel::PthreadMutexattrSetprotocol);
+
+	LIB_FUNC("5dgOEPsEGqw", LibKernel::PthreadBarrierInit);
+	LIB_FUNC("HudB2Jv2MPY", LibKernel::PthreadBarrierDestroy);
+	LIB_FUNC("t9vVyTglqHQ", LibKernel::PthreadBarrierWait);
 
 	LIB_FUNC("aI+OeCz8xrQ", LibKernel::PthreadSelf);
 	LIB_FUNC("EotR8a3ASf4", LibKernel::PthreadSelf);

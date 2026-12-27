@@ -34,7 +34,6 @@ ajm-register-3 | G345 | on purpose: Kyty has no decoder for this codec and says 
 
 # ---- Kernel: locks ----
 mutex-4-trylock-by-its-holder | G331 | EINVAL there for an adaptive mutex, EBUSY here
-barrier-init | G343 | thread barriers are missing
 gone-condition-signal | G330 | a destroyed condition is made new by the next call
 gone-condition-destroy-again | G330 | a destroyed condition is made new by the next call
 gone-rwlock-tryrdlock | G330 | a destroyed lock is made new by the next call
