@@ -1,4 +1,7 @@
-# Demon's Souls: final composite upscaling and frame generation
+# PPSA01341: final composite upscaling and frame generation
+
+A report of 2026-11-09, kept for its findings on the picture path. `build/`, `fixes/` and `profiles/` below were in `experiments/auto-upscaler/`, which only the git
+history has now.
 
 Published launcher executable: `build/kyty_emulator_launcher_taa_fg`.
 SHA-256: `007f0ebae0b35afa5b1e8fa097a9470556b3421acc485a4c4693390ecc8e66ab`.
@@ -15,7 +18,7 @@ The exact-executable profile supplies the startup render constants and composite
 `scene_ui_bicubic_v1`, shader hash `7246df104788f9d0`, scene path `[0,0,64]`.
 Before that composite, the render-sized TAA shader is replaced with an exposure copy of its jittered
 colour. Temporal reconstruction happens in Helix at the final composite. DLAA keeps the earlier TAA-boundary
-route. Yotei keeps its existing FSR3/AGC binary route.
+route. PPSA26344 keeps its existing FSR3/AGC binary route.
 
 The runtime selector had bypassed preset setup for the separate TAA/FG binary. It now applies the selected
 startup plan to that route as well. The settings/status report dimensions from the accepted Helix boundary,

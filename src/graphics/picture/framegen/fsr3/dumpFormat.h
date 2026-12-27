@@ -1,4 +1,4 @@
-// A dump of the generator's frames: when one is due, and what it looks like on disk (read by experiments/auto-upscaler/fg_dump_view.py). No
+// A dump of the generator's frames: when one is due, and what it looks like on disk (read by tools/fg_dump_view.py). No
 // Vulkan and no files here (frameDump.h).
 #pragma once
 #include "graphics/picture/base/base.h"

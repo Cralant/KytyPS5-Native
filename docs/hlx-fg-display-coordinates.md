@@ -1,6 +1,9 @@
-# Demon's Souls frame generation: display coordinates
+# PPSA01341 frame generation: display coordinates
 
-**Current integration:** see [FINAL_COMPOSITE_UPSCALING_20261109.md](FINAL_COMPOSITE_UPSCALING_20261109.md).
+A report of 2026-11-09, kept for its findings on the picture path. `build/`, `fixes/` and `profiles/` below were in `experiments/auto-upscaler/`, which only the git
+history has now.
+
+**Current integration:** see [hlx-final-composite-upscaling.md](hlx-final-composite-upscaling.md).
 The lower-resolution final-composite route has a different orientation from the original DLAA route
 described below. The published launcher hash is now
 `007f0ebae0b35afa5b1e8fa097a9470556b3421acc485a4c4693390ecc8e66ab`.
@@ -27,13 +30,13 @@ single positive sign for both axes. Warping real moving frames with mirrored gui
 gave background correlations 0.96–0.98, versus 0.62–0.75 for the uncorrected coordinates.
 
 The discovered and installed profiles now contain `taa.display_mirror_x: true`. This defaults to false for
-other titles, including the built-in Yotei profile. Both `fg_guides.s` and `fg_hudless.s` receive the flag through
+other titles, including the built-in PPSA26344 profile. Both `fg_guides.s` and `fg_hudless.s` receive the flag through
 their descriptor tables. Generated GPU machine code was rebuilt with `gen.sh`.
 
 ## Validation
 
 - Scanner tests: 27/27 passed. The standalone parser check accepted the DeS transform and kept absent/invalid
-  transforms and built-in Yotei unmirrored. `git diff --check` passed.
+  transforms and built-in PPSA26344 unmirrored. `git diff --check` passed.
 - `logs/fg-display-coordinates-215156` / `logs/capture-demons-sclwzU`: completed the 110-second timed run. No GPU
   fault. The user confirmed smooth motion, with minor artifacts.
 - HUD-free central scene: 100% of sampled pixels match the real frame within one 10-bit code. The remaining
@@ -70,13 +73,13 @@ separately in `fixes/20261109-hudless-orientation/startup-render-presets-experim
 The main launcher at `/home/david/sharpemu-upscaling-20261108/run-kytyps5.sh` now selects
 `kyty_emulator_launcher_taa_fg` for a supported `taa_paths_v1` profile. It passes the selected `KYTY_UPSCALER`
 and `KYTY_FRAMEGEN` values through to this exact validated build, including explicit FG Off. FSR3/AGC titles
-such as Yotei keep their existing binary route. The user's game paths, saved choices and cheat-plan argument
+such as PPSA26344 keep their existing binary route. The user's game paths, saved choices and cheat-plan argument
 remain in place.
 
 Validation: the rebuilt launcher passed 113 checks, including the native-FG dashboard summary, new DeS Helix FSR4/DLSS plus FG and explicit Off
 checks. Six real-launch-command selector checks verified the stable TAA route for Game TAA plus FG, either
 Helix backend plus FG, Automatic FG and Off. The Game/Off case keeps the user's ordinary renderer/guard route.
-`fixes/20261109-hudless-orientation/main-launcher-routing.json` records the results and Yotei's unchanged route.
+`fixes/20261109-hudless-orientation/main-launcher-routing.json` records the results and PPSA26344's unchanged route.
 The coordinate-fix build was used for the gameplay capture that the user confirmed as smooth.
 
 ## Frame-generation startup status correction
@@ -106,7 +109,7 @@ linked, and `git diff --check` passed.
 
 ## GPU-capacity threshold removed on request
 
-The user explicitly requested removing the FG GPU-memory requirement. The Demon's Souls
+The user explicitly requested removing the FG GPU-memory requirement. The PPSA01341
 launcher build no longer uses GPU capacity or the 256 MB GPU reserve to block initial
 selection, pause active FG or delay recovery. GPU usage remains telemetry. The separate
 RAM headroom, sustained memory-pressure, helper-startup and five-second recovery checks
