@@ -2,9 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
-#include "gpu_tiler_shaders/gpu_tiler_demote_d16_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_depth_spv.h"
-#include "gpu_tiler_shaders/gpu_tiler_promote_d16_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_prt_3d_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_prt_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_render_target_spv.h"
@@ -14,11 +12,9 @@
 #include "gpu_tiler_shaders/gpu_tiler_standard64_3d_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_standard64_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_color_transform_spv.h"
-#include "gpu_tiler_shaders/gpu_tiler_color_clear_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
-#include "graphics/host_gpu/renderer/image/image.h"
 
 #include <algorithm>
 #include <array>
@@ -70,8 +66,7 @@ TileManager::~TileManager() {
 	for (auto pipeline: m_pipelines) {
 		m_graphics.device.destroyPipeline(pipeline, nullptr);
 	}
-	for (auto pipeline: {m_d16_to_d24, m_d16_to_d32, m_d24_to_d16, m_d32_to_d16, m_color_transform,
-	                     m_color_clear}) {
+	for (auto pipeline: {m_color_transform}) {
 		m_graphics.device.destroyPipeline(pipeline, nullptr);
 	}
 	m_graphics.device.destroyPipelineLayout(m_pipeline_layout, nullptr);
@@ -258,7 +253,6 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	                     target_range > limits.maxStorageBufferRange || target_offset % 4 != 0 ||
 	                     target_capacity % 4 != 0);
 
-	m_scheduler.EndRendering();
 	auto                    command = m_scheduler.Current().Handle();
 	vk::BufferMemoryBarrier barriers[3] {};
 	barriers[0].srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite;
@@ -328,27 +322,6 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 	return {scratch.buffer, 0, linear_capacity};
 }
 
-void TileManager::Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linear_capacity,
-                       vk::Buffer tiled, uint64_t tiled_offset, uint64_t tiled_capacity,
-                       const ImageInfo& info, uint32_t levels) {
-	const auto tiling =
-	    Prepare(true, tiled_capacity, linear_capacity, info, levels, linear_offset, tiled_offset);
-	Record(linear, linear_offset, linear_capacity, tiled, tiled_offset, tiled_capacity, tiling);
-}
-
-void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> regions,
-                            vk::Buffer tiled, uint64_t tiled_offset, uint64_t tiled_capacity,
-                            uint32_t levels) {
-	EXIT_IF(regions.empty());
-	const auto linear_capacity = image.info.LinearSize(levels);
-	// Reserve stream parameters before recording the image download.
-	const auto tiling =
-	    Prepare(true, tiled_capacity, linear_capacity, image.info, levels, 0, tiled_offset);
-	auto linear = GetScratchBuffer(linear_capacity, tiled);
-	image.Download(regions, linear.buffer, 0, linear.size);
-	Record(linear.buffer, 0, linear_capacity, tiled, tiled_offset, tiled_capacity, tiling);
-}
-
 TileManager::Result TileManager::GetScratchBuffer(uint64_t size, vk::Buffer input) {
 	EXIT_IF(size == 0);
 	size = Common::AlignUp(size, 4);
@@ -388,142 +361,6 @@ uint32_t TileManager::ConversionRows(uint64_t offset, uint64_t row_stride, uint6
 	}
 	const auto descriptor_rows = 1 + (max_range - prefix - active) / row_stride;
 	return static_cast<uint32_t>(std::min<uint64_t>({remaining, descriptor_rows, max_groups}));
-}
-
-void TileManager::ConvertD16(Result source, Result target, D16Direction direction, bool d32,
-                             const D16Layout& layout) {
-	vk::Pipeline*             pipeline_pointer = nullptr;
-	std::span<const uint32_t> code;
-	if (direction == D16Direction::Promote) {
-		pipeline_pointer = d32 ? &m_d16_to_d32 : &m_d16_to_d24;
-		code             = GPU_TILER_PROMOTE_D16_SPV;
-	} else {
-		pipeline_pointer = d32 ? &m_d32_to_d16 : &m_d24_to_d16;
-		code             = GPU_TILER_DEMOTE_D16_SPV;
-	}
-	auto& pipeline = *pipeline_pointer;
-	if (pipeline == nullptr) {
-		const uint32_t                   value = d32 ? 1u : 0u;
-		const vk::SpecializationMapEntry entry {0, 0, sizeof(value)};
-		const vk::SpecializationInfo     specialization {1, &entry, sizeof(value), &value};
-		pipeline = CreatePipeline(code, &specialization);
-	}
-
-	const uint64_t source_element =
-	    direction == D16Direction::Promote ? sizeof(uint16_t) : sizeof(uint32_t);
-	const uint64_t target_element =
-	    direction == D16Direction::Promote ? sizeof(uint32_t) : sizeof(uint16_t);
-	const uint64_t source_active = static_cast<uint64_t>(layout.width) * source_element;
-	const uint64_t target_active = static_cast<uint64_t>(layout.width) * target_element;
-	const auto     required      = [](uint32_t height, uint32_t layers, uint64_t row_stride,
-	                                  uint64_t slice_stride, uint64_t active) {
-		EXIT_IF(height == 0 || layers == 0 || row_stride < active ||
-		        (height - 1) > (UINT64_MAX - active) / row_stride);
-		const auto slice = static_cast<uint64_t>(height - 1) * row_stride + active;
-		EXIT_IF(slice_stride < slice || (layers - 1) > (UINT64_MAX - slice) / slice_stride);
-		return static_cast<uint64_t>(layers - 1) * slice_stride + slice;
-	};
-	EXIT_IF(layout.width == 0 || layout.source_row_stride > UINT32_MAX ||
-	        layout.target_row_stride > UINT32_MAX);
-	const auto source_required = required(layout.height, layout.layers, layout.source_row_stride,
-	                                      layout.source_slice_stride, source_active);
-	const auto target_required = required(layout.height, layout.layers, layout.target_row_stride,
-	                                      layout.target_slice_stride, target_active);
-	EXIT_IF(source_required > UINT64_MAX - 3 || target_required > UINT64_MAX - 3);
-	const auto source_barrier_size = Common::AlignUp(source_required, 4);
-	const auto target_barrier_size = Common::AlignUp(target_required, 4);
-	EXIT_IF(source.size < source_barrier_size || target.size < target_barrier_size);
-
-	m_scheduler.EndRendering();
-	auto                    command = m_scheduler.Current().Handle();
-	vk::BufferMemoryBarrier barriers[2] {};
-	barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	barriers[0].buffer              = source.buffer;
-	barriers[0].offset              = source.offset;
-	barriers[0].size                = source_barrier_size;
-	barriers[0].srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite |
-	                            vk::AccessFlagBits::eTransferWrite |
-	                            vk::AccessFlagBits::eShaderWrite;
-	barriers[0].dstAccessMask = vk::AccessFlagBits::eShaderRead;
-	barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	barriers[1].buffer              = target.buffer;
-	barriers[1].offset              = target.offset;
-	barriers[1].size                = target_barrier_size;
-	barriers[1].srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
-	                            vk::AccessFlagBits::eHostWrite |
-	                            vk::AccessFlagBits::eTransferWrite |
-	                            vk::AccessFlagBits::eShaderWrite;
-	barriers[1].dstAccessMask = vk::AccessFlagBits::eShaderWrite;
-	command.pipelineBarrier(
-	    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-	    vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 2, barriers, 0, nullptr);
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-	const auto& limits              = m_graphics.GetPhysicalDeviceProperties().limits;
-	const auto descriptor_alignment = std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
-	const auto rows_for = [&](Result buffer, uint64_t relative, uint64_t stride, uint64_t active,
-	                          uint32_t remaining) {
-		EXIT_IF(relative > buffer.size || buffer.offset > UINT64_MAX - relative);
-		const auto offset = buffer.offset + relative;
-		return ConversionRows(offset, stride, active, remaining, descriptor_alignment,
-		                      limits.maxStorageBufferRange, limits.maxComputeWorkGroupCount[1]);
-	};
-	const auto groups_x = (static_cast<uint64_t>(layout.width) + 63u) / 64u;
-	EXIT_IF(groups_x == 0 || groups_x > limits.maxComputeWorkGroupCount[0]);
-	for (uint32_t layer = 0; layer < layout.layers; layer++) {
-		for (uint32_t row = 0; row < layout.height;) {
-			const auto source_relative =
-			    layout.source_slice_stride * layer + layout.source_row_stride * row;
-			const auto target_relative =
-			    layout.target_slice_stride * layer + layout.target_row_stride * row;
-			const auto remaining = layout.height - row;
-			const auto rows = std::min(rows_for(source, source_relative, layout.source_row_stride,
-			                                    source_active, remaining),
-			                           rows_for(target, target_relative, layout.target_row_stride,
-			                                    target_active, remaining));
-			EXIT_IF(rows == 0);
-			const auto source_span =
-			    static_cast<uint64_t>(rows - 1) * layout.source_row_stride + source_active;
-			const auto target_span =
-			    static_cast<uint64_t>(rows - 1) * layout.target_row_stride + target_active;
-			const auto source_binding = BindStorage(
-			    {source.buffer, source.offset + source_relative, source.size - source_relative},
-			    source_span);
-			const auto target_binding = BindStorage(
-			    {target.buffer, target.offset + target_relative, target.size - target_relative},
-			    target_span);
-			const vk::DescriptorBufferInfo infos[] {
-			    source_binding.info,
-			    target_binding.info,
-			};
-			std::array<vk::WriteDescriptorSet, 2> writes {};
-			for (uint32_t index = 0; index < writes.size(); index++) {
-				writes[index].dstBinding      = index;
-				writes[index].descriptorCount = 1;
-				writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
-				writes[index].pBufferInfo     = &infos[index];
-			}
-			command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-			                             static_cast<uint32_t>(writes.size()), writes.data());
-			Conversion push {};
-			push.src_base    = source_binding.base;
-			push.dst_base    = target_binding.base;
-			push.width       = layout.width;
-			push.height      = rows;
-			push.source_pitch = static_cast<uint32_t>(layout.source_row_stride);
-			push.target_pitch = static_cast<uint32_t>(layout.target_row_stride);
-			command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
-			                      sizeof(push), &push);
-			command.dispatch(static_cast<uint32_t>(groups_x), rows, 1);
-			row += rows;
-		}
-	}
-	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead;
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-	                        vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 1,
-	                        &barriers[1], 0, nullptr);
 }
 
 void TileManager::TransformColor(Result input, Result output, ColorTransform transform,
@@ -569,7 +406,6 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 	barriers[0].dstAccessMask = vk::AccessFlagBits::eShaderRead;
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eMemoryRead;
 	barriers[1].dstAccessMask = vk::AccessFlagBits::eShaderWrite;
-	m_scheduler.EndRendering();
 	auto command = m_scheduler.Current().Handle();
 	command.pipelineBarrier(
 	    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
@@ -598,64 +434,6 @@ TileManager::Result TileManager::TransformColor(Result input, ColorTransform tra
 	auto result = GetScratchBuffer(input.size, input.buffer);
 	TransformColor(input, result, transform, to_host);
 	return result;
-}
-
-vk::Buffer TileManager::CheckColorClear(Result metadata, uint64_t stride, uint32_t slices,
-                                        uint32_t keys, bool expand) {
-	struct Check {
-		uint32_t metadata_base;
-		uint32_t words;
-		uint32_t stride;
-		uint32_t keys;
-		uint32_t expand;
-	};
-	static_assert(sizeof(Check) <= sizeof(Conversion));
-	const uint32_t max_slices =
-	    m_graphics.GetPhysicalDeviceProperties().limits.maxFramebufferLayers;
-	EXIT_IF(slices == 0 || slices > max_slices || metadata.size % 4 != 0 || stride % 4 != 0 ||
-	        metadata.size / 4 > UINT32_MAX || stride * (slices - 1) >= metadata.size);
-	if (m_color_clear == nullptr) {
-		m_color_clear      = CreatePipeline(GPU_TILER_COLOR_CLEAR_SPV, nullptr);
-		m_clear_predicates = std::make_unique<Buffer>(
-		    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
-		    vk::BufferUsageFlagBits::eStorageBuffer |
-		        vk::BufferUsageFlagBits::eConditionalRenderingEXT,
-		    uint64_t {max_slices} * ColorClearSlots * sizeof(uint32_t));
-	}
-	const auto source = BindStorage(metadata, metadata.size);
-	const vk::DescriptorBufferInfo infos[] {source.info,
-	                                        {m_clear_predicates->Handle(), 0, VK_WHOLE_SIZE}};
-	std::array<vk::WriteDescriptorSet, 2> writes {};
-	for (uint32_t index = 0; index < writes.size(); index++) {
-		writes[index].dstBinding      = index;
-		writes[index].descriptorCount = 1;
-		writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
-		writes[index].pBufferInfo     = &infos[index];
-	}
-	// Orders the metadata writers and the previous check's predicate reads before this check.
-	vk::MemoryBarrier barrier {
-	    .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
-	    .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite};
-	m_scheduler.EndRendering();
-	auto command = m_scheduler.Current().Handle();
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &barrier, 0, nullptr,
-	                        0, nullptr);
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_color_clear);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-	                             static_cast<uint32_t>(writes.size()), writes.data());
-	const Check push {source.base,
-	                  static_cast<uint32_t>((metadata.size - stride * (slices - 1)) / 4),
-	                  static_cast<uint32_t>(stride / 4), keys, expand};
-	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
-	                      &push);
-	command.dispatch(slices, 1, 1);
-	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-	barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-	                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &barrier, 0, nullptr,
-	                        0, nullptr);
-	return m_clear_predicates->Handle();
 }
 
 } // namespace Libs::Graphics

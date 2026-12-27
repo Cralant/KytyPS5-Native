@@ -74,30 +74,12 @@ static void PrintUsage() {
 	::printf("  --vulkan-validation                  Enable Vulkan validation.\n");
 	::printf("  --network-connected                  Use the host local network.\n");
 	::printf("  --emulate-psn                        Simulate PSN sign-in for compatibility.\n");
-	::printf("  --gpu-assisted-validation            Bounds-check shader accesses on the GPU.\n"
-	         "                                       Implies --vulkan-validation; very slow.\n");
-	::printf("  --shader-validation                  Enable shader validation.\n");
-	::printf("  --shader-cache                       Keep compiled shaders and pipelines between boots.\n");
-	::printf("  --tessellation                      Draw tessellation patches; skipped by default.\n");
-	::printf("  --occlusion-queries                  Count occlusion query samples on the GPU.\n");
-	::printf("  --relaxed-shader-float               Native GPU float ops in shaders; faster, can be inaccurate.\n");
-	::printf("  --native-rt                          Use native RT on the GPU.\n");
-	::printf("  --lod-stats                          Report bound textures in mip statistics.\n");
-	::printf("  --shader-log-direction <value>       Silent, Console, or File.\n");
-	::printf("  --shader-log-folder <path>           Shader log output folder.\n");
 	::printf("  --command-buffer-dump                Enable command buffer dumps.\n");
 	::printf("  --command-buffer-dump-folder <path>  Command buffer dump folder.\n");
 	::printf("  --graphics-debug-dump                Enable graphics debug dumps.\n");
 	::printf("  --printf-direction <value>           Silent, Console, or File.\n");
 	::printf("  --printf-output-file <path>          Guest printf output file.\n");
 	::printf("  --profile                            Enable the Tracy profiler.\n");
-	::printf("  --spirv-debug-printf                 Enable SPIR-V debug printf.\n");
-	::printf("  --readback-linear-images             Read back writable linear images on submit.\n");
-	::printf("  --readback-tiled-images              Read back small writable tiled images on submit.\n");
-	::printf("  --readback-storage-images            Read back storage images on GL2 writeback.\n");
-	::printf("  --sync-raw-image-buffers             Synchronize raw reads of GPU images.\n");
-	::printf(
-	    "  --flush-draws <num>                  Submit GPU work every <num> draws; 0 is off.\n");
 	::printf("  --no-trophy-notifications            Disable trophy unlock toasts and their sound.\n");
 	::printf(
 	    "  --trophy-duration <seconds>          Trophy toast duration, 5-10. Default: 6.\n");
@@ -208,22 +190,9 @@ static constexpr Flag FLAGS[] = {
     {"--network-connected", &ConfigOptions::network_connected},
     {"--emulate-psn", &ConfigOptions::psn_emulation_enabled},
     {"--vulkan-validation", &ConfigOptions::vulkan_validation_enabled},
-    {"--gpu-assisted-validation", &ConfigOptions::gpu_assisted_validation_enabled},
-    {"--shader-validation", &ConfigOptions::shader_validation_enabled},
-    {"--shader-cache", &ConfigOptions::shader_cache_enabled},
-    {"--tessellation", &ConfigOptions::tessellation_enabled},
-    {"--occlusion-queries", &ConfigOptions::occlusion_queries_enabled},
-    {"--relaxed-shader-float", &ConfigOptions::relaxed_shader_float},
-    {"--native-rt", &ConfigOptions::native_rt},
-    {"--lod-stats", &ConfigOptions::lod_stats_enabled},
     {"--command-buffer-dump", &ConfigOptions::command_buffer_dump_enabled},
     {"--graphics-debug-dump", &ConfigOptions::graphics_debug_dump_enabled},
     {"--profile", &ConfigOptions::profiler_enabled},
-    {"--spirv-debug-printf", &ConfigOptions::spirv_debug_printf_enabled},
-    {"--readback-linear-images", &ConfigOptions::readback_linear_images},
-    {"--readback-tiled-images", &ConfigOptions::readback_tiled_images},
-    {"--readback-storage-images", &ConfigOptions::readback_storage_images},
-    {"--sync-raw-image-buffers", &ConfigOptions::sync_raw_image_buffers},
     {"--no-trophy-notifications", &ConfigOptions::trophy_enabled, false},
     {"--perf-overlay", &ConfigOptions::perf_overlay_enabled},
     {"--playgo-hack", &ConfigOptions::playgo_hack_enabled},
@@ -249,6 +218,13 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 
 		if (const auto* flag = std::ranges::find(FLAGS, arg, &Flag::name); flag != std::end(FLAGS)) {
 			options.config.*flag->field = flag->value;
+			continue;
+		}
+
+		// Options of the Vulkan renderer, which is gone. Launchers and settings files of before still pass them.
+		constexpr const char* kGoneFlags[] = {"--gpu-assisted-validation", "--shader-validation", "--shader-cache", "--tessellation", "--occlusion-queries", "--relaxed-shader-float", "--native-rt", "--lod-stats", "--spirv-debug-printf", "--readback-linear-images", "--readback-tiled-images", "--readback-storage-images", "--sync-raw-image-buffers"};
+		if (std::ranges::find(kGoneFlags, arg) != std::end(kGoneFlags)) {
+			::printf("%s is not used any more\n", arg.c_str());
 			continue;
 		}
 
@@ -388,8 +364,9 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid present mode: %s\n", value.c_str());
 				return false;
 			}
-		} else if (arg == "--pssr-upscaler" || arg == "--dlss-folder" || arg == "--dlss-preset" || arg == "--fsr-folder") {
-			// The DLSS and FSR of the Vulkan renderer are gone. A Qt launcher of before passes these with --trinity: the game starts.
+		} else if (arg == "--pssr-upscaler" || arg == "--dlss-folder" || arg == "--dlss-preset" || arg == "--fsr-folder" ||
+		           arg == "--flush-draws" || arg == "--shader-log-direction" || arg == "--shader-log-folder") {
+			// Options of the Vulkan renderer with a value.
 			::printf("%s is not used any more\n", arg.c_str());
 		} else if (arg == "--gpu") {
 			if (!ParseInt32(value, options.config.gpu_index)) {
@@ -405,11 +382,6 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 			} else {
 				options.config.vblank_frequency_auto = false;
 			}
-		} else if (arg == "--flush-draws") {
-			if (!ParseUint32(value, options.config.flush_draws)) {
-				::printf("invalid draw count: %s\n", value.c_str());
-				return false;
-			}
 		} else if (arg == "--trophy-duration") {
 			if (!ParseUint32(value, options.config.trophy_duration_seconds)) {
 				::printf("invalid trophy duration: %s\n", value.c_str());
@@ -420,13 +392,6 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid console language: %s\n", value.c_str());
 				return false;
 			}
-		} else if (arg == "--shader-log-direction") {
-			if (!ParseEnum(value, options.config.shader_log_direction)) {
-				::printf("invalid shader log direction: %s\n", value.c_str());
-				return false;
-			}
-		} else if (arg == "--shader-log-folder") {
-			options.config.shader_log_folder = Common::PathFromUtf8(value);
 		} else if (arg == "--command-buffer-dump-folder") {
 			options.config.command_buffer_dump_folder = Common::PathFromUtf8(value);
 		} else if (arg == "--printf-direction") {
@@ -447,10 +412,6 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 			::printf("unknown option: %s\n", arg.c_str());
 			return false;
 		}
-	}
-
-	if (options.config.gpu_assisted_validation_enabled) {
-		options.config.vulkan_validation_enabled = true;
 	}
 
 	return show_help || (!options.app0_dir.empty() && !options.elf.empty());
@@ -531,7 +492,6 @@ static int Main(int argc, char* argv[]) {
 		}
 		return 0;
 	}
-	Libs::Graphics::NativeGpu::ApplyNativeDefaults();
 	InitializeThreads();
 
 	RunOptions options;
@@ -552,6 +512,8 @@ static int Main(int argc, char* argv[]) {
 		return 0;
 	}
 
+	// Before anything opens the GPU or sets up guest memory.
+	Libs::Graphics::NativeGpu::ApplyNativeDefaults();
 	Run(options);
 
 	return 0;

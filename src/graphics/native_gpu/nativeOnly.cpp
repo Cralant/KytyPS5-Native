@@ -11,20 +11,6 @@
 
 namespace Libs::Graphics::NativeGpu {
 
-bool NativeOnly() {
-	static const bool only = [] {
-		const auto on = [](const char* name) {
-			const char* v = std::getenv(name);
-			return v != nullptr && v[0] != '\0' && v[0] != '0';
-		};
-		const char* off  = std::getenv("KYTY_NATIVE_GPU"); // =0 beside a KYTY_NATIVE_GPU_PRIMARY=1 set by a launcher
-		const char* hang = std::getenv("KYTY_NATIVE_GPU_ON_HANG");
-		return on("KYTY_NATIVE_GPU_PRIMARY") && !(off != nullptr && off[0] == '0') && !on("KYTY_NATIVE_GPU_VULKAN_FALLBACK") &&
-		       !(hang != nullptr && std::strcmp(hang, "disable") == 0);
-	}();
-	return only;
-}
-
 void WriteEndNotice(const std::string& title, const std::string& text, const std::string& note) {
 	const char* path = std::getenv("KYTY_END_NOTICE");
 	if (path == nullptr || path[0] == '\0') {

@@ -2,22 +2,20 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
-#include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
-#include "graphics/host_gpu/renderer/debug.h"
-#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
-#include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
 #include "loader/timer.h"
@@ -28,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -279,66 +278,20 @@ CommandProcessor& GuestGpu::GetProcessor(uint32_t queue_id) {
 	return *processor;
 }
 
+static bool graphics_debug_dump_enabled() {
+	return Config::GraphicsDebugDumpEnabled() && Config::GetPrintfDirection() != Config::LogDirection::Silent;
+}
+
 void CommandProcessor::Reset() {
-	m_sh_ctx.Reset();
-	m_ucfg.Reset();
-	m_ctx.Reset();
-	m_saved_ctx.reset();
-	m_index_type_and_size              = 0;
-	m_index_buffer_size                = 0;
-	m_index_base_addr                  = 0;
-	m_num_instances                    = 1;
-	m_num_instances_addr               = 0;
-	m_predicate_skip                   = false;
-	m_draw_indirect_args_base_addr     = 0;
-	m_dispatch_indirect_args_base_addr = 0;
-}
-
-// Pops a pushed context, then resets the register state the operation bits name.
-void CommandProcessor::ResetQueue(uint32_t op) {
-	if ((op & Pm4::ResetQueueOp::PopContext) != 0 && m_saved_ctx.has_value()) {
-		ApplyContextStateOperation(ContextStateOperation::Pop);
-	}
-	if ((op & Pm4::ResetQueueOp::CxState) != 0) {
-		m_ctx.Reset();
-	}
-	if ((op & Pm4::ResetQueueOp::ShState) != 0) {
-		m_sh_ctx.Reset();
-	}
-	if ((op & Pm4::ResetQueueOp::UcState) != 0) {
-		m_ucfg.Reset();
-	}
-}
-
-void CommandProcessor::ApplyContextStateOperation(ContextStateOperation operation) {
-	switch (operation) {
-		case ContextStateOperation::Clear: m_ctx.Reset(); break;
-		case ContextStateOperation::Push:
-			EXIT_IF(m_saved_ctx.has_value());
-			m_saved_ctx.emplace(m_ctx);
-			break;
-		case ContextStateOperation::Pop:
-			EXIT_IF(!m_saved_ctx.has_value());
-			m_ctx = *m_saved_ctx;
-			m_saved_ctx.reset();
-			break;
-		case ContextStateOperation::PushClear:
-			EXIT_IF(m_saved_ctx.has_value());
-			m_saved_ctx.emplace(m_ctx);
-			m_ctx.Reset();
-			break;
-	}
+	m_predicate_skip = false;
 }
 
 void CommandProcessor::BufferInit() {
-	m_draws = 0;
-	GetScheduler().Begin(m_ctx, m_ucfg, m_sh_ctx);
+	GetScheduler().Begin();
 }
 
 void CommandProcessor::BufferFlush() {
 	GetScheduler().Flush();
-	// The occlusion counters reach a guest that polls them without waiting for a later fence.
-	m_renderer.GetOcclusionQueries().Publish();
 }
 
 void CommandProcessor::BufferWait() {
@@ -433,77 +386,6 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 		     " size=%u\n",
 		     dst_address, value, num_bytes);
 	}
-}
-
-bool CommandProcessor::NativeOwnsQueue() const {
-	return IsAsyncComputeQueue() ? NativeGpu::NativeOwnsCompute() : NativeGpu::NativeOwnsGraphics();
-}
-
-void CommandProcessor::GetLodStats(volatile uint32_t* dst, uint32_t size, bool reset) {
-	auto& counters = m_renderer.GetRenderExecutor().m_mip_stats;
-	// Each of up to 256 2-dword slots after the 16-dword header holds the clamped sample count
-	// (dword 0 bits 0-23), the slot id (bits 24-31), the unclamped sample count (dword 1 bits 0-23)
-	// and the finest mip sampled (bits 24-27, 15 for none). A non-zero header dword 0 then marks
-	// the report complete.
-	if (dst != nullptr && size >= 64) {
-		const auto slots = std::min((size - 64) / 8, 256u);
-		for (uint32_t slot = 0; slot < slots; slot++) {
-			const auto& counter = counters[slot];
-			dst[16 + slot * 2]  = (slot << 24u) | uint32_t {counter.clamped};
-			dst[16 + slot * 2 + 1] =
-			    (uint32_t {counter.finest_level} << 24u) | uint32_t {counter.unclamped};
-		}
-		dst[0] = 1;
-	}
-	if (reset) {
-		counters = {};
-	}
-}
-
-void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, uint8_t src_sel,
-                               uint64_t src_address_or_offset_or_immediate, uint32_t num_bytes) {
-	if (num_bytes == 0 || static_cast<uint32_t>(dst_address_or_offset) == 0x3022cu) {
-		return;
-	}
-	// The BC-250 native path already performed this transfer with its DCB or ACB.
-	if (NativeOwnsQueue()) {
-		return;
-	}
-	auto decode_gds = [](uint8_t selector, bool& is_gds) {
-		switch (selector) {
-			case 0:
-			case 3: is_gds = false; return true;
-			case 1: is_gds = true; return true;
-			default: return false;
-		}
-	};
-	if (dst_sel == 2) {
-		// kNowhere discards the GL2 prefetch destination without a guest-visible write.
-		if (src_sel != 3) {
-			EXIT("unsupported dmaData nowhere source selector 0x%02" PRIx8 "\n", src_sel);
-		}
-		return;
-	}
-	bool dst_gds = false;
-	if (!decode_gds(dst_sel, dst_gds)) {
-		EXIT("unsupported dmaData destination selector 0x%02" PRIx8 "\n", dst_sel);
-	}
-	auto& buffer_cache = m_renderer.GetBufferCache();
-	if (src_sel == 2) {
-		buffer_cache.FillBuffer(
-		    dst_address_or_offset, num_bytes,
-		    static_cast<uint32_t>(src_address_or_offset_or_immediate & 0xffffffffu), dst_gds);
-		return;
-	}
-	bool src_gds = false;
-	if (!decode_gds(src_sel, src_gds)) {
-		EXIT("unsupported dmaData source selector 0x%02" PRIx8 "\n", src_sel);
-	}
-	if (src_gds && dst_gds) {
-		EXIT("unsupported dmaData GDS-to-GDS copy\n");
-	}
-	buffer_cache.CopyBuffer(dst_address_or_offset, src_address_or_offset_or_immediate, num_bytes,
-	                        dst_gds, src_gds);
 }
 
 void GuestGpu::Enqueue(Submission submission) {
@@ -726,21 +608,11 @@ bool GuestGpu::Process(Submission& submission) {
 			break;
 		}
 		case SubmissionType::SuspendPoint:
-			// What waits to be freed behind the GPU: only the Vulkan renderer's draws and dispatches look for it otherwise,
-			// and natively there are none.
-			if (NativeGpu::NativeOwnsGraphics()) {
-				m_renderer.GetCommandScheduler().PopPendingOperations();
-			}
-			// Age caches at the frame boundary, not once per command list.
-			m_renderer.RunGarbageCollector();
-			if (NativeGpu::PrimaryRendering()) {
-				// The native pipeline handed this point over only after the frame's GPU work had
-				// completed, and Kyty's own queue holds nothing to wait for.
-				m_suspend_point_ready->release();
-			} else {
-				m_renderer.GetCommandScheduler().DeferPriorityOperation(
-				    [ready = m_suspend_point_ready] { ready->release(); });
-			}
+			// What waits to be freed behind the GPU is looked at once a frame.
+			m_renderer.GetCommandScheduler().PopPendingOperations();
+			// The native pipeline handed this point over only after the frame's GPU work had completed, and Kyty's own
+			// queue holds nothing to wait for.
+			m_suspend_point_ready->release();
 			cp.BufferFlush();
 			cp.Reset();
 			break;
@@ -876,44 +748,6 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	}
 }
 
-void CommandProcessor::SetIndexType(uint32_t index_type_and_size) {
-	m_index_type_and_size = index_type_and_size & 0x3u;
-}
-
-void CommandProcessor::SetIndexBaseAddress(uint64_t index_base_addr) {
-	m_index_base_addr = index_base_addr;
-}
-
-void CommandProcessor::SetIndexBufferSize(uint32_t index_buffer_size) {
-	m_index_buffer_size = index_buffer_size;
-}
-
-void CommandProcessor::SetDrawIndirectArgsBaseAddress(uint64_t draw_indirect_args_base_addr) {
-	m_draw_indirect_args_base_addr = draw_indirect_args_base_addr;
-}
-
-void CommandProcessor::SetDispatchIndirectArgsBaseAddress(
-    uint64_t dispatch_indirect_args_base_addr) {
-	m_dispatch_indirect_args_base_addr = dispatch_indirect_args_base_addr;
-}
-
-void CommandProcessor::SetNumInstances(uint32_t num_instances) {
-	if (num_instances == 0) {
-		num_instances = 1;
-	}
-
-	m_num_instances      = num_instances;
-	m_num_instances_addr = 0;
-}
-
-uint32_t CommandProcessor::NumInstances() {
-	if (m_num_instances_addr != 0) {
-		m_num_instances      = *reinterpret_cast<const uint32_t*>(m_num_instances_addr);
-		m_num_instances_addr = 0;
-	}
-	return m_num_instances;
-}
-
 void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t wait_op,
                                       const volatile void* address) {
 	uint64_t value = 0;
@@ -924,7 +758,6 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 			return;
 		case 0x01: {
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
-			m_renderer.GetOcclusionQueries().Publish();
 			// One begin/end pair per DB; bit 63 marks each counter ready.
 			constexpr uint64_t ready_bit = 1ull << 63u;
 			const auto* results = reinterpret_cast<const volatile uint64_t*>(address);
@@ -956,198 +789,10 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 	}
 }
 
-// Submits the recorded work every N draws so the host GPU starts before a long buffer ends.
-void CommandProcessor::CountDraw() {
-	if (m_flush_draws == 0) {
-		return;
-	}
-	if (m_draws == m_flush_draws) {
-		GetScheduler().Flush();
-		m_draws = 0;
-	}
-	m_draws++;
-}
-
-void CommandProcessor::DrawIndex(DrawIndexArgs args) {
-	if (NativeGpu::NativeOwnsGraphics()) { // BC-250 native GPU path already drew this DCB
-		return;
-	}
-	CountDraw();
-	args.index_type_and_size = m_index_type_and_size;
-	if (args.instance_count == 0) {
-		args.instance_count = NumInstances();
-	}
-	m_renderer.GetRenderExecutor().DrawIndex(CurrentBuffer(), args);
-}
-
-const void* CommandProcessor::IndexAddress(uint32_t first_index) const {
-	uint64_t index_size = 0;
-	switch (m_index_type_and_size) {
-		case 0: index_size = 2; break;
-		case 1: index_size = 4; break;
-		case 2: index_size = 1; break;
-		default: EXIT("unknown index_type_and_size: %u\n", m_index_type_and_size);
-	}
-	return reinterpret_cast<const void*>(m_index_base_addr + first_index * index_size);
-}
-
-void CommandProcessor::DrawIndexOffset(uint32_t index_offset, uint32_t index_count) {
-	DrawIndex({.index_count = index_count, .index_addr = IndexAddress(index_offset)});
-}
-
-static void PatchIndirectDrawOffsets(CommandProcessor& cp, IndirectDrawRegisters registers,
-                                     uint32_t vertex_offset, uint32_t instance_offset,
-                                     uint32_t first_index, uint32_t draw_index) {
-	const auto write = [&](uint32_t location, uint32_t value) {
-		if (location == Pm4::SH_NOP) {
-			return;
-		}
-		EXIT_NOT_IMPLEMENTED(location >= Pm4::SH_NUM ||
-		                     g_hw_sh_indirect_func[location] == nullptr);
-		g_hw_sh_indirect_func[location](cp, location, value);
-	};
-	write(registers.vertex_offset, vertex_offset);
-	write(registers.instance_offset, instance_offset);
-	write(registers.index_offset, first_index);
-	write(registers.draw_index, draw_index);
-}
-
-// Writes the GS user-data slots the packet patches; false when the shaders cannot read the
-// offsets from GPU records: a first-index or subdraw-index destination, or another stage's
-// user data.
-static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets) {
-	if (registers.index_offset != Pm4::SH_NOP || registers.draw_index != Pm4::SH_NOP) {
-		return false;
-	}
-	for (const auto [location, slot]: {std::pair {registers.vertex_offset, &offsets.vertex},
-	                                   std::pair {registers.instance_offset, &offsets.instance}}) {
-		if (location == Pm4::SH_NOP) {
-			continue;
-		}
-		const uint32_t index = location - Pm4::SPI_SHADER_USER_DATA_GS_0;
-		if (index >= HW::UserSgprInfo::SGPRS_MAX) {
-			return false;
-		}
-		*slot = static_cast<uint8_t>(index);
-	}
-	return true;
-}
-
-void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_count_or_count,
-                                         const volatile uint32_t* count_addr,
-                                         uint32_t stride_in_bytes, IndirectDrawRegisters registers,
-                                         uint32_t draw_initiator, bool indexed) {
-	CountDraw();
-	EXIT_NOT_IMPLEMENTED((draw_initiator & ~0x20u) != (indexed ? 0u : 2u));
-	EXIT_NOT_IMPLEMENTED(m_draw_indirect_args_base_addr == 0);
-	// The guest records match Vulkan's indirect commands byte for byte.
-	EXIT_NOT_IMPLEMENTED((stride_in_bytes & 3u) != 0 ||
-	                     stride_in_bytes < (indexed ? sizeof(vk::DrawIndexedIndirectCommand)
-	                                                : sizeof(vk::DrawIndirectCommand)));
-
-	const auto draw_count = count_addr == nullptr
-	                            ? max_count_or_count
-	                            : std::min(uint32_t {*count_addr}, max_count_or_count);
-	if (draw_count == 0 || NativeGpu::NativeOwnsGraphics()) {
-		return;
-	}
-	Common::DebugCounters::Add(Common::DebugCounters::Counter::IndirectDraws, draw_count);
-
-	auto&      executor  = m_renderer.GetRenderExecutor();
-	const auto args_addr = m_draw_indirect_args_base_addr + data_offset;
-	// NUM_INSTANCES keeps the last draw's instance count.
-	m_num_instances_addr = args_addr + static_cast<uint64_t>(draw_count - 1) * stride_in_bytes +
-	                       offsetof(vk::DrawIndirectCommand, instanceCount);
-	// The GPU reads the records if the shaders allow; the VS prolog removes Vulkan's bases
-	// from the index VGPRs and copies them only to the user SGPRs the packet patches.
-	DrawIndirectArgs records {args_addr, draw_count, stride_in_bytes};
-	if (IndirectDrawOffsets(registers, records.offsets)) {
-		if (!indexed && executor.DrawAuto(CurrentBuffer(), {.indirect = records})) {
-			return;
-		}
-		if (indexed && m_index_buffer_size != 0 &&
-		    executor.DrawIndex(CurrentBuffer(), {.index_count         = m_index_buffer_size,
-		                                         .index_addr          = IndexAddress(0),
-		                                         .index_type_and_size = m_index_type_and_size,
-		                                         .indirect            = records})) {
-			return;
-		}
-	}
-
-	const uint32_t max_indices = m_index_buffer_size != 0 ? m_index_buffer_size : UINT32_MAX;
-	for (uint32_t i = 0; i < draw_count; i++) {
-		const auto addr = args_addr + static_cast<uint64_t>(i) * stride_in_bytes;
-		if (!indexed) {
-			const auto& args = *reinterpret_cast<const vk::DrawIndirectCommand*>(addr);
-			PatchIndirectDrawOffsets(*this, registers, args.firstVertex, args.firstInstance, 0, i);
-			executor.DrawAuto(CurrentBuffer(), {.vertex_count   = args.vertexCount,
-			                                    .instance_count = args.instanceCount,
-			                                    .first_vertex   = args.firstVertex,
-			                                    .first_instance = args.firstInstance,
-			                                    .offset_source  = DrawOffsetSource::IndirectArgs});
-			continue;
-		}
-
-		const auto& args = *reinterpret_cast<const vk::DrawIndexedIndirectCommand*>(addr);
-		PatchIndirectDrawOffsets(*this, registers, static_cast<uint32_t>(args.vertexOffset),
-		                         args.firstInstance, args.firstIndex, i);
-		executor.DrawIndex(CurrentBuffer(), {.index_count = std::min(args.indexCount, max_indices),
-		                                     .index_addr  = IndexAddress(args.firstIndex),
-		                                     .instance_count      = args.instanceCount,
-		                                     .index_type_and_size = m_index_type_and_size,
-		                                     .base_vertex         = args.vertexOffset,
-		                                     .first_instance      = args.firstInstance,
-		                                     .offset_source = DrawOffsetSource::IndirectArgs});
-	}
-}
-
-void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
-                                      uint32_t thread_group_z, uint32_t mode) {
-	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
-	if (NativeOwnsQueue()) {
-		return; // dispatched natively with its DCB or ACB
-	}
-	m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x, thread_group_y,
-	                                              thread_group_z, mode, IsAsyncComputeQueue());
-}
-
-void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
-	EXIT_NOT_IMPLEMENTED(IsAsyncComputeQueue());
-	if (NativeGpu::NativeOwnsGraphics()) {
-		return; // its inputs are in guest memory only: the draws around it were not Kyty's either
-	}
-	m_renderer.GetRenderExecutor().ProcessPssr(CurrentBuffer(), request);
-}
-
-void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
-	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
-	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
-		const auto* args = reinterpret_cast<const vk::DispatchIndirectCommand*>(args_addr);
-		DispatchDirect(args->x, args->y, args->z, mode);
-		return;
-	}
-	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
-	if (NativeOwnsQueue()) {
-		return;
-	}
-	m_renderer.GetRenderExecutor().DispatchIndirect(CurrentBuffer(), args_addr, mode,
-	                                                IsAsyncComputeQueue());
-}
-
-void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
-	if (NativeGpu::NativeOwnsGraphics()) {
-		return;
-	}
-	CountDraw();
-	if (args.instance_count == 0) {
-		args.instance_count = NumInstances();
-	}
-	m_renderer.GetRenderExecutor().DrawAuto(CurrentBuffer(), args);
-}
-
+// The label and the interrupt of an end-of-pipe event. The native path ran the buffer to completion before this
+// processor came to it, so both go out at once. GDS data (DATA_SEL 5) it wrote itself, from the partition its jobs own.
 void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector, void* address,
-                                  uint64_t data, uint32_t interrupt_context_id,
-                                  bool gl2_writeback) {
+                                  uint64_t data, uint32_t interrupt_context_id) {
 	if (graphics_debug_dump_enabled()) {
 		LOGF("CommandProcessor::ReleaseMem()\n"
 		     "\t data_sel           = %" PRIu32 "\n"
@@ -1167,165 +812,22 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	    (interrupt_selector == 1 && !IsAsyncComputeQueue())) {
 		data_sel = 0;
 	}
-	// A GL2 writeback makes GPU writes CPU-visible even without a signal.
-	if (gl2_writeback) {
-		WriteBackImages();
-	}
-	if (data_sel == 0 && !interrupt) {
-		return;
-	}
-	// The BC-250 native path ran this buffer to completion before Kyty parsed it, and Kyty's own
-	// command buffer is empty.
-	const bool native = NativeOwnsQueue();
-
-	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
-	m_renderer.GetOcclusionQueries().Publish();
-
-	// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
-	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and
-	// downloads GPU-written bytes under the label before the store.
-	const auto write_label = [this, address](const void* value, uint64_t size) {
-		const auto vaddr   = reinterpret_cast<uint64_t>(address);
-		auto&      buffers = m_renderer.GetBufferCache();
-		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
-		    buffers.HasGpuDirtyBytes(vaddr, size) ||
-		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
-			std::memcpy(address, value, size);
-		}
-	};
 	// EndOfPipeData: kNone, kImmediate32b, kImmediate64b, kRefClk; 5 reads GDS.
 	switch (data_sel) {
-		case 0: break;
+		case 0:
+		case 5: break;
 		case 1: {
 			const auto value = static_cast<uint32_t>(data);
-			write_label(&value, sizeof(value));
+			std::memcpy(address, &value, sizeof(value));
 			break;
 		}
 		case 3: data = Sync::ReadReferenceClock(); [[fallthrough]];
-		case 2: write_label(&data, sizeof(data)); break;
-		case 5: {
-			// The native path wrote this GDS data itself, from the partition its jobs own; Kyty's GDS
-			// buffer was never written.
-			if (native) {
-				break;
-			}
-			GetScheduler().Finish();
-			const auto gds = static_cast<uint32_t>(data);
-			Sync::ReadGds(*m_renderer.GetBufferCache().GetGdsBuffer(),
-			              static_cast<uint32_t*>(address), gds & 0xffffu, gds >> 16u);
-			break;
-		}
+		case 2: std::memcpy(address, &data, sizeof(data)); break;
 		default: EXIT("unknown release_mem data selector: %" PRIu32 "\n", data_sel);
 	}
-
-	// Natively there is no work left to wait for: signal now instead of after a round trip through
-	// the Vulkan queue. A kernel context (bit 27, an EOP flip's) also goes now: the flip takes its place
-	// in VideoOut's order of flip releases where this release is in GPU order, as a later
-	// WaitUntilSafeForRendering expects; the flip's copy is still recorded after this work.
-	if (interrupt && (native || (interrupt_context_id & 0x08000000u) != 0)) {
-		m_renderer.TriggerInterrupt(m_interrupt_event_id, interrupt_context_id);
-		return;
-	}
-	// GuestGpu::Process's end-of-slice flush submits the work this interrupt waits on.
+	// A kernel context (bit 27) is an EOP flip's: the flip takes its place in VideoOut's order of flip releases here.
 	if (interrupt) {
-		GetScheduler().DeferPriorityOperation(
-		    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
-			    renderer.TriggerInterrupt(event_id, interrupt_context_id);
-		    });
-	}
-}
-
-void CommandProcessor::WriteBackImages() {
-	// GPU-written images are copied back without holding any signal: a held signal exposes the host
-	// GPU's speed. Guest accesses to them wait for the copies.
-	if (m_renderer.GetTextureCache().WriteBackImages()) {
-		GetScheduler().Flush();
-	}
-}
-
-void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
-                                    uint64_t event_address) {
-	if (graphics_debug_dump_enabled()) {
-		LOGF("CommandProcessor::TriggerEvent()\n"
-		     "\t event_type  = 0x%08" PRIx32 "\n"
-		     "\t event_index = 0x%08" PRIx32 "\n"
-		     "\t address     = 0x%016" PRIx64 "\n",
-		     event_type, event_index, event_address);
-	}
-
-	const auto valid_cache_event_index = event_index == 0x00000000 || event_index == 0x00000007;
-	// Partial flushes and cache writebacks only order GPU work, which the renderer's resource
-	// barriers already order.
-	switch (event_type) {
-		// CsPartialFlush, GsPartialFlush, PsPartialFlush.
-		case 0x00000007:
-		case 0x0000000f:
-		case 0x00000010: break;
-		// CbDbDataWritebackInvalidate, CbDataWritebackInvalidate, DbDataWritebackInvalidate,
-		// DbMetadataWritebackInvalidate, CbMetadataWritebackInvalidate.
-		case 0x00000016:
-		case 0x00000031:
-		case 0x0000002a:
-		case 0x0000002c:
-		case 0x0000002e:
-			if (!valid_cache_event_index) {
-				EXIT("unknown event type: 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", event_type,
-				     event_index);
-			}
-			break;
-		case 0x0000000d:
-		case 0x0000000e:
-		case 0x00000012:
-		case 0x00000017:
-		case 0x00000018:
-		case 0x00000019:
-		case 0x0000001a:
-		case 0x0000001b:
-		case 0x00000038:
-		case 0x0000003a:
-			LOGF("\t temporary: ignoring unsupported event_write type 0x%08" PRIx32
-			     ", index 0x%08" PRIx32 "\n",
-			     event_type, event_index);
-			break;
-		// ZPASS_DONE (0x15): the same counter dump in the form the BC-250's DB writes; libSceAgc's
-		// AgcDcbEventWrite issues it instead of PIXEL_PIPE_STAT_DUMP when the native path draws.
-		case 0x00000015:
-		case 0x00000039: {
-			if (event_index != 0x00000001 || event_address == 0 || (event_address & 0x7u) != 0) {
-				EXIT("invalid occlusion-counter dump: index=0x%08" PRIx32 ", address=0x%016" PRIx64
-				     "\n",
-				     event_index, event_address);
-			}
-			// The BC-250 native path ran this ZPASS_DONE on the GPU, which wrote the real counters;
-			// a synthetic result written now would replace half of each begin/end pair.
-			if (NativeOwnsQueue()) {
-				break;
-			}
-			if (auto& queries = m_renderer.GetOcclusionQueries(); queries.Enabled()) {
-				queries.Dump(event_address);
-				break;
-			}
-			static std::once_flag warning_once;
-			std::call_once(warning_once, [] {
-				std::printf("Warning: game uses occlusion queries, which are treated as always "
-				            "visible without --occlusion-queries; GPU usage may be higher and FPS "
-				            "may be lower.\n");
-			});
-
-			// Without host occlusion queries, publish an always-visible result. The PS5 layout
-			// contains one interleaved begin/end pair per DB, and bit 63 marks a result ready.
-			constexpr uint64_t ready_bit    = 1ull << 63u;
-			constexpr uint64_t counter_mask = ready_bit - 1u;
-			auto*              results      = reinterpret_cast<volatile uint64_t*>(event_address);
-			const auto         value        = ready_bit | m_synthetic_occlusion_counter;
-			for (uint32_t db = 0; db < 16u; db++) {
-				results[db * 2u] = value;
-			}
-			m_synthetic_occlusion_counter = (m_synthetic_occlusion_counter + 1u) & counter_mask;
-			break;
-		}
-		default:
-			EXIT("unknown event type: 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", event_type, event_index);
+		m_renderer.TriggerInterrupt(m_interrupt_event_id, interrupt_context_id);
 	}
 }
 
@@ -1333,8 +835,6 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	if (graphics_debug_dump_enabled()) {
 		LOGF("CommandProcessor::Flip()\n");
 	}
-	m_renderer.GetOcclusionQueries().Publish();
-
 	auto& command = CurrentBuffer();
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
 	GetScheduler().DeferPresentationCompletion(
@@ -1347,8 +847,6 @@ void CommandProcessor::EopFlip(int handle, int index, int flip_mode, int64_t fli
 }
 
 void CommandProcessor::EopFlipRequest(uint64_t request_id) {
-	m_renderer.GetOcclusionQueries().Publish();
-
 	auto& command = CurrentBuffer();
 	if (!m_renderer.GetVideoOut().PrepareFlip(request_id, command)) {
 		// Its frame was copied ahead (EopFlipAhead): a submission now would only queue behind the next frame.

@@ -17,6 +17,18 @@ class File;
 #define KYTY_PM4_R(cmd_id)   (((cmd_id) >> 2u) & (Pm4::R_NUM - 1u))
 #define KYTY_PM4_LEN(cmd_id) ((((cmd_id) >> 16u) & 0x3fffu) + 2u)
 
+namespace Libs::Graphics {
+
+// CLEAR_STATE's CMD and libSceAgc's context-state operation.
+enum class ContextStateOperation : uint32_t {
+	Clear     = 0,
+	Push      = 1,
+	Pop       = 2,
+	PushClear = 3,
+};
+
+} // namespace Libs::Graphics
+
 namespace Libs::Graphics::Pm4 {
 
 constexpr uint32_t PacketSizeDw(uint32_t header) {

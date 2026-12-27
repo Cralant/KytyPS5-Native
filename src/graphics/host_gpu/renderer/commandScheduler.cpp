@@ -148,13 +148,12 @@ void CommandScheduler::Shutdown() {
 	m_operation_available.notify_all();
 }
 
-void CommandScheduler::Begin(HW::Context& registers, HW::UserConfig& user_config,
-                             HW::Shader& shaders) {
+void CommandScheduler::Begin() {
 	{
 		std::lock_guard lock(m_operation_mutex);
 		EXIT_IF(m_operation_state != OperationState::Open);
 	}
-	m_command.Bind(registers, user_config, shaders);
+	m_active = true;
 
 	if (m_command.IsInvalid()) {
 		BeginNext();
@@ -361,7 +360,6 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
 	m_command.m_buffer = m_command_pool.Commit();
 	m_command.Begin();
-	m_dynamic_state.Invalidate();
 	return m_command;
 }
 

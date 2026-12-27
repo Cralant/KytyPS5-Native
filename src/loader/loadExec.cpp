@@ -81,11 +81,8 @@ int LoadExec(const char* path, const char* const argv[]) {
 	const std::string error = std::strerror(errno);
 	LOGF("LoadExec failed: %s\n", error.c_str());
 	// The GPU work ended above and does not start again in this process.
-	if (Libs::Graphics::NativeGpu::NativeOnly()) {
-		Libs::Graphics::NativeGpu::EndWithReason(Libs::Graphics::NativeGpu::kExitExecFailed, "The game was stopped",
-		                                         "its next program could not be started: " + error, "The log has the details.");
-	}
-	return SYSTEM_SERVICE_ERROR_INTERNAL;
+	Libs::Graphics::NativeGpu::EndWithReason(Libs::Graphics::NativeGpu::kExitExecFailed, "The game was stopped",
+	                                         "its next program could not be started: " + error, "The log has the details.");
 }
 
 } // namespace Emulator

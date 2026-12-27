@@ -3,7 +3,7 @@
 #include "common/assert.h"
 #include "generators/standInProgram.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
-#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "picture/check.h"
 
 #include <algorithm>

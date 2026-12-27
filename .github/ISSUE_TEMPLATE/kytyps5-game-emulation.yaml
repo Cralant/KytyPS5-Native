@@ -57,11 +57,10 @@ body:
     id: native-mode
     attributes:
       label: Native mode
-      description: 'Near the top of the log Kyty prints "native GPU: BC-250 (1002:13fe), native mode on", after a "system:" line with the kernel config. Is that line there?'
+      description: 'Near the top of the log Kyty prints "native GPU: BC-250 (1002:13fe)", after a "system:" line with the kernel config. Is that line there?'
       options:
         - "Yes, native mode on"
         - "No, the line is missing"
-        - "I set KYTY_NATIVE_GPU=0 (Vulkan path)"
         - Not sure
     validations:
       required: true

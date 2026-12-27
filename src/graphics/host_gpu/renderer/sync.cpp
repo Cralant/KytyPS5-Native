@@ -1,8 +1,6 @@
 #include "graphics/host_gpu/renderer/sync.h"
 
 #include "common/assert.h"
-#include "graphics/host_gpu/renderer/cache/bufferCache.h"
-#include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/presentation/videoOut.h"
 #include "kernel/eventQueue.h"
@@ -141,14 +139,6 @@ int DeleteEqEvent(RenderContext& renderer, LibKernel::EventQueue::KernelEqueue e
 	}
 
 	return result;
-}
-
-void ReadGds(const Buffer& gds, uint32_t* dst, uint32_t dw_offset, uint32_t dw_size) {
-	const auto offset = uint64_t {dw_offset} * sizeof(uint32_t);
-	const auto size   = uint64_t {dw_size} * sizeof(uint32_t);
-	EXIT_IF(dst == nullptr || offset > gds.Size() || size > gds.Size() - offset ||
-	        gds.Mapped().empty());
-	std::memcpy(dst, gds.Mapped().data() + offset, static_cast<size_t>(size));
 }
 
 } // namespace Libs::Graphics::Sync

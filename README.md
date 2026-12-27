@@ -608,7 +608,7 @@ sudo ./install-helper.sh   # the root helper as a service (LOD statistics, KFD T
 ./kyty_launcher
 ```
 
-On the BC-250 native mode turns on by itself; `KYTY_NATIVE_GPU=0` turns it off.
+A title's GPU work runs on the PS5's chip only (a BC-250, or a PS5 running Linux); on any other GPU Kyty says so and ends.
 `kyty_emulator --game /path/to/game` runs a game without the launcher, `kyty_emulator --help` lists
 the options.
 
@@ -695,7 +695,7 @@ Code: [`src/graphics/native_gpu`](src/graphics/native_gpu).
 - [Debugging GPU hangs](docs/native-gpu-hang-debugging.md)
 - [PS5 legacy GCN mode](docs/ps5-legacy-gcn-mode.md)
 - [`tools/bc250-native-probe`](tools/bc250-native-probe/README.md): hardware probes
-- [`tools/bc250-frame-diff`](tools/bc250-frame-diff/README.md): native and Vulkan frames compared
+- [`tools/bc250-frame-diff`](tools/bc250-frame-diff/README.md): reads the frames Kyty dumps
 
 ## License
 

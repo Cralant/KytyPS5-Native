@@ -14,7 +14,6 @@
 namespace Libs::Graphics {
 
 class CommandScheduler;
-class Image;
 
 struct Presenter::Frame {
 	VulkanImage   image;
@@ -33,7 +32,6 @@ struct Presenter::Frame {
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void EnsureView(GraphicContext& graphics);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
-	void CopyFrom(CommandBuffer& command, Image& source);
 	// The frame's pixels from a linear buffer (DisplaySource::Detile).
 	void UploadFrom(CommandBuffer& command, const DisplayUpload& upload);
 	// The same picture in this frame's format, by a blit (the red and blue of a 10-bit format change places).

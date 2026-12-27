@@ -13,28 +13,10 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<bool>::i
 // cheap and safe in signal handlers. Rates come from comparing two snapshots.
 enum class Counter {
 	// GPU work.
-	Draws,
-	DrawInstances,
-	IndirectDraws,
-	Dispatches,
 	QueueSubmits,
 	GpuWaits, // CPU blocked on a GPU timeline semaphore.
 	GpuWaitNs,
-	GpuFaults, // Guest writes to GPU-tracked memory.
-	ShadersCompiled,
-	ShaderCompileNs,
-	PipelinesCreated,
-	PipelineCreateNs,
-	// Caches.
-	TextureUploadBytes,
-	TextureDownloadBytes,
-	TextureEvictions,
-	ColorMetadataReadbacks, // CPU blocked reading back GPU-written DCC/CMASK metadata.
-	ColorMetadataReadbackNs,
-	ColorMetadataChecks, // GPU clear-key checks of DCC/CMASK metadata.
-	BufferUploadBytes,
-	BufferDownloadBytes,
-	BufferEvictions,
+	DisplayReadBytes, // display buffers the presenter read itself (not through an import)
 	// Presentation.
 	FlipsRequested,
 	FlipsRejected, // Guest flip queue was full.
@@ -55,12 +37,9 @@ enum class Counter {
 	Count
 };
 
-enum class Peak { ShaderCompileNs, PipelineCreateNs, Count };
-
 namespace Detail {
 inline std::atomic<bool>     g_enabled {false};
 inline std::atomic<uint64_t> g_counters[static_cast<int>(Counter::Count)] {};
-inline std::atomic<uint64_t> g_peaks[static_cast<int>(Peak::Count)] {};
 } // namespace Detail
 
 [[nodiscard]] inline bool Enabled() noexcept {
@@ -81,8 +60,8 @@ inline void Add(Counter counter, uint64_t value = 1) noexcept {
 class ScopedTimer final {
 public:
 	explicit ScopedTimer(Counter duration): ScopedTimer(Counter::Count, duration) {}
-	ScopedTimer(Counter count, Counter duration, Peak peak = Peak::Count)
-	    : m_count(count), m_duration(duration), m_peak(peak),
+	ScopedTimer(Counter count, Counter duration)
+	    : m_count(count), m_duration(duration),
 	      m_start(Enabled() ? std::chrono::steady_clock::now()
 	                        : std::chrono::steady_clock::time_point {}) {}
 	~ScopedTimer() {
@@ -97,13 +76,6 @@ public:
 			Add(m_count);
 		}
 		Add(m_duration, elapsed);
-		if (m_peak != Peak::Count) {
-			auto& peak     = Detail::g_peaks[static_cast<int>(m_peak)];
-			auto  previous = peak.load(std::memory_order_relaxed);
-			while (previous < elapsed &&
-			       !peak.compare_exchange_weak(previous, elapsed, std::memory_order_relaxed)) {
-			}
-		}
 	}
 	ScopedTimer(const ScopedTimer&)            = delete;
 	ScopedTimer& operator=(const ScopedTimer&) = delete;
@@ -111,16 +83,11 @@ public:
 private:
 	Counter                               m_count;
 	Counter                               m_duration;
-	Peak                                  m_peak;
 	std::chrono::steady_clock::time_point m_start;
 };
 
 [[nodiscard]] inline uint64_t Get(Counter counter) noexcept {
 	return Detail::g_counters[static_cast<int>(counter)].load(std::memory_order_relaxed);
-}
-
-[[nodiscard]] inline uint64_t Get(Peak peak) noexcept {
-	return Detail::g_peaks[static_cast<int>(peak)].load(std::memory_order_relaxed);
 }
 
 } // namespace Common::DebugCounters

@@ -37,7 +37,6 @@ function(kyty_pgo)
 	list(FILTER sources INCLUDE REGEX "\\.cpp$")
 	if(KYTY_PGO_SCOPE STREQUAL "GRAPHICS")
 		list(FILTER sources INCLUDE REGEX "/src/graphics/")
-		list(FILTER sources EXCLUDE REGEX "/src/graphics/shader/") # (the recompiler: at a game's start)
 	endif()
 	# A function of one file is known by its file's path: from the source folder on, so that a profile fits in every checkout.
 	string(REGEX MATCHALL "/" slashes "${CMAKE_CURRENT_SOURCE_DIR}/")

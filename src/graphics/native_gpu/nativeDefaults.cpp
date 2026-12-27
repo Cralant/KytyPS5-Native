@@ -1,25 +1,21 @@
+#include "graphics/native_gpu/nativeOnly.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/renderNode.h"
 #include "libs/dialog.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <utility>
 
-#if defined(__linux__)
 #include <sys/utsname.h>
 #include <unistd.h>
-#endif
 
 namespace Libs::Graphics::NativeGpu {
 
-// Native mode is the default on the PS5's APU: the BC-250 (PCI 1002:13fe) and a PS5 running Linux
-// (1002:13da or 1002:13fc). It sets KYTY_NATIVE_GPU_GEM and KYTY_NATIVE_GPU_PRIMARY unless they are
-// set already; KYTY_NATIVE_GPU=0 keeps Kyty's Vulkan path. Runs first in main, before guest memory is
-// set up.
 namespace {
 
-#if defined(__linux__)
 std::string ReadLine(const std::string& path) {
 	std::string line;
 	if (std::FILE* f = std::fopen(path.c_str(), "r"); f != nullptr) {
@@ -63,16 +59,12 @@ bool PrintSystem(const std::string& device_dir, bool bc250) {
 	             recommended ? "recommended" : "NOT the recommended one");
 	return recommended;
 }
-#endif
 
 } // namespace
 
-// Native mode is the default on the PS5's APU: the BC-250 (PCI 1002:13fe) and a PS5 running Linux
-// (1002:13da or 1002:13fc). It sets KYTY_NATIVE_GPU_GEM and KYTY_NATIVE_GPU_PRIMARY unless they are
-// set already; KYTY_NATIVE_GPU=0 keeps Kyty's Vulkan path. Runs first in main, before guest memory is
-// set up.
+// A title's GPU work runs on the PS5's APU alone, submitted to amdgpu as it is: the BC-250 (PCI 1002:13fe) and a PS5
+// running Linux (1002:13da or 1002:13fc). Anything else ends here, with the reason. Runs before guest memory is set up.
 void ApplyNativeDefaults() {
-#if defined(__linux__)
 	for (int card = 0; card < 16; card++) {
 		const std::string dir    = "/sys/class/drm/card" + std::to_string(card) + "/device/";
 		const uint32_t    device = ReadSysfsHex(dir + "device");
@@ -85,20 +77,24 @@ void ApplyNativeDefaults() {
 			    "The kernel's amdgpu options, GTT size or VRAM share differ from the recommended ones: expect lower performance "
 			    "or hangs.\nApply the recommended settings from the README (Requirements) and reboot.");
 		}
-		const char* name = device == kBc250DeviceId ? "BC-250" : "PS5";
-		if (const char* v = std::getenv("KYTY_NATIVE_GPU"); v != nullptr && v[0] == '0') {
-			std::fprintf(stderr, "native GPU: %s (1002:%04x), native mode off (KYTY_NATIVE_GPU=0)\n", name, device);
-			return;
+		// The ways to Kyty's Vulkan renderer, which is gone: said once, so that an old settings file does not mislead.
+		for (const auto& [name, off]: {std::pair {"KYTY_NATIVE_GPU", "0"}, {"KYTY_NATIVE_GPU_GEM", "0"}, {"KYTY_NATIVE_GPU_PRIMARY", "0"},
+		                               {"KYTY_NATIVE_GPU_ACB", "0"}, {"KYTY_NATIVE_GPU_ACB", "dry"}, {"KYTY_NATIVE_GPU_ON_HANG", "disable"},
+		                               {"KYTY_PRESENT_DIRECT_DETILE", "0"}}) {
+			if (const char* v = std::getenv(name); v != nullptr && std::strcmp(v, off) == 0) {
+				std::fprintf(stderr, "native GPU: %s=%s has no effect: there is no Vulkan renderer to go back to\n", name, v);
+			}
 		}
-		setenv("KYTY_NATIVE_GPU_GEM", "1", 0);
-		setenv("KYTY_NATIVE_GPU_PRIMARY", "1", 0);
+		setenv("KYTY_NATIVE_GPU_GEM", "1", 1);
+		setenv("KYTY_NATIVE_GPU_PRIMARY", "1", 1);
 		// The validated gfx1013 replacements target BC-250. A PS5 keeps its
-		// native PS5 ISA; other devices require an explicit opt-in.
+		// native PS5 ISA.
 		setenv("KYTY_NATIVE_GPU_INTEGER_PATCH", device == kBc250DeviceId ? "1" : "0", 0);
-		std::fprintf(stderr, "native GPU: %s (1002:%04x), native mode on (KYTY_NATIVE_GPU=0 turns it off)\n", name, device);
+		std::fprintf(stderr, "native GPU: %s (1002:%04x)\n", device == kBc250DeviceId ? "BC-250" : "PS5", device);
 		return;
 	}
-#endif
+	EndWithReason(kExitNativeStart, "This computer cannot run the game", "Kyty needs the PS5's chip: a BC-250, or a PS5 running Linux",
+	              "No such GPU was found (PCI 1002:13fe, 1002:13da, 1002:13fc).");
 }
 
 } // namespace Libs::Graphics::NativeGpu

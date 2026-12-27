@@ -12,11 +12,6 @@
 
 namespace Libs::Graphics {
 
-// KYTY_PRESENT_DIRECT_DETILE (on in native primary mode, =0 turns it off): the presenter takes a display buffer through
-// DisplaySource. Off, it goes through a mirror copy and an image of the Vulkan renderer's texture cache first, two more
-// full-screen passes on the graphics queue.
-bool PresentDirectDetile();
-
 // Linear pixels of a display buffer: tiler scratch, or the source itself when its layout is linear. To be consumed by
 // the next command of the command buffer it was made in.
 struct DisplayUpload {

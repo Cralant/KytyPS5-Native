@@ -7214,19 +7214,13 @@ public:
 	}
 
 	// A GPU failure seen on the submit side (with m_mutex held): a ring timeout, a fence amdgpu reset, a submission it
-	// refused after a reset. KYTY_NATIVE_GPU_ON_HANG=exit (the default) ends the title as the PS5 kernel does: nothing
+	// refused after a reset. The title ends as on the PS5: nothing
 	// more is translated or submitted, and a thread of its own stops the title's GPU work (StopGpu, Watch mode) and ends
 	// the process with KYTY_NATIVE_GPU_WATCH_EXIT_CODE, instead of the native path turning itself off and the process
 	// lingering with KFD queues and the relay still running. The thread, because StopGpu wants m_mutex, which this
 	// caller holds. Once per process, shared with the watchdog: whoever comes second only stops submitting. `err`: the
-	// fence's -errno, 0 for a timeout. =disable keeps the old Disable().
+	// fence's -errno, 0 for a timeout.
 	void OnGpuFailureLocked(const char* why, int err, bool refused = false) {
-		if (!m_on_hang_exit) {
-			if (!m_disabled) {
-				Disable(why);
-			}
-			return;
-		}
 		m_disabled = true;
 		m_active.store(false, std::memory_order_release);
 		if (m_failure_taken.exchange(true)) {
@@ -7251,17 +7245,14 @@ public:
 
 	// Work the native path could not hand over while the GPU is well: a submission amdgpu refused for another reason than
 	// a hang or a reset (no memory, a bad buffer list), a segment that fails the packet check (with m_mutex held). What
-	// the lost work would have written never comes, so the title cannot go on: it ends as on a GPU failure. Where
-	// Kyty's Vulkan renderer may take over (NativeOnly) the native path turns itself off as before.
+	// the lost work would have written never comes, so the title cannot go on: it ends as on a GPU failure.
 	void OnRefusedLocked(const char* why, int err) {
 		if (m_stopping.load(std::memory_order_acquire)) {
 			// The title is being left already (exit, restart, exec): that keeps its own exit code.
 			m_disabled = true;
 			m_active.store(false, std::memory_order_release);
-		} else if (NativeOnly()) {
-			OnGpuFailureLocked(why, err, true);
 		} else {
-			Disable(why);
+			OnGpuFailureLocked(why, err, true);
 		}
 	}
 
@@ -7613,8 +7604,6 @@ public:
 	// such wave that never ends: T1, then L2), refuse (one submission is not made, as if amdgpu had no memory for it:
 	// OnRefusedLocked).
 	// Hang survival's switches, read once at Init (after the submitter's mode is known):
-	//   KYTY_NATIVE_GPU_ON_HANG           exit (default) | disable: a GPU failure on the submit side ends the title
-	//                                     (OnGpuFailureLocked) or turns the native path off as before
 	//   KYTY_NATIVE_GPU_WATCH             1 (default, async submission only) | log (detect and log, never stop) | 0
 	//   KYTY_NATIVE_GPU_WATCH_POLL_MS     20
 	//   KYTY_NATIVE_GPU_WATCH_GFX_MS      T1, clamp(0.3 x amdgpu's gfx lockup_timeout, 500, 1500)
@@ -7642,7 +7631,6 @@ public:
 			const char* v = std::getenv(name);
 			return v != nullptr && v[0] != '\0' ? std::strtod(v, nullptr) : def;
 		};
-		m_on_hang_exit = !EnvIs("KYTY_NATIVE_GPU_ON_HANG", "disable");
 		std::string lockup;
 		if (std::FILE* f = std::fopen("/sys/module/amdgpu/parameters/lockup_timeout", "re"); f != nullptr) {
 			char line[128] = {};
@@ -7667,7 +7655,7 @@ public:
 		m_stream_max_s        = ms("KYTY_NATIVE_GPU_STREAM_MAX_MS", WatchConfig::DefaultStreamMaxMs(m_watch_cfg.t_gfx_ms)) * 1e-3;
 		Loader::SystemContentParamSfoGetString("TITLE_ID", &m_title_id);
 		const char* w = std::getenv("KYTY_NATIVE_GPU_WATCH");
-		m_watch_mode  = !m_on_hang_exit || !m_submitter->Async()       ? WatchMode::Off
+		m_watch_mode  = !m_submitter->Async()       ? WatchMode::Off
 		                : w != nullptr && std::strcmp(w, "0") == 0     ? WatchMode::Reset
 		                : w != nullptr && std::strcmp(w, "log") == 0 ? WatchMode::Log
 		                                                             : WatchMode::On;
@@ -7677,7 +7665,7 @@ public:
 		std::fprintf(stderr,
 		             "native watch: amdgpu gfx timeout %lld ms; on a GPU failure %s; watchdog %s (stall %.0f ms, stream park %.0f ms, margin "
 		             "%.0f ms, faults %s, wave kill %s); stream heads end after %.0f ms\n",
-		             static_cast<long long>(m_watch_cfg.t_gfx_ms), m_on_hang_exit ? "the title stops and exits" : "the native path turns off",
+		             static_cast<long long>(m_watch_cfg.t_gfx_ms), "the title stops and exits",
 		             !m_submitter->Async()              ? "off (synchronous submission)"
 		             : m_watch_mode == WatchMode::Off   ? "off"
 		             : m_watch_mode == WatchMode::Reset ? "on amdgpu resets only"
@@ -9417,13 +9405,13 @@ private:
 		Init();
 		m_initialized = true;
 		m_started.store(true, std::memory_order_release);
-		if (!m_enabled && NativeOnly()) {
+		if (!m_enabled && EnvOn("KYTY_NATIVE_GPU_PRIMARY")) {
 			EndNativeStart(m_start_error);
 		}
 	}
 
 	void Init() {
-		if (!EnvOn("KYTY_NATIVE_GPU_SHADOW") && !EnvOn("KYTY_NATIVE_GPU_PRIMARY")) {
+		if (!EnvOn("KYTY_NATIVE_GPU_PRIMARY")) {
 			return;
 		}
 		m_translator.SeedPs5Defaults();
@@ -9826,16 +9814,9 @@ private:
 			std::fprintf(stderr, "native shadow: looking for references to [0x%llx, +0x%llx)\n",
 			             static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size));
 		}
-		if (const char* acb = std::getenv("KYTY_NATIVE_GPU_ACB"); acb == nullptr ? EnvOn("KYTY_NATIVE_GPU_PRIMARY")
-		                                                                       : (acb[0] != '\0' && acb[0] != '0')) {
-			m_acb_mode = acb != nullptr && std::strcmp(acb, "dry") == 0 ? AcbMode::Dry : AcbMode::On;
-			const char* where = "run natively on the gfx ring";
-			if (m_acb_mode != AcbMode::Dry && EnvOn("KYTY_NATIVE_GPU_ACB_RINGS")) {
-				where = "run natively, on compute rings when native labels are on";
-			}
-			std::fprintf(stderr, "native shadow: async compute buffers %s\n",
-			             m_acb_mode == AcbMode::Dry ? "translated only (dry run)" : where);
-		}
+		m_acb_mode = AcbMode::On;
+		std::fprintf(stderr, "native shadow: async compute buffers run natively%s\n",
+		             EnvOn("KYTY_NATIVE_GPU_ACB_RINGS") ? ", on compute rings when native labels are on" : " on the gfx ring");
 		if (const char* depth = std::getenv("KYTY_NATIVE_GPU_DEPTH"); depth != nullptr) {
 			const bool hiz_off  = std::strcmp(depth, "hiz_off") == 0;
 			const bool no_htile = std::strcmp(depth, "no_htile") == 0;
@@ -9863,28 +9844,6 @@ private:
 #else
 		std::fprintf(stderr, "native shadow: not supported on this platform; staying off.\n");
 #endif
-	}
-
-	void Disable(const char* reason) {
-		DumpStreamJournal();
-		m_disabled = true;
-		m_active.store(false, std::memory_order_release);
-#if KYTY_GEM_BACKING_SUPPORTED
-		// The pipeline's completion thread may still wait on submissions of this submitter.
-		if (m_submitter != nullptr && !m_submitter->Async()) {
-			delete m_submitter;
-			m_submitter = nullptr;
-		}
-#endif
-		std::fprintf(stderr,
-		             "native shadow: disabled (%s) after %llu completed frames, avg %.2f ms, "
-		             "%u v_dot2c_f32_f16 sites in %u shaders\n",
-		             reason, static_cast<unsigned long long>(m_completed),
-		             m_completed > 0 ? m_gpu_ms_total / static_cast<double>(m_completed) : 0.0,
-		             m_dot2c_sites, m_shaders_scanned);
-		if (m_audit) {
-			PrintAudit("disabled", true, true);
-		}
 	}
 
 	void DetectShaders(const std::vector<uint64_t>& addrs) {
@@ -10664,7 +10623,7 @@ private:
 	// A stop ends a stream's chain without m_mutex (EndStreamForStop); this keeps the worker's publishing out meanwhile.
 	std::atomic_flag      m_stream_pub = ATOMIC_FLAG_INIT;
 	// Hang survival (WatchLoop, OnGpuFailureLocked, StopAndExit).
-	// Off: no thread (KYTY_NATIVE_GPU_ON_HANG=disable, or synchronous submission). Reset: KYTY_NATIVE_GPU_WATCH=0, only
+	// Off: no thread (synchronous submission). Reset: KYTY_NATIVE_GPU_WATCH=0, only
 	// amdgpu's reset of our job is acted on (part C: the title stops and exits instead of lingering), no stall or fault
 	// is. Log: stalls and faults logged ("would stop"), a reset acted on. On: everything acted on.
 	enum class WatchMode { Off, Reset, Log, On };
@@ -10692,7 +10651,6 @@ private:
 	bool                  m_watch_sqkill_kfd = false; // KYTY_NATIVE_GPU_WATCH_SQKILL_KFD=1
 	bool                  m_watch_hook       = false;
 	int                   m_watch_exit_code  = 70;
-	bool                  m_on_hang_exit     = true;
 	std::atomic<bool>     m_failure_taken {false}; // the watchdog or the submit side is ending the title
 	std::atomic<double>   m_watch_last_progress_ms {0.0};
 	std::atomic<uint32_t> m_watch_fault_status {0};
@@ -14238,8 +14196,8 @@ bool ShadowSetGfxInFence(int sync_file) {
 
 bool ShadowDmabufPieces(uint64_t vaddr, uint64_t size, std::vector<NativeDmabufPiece>& out) {
 	static const bool on = !EnvOn("KYTY_NATIVE_GPU_NO_ZERO_COPY");
-	// (With NativeOnly also before the native path has started and after it has ended: the buffers are there all the time.)
-	return on && (NativeOnly() || PrimaryRendering()) && Shadow::Instance().DmabufPieces(vaddr, size, out);
+	// Also before the native path has started and after it has ended: the buffers are there all the time.
+	return on && Shadow::Instance().DmabufPieces(vaddr, size, out);
 }
 
 bool ShadowDisplayWithoutDcc(uint64_t addr, uint64_t size) {
@@ -14675,24 +14633,12 @@ void ShadowStopGpu(const char* why) {
 	Shadow::Instance().StopGpu(why);
 }
 
-bool NativeOwnsGraphics() {
-	return NativeOnly() || PrimaryRendering();
-}
-
-bool NativeOwnsCompute() {
-	return NativeAsyncCompute() || (NativeOnly() && Shadow::Instance().AcbsAreNative());
-}
-
 bool NativeAsyncCompute() {
 	return PrimaryRendering() && Shadow::Instance().NativeAcb();
 }
 
 namespace {
 
-std::atomic<bool>& ShowNative() {
-	static std::atomic<bool> show {EnvOn("KYTY_NATIVE_GPU_SHOW")};
-	return show;
-}
 
 } // namespace
 
@@ -15525,14 +15471,7 @@ bool PrimaryRendering() {
 }
 
 bool ShadowShowsNativeFrames() {
-	return (ShowNative().load(std::memory_order_relaxed) || PrimaryRendering()) &&
-	       Shadow::Instance().Active();
-}
-
-void ShadowToggleNativeFrames() {
-	const bool now = !ShowNative().load(std::memory_order_relaxed);
-	ShowNative().store(now, std::memory_order_relaxed);
-	std::fprintf(stderr, "native shadow: showing %s frames\n", now ? "NATIVE" : "Vulkan");
+	return PrimaryRendering() && Shadow::Instance().Active();
 }
 
 namespace {
@@ -15595,8 +15534,7 @@ uint32_t ColorFormatBytes(uint32_t info) {
 // For each color target bound since the last dump: guest memory as the native path left it, then
 // after Kyty's Vulkan copy is written back over it. Differing targets are written out; a summary of
 // all of them goes to flip_<n>.rts.txt, so the first target whose contents diverge can be found.
-void DumpRenderTargets(const char* dir, unsigned long long flip,
-                       const std::function<uint32_t(uint64_t, uint64_t)>& download_region) {
+void DumpRenderTargets(const char* dir, unsigned long long flip) {
 	auto       targets = Shadow::Instance().TakeFrameTargets();
 	char       path[512];
 	std::snprintf(path, sizeof(path), "%s/flip_%llu.rts.txt", dir, flip);
@@ -15604,38 +15542,21 @@ void DumpRenderTargets(const char* dir, unsigned long long flip,
 	if (summary == nullptr) {
 		return;
 	}
-	std::fprintf(summary, "# addr width height format swizzle draws bytes vulkan_images differing_bytes\n");
+	std::fprintf(summary, "# addr width height format swizzle draws bytes\n");
 	for (const auto& t: targets) {
 		const uint32_t bpp = ColorFormatBytes(t.info);
 		// The surface itself, padded to whole 64 KiB swizzle blocks.
 		const uint64_t want = bpp != 0 ? (static_cast<uint64_t>(t.width) * t.height * bpp + 0xffffu) & ~0xffffull
 		                               : std::min<uint64_t>(t.size, 64ull << 20u);
-		std::vector<uint8_t> native(want), vulkan(want);
+		std::vector<uint8_t> native(want);
 		const uint64_t       got = Shadow::Instance().ReadGuest(t.addr, native.data(), want);
 		if (got == 0) {
 			continue;
 		}
-		const uint32_t images = download_region ? download_region(t.addr, got) : 0;
-		Shadow::Instance().ReadGuest(t.addr, vulkan.data(), got);
-		uint64_t differing = 0;
-		for (uint64_t i = 0; i < got; i++) {
-			differing += native[i] != vulkan[i] ? 1u : 0u;
-		}
-		std::fprintf(summary, "0x%llx %u %u %u 0x%x %u %llu %u %llu\n", static_cast<unsigned long long>(t.addr),
-		             t.width, t.height, (t.info >> 2u) & 0x1fu, t.attrib3 & 0x1fu, t.draws,
-		             static_cast<unsigned long long>(got), images, static_cast<unsigned long long>(differing));
-		if (!download_region) { // primary mode: nothing to compare with, keep every native target
-			std::snprintf(path, sizeof(path), "%s/flip_%llu.rt_%llx.native.raw", dir, flip,
-			              static_cast<unsigned long long>(t.addr));
-			WriteFile(path, native.data(), got);
-		} else if (differing != 0) {
-			std::snprintf(path, sizeof(path), "%s/flip_%llu.rt_%llx.native.raw", dir, flip,
-			              static_cast<unsigned long long>(t.addr));
-			WriteFile(path, native.data(), got);
-			std::snprintf(path, sizeof(path), "%s/flip_%llu.rt_%llx.vulkan.raw", dir, flip,
-			              static_cast<unsigned long long>(t.addr));
-			WriteFile(path, vulkan.data(), got);
-		}
+		std::fprintf(summary, "0x%llx %u %u %u 0x%x %u %llu\n", static_cast<unsigned long long>(t.addr), t.width, t.height,
+		             (t.info >> 2u) & 0x1fu, t.attrib3 & 0x1fu, t.draws, static_cast<unsigned long long>(got));
+		std::snprintf(path, sizeof(path), "%s/flip_%llu.rt_%llx.native.raw", dir, flip, static_cast<unsigned long long>(t.addr));
+		WriteFile(path, native.data(), got);
 	}
 	std::fclose(summary);
 }
@@ -15643,8 +15564,7 @@ void DumpRenderTargets(const char* dir, unsigned long long flip,
 } // namespace
 
 void ShadowOnFlip(uint64_t address, uint64_t size, uint32_t width, uint32_t height,
-                  uint32_t bytes_per_pixel, uint32_t pixel_format, uint32_t tile_mode, uint32_t flip_ctx,
-                  const std::function<uint32_t(uint64_t, uint64_t)>& download_region) {
+                  uint32_t bytes_per_pixel, uint32_t pixel_format, uint32_t tile_mode, uint32_t flip_ctx) {
 	NativePassCapture::NoteFlip(6); // (every displayed flip, whatever path requested it)
 	NativeTimestampLog::NoteFlip();  // KYTY_NATIVE_GPU_TS_LOG (diagnostic)
 	static std::atomic<uint64_t> flips {0};
@@ -15701,18 +15621,8 @@ void ShadowOnFlip(uint64_t address, uint64_t size, uint32_t width, uint32_t heig
 	// The native result first: it is what guest memory holds right now.
 	std::snprintf(path, sizeof(path), "%s/flip_%llu.native.raw", dir, flip);
 	WriteFile(path, reinterpret_cast<const void*>(address), size);
-	// Then Kyty's Vulkan rendering of the same DCBs, written back over the same guest bytes.
-	uint32_t vulkan_images = 0;
-	if (!PrimaryRendering() && download_region) {
-		vulkan_images = download_region(address, size);
-		if (vulkan_images > 0) {
-			std::snprintf(path, sizeof(path), "%s/flip_%llu.vulkan.raw", dir, flip);
-			WriteFile(path, reinterpret_cast<const void*>(address), size);
-		}
-		DumpRenderTargets(dir, flip, download_region);
-	} else if (const char* rts = std::getenv("KYTY_NATIVE_GPU_DUMP_RTS");
-	           PrimaryRendering() && (rts != nullptr ? rts[0] != '0' : on_demand)) { // =0: the presented surface alone
-		DumpRenderTargets(dir, flip, nullptr);
+	if (const char* rts = std::getenv("KYTY_NATIVE_GPU_DUMP_RTS"); rts != nullptr ? rts[0] != '0' : on_demand) { // =0: the presented surface alone
+		DumpRenderTargets(dir, flip);
 	}
 	// KYTY_NATIVE_GPU_DUMP_RANGES=0xADDR:0xSIZE[,...]: guest ranges saved next to the flip, e.g. a
 	// game's intermediate targets when the presented surface stays empty.
@@ -15841,14 +15751,13 @@ void ShadowOnFlip(uint64_t address, uint64_t size, uint32_t width, uint32_t heig
 	if (std::FILE* f = std::fopen(path, "w"); f != nullptr) {
 		std::fprintf(f,
 		             "address 0x%llx\nsize %llu\nwidth %u\nheight %u\nbytes_per_pixel %u\n"
-		             "pixel_format %u\ntile_mode 0x%x\nvulkan_images %u\nctx 0x%x\nframe %llu\n",
+		             "pixel_format %u\ntile_mode 0x%x\nctx 0x%x\nframe %llu\n",
 		             static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
-		             width, height, bytes_per_pixel, pixel_format, tile_mode, vulkan_images, flip_ctx,
+		             width, height, bytes_per_pixel, pixel_format, tile_mode, flip_ctx,
 		             static_cast<unsigned long long>(g_frame_of_ctx[flip_ctx & 0xffu].load(std::memory_order_relaxed)));
 		std::fclose(f);
 	}
-	std::fprintf(stderr, "native shadow: dumped flip %llu (%ux%u) native%s to %s\n", flip, width,
-	             height, vulkan_images > 0 ? " + vulkan" : "", dir);
+	std::fprintf(stderr, "native shadow: dumped flip %llu (%ux%u) to %s\n", flip, width, height, dir);
 }
 
 } // namespace Libs::Graphics::NativeGpu

@@ -10,21 +10,11 @@
 #include "kernel/memory.h"
 
 #include <bit>
-#include <cstdlib>
 #include <sys/stat.h>
 #include <tuple>
 #include <unistd.h>
 
 namespace Libs::Graphics {
-
-bool PresentDirectDetile() {
-	static const bool on = [] {
-		const char* native = std::getenv("KYTY_NATIVE_GPU_PRIMARY");
-		const char* v      = std::getenv("KYTY_PRESENT_DIRECT_DETILE");
-		return native != nullptr && native[0] != '\0' && native[0] != '0' && !(v != nullptr && v[0] == '0');
-	}();
-	return on;
-}
 
 DisplaySource::DisplaySource(GraphicContext& graphics, CommandScheduler& scheduler)
     : m_graphics(graphics), m_scheduler(scheduler), m_params(graphics, scheduler, MemoryUsage::Stream, 64 * 1024) {}
@@ -76,7 +66,7 @@ bool DisplaySource::Detile(const ImageInfo& info, DisplayUpload* out) {
 		copy.bufferOffset += linear.offset;
 	}
 	*out = {linear.buffer, linear.offset, linear.size, std::move(copies)};
-	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::DisplayReadBytes, linear.size);
 	return true;
 }
 
@@ -109,7 +99,6 @@ std::pair<vk::Buffer, uint64_t> DisplaySource::FromNative(uint64_t vaddr, uint64
 		DropLater(m_mirror);
 		m_mirror = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, Common::AlignUp(size, 1024 * 1024));
 	}
-	m_scheduler.EndRendering();
 	const auto               command = m_scheduler.Current().Handle();
 	vk::BufferMemoryBarrier2 barrier {};
 	barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
