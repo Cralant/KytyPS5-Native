@@ -48,13 +48,15 @@ bool Title::SlowReads() const {
 }
 
 Titles::WrittenSize& Title::Written() const {
-	return written_.Get([this] {
-		if (!switches_.title.written_size) return Titles::WrittenSize({});
-		const auto& p       = Profile();
-		const auto  sizes   = emulator_.mode_sizes(p.taa && p.last_pass, Plan().applied);
-		const auto& written = sizes.levels;
+	if (const auto there = written_.There()) return *there;
+	if (!switches_.title.written_size) return written_.Get([] { return Titles::WrittenSize({}); });
+	const auto& p     = Profile();
+	const auto  sizes = emulator_.mode_sizes(p.taa && p.last_pass, Plan().applied);
+	if (!sizes) return no_size_yet_;
+	return written_.Get([&sizes] {
+		const auto& written = sizes->levels;
 		LogJson("{\"event\":\"rr_composite\",\"level\":%d,\"render\":[%d,%d],\"cinematic_level\":%d,\"cinematic\":[%d,%d],\"why\":\"%s\"}", written.first,
-		        sizes.width, sizes.height, written.second, sizes.cinematic_width, sizes.cinematic_height, written.why);
+		        sizes->width, sizes->height, written.second, sizes->cinematic_width, sizes->cinematic_height, written.why);
 		return Titles::WrittenSize(written);
 	});
 }

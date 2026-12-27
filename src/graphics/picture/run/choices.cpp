@@ -64,7 +64,10 @@ Control::Start Choices::LoadNow() {
 	Control::LogStart(start, Now());
 	return start;
 }
+// The size that the loader writes into the game's mode table is one of the choices. Before it is there nothing is chosen: the menu and the status line ask that early,
+// the game's passes come later.
 void Choices::Load() {
+	if (!title_.SizesKnown()) return;
 	(void)start_.Get([this] { return LoadNow(); });
 }
 // A TAA is seen only once the game draws in 3D. Its profile is for this title and version (the run script chose it), so the settings are there from

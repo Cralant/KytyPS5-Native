@@ -13,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -119,10 +120,12 @@ long AvailableMiB() { return ReadSystemMemory(false).available; }
 namespace {
 using Env = std::vector<std::pair<const char*, std::string>>;
 
+std::optional<Run::Emulator::ModeSizes> g_mode_sizes {std::in_place}; // what the loader wrote; none: it has not got there yet
+
 constexpr Run::Emulator kEmulator {
     .title_id            = [] { return std::string(g_title); },
     .pro_mode            = [] { return false; },
-    .mode_sizes          = [](bool, bool) { return Run::Emulator::ModeSizes {}; },
+    .mode_sizes          = [](bool, bool) { return g_mode_sizes; },
     .pssr_session        = [] { return Adapters::Pssr::BaseSession {.on = g_pssr.load()}; },
     .pssr_largest_render = [] { return Size {}; },
     .pssr_undecided      = [] { return false; },
@@ -897,6 +900,22 @@ PICTURE_TEST(RunTellsOfAnUnknownHud) {
 		run.changes.SetFrameGen(FrameGenMode::Off);
 		CHECK(run.hud.Miss() == HudMiss::None);
 	}
+}
+
+// The menu asks what is chosen before the loader has written the render size into the game's mode table. The answer of then is not the one that stays.
+PICTURE_TEST(RunWaitsForTheWrittenSize) {
+	const Env env = {{"KYTY_UPSCALER_PROFILE", std::string(KYTY_TITLE_PROFILES) + "/PPSA01341-01.007.000-d499226cdc4b.json"}, {"KYTY_RENDER_PRESET_PATCH", ""},
+	                 {"KYTY_UPSCALE_PRESET", ""}, {"KYTY_UPSCALE_OUTPUT", "1080"}, {"KYTY_UPSCALER_RR_COMPOSITE", "1"}, {"KYTY_UPSCALER", "fsr3"}};
+	g_mode_sizes = std::nullopt;
+	auto& run    = NewRun(env, "PPSA01341");
+	CHECK(run.choices.Offered() && !run.title.SizesKnown() && !run.title.SizedAtStart() && run.choices.Now().upscaler == UpscalerKind::Game);
+	(void)run.notices.Line();
+	g_mode_sizes = Run::Emulator::ModeSizes {.levels = {.first = 20}, .width = 1280, .height = 720};
+	CHECK(run.choices.Offered() && run.title.SizesKnown() && run.title.SizedAtStart());
+	CHECK(run.choices.Now().upscaler == UpscalerKind::Fsr3 && run.choices.Now().level == 20 && run.choices.UpscalesAtLastPass());
+	CHECK(run.choices.LinesWith(run.choices.Now()) == 1080);
+	g_mode_sizes.emplace();
+	CHECK(run.title.Written().Now() == 20); // (written once a start)
 }
 
 // PPSA01341 at its default: the TAA writes 1440 lines, which the game's last pass stretches, and the upscaler takes that TAA's place. What is asked for is what the

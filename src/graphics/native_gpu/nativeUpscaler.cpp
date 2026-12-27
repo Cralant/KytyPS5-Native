@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -82,9 +83,10 @@ Adapters::Pssr::BaseSession PssrSessionNow() {
 	return {.on = true, .own_render_size = Loader::PssrUnlock::DynamicInputs(), .output = {s->title->output_w, s->title->output_h},
 	        .render_size_ok = Loader::PssrUnlock::SessionRenderSizeOk};
 }
-Emulator::ModeSizes ModeSizes(bool last_pass, bool start_plan) {
+std::optional<Emulator::ModeSizes> ModeSizes(bool last_pass, bool start_plan) {
 	const auto table = Loader::RenderModeTable::State();
-	return {Titles::LevelsWritten(last_pass, start_plan, table), table.width, table.height, table.cin_width, table.cin_height};
+	if (!table.decided) return std::nullopt;
+	return Emulator::ModeSizes {Titles::LevelsWritten(last_pass, start_plan, table), table.width, table.height, table.cin_width, table.cin_height};
 }
 } // namespace
 
