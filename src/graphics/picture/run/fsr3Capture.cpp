@@ -49,15 +49,25 @@ void Frames::CheckCode() {
 	title_.RunsCode(ours ? Title::Code::Profiled : Title::Code::Other);
 }
 
-// The controller has shown the best its mode allows: a row that is a share of it takes its level now. The level in use from here on.
+// The controller has shown the best its mode allows: a row that is a share of it takes its level now. Under an upscaler of Kyty's only where the player has asked: held
+// at that lower level the game would never show that a later mode allows more again, and nothing looks (Changes::FindBestAgain); it goes below the level by itself.
+// The level in use from here on.
 int Frames::BestSizeFound(const Titles::ResolutionTable::Best& best) {
-	const bool up    = Upscale::IsUp(upscaler_.Session().Now());
-	auto       facts = choices_.Facts();
+	auto facts       = choices_.Facts();
 	facts.best_level = best.level;
 	bool             applied = false;
 	Control::Choices now;
+	// An upscaler that runs is laid out for the level before: it starts again (as in Changes::ApplyNow, asked for before the level is stored and after).
+	const auto stop_old = [&](const Control::Choices& c, bool other_level) {
+		if (Upscale::StopNeeded(upscaler_.Session().Now(), other_level && c.upscaler != Control::UpscalerKind::Game)) upscaler_.AskStop();
+	};
+	const auto before = choices_.Now();
+	const auto next_of = [&](const Control::Choices& c) {
+		return best.asked || c.upscaler == Control::UpscalerKind::Game ? Control::AtBestLevel(c, facts) : std::nullopt;
+	};
+	stop_old(before, next_of(before).has_value());
 	choices_.Change([&](Control::Choices& c) { // (decided on what is chosen when it is stored: the menu may change it just now)
-		const auto next = Control::AtBestLevel(c, c.upscaler != Control::UpscalerKind::Game && up, facts);
+		const auto next = next_of(c);
 		applied         = next.has_value();
 		if (next) {
 			c.level  = next->level;
@@ -66,6 +76,7 @@ int Frames::BestSizeFound(const Titles::ResolutionTable::Best& best) {
 		now = c;
 	});
 	if (applied) upscaler_.BeginHistory();
+	stop_old(now, applied);
 	const auto size = Titles::LevelSize(now.level);
 	LogJson("{\"event\":\"render_resolution\",\"mode_best\":{\"height\":%u,\"index\":%d,\"level\":%d,\"steady\":%d},\"choice\":\"%s\","
 	        "\"level\":%d,\"size\":[%u,%u],\"applied\":%d}",

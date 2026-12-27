@@ -511,7 +511,7 @@ target_link_libraries(pad_haptics_tests common fmt::fmt SDL3::SDL3-static opus)
 target_include_directories(pad_haptics_tests PRIVATE ${inc_headers})
 
 # The Home menu's and Decky's Render resolution choice (loader/renderResolution.h, header only).
-add_executable(render_resolution_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RenderResolutionTests.cpp")
+add_executable(render_resolution_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RenderResolutionTests.cpp" src/loader/renderModeTable.cpp)
 target_link_libraries(render_resolution_tests nlohmann_json::nlohmann_json)
 target_include_directories(render_resolution_tests PRIVATE ${inc_headers})
 target_compile_definitions(render_resolution_tests PRIVATE KYTY_TITLE_PROFILES="${CMAKE_CURRENT_SOURCE_DIR}/beta/title-profiles")

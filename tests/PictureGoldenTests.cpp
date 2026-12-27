@@ -275,6 +275,41 @@ void Fsr3ScaleAtStart() {
 		}
 	});
 }
+// The same row chosen while an upscaler of Kyty's runs. Then the game's graphics mode allows less for a while: nothing is held at that, or the size would stay there.
+void Fsr3ScaleInPlay() {
+	Fsr3Game    g;
+	const auto& sizes = *Inside::Profile().render_sizes;
+	g.Start();
+	uint64_t   n      = 60;
+	const auto frames = [&](int count, int best, const char* what) {
+		Step(what, [&] {
+			for (int i = 0; i < count; i++) {
+				const int  held  = Peek<int32_t>(sizes.held);
+				const auto level = NU::LevelSize(held < 0 ? 10 : std::max(held, best));
+				if (level.first != g.render_w) g.Inputs(level.first, level.second);
+				g.render_w = level.first;
+				g.render_h = level.second;
+				NextFrame();
+				g.Record(++n);
+			}
+			const int now = NU::CurrentSettings().level;
+			Line("  held at %d, rendered at %u lines; the choice is level %d, of %u lines", Peek<int32_t>(sizes.held), g.render_h, now, NU::LevelSize(now).second);
+		});
+	};
+	const auto choose = [&](int percent) {
+		Step("the player's choice", [&] { NU::RenderResolutionSet(static_cast<int>(RenderResolution::Kind::Scale), percent, true); });
+	};
+	frames(3, 0, "three frames");
+	choose(100);
+	frames(12, 0, "all that the mode allows is found: 4K");
+	frames(40, 7, "a mode that allows 1656 lines");
+	frames(5, 0, "the former mode");
+	choose(75);
+	frames(12, 0, "three quarters of 4K");
+	frames(5, 7, "the lower mode");
+	choose(75);
+	frames(12, 7, "three quarters of 1656");
+}
 void Fsr3Guides() {
 	Fsr3Game g;
 	g.Start();
@@ -2130,6 +2165,7 @@ const std::vector<Case>& Cases() {
 		    {"fsr3_dump", "the same, and a dump", own_fsr3, With(o, With(chosen, {"KYTY_NATIVE_UPSCALER_DUMP_COUNT=1", "KYTY_NATIVE_UPSCALER_DUMP_EVERY=2"})), Fsr3Dump},
 		    {"fsr3_dynamic", "the same at the game's own dynamic resolution", own_fsr3, With(o, fsr3), Fsr3Accepted},
 		    {"fsr3_scale", "a Scale of the mode's best size, from the start", own_fsr3, With(o, With(fsr3, {"KYTY_RENDER_RESOLUTION=scale:75"})), Fsr3ScaleAtStart},
+		    {"fsr3_scale_in_play", "a Scale chosen while the upscaler runs, and graphics modes that allow less", own_fsr3, With(o, chosen), Fsr3ScaleInPlay},
 		    {"fsr3_guides", "with frame generation", own_fsr3, With(o, With(chosen, guides)), Fsr3Guides},
 		    {"fsr3_guides_only", "frame generation beside the game's FSR 3", own_fsr3, With(o, guides), Fsr3GuidesOnly},
 		    {"fsr3_guides_recycled", "more frames than guide sets", own_fsr3, With(o, guides), Fsr3GuidesRecycled},

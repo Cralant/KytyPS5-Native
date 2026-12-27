@@ -35,7 +35,7 @@ int OptionRoom::ShortBy(UpscalerKind upscaler, int need) const {
 }
 
 Sizes OptionRoom::Applied(int output) const {
-	return {mem_.staged.render_h, caps_.output_live ? Titles::TargetLines(true, output, caps_.output_h) : mem_.staged.output_h};
+	return {mem_.staged.render_h, caps_.OutputInPlay() ? Titles::TargetLines(true, output, caps_.output_h) : mem_.staged.output_h};
 }
 // What runs has its memory, whatever is left beside it, and keeps it unless it has to start again for larger images.
 bool OptionRoom::GoesOn(UpscalerKind upscaler, int output) const {
@@ -49,7 +49,7 @@ int OptionRoom::RowHeight() const {
 // that the sizes are known only where the render size is fixed by its row, and where the picture is not a packet's or that of a pass of the game's. None: not
 // known, or the title does not take that output.
 std::optional<int> OptionRoom::NeedWith(UpscalerKind upscaler, int output, int to, int from) const {
-	const bool this_start = (from == 0 || (render_.when == When::Apply && mem_.render_counts)) && (to == 0 || caps_.output_live);
+	const bool this_start = (from == 0 || (render_.when == When::Apply && mem_.render_counts)) && (to == 0 || caps_.OutputInPlay());
 	const int  lines      = to > 0 ? to : output;
 	Sizes      at         = Applied(lines);
 	if (!this_start) {

@@ -86,7 +86,7 @@ Adapters::Pssr::BaseSession PssrSessionNow() {
 std::optional<Emulator::ModeSizes> ModeSizes(bool last_pass, bool start_plan) {
 	const auto table = Loader::RenderModeTable::State();
 	if (!table.decided) return std::nullopt;
-	return Emulator::ModeSizes {Titles::LevelsWritten(last_pass, start_plan, table), table.width, table.height, table.cin_width, table.cin_height};
+	return Emulator::ModeSizes {Titles::LevelsWritten(last_pass, start_plan, table), table.width, table.height, table.cin_width, table.cin_height, table.live};
 }
 } // namespace
 
@@ -301,6 +301,8 @@ RenderResolutionInfo RenderResolutionState() {
 void RenderResolutionSet(int kind, int value, bool now) { g_run.changes.SetRenderSize({static_cast<RenderResolution::Kind>(kind), value}, now); }
 void RenderResolutionReprobe() { g_run.changes.FindBestAgain(); }
 int RenderSizeRestart() { return g_run.choices.RestartForSize(); }
+bool UpscalerCanChange() { return g_run.changes.CanChange(); }
+void ModeSizesChanged() { g_run.changes.FollowModeSizes(); }
 int Sharpen() { return kEmulator.sharpen_step(); }
 void SetSharpen(int step) { g_run.changes.SetSharpen(step); }
 int Despeckle() { return g_run.choices.Now().despeckle; }

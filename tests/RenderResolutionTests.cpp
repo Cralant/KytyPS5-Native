@@ -3,16 +3,22 @@
 #include "loader/liveRenderScale.h"
 #include "loader/renderDrsBounds.h"
 #include "loader/renderFixedTier.h"
+#include "loader/renderModeTable.h"
 #include "loader/renderResolution.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -24,6 +30,179 @@ void Check(bool condition, const char* text, int line) {
 	}
 }
 #define CHECK(x) Check((x), #x, __LINE__)
+
+// loader/renderModeTable.h: PPSA01341's render size in play. A stand-in for its image, with the bytes that are looked at, and for the frame's walk through it: the output
+// status call, the choice of the mode, the setter.
+struct ModeTableGame {
+	static constexpr uint64_t kObject = 0x2f0a988, kWants = 0x2f14870, kReturn = 0x90acb0;
+	std::vector<uint64_t>     image = std::vector<uint64_t>(0x2f15000 / 8);
+	std::vector<uint32_t>     object = std::vector<uint32_t>(64); // the display object: the mode at +0x3c, the count of builds at +0xa8
+	uint32_t                  width = 0, height = 0;              // of its targets
+	bool                      builds = true;
+
+	[[nodiscard]] uint64_t Base() const { return reinterpret_cast<uint64_t>(image.data()); }
+	template <class T>
+	T& At(uint64_t at) { return *reinterpret_cast<T*>(Base() + at); }
+	void Put(uint64_t at, std::initializer_list<uint8_t> bytes) { std::copy(bytes.begin(), bytes.end(), reinterpret_cast<uint8_t*>(Base() + at)); }
+
+	ModeTableGame() {
+		Put(0x24f9550, {0x00, 0x0a, 0, 0, 0xa0, 0x05, 0, 0}), Put(0x24f4830, {0x00, 0x0f, 0, 0, 0x70, 0x08, 0, 0});
+		const uint32_t rows[4][5] = {{1600, 1920, 2560, 3840, 2688}, {900, 1080, 1440, 2160, 1512}, {1920, 1920, 3840, 3840, 3840}, {1080, 1080, 2160, 2160, 2160}};
+		std::memcpy(&At<uint8_t>(0x250eb48), rows, sizeof(rows));
+		Put(0x250eb14, {0x65, 0xbb, 0x3f, 0xfe}), Put(0x250eb28, {0xb6, 0xc6, 0x3f, 0xfe});
+		for (const uint64_t at: {0x90a66d, 0x90b1d2}) { // mode 4's two cases: vmovsd xmm0, [0x24f4830]
+			Put(at, {0xc5, 0xfb, 0x10, 0x05});
+			At<int32_t>(at + 4) = static_cast<int32_t>(0x24f4830 - (at + 8));
+		}
+		Put(0x90a6ab, {0x48, 0xb9, 0x00, 0x0f, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00}), Put(0x90b210, {0x4c, 0x8b, 0x35, 0xa9, 0x70, 0xdc, 0x01});
+		Put(0x90a61b, {0x39, 0x77, 0x3c, 0x0f, 0x84, 0xf0, 0x00, 0x00, 0x00}), Put(0x90acab, {0xe8, 0x10, 0xb0, 0x56, 0x01});
+		Put(0x9fe68e, {0xe8, 0xed, 0xc5, 0xf0, 0xff}), Put(0x9fe6b2, {0xe8, 0x49, 0xbf, 0xf0, 0xff});
+	}
+	void Starts(const char* choice) {
+		setenv("KYTY_RENDER_RESOLUTION", choice, 1);
+		Loader::RenderModeTable::Setup(Base(), image.size() * 8);
+	}
+	uint32_t& Mode() { return object[0x3c / 4]; }
+	uint32_t  Builds() const { return object[0xa8 / 4]; }
+	bool      Frame() { // true: a choice is in effect since the last one
+		const bool     changed = Loader::RenderModeTable::AtOutputStatus(Base() + kReturn);
+		const uint32_t mode    = At<uint32_t>(kWants) != 0 ? At<uint32_t>(kWants) : 3;
+		if (At<uint64_t>(kObject) == 0 || Mode() == mode || !builds) return changed;
+		Mode() = mode;
+		object[0xa8 / 4]++;
+		// Mode 4's size comes from where the setter's jump goes: its own case, mode 3's, or Kyty's stub, which reads its second operand's place.
+		uint64_t   from = mode == 3 ? 0x24f9550 : 0x24f4830;
+		const auto to   = 0x250eb08 + static_cast<int64_t>(At<int32_t>(0x250eb14));
+		if (mode == 4 && to == 0x90a677) from = 0x24f9550;
+		if (mode == 4 && to == 0x1e7bf00) from = static_cast<uint64_t>(to + 16 + At<int32_t>(static_cast<uint64_t>(to) + 12));
+		width = At<uint32_t>(from), height = At<uint32_t>(from + 4);
+		const uint64_t row = mode == 3 ? 0x250eb50 : 0x250eb54; // (its views ask the getter)
+		CHECK(At<uint32_t>(row) == width && At<uint32_t>(row + 0x14) == height);
+		return changed;
+	}
+	void Boots() {
+		At<uint64_t>(kObject) = reinterpret_cast<uint64_t>(object.data());
+		Mode()                = 2;
+		CHECK(!Frame() && Mode() == 3);
+	}
+};
+void TestModeTableInPlay() {
+	namespace Table = Loader::RenderModeTable;
+	const auto ask  = [](RenderResolution::Kind kind, int value) { Table::Request(static_cast<int>(kind), value); };
+	using enum RenderResolution::Kind;
+	setenv("KYTY_RENDER_SCALE_CINEMATIC", "1", 1);
+	for (const char* start: {"", "fixed:1080", "scale:75"}) {
+		ModeTableGame game;
+		game.Starts(start);
+		CHECK(Table::State().live);
+		ask(Fixed, 720);
+		CHECK(!Table::AtOutputStatus(game.Base() + ModeTableGame::kReturn)); // (no renderer yet: it waits)
+		const uint32_t started = start[0] != '\0' ? 1080 : 1440;
+		CHECK(game.At<uint32_t>(0x24f9554) == started);
+		game.Boots();
+		CHECK(game.height == started && !Table::AtOutputStatus(game.Base() + 0x90ad4b)); // (nor before it is in one of its 4K modes, nor at another call)
+		CHECK(!game.Frame() && game.height == 720 && game.Frame() && Table::State().height == 720 && Table::State().every_mode);
+		CHECK(!game.Frame() && game.Builds() == 2);
+
+		ask(Scale, 75); // the present mode's targets again, and it has its own number back
+		CHECK(!game.Frame() && game.Mode() == 3 && game.Builds() == 3 && game.width == 1920 && game.height == 1080);
+		CHECK(game.Frame() && Table::State().width == 1920 && Table::State().cin_height == 1624 && !Table::State().every_mode);
+		game.At<uint32_t>(ModeTableGame::kWants) = 4; // the game's own change to the Cinematic mode
+		CHECK(!game.Frame() && game.height == 1624);
+		ask(Fixed, 1440), ask(Fixed, 1800); // (the last one counts)
+		CHECK(!game.Frame() && game.Frame() && game.Mode() == 4 && game.width == 3200 && game.height == 1800);
+		ask(Game, 0);
+		CHECK(!game.Frame() && game.height == 2160 && game.Frame() && Table::State().height == 0 && Table::State().width == 0);
+		const uint32_t builds = game.Builds();
+		ask(Scale, 100); // (the same sizes: nothing is built)
+		CHECK(!game.Frame() && game.Frame() && game.Builds() == builds);
+		game.At<uint32_t>(ModeTableGame::kWants) = 0;
+		CHECK(!game.Frame() && game.height == 1440);
+
+		ask(Fixed, 1080), game.builds = false; // the setter does not do what is expected of it: said once, and no other change is tried
+		CHECK(!game.Frame() && !game.Frame() && !Table::State().live && Table::State().height == 0);
+		game.Mode() = 3, game.builds = true;
+		ask(Fixed, 720);
+		CHECK(!game.Frame() && !game.Frame() && game.Mode() == 3 && game.height == 1440);
+	}
+	ModeTableGame other; // (one byte of the setter differs: at start only)
+	other.At<uint8_t>(0x90a61d) = 0x40;
+	other.Starts("fixed:1080");
+	CHECK(!Table::State().live && Table::State().height == 1080);
+	ask(Fixed, 720);
+	other.Boots();
+	CHECK(other.height == 1080);
+}
+
+// PPSA01317's: its render thread builds the targets again when a byte is set. A stand-in for the bytes that are looked at, and for that thread.
+struct DirtyByteGame {
+	static constexpr uint64_t kSize = 0xc7d96c, kFrame = 0x25b32a, kTargets = 0x67cfc88, kScreen = 0x6bfc168, kDirty = 0x66f22ae, kVr = 0x6317150;
+	static constexpr uint8_t  kFrameCode[28] = {0xff, 0x50, 0x50, 0x48, 0x8b, 0x3b, 0x41, 0x89, 0xc6, 0x48, 0x8b, 0x07, 0xff, 0x50,
+	                                            0x58, 0x8b, 0x53, 0x48, 0x8b, 0x4b, 0x4c, 0x48, 0x8b, 0x7b, 0x20, 0x41, 0x89, 0xc7};
+	std::vector<uint64_t> image = std::vector<uint64_t>(0x6bfd000 / 8), targets = std::vector<uint64_t>(0x1800 / 8), screen = std::vector<uint64_t>(0x200 / 8);
+	bool                  builds = true;
+
+	[[nodiscard]] uint64_t Base() const { return reinterpret_cast<uint64_t>(image.data()); }
+	template <class T>
+	T& At(uint64_t at) { return *reinterpret_cast<T*>(Base() + at); }
+	void Put(uint64_t at, std::initializer_list<uint8_t> bytes) { std::copy(bytes.begin(), bytes.end(), reinterpret_cast<uint8_t*>(Base() + at)); }
+	uint32_t* Size() { return reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(targets.data()) + 0x17e8); }
+	uint8_t&  ScreenState() { return reinterpret_cast<uint8_t*>(screen.data())[0x190]; }
+
+	explicit DirtyByteGame(const char* choice) {
+		Put(kSize, {0x41, 0x69, 0xc6, 0x80, 0x07, 0x00, 0x00, 0x41, 0x69, 0xce, 0x38, 0x04, 0x00, 0x00});
+		std::copy(std::begin(kFrameCode), std::end(kFrameCode), &At<uint8_t>(kFrame));
+		Put(0x118b2e, {0x85, 0xf6, 0x75, 0x47, 0x0f, 0xb6, 0x87, 0x66, 0x01, 0x00, 0x00, 0x84, 0xc0, 0x75, 0x40}), Put(0x118b99, {0xc6, 0x83, 0x66, 0x01, 0x00, 0x00, 0x00});
+		Put(0xc7d8fd, {0x48, 0x8b, 0x1d, 0x84, 0x23, 0xb5, 0x05}), Put(0xc7d91d, {0x80, 0xb9, 0xe2, 0x17, 0x00, 0x00, 0x00});
+		setenv("KYTY_RENDER_RESOLUTION", choice, 1);
+		Loader::RenderModeTable::Setup(Base(), image.size() * 8);
+		Build();
+	}
+	void Build() { Size()[0] = At<uint32_t>(kSize + 3) * 2, Size()[1] = At<uint32_t>(kSize + 10) * 2; }
+	void Boots() { At<uint64_t>(kTargets) = reinterpret_cast<uint64_t>(targets.data()), At<uint64_t>(kScreen) = reinterpret_cast<uint64_t>(screen.data()); }
+	bool Frames(int height) { // until State() has it; the worker waits a quarter of a second at its first change
+		for (int i = 0; i < 300; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			if (std::atomic_ref dirty(At<uint8_t>(kDirty)); dirty.load() != 0) {
+				if (builds) Build();
+				dirty.store(0);
+			}
+			if (Loader::RenderModeTable::State().height == height && (height == 0 ? 2160u : static_cast<uint32_t>(height)) == Size()[1]) return true;
+		}
+		return false;
+	}
+};
+void TestDirtyByteInPlay() {
+	namespace Table = Loader::RenderModeTable;
+	using enum RenderResolution::Kind;
+	const auto     ask  = [](RenderResolution::Kind kind, int value) { Table::Request(static_cast<int>(kind), value); };
+	static auto&   game = *new DirtyByteGame(""); // (Kyty's thread stays for as long as the process)
+	const uint8_t* code = &game.At<uint8_t>(DirtyByteGame::kFrame);
+	const uint8_t* page = nullptr;
+	CHECK(Table::State().live && code[0] == 0xff && code[1] == 0x25 && game.Size()[1] == 2160);
+	std::memcpy(&page, code + 6, sizeof(page));
+	const auto byte = [page] { return page + 7 + *reinterpret_cast<const int32_t*>(page + 2); };
+	CHECK(std::equal(std::begin(DirtyByteGame::kFrameCode), std::end(DirtyByteGame::kFrameCode), page + 9) && *byte() == 0); // (the game's own, until a size is asked for)
+	ask(Fixed, 1440);
+	std::this_thread::sleep_for(std::chrono::milliseconds(400));
+	CHECK(game.At<uint32_t>(DirtyByteGame::kSize + 3) == 1920 && *byte() == 1); // (no renderer yet)
+	game.Boots();
+	CHECK(game.Frames(1440) && game.Size()[0] == 2560);
+	ask(Scale, 80);
+	CHECK(game.Frames(1728) && game.Size()[0] == 3072);
+	game.ScreenState() = 3; // (its output changes meanwhile)
+	ask(Fixed, 1080), ask(Game, 0);
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	CHECK(game.Size()[1] == 1728 && game.At<uint8_t>(DirtyByteGame::kDirty) == 0);
+	game.ScreenState() = 0;
+	CHECK(game.Frames(0) && game.Size()[0] == 3840 && *byte() == 1); // (the other frames may still be of the smaller size)
+	game.At<uint8_t>(DirtyByteGame::kVr) = 1;
+	CHECK(!Table::State().live);
+	game.At<uint8_t>(DirtyByteGame::kVr) = 0;
+	game.builds                          = false; // told once, and what was there before is put back
+	ask(Fixed, 1080);
+	CHECK(!game.Frames(1080) && !Table::State().live && game.At<uint32_t>(DirtyByteGame::kSize + 10) == 1080 && Table::State().height == 0);
+}
 
 // loader/liveRenderScale.h: the code that Kyty puts its stub in is known by every byte and by the flag that it reads.
 void TestFrameCheck() {
@@ -86,6 +265,8 @@ void TestTierCodeWithPlans() {
 int main() {
 	using namespace RenderResolution;
 	TestFrameCheck();
+	TestModeTableInPlay();
+	TestDirtyByteInPlay();
 	TestTierCodeWithPlans();
 	// Parse / Key: only the offered values; anything else is no choice (the title default).
 	CHECK(Parse(nullptr).kind == Kind::Default);

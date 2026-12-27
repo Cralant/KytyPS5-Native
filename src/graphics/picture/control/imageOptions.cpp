@@ -165,9 +165,10 @@ void UpscalerOption(const Ask& a, const OptionRoom& room, UpscalerKind u, Option
 	if (caps.profile && caps.profile_untested && o.ok) o.note = "untested";
 }
 void UpscalerRow(const Ask& a, const OptionRoom& room, Plan& p) {
-	const When when = a.pssr_only ? When::NextStart : When::Apply; // (the PSSR path is opened at start)
+	const When when = a.pssr_only && !a.caps.pssr_runs ? When::NextStart : When::Apply; // (the PSSR path is opened at start)
 	auto&      r    = SetRow(p, RowKey::Upscaler, a.caps.profile || a.pssr_only, when, static_cast<int>(a.want.upscaler));
 	for (size_t i = 0; i < r.options.size(); i++) UpscalerOption(a, room, static_cast<UpscalerKind>(i), r.options[i]);
+	if (a.pssr_only) Option(p, {RowKey::Upscaler, "game"}).when = When::NextStart; // (nothing else writes the picture there)
 }
 
 // With the game's own upscaler the row stays, on Standard, and PSSR says why it is greyed.
@@ -240,7 +241,7 @@ void OutputRow(const Ask& a, const OptionRoom& room, Plan& p) {
 	const int   titles   = OptionIndex(RowKey::Output, ""); // the title's own size
 	const int   asked    = OptionIndex(RowKey::Output, s.output == 0 ? "" : std::to_string(s.output));
 	const bool  any_size = !caps.outputs_kyty.empty() || !caps.outputs_game.empty();
-	auto&       r        = SetRow(p, RowKey::Output, false, caps.output_live ? When::Live : When::NextStart, asked >= 0 ? asked : titles);
+	auto&       r        = SetRow(p, RowKey::Output, false, caps.output_live ? When::Live : caps.output_apply && a.kyty ? When::Apply : When::NextStart, asked >= 0 ? asked : titles);
 	for (const int h: RR::kReducedOutputs) {
 		auto& o = r.options[static_cast<size_t>(OptionIndex(RowKey::Output, std::to_string(h)))];
 		const bool kytys = has(caps.outputs_kyty, h), games = has(caps.outputs_game, h);
@@ -254,8 +255,8 @@ void OutputRow(const Ask& a, const OptionRoom& room, Plan& p) {
 		if (h != caps.ps5_h && PassKeepsItsSize(caps, s)) Off(o, Needs(RowKey::Render, "fixed")); // (ps5_h: what that pass writes)
 		SetMiB(o, AddedMiB(a, s.upscaler, h, s.framegen, s.source));
 	}
-	// (where the size changes at once the upscaler starts again for a larger one)
-	for (int i = 0; a.kyty && r.when == When::Live && i < OptionCount(RowKey::Output); i++) {
+	// (where the size changes in play the upscaler starts again for a larger one)
+	for (int i = 0; a.kyty && r.when != When::NextStart && i < OptionCount(RowKey::Output); i++) {
 		SayWaits(r.options[static_cast<size_t>(i)], "memory_size", room.For(s.upscaler, std::atoi(OptionValue(RowKey::Output, i))));
 	}
 	r.visible = any_size || s.output != 0;

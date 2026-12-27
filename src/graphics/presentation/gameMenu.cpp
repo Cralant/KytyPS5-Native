@@ -223,7 +223,8 @@ static_assert(std::size(kPresetKeys) == static_cast<size_t>(NativeUpscaler::Pres
 struct NextStart {
 	bool        loaded = false;
 	std::string preset; // KYTY_UPSCALE_PRESET line ("" none: the game's own size)
-	std::string output; // KYTY_UPSCALE_OUTPUT line ("" none: the 4K the PS5 reports)
+	std::string output; // KYTY_UPSCALE_OUTPUT ("": the 4K the PS5 reports)
+	bool        output_line = false; // the player has chosen it: its line stays, for 4K too, which else gives way to the title's default
 	std::string output_start; // without a line: the start's KYTY_UPSCALE_OUTPUT (title-defaults or env file), shown as the choice
 	std::string hlx_backend; // KYTY_HLX_BACKEND line ("" none: the env file's, else D3D12)
 	std::string render; // KYTY_RENDER_RESOLUTION line ("" none: the title default; loader/renderResolution.h)
@@ -291,11 +292,11 @@ NextStart NextStartChoice() {
 				if (g_next.framegen_rows[i].empty()) g_next.framegen_rows[i] = former[i];
 			}
 		}
-		bool output_line = !g_next.output.empty();
+		g_next.output_line = !g_next.output.empty();
 		if (g_next.output == "2160" || g_next.output == "2160p") g_next.output.clear();
 		// No line: the output this start runs at (title-defaults' upscale_output with a Kyty upscaler, or the env file's)
 		// is what the Output row, the status line and the plan show, and what the next start keeps (gaps.md G41).
-		if (const int h = StartOutputHeight(); !output_line && h > 0) g_next.output = g_next.output_start = std::to_string(h);
+		if (const int h = StartOutputHeight(); !g_next.output_line && h > 0) g_next.output = g_next.output_start = std::to_string(h);
 		g_next0 = g_next;
 		// Without a line: what this start used, so a choice there and back is no change (NextStartChanges)
 		const auto start = [](std::string& v, const char* key, const char* unset) {
@@ -431,6 +432,8 @@ struct KeepState { // what Revert puts back
 	Staged                       before;       // the rows that were applied, as they were
 	std::string                  variant_line; // g_next.framegen_rows[0] before the Apply
 	std::string                  render_line;  // g_next.render before it
+	std::string                  output;       // g_next.output before it, and
+	bool                         output_line = false; // whether it had a line
 	unsigned                     user_set = 0; // g_user_set before it
 	unsigned                     fb_over  = 0; // g_fb_over before it
 	uint64_t                     deadline_ns = 0;
@@ -473,9 +476,9 @@ bool TableAt4k() {
 }
 
 bool RrLive(RrBackend b) {
-	return (b == RrBackend::Live && Loader::LiveRenderScale::Changes()) || b == RrBackend::Step || b == RrBackend::Bounds ||
+	return (b == RrBackend::Live && Loader::LiveRenderScale::Changes()) || (b == RrBackend::Mode && Loader::RenderModeTable::State().live) || b == RrBackend::Step || b == RrBackend::Bounds ||
 	       (b == RrBackend::Tier && Loader::RenderFixedTier::State().plan_h == 0) ||
-	       (b == RrBackend::Table && NativeUpscaler::CurrentSettings().upscaler == NativeUpscaler::UpscalerKind::Game && TableAt4k());
+	       (b == RrBackend::Table && TableAt4k());
 }
 
 // What a backend offers now, and what a choice comes to.
@@ -732,7 +735,7 @@ void RrApply(const RrView& v, const RR::Choice& c) {
 	} else if (v.backend == RrBackend::Step) {
 		Loader::RenderStepTable::Request(static_cast<int>(c.kind), c.value);
 	} else if (v.backend == RrBackend::Mode) {
-		Loader::RenderModeTable::Request(static_cast<int>(c.kind), c.value); // (the next start's)
+		Loader::RenderModeTable::Request(static_cast<int>(c.kind), c.value); // (not live: the next start's)
 	} else if (v.backend == RrBackend::Bounds) {
 		Loader::RenderDrsBounds::Request(static_cast<int>(c.kind), c.value, c.floor);
 	} else if (v.backend == RrBackend::Tier) {
@@ -858,6 +861,10 @@ std::string V2Strip(std::string v); // (below)
 
 // What runs other than asked (G47): the run script's (KYTY_FALLBACKS, read once), without the rows the player has
 // applied since (g_fb_over), and Kyty's own since.
+// Whether Kyty's upscalers take another output during play. Not where the engine takes it itself, and not in a start that told the game of a 1080p screen.
+bool OutputApplies() {
+	return (NativeUpscaler::TitleSupported() || (NativeUpscaler::PssrRoute() && NativeUpscaler::UpscalerCanChange())) && !ScreenOf1080() && !Loader::RenderDrsBounds::State().target;
+}
 const std::vector<IP::Fallback>& StartFallbacks() {
 	static const std::vector<IP::Fallback> start = IP::ParseFallbacks(std::getenv("KYTY_FALLBACKS"));
 	return start;
@@ -896,12 +903,14 @@ V2Image V2ImageNow(bool staged = true) {
 	const auto drs        = Loader::RenderDrsBounds::State();
 	c.output_caps_render  = drs.target;
 	c.output_live         = drs.target;
+	c.output_apply        = OutputApplies();
 	if (const int h = StartOutputHeight(); h > 0) { // the output this start runs at is one the title takes (G41)
 		auto& o = ScreenOf1080() ? c.outputs_game : c.outputs_kyty;
 		if (std::find(o.begin(), o.end(), h) == o.end()) o.push_back(h);
 	}
 	c.pssr_path           = Loader::PssrUnlock::Find(IP::Catalog::CanonicalTitle(t.id.c_str()), t.version.c_str()) != nullptr; // (pssrUnlock.h)
-	c.pssr_live           = Loader::LiveRenderScale::Pssr();
+	c.pssr_runs           = PssrRoute() && UpscalerCanChange();
+	c.pssr_live           = Loader::LiveRenderScale::Pssr() || v.backend == RrBackend::Bounds; // (the bounds hold on either path)
 	c.fg_guides           = c.profile; // (the menu offers FSR 3 on every title with a profile)
 	c.hudless             = FgHasHudless();
 	c.files_there[static_cast<size_t>(Picture::FrameGen::Maker::Mako)] = MakoPackage();
@@ -959,6 +968,7 @@ V2Image V2ImageNow(bool staged = true) {
 	n.framegen            = FrameGen();
 	const char* out_env   = env_row(IP::RowKey::Output, "KYTY_UPSCALE_OUTPUT");
 	n.output              = std::atoi(out_env != nullptr ? out_env : next.output.c_str());
+	if (c.output_apply && n.upscaler != UpscalerKind::Game) n.output = CurrentSettings().output_h; // (what it makes now)
 	n.fps_cap             = VideoOut::VideoOutFlipRateOverride();
 	const char* hb_env    = env_row(IP::RowKey::HlxBackend, "KYTY_HLX_BACKEND");
 	n.hlx_vulkan          = (hb_env != nullptr ? std::string(hb_env) : HlxBackendNext()) == "vulkan";
@@ -979,6 +989,7 @@ V2Image V2ImageNow(bool staged = true) {
 	} else if (!next.upscaler.empty()) {
 		im.want.upscaler = IP::UpscalerOfKey(next.upscaler);
 	}
+	if (st.out) im.want.output = st.output;
 	if (st.mv) {
 		im.want.mako_kyty = st.variant != MakoVariant::Kind::Program;
 		im.want.mako_flow = st.variant != MakoVariant::Kind::Game;
@@ -995,7 +1006,7 @@ V2Image V2ImageNow(bool staged = true) {
 	// now), and so is the render size of a backend that sets it at start.
 	im.run        = n;
 	im.run.source = PssrRoute() ? IP::Source::Pssr : IP::Source::Standard;
-	im.run.output = drs.target ? (drs.output_h >= 2160 ? 0 : drs.output_h) : StartOutputHeight();
+	im.run.output = drs.target ? (drs.output_h >= 2160 ? 0 : drs.output_h) : c.output_apply && im.run.upscaler != UpscalerKind::Game ? n.output : StartOutputHeight();
 	if (v.backend == RrBackend::Mode || v.backend == RrBackend::Tier || (v.backend == RrBackend::Live && !v.live)) {
 		im.run.render_h = v.now_h;
 	} else if (v.backend == RrBackend::Bounds) {
@@ -1110,11 +1121,12 @@ std::string UpscalingNote(UpscalingItem item) {
 			       (gt7 ? "01.710.000." : "01.007.000.");
 		}
 		if (gt7) {
-			return n + "From the next start: the game sizes its render targets when it starts. Its own size is 3840x2160 "
+			return n + (v.live ? "Changes now." : "From the next start: the game sizes its render targets when it starts, or it is in VR.") + " Its own size is 3840x2160 "
 			           "(checkerboard); smaller sizes only, the output stays 4K. Photo mode and Scapes keep their own sizes.";
 		}
 		if (v.backend == RrBackend::Mode) {
-			return n + "From the next start: the game sizes its render targets when it starts. Scale: a share of the Performance "
+			return n + (v.live ? "Changes now: the game builds its render targets again (a short pause)." : "From the next start: the game sizes its render targets when it starts.") +
+			           " Scale: a share of the Performance "
 			           "mode's 1440p (the Cinematic mode keeps native 4K). Fixed: that height in the Performance and the Cinematic "
 			           "mode. The output stays 4K; the game's own TAA scales up.";
 		}
@@ -1128,8 +1140,7 @@ std::string UpscalingNote(UpscalingItem item) {
 			n += "The game's resolution is dynamic: the value is an upper limit, and its graphics mode can allow less; Scale follows the "
 			     "mode. ";
 			n += v.live ? "Changes now." :
-			     !TableAt4k() ? "Applies at the 4K output only." :
-			                    "With HLX or FSR 3.1.4 (Kyty) it applies at the next start: a change during play would restart the upscaler.";
+			                 "Applies at the 4K output only.";
 		}
 		return n;
 	}
@@ -1517,6 +1528,7 @@ void SaveMenuChoiceNow() {
 		};
 		if (blocked(IP::RowKey::Output, next.output)) {
 			next.output.clear();
+			next.output_line = false;
 			// (live: the size in use goes on, so it is the one kept)
 			if (const auto drs = Loader::RenderDrsBounds::State(); drs.target) {
 				const std::string now = std::to_string(drs.output_h);
@@ -1612,7 +1624,7 @@ void SaveMenuChoiceNow() {
 		if (!next.preset.empty()) {
 			std::fprintf(f, "KYTY_UPSCALE_PRESET=%s\n", next.preset.c_str());
 		}
-		if (next.output != next.output_start) { // (4K over the start's own: a 2160 line, which the run script keeps)
+		if (next.output_line || next.output != next.output_start) { // (4K over the start's own: a 2160 line, which the run script keeps)
 			std::fprintf(f, "KYTY_UPSCALE_OUTPUT=%s\n", next.output.empty() ? "2160" : next.output.c_str());
 		}
 		if (!next.hlx_backend.empty()) {
@@ -1761,15 +1773,24 @@ void V2StepImage(IP::RowKey k, int step) {
 			break;
 		}
 		default: {
+			// Upscale to, where Kyty's upscaler that is chosen takes another one during play: with Apply, as the upscaler itself.
+			const int  shown         = im.plan.Row(IP::RowKey::Output).selected; // (an unknown value runs as 4K)
+			const int  output_to     = cyc(shown >= 0 ? shown : IP::OptionIndex(IP::RowKey::Output, ""), IP::OptionCount(IP::RowKey::Output));
+			const bool output_staged = im.plan.Row(IP::RowKey::Output).when == IP::When::Apply;
+			if (k == IP::RowKey::Output) {
+				std::scoped_lock lock(g_stage_mutex);
+				g_staged.output = std::atoi(IP::OptionValue(k, output_to));
+				g_staged.out    = output_staged && g_staged.output != RR::ReducedOutput(im.now.output);
+			}
 			std::scoped_lock lock(g_next_mutex);
 			switch (k) {
 				case IP::RowKey::Source: // (the plan's: PSSR also where a Kyty upscaler implies it, Picture::Control::Resolve)
 					toggle(g_next.source, "pssr", "standard", im.plan.Row(IP::RowKey::Source).selected == 1);
 					break;
 				case IP::RowKey::Output: {
-					const int at  = IP::OptionIndex(k, g_next.output);
-					const int to  = cyc(at >= 0 ? at : IP::OptionIndex(k, ""), IP::OptionCount(k)); // (an unknown value runs as 4K)
-					g_next.output = IP::OptionValue(k, to);
+					if (output_staged) break;
+					g_next.output      = IP::OptionValue(k, output_to);
+					g_next.output_line = true;
 					// (a title whose engine takes the target itself: SaveMenuChoice below sends it, V2SendOutput)
 					break;
 				}
@@ -2235,6 +2256,12 @@ void KeepTimerStop() {
 }
 
 // Applies the staged rows together and opens the keep / revert dialog; `after`: where Keep or Revert goes.
+void OutputLineBack(const KeepState& k) { // the menu file's line as it was: a choice that is not kept leaves none
+	std::scoped_lock lock(g_next_mutex);
+	g_next.output      = k.output;
+	g_next.output_line = k.output_line;
+}
+
 void ApplyStaged(MenuState after) {
 	using namespace NativeUpscaler;
 	const V2Image im = MenuV2() ? V2ImageNow() : V2Image {}; // (while they are staged: they are judged together, as the rows show them)
@@ -2243,6 +2270,12 @@ void ApplyStaged(MenuState after) {
 		std::scoped_lock lock(g_stage_mutex);
 		st       = g_staged;
 		g_staged = {};
+	}
+	// The row can show an output that is not in use while the game's own upscaler runs: one of Kyty's starts with the one that is shown.
+	if (const int shown = RR::ReducedOutput(im.want.output); st.up && st.upscaler != UpscalerKind::Game && im.caps.output_apply && !st.out &&
+	    shown != CurrentSettings().output_h && V2Opt(im.plan, IP::RowKey::Output, im.plan.Row(IP::RowKey::Output).selected).ok) {
+		st.out    = true;
+		st.output = shown;
 	}
 	if (MenuV2()) {
 		for (const auto& o: IP::LeaveOut(im.plan, &st)) { // (greyed; said on screen, not only in the log: G47 G3)
@@ -2303,6 +2336,21 @@ void ApplyStaged(MenuState after) {
 		    MakoVariant::SetCurrent(to);
 		    std::fprintf(stderr, "game menu: MAKO FG variant %s applied\n", MakoVariant::Value(to));
 	    },
+	    .output = [&k](int to) { // (the upscaler starts again for it: Picture::Run::Changes::ApplyNow)
+		    k.before.output = CurrentSettings().output_h;
+		    {
+			    std::scoped_lock lock(g_next_mutex);
+			    k.output           = g_next.output;
+			    k.output_line      = g_next.output_line;
+			    g_next.output      = to == 0 ? "" : std::to_string(to);
+			    g_next.output_line = true;
+		    }
+		    g_fb_over.fetch_or(FallbackBit(IP::RowKey::Output));
+		    IP::ClearFallback("output");
+		    ApplySettings({.output_h = to});
+		    k.before.out = CurrentSettings().output_h == to;
+		    if (!k.before.out) OutputLineBack(k);
+	    },
 	});
 	if (!again.empty()) {
 		std::scoped_lock lock(g_stage_mutex);
@@ -2328,8 +2376,9 @@ void ApplyStaged(MenuState after) {
 		g_keep_timer = SDL_AddTimer(1000, KeepTick, nullptr);
 	}
 	g_plan_dirty.store(true); // (the plan file: at the next overlay frame)
-	std::fprintf(stderr, "game menu: applied%s%s%s%s; keep or revert within %llu s\n", k.before.up ? " upscaler" : "", st.fg ? " frame-generation" : "",
-	             st.rr ? " render-resolution" : "", st.mv ? " mako-variant" : "", static_cast<unsigned long long>(kKeepSeconds));
+	std::fprintf(stderr, "game menu: applied%s%s%s%s%s; keep or revert within %llu s\n", k.before.up ? " upscaler" : "", st.fg ? " frame-generation" : "",
+	             st.rr ? " render-resolution" : "", st.mv ? " mako-variant" : "", k.before.out ? " output" : "",
+	             static_cast<unsigned long long>(kKeepSeconds));
 	SetState({Page::ConfirmKeep, KeepKeep});
 }
 
@@ -2363,6 +2412,10 @@ void KeepResolve(bool keep) {
 				    g_next.framegen_rows[0] = k.variant_line;
 			    }
 			    MakoVariant::SetCurrent(to);
+		    },
+		    .output = [&k](int to) {
+			    OutputLineBack(k);
+			    ApplySettings({.output_h = to});
 		    },
 		});
 		g_user_set.store(k.user_set);
@@ -2439,8 +2492,10 @@ int NextStartChanges() {
 	// (a row the game's settings file pins keeps that value at the next start too, whatever the menu file holds)
 	const unsigned pinned = IP::EnvSetRows(std::getenv("KYTY_ENV_FILE_KEYS"));
 	const auto     count  = [&c, pinned](IP::RowKey k, int n_changed) { c += (pinned & FallbackBit(k)) != 0 ? 0 : n_changed; };
-	// (the Upscale to row is live where the engine takes the target itself)
-	count(IP::RowKey::Output, static_cast<int>(n.output != z.output && !Loader::RenderDrsBounds::State().target));
+	// (the Upscale to row is live where the engine takes the target itself, and applied where Kyty's upscaler runs)
+	const bool output_waits = OutputApplies() && CurrentSettings().upscaler != UpscalerKind::Game ? RR::ReducedOutput(std::atoi(n.output.c_str())) != CurrentSettings().output_h
+	                                                                                              : n.output != z.output && !Loader::RenderDrsBounds::State().target;
+	count(IP::RowKey::Output, static_cast<int>(output_waits));
 	count(IP::RowKey::HlxBackend, changed(n.hlx_backend, z.hlx_backend));
 	count(IP::RowKey::Source, changed(n.source, z.source));
 	count(IP::RowKey::RealDrawAhead, changed(n.framegen_rows[1], z.framegen_rows[1]));
@@ -2949,7 +3004,15 @@ void V2GraphicsRows(V2Page& p, const MenuState& /*state*/) {
 		// (the height that is written, as the header has it, not the start's setting; not known while the upscaler waits)
 		const int  h     = im.plan_run.output_h;
 		const bool known = !im.caps.output_live && !running(RowKey::Upscaler, static_cast<int>(im.now.upscaler)).empty();
-		push_next(RowKey::Output, sel, known ? IP::OptionIndex(RowKey::Output, h >= 2160 ? "" : std::to_string(h)) : -1);
+		const int  runs  = known ? IP::OptionIndex(RowKey::Output, h >= 2160 ? "" : std::to_string(h)) : -1;
+		if (st.out) {
+			V2Row r  = cat_row(RowKey::Output, sel);
+			r.staged = true;
+			r.desc   = staged_text(RowKey::Output, runs >= 0 ? IP::OptionLabel(RowKey::Output, runs) : "", sel) + r.desc;
+			push(std::move(r));
+		} else {
+			push_next(RowKey::Output, sel, runs);
+		}
 	}
 
 	// -- Display --

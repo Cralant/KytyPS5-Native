@@ -116,6 +116,8 @@ RenderResolutionInfo RenderResolutionState() { return {}; }
 void RenderResolutionSet(int, int, bool) {}
 void RenderResolutionReprobe() {}
 int RenderSizeRestart() { return 0; }
+bool UpscalerCanChange() { return false; }
+void ModeSizesChanged() {}
 int Sharpen() { return Libs::Graphics::PostFx::SharpenStep(); }
 void SetSharpen(int step) { Libs::Graphics::PostFx::SetSharpenStep(step, false); }
 int Despeckle() { return 0; }
