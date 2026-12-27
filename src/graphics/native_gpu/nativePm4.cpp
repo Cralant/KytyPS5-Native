@@ -6090,10 +6090,18 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		}
 	};
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+	// Work of our own goes into the title's stream only between our barriers (emit_barrier_raw), and those need the fence
+	// address: without one they are empty, and an inserted dispatch would read what the title's pixels still write.
+	const auto inserts = [&]() {
+		if (m_fence_va == 0 && (NativeUpscaler::Enabled() || NativeUpscaler::TaaWanted() || NativeUpscaler::FgHudlessWanted())) {
+			NoteOnce(52, "no fence address: the upscaler's and frame generation's passes are left out of this stream");
+		}
+		return m_fence_va != 0;
+	};
 	// Frame generation's HUD-less frame, ahead of the title's UI composite: its dispatch (compute SH registers), the
 	// copies written back to memory (the presenter reads them after this frame's flip), the title's registers back.
 	hudless_hook = [&]() {
-		if (!NativeUpscaler::FgHudlessWanted()) {
+		if (!NativeUpscaler::FgHudlessWanted() || !inserts()) {
 			return;
 		}
 		const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008u)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009u) & 0xffu) << 40u);
@@ -9551,7 +9559,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				uint64_t composite_id = 0;
 				const uint64_t raster_ps = (static_cast<uint64_t>(reg(sh, 0x008)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009) & 0xffu) << 40u);
                 // Native 4K uses a raster postprocess consumer instead of the lower-resolution compute pass.
-                if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaRasterConsumerMatch(raster_ps)) {
+                if (!skipped && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaRasterConsumerMatch(raster_ps) && labels && inserts()) {
                     uint32_t ud[32] {}, have=0, left=0;
                     for (uint32_t i=0; i<32; ++i) if (const auto* v=sh.Find(0x00Cu+i)) { ud[i]=*v; have|=1u<<i; }
                     const uint64_t packet=source_va(static_cast<uint32_t>(dw), &left);
@@ -9560,7 +9568,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
                     if (NativeUpscaler::TakeBoundary(packet,raster_ps,false,&consumer)) { ScanShadowFeature(kScanFeatTaa); emit_upscaler_boundary(consumer); }
                     else emit_stamp(); // (this draw is the first reader of the title's own TAA)
                 }
-				if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaRasterShaderMatch(raster_ps)) {
+				if (!skipped && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaRasterShaderMatch(raster_ps) && labels && inserts()) {
 					uint32_t ud[32] {}, have = 0;
 					for (uint32_t i = 0; i < 32; ++i) if (const auto* v = sh.Find(0x00Cu + i)) { ud[i] = *v; have |= 1u << i; }
 					const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009) & 0xffu) << 40u);
@@ -9600,8 +9608,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						EmitSet(body, IT_SET_SH_REG, 0x00Du + effects_user, static_cast<uint32_t>(table >> 32u), false);
 					}
 				}
-				if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 6 && NativeUpscaler::TaaWanted() &&
-				    NativeUpscaler::CompositeDrawCount(bptr[0])) {
+				if (!skipped && !cond.active && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 6 && NativeUpscaler::TaaWanted() &&
+				    NativeUpscaler::CompositeDrawCount(bptr[0]) && labels && inserts()) {
 					uint32_t ud[16] {}, have = 0;
 					for (uint32_t i = 0; i < 16; ++i) {
 						if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { ud[i] = *v; have |= 1u << i; }
@@ -9631,7 +9639,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				// `replay` in graphics/picture/adapters/hud/ways.h.
 				// Replay only this profiled full-screen composite, with transparent UI, then draw its real UI below.
-				if (!skipped && labels && !cond.active && body_count >= 1 && (bptr[0] == 3 || bptr[0] == 4) && NativeUpscaler::FgHudlessShaderMatch(raster_ps)) {
+				if (!skipped && !cond.active && body_count >= 1 && (bptr[0] == 3 || bptr[0] == 4) && NativeUpscaler::FgHudlessShaderMatch(raster_ps) && labels && inserts()) {
 					const auto target = Picture::Adapters::Hud::DisplayTargetOf([&](uint32_t off) { return reg(cx, off); });
 					uint32_t   ud[32] {}, have = 0;
 					for (uint32_t i = 0; i < 32; ++i) if (const auto* v = sh.Find(0x00Cu + i)) { ud[i] = *v; have |= 1u << i; }
@@ -9661,8 +9669,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				// `hdr` in graphics/picture/adapters/hud/ways.h: the title's last pass is full screen and does not blend, so its own draw covers
 				// the added one.
-				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && bptr[0] == 3 &&
-				    NativeUpscaler::FgHdrReplayWanted()) {
+				if (!skipped && !m_compute_ring && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::FgHdrReplayWanted() &&
+				    labels && inserts()) {
 					const uint32_t info = reg(cx, kCbColor0Info), a2 = reg(cx, kCbColor0Attrib2);
 					const uint64_t cb0  = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
 					                     (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u);
@@ -9745,8 +9753,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				// The title's own scene composite, into the 8_8_8_8 display it blends its UI onto afterwards, while HLX's
 				// composite route is not the one drawing it (the game's dynamic resolution): once this draw has run the
 				// target holds this frame's scene without UI, so copy it as the frame generation HUD-less frame.
-				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && bptr[0] == 3 &&
-				    NativeUpscaler::FgHudlessDisplayWanted(raster_ps)) {
+				if (!skipped && !m_compute_ring && !cond.active && body_count >= 1 && bptr[0] == 3 &&
+				    NativeUpscaler::FgHudlessDisplayWanted(raster_ps) && labels && inserts()) {
 					const auto target = Picture::Adapters::Hud::DisplayTargetOf([&](uint32_t off) { return reg(cx, off); });
 					// The copy is only ever of a video-out buffer (a draw into another surface with the composite's code
 					// leaves the HUD-less slots alone). FgNoteDisplayWrite answers that without recording it again.
@@ -9903,7 +9911,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				NativeUpscaler::Boundary upscaler;
 				bool                     upscaler_hit = false;
 				bool                     stamp        = false; // KYTY_FRAME_LEDGER=stamp: no boundary, the title's own pass makes the picture
-				if (labels && !cond.active && (NativeUpscaler::Enabled() || NativeUpscaler::TaaWanted())) {
+				if (!cond.active && (NativeUpscaler::Enabled() || NativeUpscaler::TaaWanted()) && labels && inserts()) {
 					uint32_t left = 0;
 					// A TAA title (taa_paths_v1 / taa_static_v1): its TAA pass is recognised here and queued for TakeBoundary,
 					// on whichever ring the title runs it (ASTRO BOT resolves on its asynchronous compute queues).
