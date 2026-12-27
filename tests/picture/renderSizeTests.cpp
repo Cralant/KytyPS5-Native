@@ -40,6 +40,14 @@ PICTURE_TEST(RenderSizeLevels) {
 	CHECK(LevelOfOutput(2160) == 0 && LevelOfOutput(1800) == 5 && LevelOfOutput(1440) == 10);
 }
 
+// Every reduced output is a level, so that a render size as large as the output exists for each.
+PICTURE_TEST(RenderSizeReducedOutputs) {
+	for (const int lines: RenderResolution::kReducedOutputs) {
+		CHECK(ReducedOutput(lines) == lines && LevelSize(LevelOfOutput(lines)).h == static_cast<uint32_t>(lines));
+	}
+	for (const int lines: {0, 720, 900, 2160}) CHECK(ReducedOutput(lines) == 0);
+}
+
 PICTURE_TEST(RenderSizePresets) {
 	CHECK(AreLevels(2160, kTable, {0, 7, 10, 12, 15, 20}));
 	CHECK(AreLevels(1440, kTable, {10, 15, 17, 18, 20, 23}));

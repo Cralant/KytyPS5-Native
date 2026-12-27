@@ -228,7 +228,7 @@ void FrameGenRow(const Ask& a, const OptionRoom& room, Plan& p) {
 	}
 }
 
-// 1800 and 1440 with a Kyty upscaler where the title takes them, 1080 with the game's own where that was checked.
+// The outputs below 4K with a Kyty upscaler where the title takes them, 1080 with the game's own where that was checked.
 void OutputRow(const Ask& a, const OptionRoom& room, Plan& p) {
 	const auto& caps     = a.caps;
 	const auto& s        = a.want;
@@ -237,8 +237,8 @@ void OutputRow(const Ask& a, const OptionRoom& room, Plan& p) {
 	const int   asked    = OptionIndex(RowKey::Output, s.output == 0 ? "" : std::to_string(s.output));
 	const bool  any_size = !caps.outputs_kyty.empty() || !caps.outputs_game.empty();
 	auto&       r        = SetRow(p, RowKey::Output, false, caps.output_live ? When::Live : When::NextStart, asked >= 0 ? asked : titles);
-	for (const auto& [h, name]: {std::pair {1800, Named {RowKey::Output, "1800"}}, std::pair {1440, Named {RowKey::Output, "1440"}}}) {
-		auto& o = Option(p, name);
+	for (const int h: RR::kReducedOutputs) {
+		auto& o = r.options[static_cast<size_t>(OptionIndex(RowKey::Output, std::to_string(h)))];
 		if (!has(caps.outputs_kyty, h)) Off(o, "no_hook");
 		if (a.kyty && !TakesOutput(caps, h, s.render_h)) Off(o, "below_render");
 		if (!a.kyty) Off(o, NotWith(RowKey::Upscaler, "game"));

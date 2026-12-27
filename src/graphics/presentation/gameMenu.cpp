@@ -251,7 +251,7 @@ int StartOutputHeight() {
 	const char* e = std::getenv("KYTY_UPSCALE_OUTPUT");
 	const char* x = e != nullptr ? std::strrchr(e, 'x') : nullptr;
 	const int   h = e != nullptr ? std::atoi(x != nullptr ? x + 1 : e) : 0;
-	return h == 1800 || h == 1440 || h == 1080 ? h : 0;
+	return h == 1080 ? h : RenderResolution::ReducedOutput(h);
 }
 
 // Window thread; the menu file's player choices, read once.
@@ -523,7 +523,7 @@ RrView RrViewNow() {
 		const auto s = NativeUpscaler::CurrentSettings();
 		v.drs        = true;
 		v.hlx        = s.upscaler != NativeUpscaler::UpscalerKind::Game;
-		v.target_h   = v.hlx && (s.output_h == 1800 || s.output_h == 1440) ? s.output_h : 2160;
+		v.target_h   = v.hlx && RenderResolution::ReducedOutput(s.output_h) != 0 ? s.output_h : 2160;
 		v.top        = (2160 - v.target_h) / 72;
 		v.ps5_h      = NativeUpscaler::RenderResolutionState().mode_best_h;
 		v.best       = v.ps5_h > 0 ? RR::LevelForHeight(v.ps5_h) : -1;

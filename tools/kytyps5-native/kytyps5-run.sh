@@ -640,6 +640,8 @@ UPSCALER_LABEL = {
     'hlx_dlss_e': 'HLX DLSS (Model E)',
 }
 # END image-options
+# The outputs below 4K that Kyty's upscalers can fill (loader/renderResolution.h, kReducedOutputs).
+KYTY_OUTPUTS = ('1800', '1440')
 FALLBACKS = []
 def fallback(row, asked, running, why, detail=''):
     print('kytyps5-run: %s: asked %s, running %s: %s%s' % (row, asked, running, why, ' (%s)' % detail if detail else ''), file=sys.stderr)
@@ -1190,7 +1192,7 @@ if shipped and rp.get('patch') and not E.get('KYTY_RENDER_PRESET_PATCH') and (hl
     # memory (dlaa at 1800), keeps the shipped plan, as without the switch.
     out_req = E.get('KYTY_UPSCALE_OUTPUT', '').lower().removesuffix('p')
     gen = os.path.join(os.path.dirname(shipped), os.path.basename(str(rp.get('generator') or '')))
-    if E.get('KYTY_RENDER_PRESET_SCALED') == '1' and hlx_run and out_req in ('1800', '1440') and patch and own_h and os.path.isfile(gen):
+    if E.get('KYTY_RENDER_PRESET_SCALED') == '1' and hlx_run and out_req in KYTY_OUTPUTS and patch and own_h and os.path.isfile(gen):
         dest = os.path.join(config, 'render-presets', os.path.basename(rp['patch']).replace('<preset>', '%s-%sp' % (preset, out_req)))
         try:
             os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -1264,7 +1266,7 @@ hlx_out = bool(E.get('KYTY_UPSCALER_PROFILE') and (hlx_comp or mapped))
 #  unless one of that backend's switches is off: then nothing applies the size)
 eng_prof = bool(E.get('KYTY_UPSCALER_PROFILE') and taa.get('upsampling_shader_hashes'))
 eng_out = eng_prof and E.get('KYTY_RENDER_DRS_UPSAMPLING') != '0' and E.get('KYTY_RENDER_DRS_BOUNDS') != '0'
-export('KYTY_MENU_OUTPUT_HLX', '1800,1440' if hlx_out or _route is not None or eng_out else '', force=True)
+export('KYTY_MENU_OUTPUT_HLX', ','.join(KYTY_OUTPUTS) if hlx_out or _route is not None or eng_out else '', force=True)
 # The menu's HLX DLSS backend row (next start) needs a helper with the Vulkan route: 1, or "built" when HelixSR's
 # Vulkan kernels are built already (helixsr_setup.json beside the DLL, as helix_dlss_first_start checks below).
 try:
@@ -1287,7 +1289,7 @@ if out_h == '1080' and not hlx_run:
         fallback('output', "1080p (game's upscaler)", '4K', '1080p is not tested with this game')
 elif out_h == '1080':
     fallback('output', "1080p (game's upscaler)", '4K', "it works only with Upscaler: Game's own")
-if eng_prof and not eng_out and not hlx_out and _route is None and hlx_run and E.get('KYTY_UPSCALE_OUTPUT', '') in ('1800', '1440'):
+if eng_prof and not eng_out and not hlx_out and _route is None and hlx_run and E.get('KYTY_UPSCALE_OUTPUT', '') in KYTY_OUTPUTS:
     fallback('output', E['KYTY_UPSCALE_OUTPUT'] + 'p', '4K', 'a flag switches it off (Decky, Flags)',
              'KYTY_RENDER_DRS_UPSAMPLING or KYTY_RENDER_DRS_BOUNDS is 0')
     export('KYTY_UPSCALE_OUTPUT', '', force=True)
