@@ -28,6 +28,7 @@
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
+#include "graphics/presentation/vblankStamp.h"
 #include "graphics/presentation/vrr.h"
 #include "graphics/presentation/window/frameGenSetting.h"
 #include "graphics/presentation/window/directPresent.h"
@@ -161,9 +162,9 @@ struct VideoOutBufferAttribute2 {
 struct VideoOutFlipStatus {
 	uint64_t count                    = 0;
 	uint64_t processTime              = 0;
-	uint64_t reserved0                = 0;
+	uint64_t tsc                      = 0; // of the flip
 	int64_t  flipArg                  = 0;
-	uint64_t reserved1                = 0;
+	uint64_t submitTsc                = 0;
 	uint64_t processTimeCounter       = 0;
 	int32_t  gcQueueNum               = 0;
 	int32_t  flipPendingNum           = 0;
@@ -255,6 +256,11 @@ struct DisplayHold {
 	double            since     = 0; // monotonic seconds: the last present, or when it left the screen
 };
 
+// One moment on the three clocks a title has: process time, its counter, the TSC (TimesAt).
+struct GuestTimes {
+	uint64_t process_us = 0, process_counter = 0, tsc = 0;
+};
+
 struct VideoOutConfig {
 	Common::Mutex                       mutex;
 	Common::CondVar                     vblank_cond;
@@ -268,6 +274,9 @@ struct VideoOutConfig {
 	uint32_t                            global_blend_space = 0; // VideoOutSetGlobalBlendSpace; nothing reads it yet
 	uint64_t                            output_mode = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
 	float                               gamma       = 1.0f;
+	double                              vblank_stamp = 0, flip_stamp = 0; // monotonic seconds of the times last given (TimesAt); they never go back
+	GuestTimes                          vblank_given, flip_given;         // ... and the times themselves
+	double                              waited_from  = 0;                 // when the last sceVideoOutWaitVblank began
 	uint64_t                            pre_vblanks = 0;
 	uint64_t                            flip_vblank = 0; // vblank_status.count at the last flip.
 	double                              vrr_flip_time = 0; // VRR: monotonic seconds of the last flip shown
@@ -327,6 +336,13 @@ public:
 	// flip stays pending and is done at that vblank, by Flip, as if nothing had happened.
 	void ShowEarly();
 	// KYTY_VRR_TRACE: the submit and ready times (DirectNow) of the last flip Flip showed under VRR.
+	// The vblank thread, before a vblank's flips: when that vblank was due, and how long one lasts.
+	void AtVblank(double due, double period) {
+		m_vblank_due    = due;
+		m_vblank_period = period;
+	}
+	// The same thread, at its end: KYTY_LOG_FLIPS=1 says once a minute how far the times read are behind the due ones (vblankStamp.h).
+	void LogStamps(double vblank_late);
 	void LastShownTimes(double* submit, double* ready) {
 		Common::LockGuard lock(m_mutex);
 		*submit = m_last_shown_submit;
@@ -397,6 +413,7 @@ private:
 		int                         index;
 		int64_t                     flip_arg;
 		uint64_t                    submit_ptc;
+		uint64_t                    submit_tsc;
 		FlipRequestSource           source;
 		RequestState                state;
 		Graphics::Presenter::Frame* frame;
@@ -416,6 +433,8 @@ private:
 		double   ready_time  = 0; // KYTY_VRR_TRACE: DirectNow when its frame was done (Ready)
 	};
 	double     m_last_shown_submit = 0, m_last_shown_ready = 0;
+	double     m_vblank_due = 0, m_vblank_period = 0; // AtVblank
+	Stamp::Lateness m_vblanks_late, m_flips_late;     // LogStamps
 	EarlyFrame m_early; // the main port's; the vblank thread alone
 	void SignalDoneLocked();
 	// A change that may let Flip show a group: wakes a VrrWait.
@@ -512,7 +531,7 @@ public:
 	bool                     IsHdrSupported() const noexcept { return m_presenter.IsHdrSupported(); }
 
 	void VblankBegin();
-	void VblankEnd();
+	void VblankEnd(double due, double period);
 	// The present thread, once a vblank: a change of what titles are told of VRR (Vrr::TitleSees) sends its event on every open port.
 	void TellVrrChange();
 	void PresentThread(std::stop_token token);
@@ -1172,6 +1191,8 @@ int VideoOutDriver::Impl::Open(int bus_type, int index) {
 	config.pre_vblanks               = 0;
 	config.flip_vblank               = 0;
 	config.vblank_status             = VideoOutVblankStatus();
+	config.vblank_stamp = config.flip_stamp = config.waited_from = 0;
+	config.vblank_given = config.flip_given = {};
 	for (auto& label: config.labels) {
 		std::atomic_ref<uint64_t>(label).store(0, std::memory_order_release);
 	}
@@ -1301,6 +1322,32 @@ int VideoOutDriver::Impl::SetFlipMaster(int slave_handle, int master_handle) {
 	return OK;
 }
 
+// KYTY_VIDEO_OUT_STAMP_DUE=1: vblanks and flips carry the time they were due (vblankStamp.h), as on a console, and not the time Kyty's thread got to them. Off:
+// until it is measured what it changes. A time given is then a little before the moment the title is told of it, as it is on a console; it is never before the one
+// given last, for a flip not before its frame was done, and for a vblank not before a title began to wait for it (sceVideoOutWaitVblank). A title that waits by an
+// event can have begun up to Kyty's own lateness after the vblank's time: a difference it takes without a sign would wrap. Read once.
+static std::atomic<bool> g_stamp_due {[] {
+	const char* v = std::getenv("KYTY_VIDEO_OUT_STAMP_DUE");
+	return v != nullptr && v[0] == '1' && v[1] == '\0';
+}()};
+
+static double DirectNow();
+
+// The title's clocks at monotonic second `at`, which is not after now; without the switch, now. `last`: what the title was given before of the same kind (a port's
+// vblanks, or its flips), and what it is given now. The thread can lose the CPU between the two looks at the time here, and the clocks are then read later than `at`
+// is counted back from; the next times would be before these. So each value is at least the last.
+static GuestTimes TimesAt(double at, GuestTimes& last) {
+	const double ago = g_stamp_due.load(std::memory_order_relaxed) ? std::max(DirectNow() - at, 0.0) : 0.0;
+	GuestTimes   t {LibKernel::KernelGetProcessTime(), LibKernel::KernelGetProcessTimeCounter(), LibKernel::KernelReadTsc()};
+	if (ago > 0.0) {
+		const auto less  = [](uint64_t v, double by) { return v - std::min(v, static_cast<uint64_t>(by)); };
+		const auto ticks = ago * static_cast<double>(LibKernel::KernelGetProcessTimeCounterFrequency());
+		t                = {less(t.process_us, ago * 1e6), less(t.process_counter, ticks), less(t.tsc, ticks)};
+	}
+	last = {std::max(t.process_us, last.process_us), std::max(t.process_counter, last.process_counter), std::max(t.tsc, last.tsc)};
+	return last;
+}
+
 void VideoOutDriver::Impl::VblankBegin() {
 	Common::LockGuard lock(m_mutex);
 
@@ -1341,7 +1388,9 @@ static double ShortestFrame(const VideoOutConfig& cfg) {
 	return VideoOutFlipRateOverride() == Vrr::CAP_40 ? std::max(vblanks, Vrr::CAP_40_FRAME) : vblanks;
 }
 
-void VideoOutDriver::Impl::VblankEnd() {
+void VideoOutDriver::Impl::VblankEnd(double due, double period) {
+	const double now = DirectNow();
+	m_flip_queue.LogStamps(now - Stamp::Vblank(due, now, period));
 	Common::LockGuard lock(m_mutex);
 	const bool        time_step = Loader::TimeStep::Active();
 
@@ -1350,9 +1399,11 @@ void VideoOutDriver::Impl::VblankEnd() {
 		if (ctx.opened) {
 			ctx.mutex.Lock();
 			ctx.vblank_status.count++;
-			ctx.vblank_status.processTime        = LibKernel::KernelGetProcessTime();
-			ctx.vblank_status.reserved           = LibKernel::KernelReadTsc();
-			ctx.vblank_status.processTimeCounter = LibKernel::KernelGetProcessTimeCounter();
+			ctx.vblank_stamp                     = std::max({Stamp::Vblank(due, now, period), ctx.vblank_stamp, ctx.waited_from});
+			const auto times                     = TimesAt(ctx.vblank_stamp, ctx.vblank_given);
+			ctx.vblank_status.processTime        = times.process_us;
+			ctx.vblank_status.reserved           = times.tsc;
+			ctx.vblank_status.processTimeCounter = times.process_counter;
 
 			TriggerVideoOutEvents(ctx, VideoOutEventKind::Vblank,
 			                      reinterpret_cast<void*>(ctx.vblank_status.count));
@@ -1462,6 +1513,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 				}
 			}
 			vrr_last_vblank = at;
+			m_flip_queue.AtVblank(at, std::chrono::duration<double>(period).count());
 			VblankBegin();
 			// A direct flip held back until it is due goes to the display at its vblank.
 			bool presented = m_flip_queue.PumpDirect();
@@ -1495,7 +1547,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 					m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
 				}
 			}
-			VblankEnd();
+			VblankEnd(at, std::chrono::duration<double>(period).count());
 			MaintainDirect();
 			continue;
 		}
@@ -1516,8 +1568,10 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		}
 		const auto frame_begin = Clock::now();
 		const bool on_time     = total_wait.count() > 0;
+		const double due       = std::chrono::duration<double>((sleep_begin + total_wait).time_since_epoch()).count(); // (behind sleep_begin when it is late)
 		total_wait -= frame_begin - sleep_begin;
 
+		m_flip_queue.AtVblank(due, std::chrono::duration<double>(period).count());
 		VblankBegin();
 		const uint32_t shown_hz = Vrr::DisplayHz();
 		DisplayVblank::Reading display;
@@ -1543,7 +1597,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
 			}
 		}
-		VblankEnd();
+		VblankEnd(due, std::chrono::duration<double>(period).count());
 		MaintainDirect();
 
 		total_wait += period - (Clock::now() - frame_begin);
@@ -1757,6 +1811,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t f
 	r.index      = index;
 	r.flip_arg   = flip_arg;
 	r.submit_ptc = LibKernel::KernelGetProcessTimeCounter();
+	r.submit_tsc = LibKernel::KernelReadTsc();
 	r.submit_time = DirectNow();
 	r.source     = source;
 	r.state      = RequestState::Reserved;
@@ -2375,6 +2430,22 @@ void FlipQueue::VrrWait(uint64_t serial, double until) {
 	m_vrr_waiting = false;
 }
 
+void FlipQueue::LogStamps(double vblank_late) {
+	if (!LogFlips()) {
+		return;
+	}
+	m_vblanks_late.Add(vblank_late);
+	if (!m_vblanks_late.Full()) {
+		return;
+	}
+	const auto v = m_vblanks_late.Take(), f = m_flips_late.Take();
+	std::fprintf(stderr,
+	             "video out: times read behind the due ones: %zu vblanks: mean %.1f us, 99 %% within %.1f, max %.1f; %zu flips: mean %.1f us, 99 %% within %.1f, max %.1f; the title is given the "
+	             "%s\n",
+	             v.n, v.mean * 1e6, v.p99 * 1e6, v.max * 1e6, f.n, f.mean * 1e6, f.p99 * 1e6, f.max * 1e6,
+	             g_stamp_due.load(std::memory_order_relaxed) ? "due ones (KYTY_VIDEO_OUT_STAMP_DUE=1)" : "ones read");
+}
+
 bool FlipQueue::Flip(bool vrr, double now) {
 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
 
@@ -2458,8 +2529,15 @@ bool FlipQueue::Flip(bool vrr, double now) {
 			m_last_shown_ready   = r.ready_time;
 		}
 		r.cfg->flip_status.count++;
-		r.cfg->flip_status.processTime              = LibKernel::KernelGetProcessTime();
-		r.cfg->flip_status.processTimeCounter       = LibKernel::KernelGetProcessTimeCounter();
+		const double at_stamp = DirectNow();
+		const double released = Stamp::Flip(Stamp::Vblank(m_vblank_due, at_stamp, m_vblank_period), r.ready_time, at_stamp);
+		if (LogFlips()) m_flips_late.Add(at_stamp - released);
+		r.cfg->flip_stamp                           = std::max(released, r.cfg->flip_stamp);
+		const auto times                            = TimesAt(r.cfg->flip_stamp, r.cfg->flip_given);
+		r.cfg->flip_status.processTime              = times.process_us;
+		r.cfg->flip_status.processTimeCounter       = times.process_counter;
+		r.cfg->flip_status.tsc                      = times.tsc;
+		r.cfg->flip_status.submitTsc                = r.submit_tsc;
 		r.cfg->flip_status.submitProcessTimeCounter = r.submit_ptc;
 		r.cfg->flip_status.flipArg                  = r.flip_arg;
 		r.cfg->flip_status.currentBuffer            = r.index;
@@ -2755,6 +2833,10 @@ std::list<FlipQueue::Request>::iterator FlipQueue::CompleteDirectLocked(std::lis
 	cfg.flip_status.count++;
 	cfg.flip_status.processTime              = LibKernel::KernelGetProcessTime();
 	cfg.flip_status.processTimeCounter       = LibKernel::KernelGetProcessTimeCounter();
+	cfg.flip_status.tsc                      = LibKernel::KernelReadTsc();
+	cfg.flip_status.submitTsc                = r.submit_tsc;
+	cfg.flip_given                           = {cfg.flip_status.processTime, cfg.flip_status.processTimeCounter, cfg.flip_status.tsc};
+	cfg.flip_stamp                           = now; // (when the display said so; it has its own vblank)
 	cfg.flip_status.submitProcessTimeCounter = r.submit_ptc;
 	cfg.flip_status.flipArg                  = r.flip_arg;
 	cfg.flip_status.currentBuffer            = r.index;
@@ -4012,6 +4094,7 @@ KYTY_SYSV_ABI int VideoOutWaitVblank(int handle) {
 
 	Common::LockGuard lock(ctx->mutex);
 	const auto        count = ctx->vblank_status.count;
+	ctx->waited_from        = std::max(ctx->waited_from, DirectNow()); // (the vblank it gets is not given a time before this)
 	if (LogFlips()) {
 		VoLog("WaitVblank enter", static_cast<int64_t>(count));
 	}

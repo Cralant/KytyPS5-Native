@@ -58,6 +58,7 @@ struct World {
 };
 World*                         g = nullptr;
 std::atomic<int64_t>           g_now {0};
+std::atomic<int64_t>           g_lost {0}; // the thread that next reads the process time loses the CPU for so long just before, once
 std::atomic<bool>              g_waits {false}, g_go {false}, g_end {false}, g_follows {false};
 std::atomic<bool>              g_sees {false}; // the title is told of VRR (Vrr::TitleSees)
 Libs::VideoOut::VideoOutDriver* g_driver = nullptr;
@@ -190,8 +191,12 @@ bool CondVar::WaitFor(Mutex* mutex, uint32_t micros) {
 
 namespace Libs::LibKernel {
 uint64_t KYTY_SYSV_ABI KernelReadTsc() { return static_cast<uint64_t>(g_now.load()); }
-uint64_t KYTY_SYSV_ABI KernelGetProcessTime() { return static_cast<uint64_t>(g_now / 1000); }
+uint64_t KYTY_SYSV_ABI KernelGetProcessTime() {
+	g_now += g_lost.exchange(0);
+	return static_cast<uint64_t>(g_now / 1000);
+}
 uint64_t KYTY_SYSV_ABI KernelGetProcessTimeCounter() { return static_cast<uint64_t>(g_now.load()); }
+uint64_t KYTY_SYSV_ABI KernelGetProcessTimeCounterFrequency() { return 1000000000; }
 namespace EventQueue {
 int KYTY_SYSV_ABI KernelTriggerEvent(KernelEqueue eq, uintptr_t ident, int16_t, void* data) {
 	Game::Say(fmt::format("event {} of queue {}: {}", ident, eq, reinterpret_cast<uintptr_t>(data)));
@@ -692,6 +697,96 @@ void Answers() {
 	CHECK(OutputResolutionClass(1280, 720) == 1 && OutputResolutionClass(1920, 1080) == 1 && OutputResolutionClass(2560, 1080) == 1 && OutputResolutionClass(1440, 2560) == 1);
 	CHECK(OutputResolutionClass(2560, 1440) == 2 && OutputResolutionClass(3440, 1440) == 2 && OutputResolutionClass(3840, 2160) == 2);
 }
+// The times of vblanks and flips (KYTY_VIDEO_OUT_STAMP_DUE): with it a vblank's is the one it was due, whatever the thread's lateness (kLate here, and a frame that
+// takes 22 ms to hand over); they never go back, a flip's is not before its frame was done, a vblank's not before a title began to wait for it. Without it they are
+// the times read. The TSC fields are there either way.
+void Stamps() {
+	for (const bool due: {true, false}) {
+		for (const bool vrr: {false, true}) {
+			for (const int slow: {0, 5}) {
+				if (vrr && slow != 0) continue;
+				g_case      = "stamps";
+				g_stamp_due = due;
+				std::vector<VideoOutVblankStatus> vblanks;
+				std::vector<VideoOutFlipStatus>   flips;
+				World w {.follows = vrr, .cost = Between(12, 24, 31), .slow = slow};
+				for (int at = 1; at < 5000; at++) {
+					w.at[at] = [&] {
+						VideoOutVblankStatus v;
+						VideoOutFlipStatus   f;
+						CHECK(VideoOutGetVblankStatus(1, &v) == 0 && VideoOutGetFlipStatus(1, &f) == 0);
+						if (v.count != 0 && (vblanks.empty() || vblanks.back().count != v.count)) vblanks.push_back(v);
+						if (f.count != 0 && (flips.empty() || flips.back().count != f.count)) flips.push_back(f);
+						CHECK(v.reserved == v.processTimeCounter && f.tsc == f.processTimeCounter); // (one clock here)
+						CHECK(v.processTimeCounter <= static_cast<uint64_t>(g_now.load()) && f.processTimeCounter <= static_cast<uint64_t>(g_now.load()));
+					};
+				}
+				const World played = Play(w, PaceMode::Midway);
+				CHECK(vblanks.size() > 200 && flips.size() > 100);
+				int uneven = 0;
+				for (size_t i = 1; i < vblanks.size(); i++) {
+					CHECK(vblanks[i].processTimeCounter >= vblanks[i - 1].processTimeCounter && vblanks[i].processTime >= vblanks[i - 1].processTime);
+					const auto gap = static_cast<double>(vblanks[i].processTimeCounter - vblanks[i - 1].processTimeCounter) / static_cast<double>(vblanks[i].count - vblanks[i - 1].count);
+					uneven += std::abs(gap - 1e9 / 60) > 2000 ? 1 : 0;
+				}
+				if (!vrr) CHECK(due ? uneven == 0 : slow == 0 || uneven > 10);
+				for (size_t i = 0; i < flips.size(); i++) {
+					const auto& f = flips[i];
+					CHECK(f.submitTsc != 0 && f.submitTsc <= f.tsc);
+					CHECK(f.tsc + 1 >= static_cast<uint64_t>(played.ready[static_cast<size_t>(f.flipArg)]));
+					CHECK(i == 0 || f.tsc >= flips[i - 1].tsc);
+				}
+			}
+		}
+	}
+	// A title that began to wait after the vblank was due, before the thread got to it.
+	g_stamp_due = true;
+	for (const int64_t before: {kLate / 2, 3 * kLate}) {
+		g_case     = "waited";
+		int  asked = 0;
+		World w {.cost = Even(12)};
+		w.at[500]  = [&] {
+			auto&        port = Game::Port();
+			const double now  = DirectNow();
+			auto&        impl = g_driver->State();
+			port.waited_from  = now - static_cast<double>(before) * 1e-9;
+			const auto   due  = now - static_cast<double>(kLate) * 1e-9;
+			impl.VblankEnd(due, 1.0 / 60);
+			const auto given = static_cast<int64_t>(port.vblank_status.processTimeCounter);
+			CHECK(std::abs(given - (g_now - std::min(before, kLate))) < 1000);
+			asked++;
+		};
+		(void)Play(w, PaceMode::Midway);
+		CHECK(asked == 1);
+	}
+	// The thread loses the CPU for 25 ms between the look at how late it is and the title's clocks: that vblank's times are 25 ms late, and the next vblank, which was
+	// due before them, is not given earlier ones.
+	{
+		g_case     = "lost the CPU";
+		int  asked = 0;
+		World w {.cost = Even(12)};
+		w.at[500]  = [&] {
+			constexpr int64_t    lost   = 25 * kMs;
+			auto&                port   = Game::Port();
+			auto&                impl   = g_driver->State();
+			const int64_t        before = g_now;
+			const double         due    = DirectNow() - static_cast<double>(kLate) * 1e-9;
+			g_lost                      = lost;
+			impl.VblankEnd(due, 1.0 / 60);
+			const VideoOutVblankStatus first = port.vblank_status;
+			CHECK(g_lost == 0 && g_now == before + lost);
+			CHECK(std::abs(static_cast<int64_t>(first.processTimeCounter) - (before + lost - kLate)) < 1000);
+			impl.VblankEnd(due + 1.0 / 60, 1.0 / 60);
+			const VideoOutVblankStatus second = port.vblank_status;
+			CHECK(second.count == first.count + 1);
+			CHECK(second.processTimeCounter >= first.processTimeCounter && second.processTime >= first.processTime && second.reserved >= first.reserved);
+			asked++;
+		};
+		(void)Play(w, PaceMode::Midway);
+		CHECK(asked == 1);
+	}
+	g_stamp_due = false;
+}
 } // namespace
 
 int main() {
@@ -791,6 +886,7 @@ int main() {
 	VrrAndAClosedPort();
 	VrrIsTold();
 	Answers();
+	Stamps();
 	std::puts("VideoOutTitleTests: ok");
 	return 0;
 }
