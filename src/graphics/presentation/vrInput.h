@@ -76,6 +76,15 @@ struct VrOptics {
 	return true;
 }
 
+// What a title is told of the headset. Absent: there is none (no headset app is connected, or the player switched VR off).
+enum class HeadsetState { Absent, NotWorn, Worn };
+[[nodiscard]] HeadsetState OpenXrHeadsetState();
+// A headset is there, whatever the switch below says: its app is connected, or a runtime runs here.
+[[nodiscard]] bool OpenXrConnected();
+// The player's switch (Kyty's menu): off, the title sees no headset, as when it is unplugged.
+void               OpenXrSwitch(bool on);
+[[nodiscard]] bool OpenXrSwitchedOn();
+
 // What a title draws a picture for: where the head was said to be, and through which optics.
 struct HeadReading {
 	VrPose   pose;
@@ -123,6 +132,13 @@ private:
 	uint64_t              m_order = 0;
 };
 
+// What is pressed on a headset controller, by meaning (Link::HandButton has the same values).
+enum VrButton : uint32_t {
+	VR_BUTTON_A = 1u << 0u, VR_BUTTON_B = 1u << 1u, VR_BUTTON_X = 1u << 2u, VR_BUTTON_Y = 1u << 3u,
+	VR_BUTTON_UP = 1u << 4u, VR_BUTTON_DOWN = 1u << 5u, VR_BUTTON_LEFT = 1u << 6u, VR_BUTTON_RIGHT = 1u << 7u,
+	VR_BUTTON_BUMPER = 1u << 8u, VR_BUTTON_MENU = 1u << 9u, VR_BUTTON_VIEW = 1u << 10u, VR_BUTTON_STICK = 1u << 11u
+};
+
 // One headset controller. Sticks are -1..1 with +y up, the trigger and squeeze 0..1.
 struct VrControllerInput {
 	bool   connected = false;
@@ -135,6 +151,7 @@ struct VrControllerInput {
 	bool   secondary   = false; // Y on the left controller, B on the right one.
 	bool   stick_click = false;
 	bool   menu        = false;
+	uint32_t buttons   = 0; // VrButton: all of them, for a title that gets a pad (libs/headsetPad.h)
 };
 
 // Latest head pose; not valid, at the origin, while no headset session tracks the head.
@@ -159,6 +176,11 @@ void OpenXrPictureHead(const std::optional<HeadReading>& head, std::shared_ptr<c
 // Latest state of the left (0) or right (1) controller. While it is not connected the caller keeps
 // using the keyboard or gamepad.
 [[nodiscard]] VrControllerInput OpenXrGetController(int hand);
+
+// Shakes the headset's controllers (0 to 1, left and right). Motors: as a title set them, until it sets them again. Sound: what
+// a title plays on a pad's actuators, for the next moment only.
+void OpenXrVibrateMotors(float left, float right);
+void OpenXrVibrateSound(float left, float right);
 
 } // namespace Libs::Vr
 

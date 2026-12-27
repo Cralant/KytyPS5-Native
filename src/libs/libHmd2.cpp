@@ -223,9 +223,15 @@ static int32_t KYTY_SYSV_ABI Hmd2GetDeviceInformation(SceHmd2DeviceInformation* 
 	if (!g_initialized.load()) {
 		return ERROR_NOT_INITIALIZED;
 	}
-	if (Config::VrEnabled()) {
-		// Virtual headset defaults: READY, MOUNT, 63 mm lens separation.
-		info->hmuMount               = 1;
+	const auto headset = Vr::OpenXrHeadsetState();
+	// Titles ask this all the time and change between the TV and the headset by it: said when the answer changes.
+	static std::atomic<int> told {-1};
+	if (told.exchange(static_cast<int>(headset)) != static_cast<int>(headset)) {
+		std::fprintf(stderr, "Hmd2: the title is told: %s\n", headset == Vr::HeadsetState::Worn ? "the headset is worn" : headset == Vr::HeadsetState::NotWorn ? "the headset is not worn" : "no headset");
+	}
+	if (headset != Vr::HeadsetState::Absent) {
+		// READY; the lens separation and the field of view are the headset's (vrInput.h).
+		info->hmuMount               = headset == Vr::HeadsetState::Worn ? 1 : 0;
 		info->lensSeparationDistance = static_cast<uint8_t>(std::lround(Vr::OpenXrGetOptics().eye_offset_m * 2000.0f));
 		// Headset characteristics: 4000x2040 panel and 2 m virtual image distance.
 		info->deviceInfo.panelResolution = {PANEL_WIDTH, PANEL_HEIGHT};

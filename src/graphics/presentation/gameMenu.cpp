@@ -27,6 +27,7 @@
 #include "loader/gamePatch.h"
 #include "loader/graphicsSettings.h"
 #include "graphics/presentation/menuEveryGame.h"
+#include "graphics/presentation/vrInput.h"
 #include "libs/audioHeadphones.h"
 #include "libs/hdrCalibrationStore.h"
 #include "loader/padGlyphs.h"
@@ -3138,6 +3139,18 @@ void V2ControllerRows(V2Page& p, const MenuState& state) {
 		};
 		p.rows.push_back(std::move(r));
 	}
+	if (Vr::OpenXrConnected()) {
+		const bool  left = Vr::OpenXrGetController(0).connected, right = Vr::OpenXrGetController(1).connected;
+		const bool  sense = Libs::Controller::PadVrPortsOpen();
+		V2Row       r;
+		r.label  = "VR controllers";
+		r.detail = left && right ? "Headset, left and right" : left ? "Headset, left only" : right ? "Headset, right only" : "Headset";
+		r.value  = left || right ? "Player 1" : "Switched off";
+		r.desc   = !left && !right ? "The headset is connected, its controllers are not. Pick them up or press a button on them."
+		           : sense          ? "The game takes them as the PS VR2's own controllers, with where your hands are."
+		                            : "The game takes both together as one gamepad, beside player 1's own.";
+		p.rows.push_back(std::move(r));
+	}
 	const int keyboard = Libs::Controller::KeyboardPlayerSetting();
 	V2Row     kb;
 	kb.label     = "Keyboard";
@@ -3669,6 +3682,24 @@ void V2ConsoleRows(V2Page& p) {
 		h.reset     = [] { SetHeadphonesRow(false); };
 		overridden(h, "KYTY_AUDIO_HEADPHONES");
 		p.rows.push_back(std::move(h));
+	}
+	if (Config::VrEnabled()) { // (a headset can only come to a game that was started for one)
+		const bool vr = Vr::OpenXrSwitchedOn();
+		const auto set = [](bool on) {
+			Vr::OpenXrSwitch(on);
+			g_revision.fetch_add(1, std::memory_order_acq_rel);
+		};
+		V2Row v;
+		v.label     = "VR headset";
+		v.value     = vr ? "On" : "Off";
+		v.can_left  = vr;
+		v.can_right = !vr;
+		v.desc      = "Off: the game is told that no headset is connected, as when you unplug it, and goes on on the TV. "
+		              "Until the game is closed.";
+		v.step      = [vr, set](int d) { set(d > 0 ? true : d < 0 ? false : !vr); };
+		v.activate  = [vr, set] { set(!vr); };
+		v.reset     = [set] { set(true); };
+		p.rows.push_back(std::move(v));
 	}
 	// User name: Kyty's own, the Steam name, or the name typed in the Decky plugin (menuUserName.h). Every game; the
 	// run script reads the choice at start.

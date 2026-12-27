@@ -1,3 +1,4 @@
+#include "graphics/presentation/vrInput.h"
 #include "libs/dualSenseHaptics.h"
 
 #include "common/logging/log.h"
@@ -427,6 +428,20 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 	frames -= first_frame;
 	if (frames == 0) {
 		return 0;
+	}
+	if (!stream->speaker && Vr::OpenXrGetController(1).connected) {
+		// The headset's controllers have motors, no actuators for sound: they get how loud it is.
+		double sum[2] = {};
+		for (uint32_t frame = 0; frame < frames; frame++) {
+			for (uint32_t ch = 0; ch < 2; ch++) {
+				const auto  src_ch = channels == 1 ? 0 : ch;
+				const auto  index  = (static_cast<size_t>(first_frame) + frame) * channels + src_ch;
+				const float value  = (is_float ? static_cast<const float*>(data)[index] : static_cast<const int16_t*>(data)[index] / 32768.0f) *
+				                     (volume[src_ch] / 32768.0f) * gain * (gains != nullptr ? gains[src_ch] : 1.0f);
+				sum[ch] += static_cast<double>(value) * value;
+			}
+		}
+		Vr::OpenXrVibrateSound(static_cast<float>(std::sqrt(2.0 * sum[0] / frames)), static_cast<float>(std::sqrt(2.0 * sum[1] / frames)));
 	}
 	const bool is_dualsense = IsDualSenseId(controller);
 	// The DualSense backend drives one pad, player 1's. Another player's DualSense gets no haptic audio (a vibration port

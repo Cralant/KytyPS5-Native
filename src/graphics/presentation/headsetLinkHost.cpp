@@ -274,7 +274,14 @@ public:
 			};
 			const auto& o         = state.optics;
 			const float optics[5] = {o.out, o.in, o.top, o.bottom, o.eye_offset_m};
-			if (sane(state.head.orientation, state.head.position, state.origin_in_stage.orientation, state.origin_in_stage.position, state.gaze, optics)) {
+			float       hands[22];
+			for (size_t i = 0; i < 2; i++) {
+				const auto& h = state.hands[i];
+				const float v[11] = {h.pose.orientation[0], h.pose.orientation[1], h.pose.orientation[2], h.pose.orientation[3], h.pose.position[0], h.pose.position[1],
+				                     h.pose.position[2], h.trigger, h.squeeze, h.stick_x, h.stick_y};
+				std::copy(std::begin(v), std::end(v), hands + i * 11);
+			}
+			if (sane(state.head.orientation, state.head.position, state.origin_in_stage.orientation, state.origin_in_stage.position, state.gaze, optics, hands)) {
 				got(state);
 			}
 		}
@@ -337,6 +344,18 @@ public:
 			}
 		}
 		return true;
+	}
+
+	bool SendVibrate(const Vibrate& v) override {
+		struct {
+			Header  header;
+			Vibrate v;
+		} message;
+		message.header.kind = Kind::Vibrate;
+		message.header.size = sizeof(v);
+		message.v           = v;
+		static_assert(sizeof(message) == sizeof(Header) + sizeof(Vibrate));
+		return send(m_fd, &message, sizeof(message), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(message));
 	}
 
 	void Hang() override {

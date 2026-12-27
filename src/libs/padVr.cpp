@@ -77,6 +77,10 @@ int PadVrPort(int user_id, int hand, int index, bool open) {
 	return g_open[hand].exchange(true) ? PAD_ERROR_ALREADY_OPENED : handle;
 }
 
+bool PadVrPortsOpen() {
+	return g_open[0].load() || g_open[1].load();
+}
+
 int PadVrCheckHandle(int handle) {
 	const int hand = PadVrHand(handle);
 	return hand >= 0 && g_open[hand].load() ? OK : PAD_ERROR_INVALID_HANDLE;

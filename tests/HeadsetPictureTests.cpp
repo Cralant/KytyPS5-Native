@@ -1,5 +1,6 @@
 // What a title gives the headset to show (libs/hmd2Picture.h), and where a flat picture goes in the eyes' image
 // (graphics/presentation/headsetLayout.h). The structures are those PPSA01317 passed (run of 2026-12-27).
+#include "libs/headsetPad.h"
 #include "graphics/presentation/headsetLayout.h"
 #include "graphics/presentation/vrInput.h"
 #include "libs/hmd2Picture.h"
@@ -155,6 +156,40 @@ void Heads() {
 	CHECK(!heads.Find(7) && heads.Find(100)->state == 100 && heads.Find(131)->state == 131);
 }
 
+// The headset's controllers as an ordinary pad, beside player 1's own.
+void HeadsetAsAPad() {
+	using namespace Libs::Controller;
+	namespace Vr = Libs::Vr;
+	Vr::VrControllerInput left, right;
+	CHECK(!HeadsetAsPad(left, right).connected);
+	left.connected = right.connected = true;
+	left.buttons    = Vr::VR_BUTTON_UP | Vr::VR_BUTTON_BUMPER | Vr::VR_BUTTON_VIEW;
+	right.buttons   = Vr::VR_BUTTON_A | Vr::VR_BUTTON_MENU;
+	right.trigger   = 1.0f;
+	left.trigger    = 0.05f; // a finger resting on it
+	left.stick_x    = -1.0f;
+	left.stick_y    = 1.0f;
+	const auto pad  = HeadsetAsPad(left, right);
+	CHECK(pad.buttons == (PAD_BUTTON_UP | PAD_BUTTON_L1 | PAD_BUTTON_TOUCH_PAD | PAD_BUTTON_CROSS | PAD_BUTTON_OPTIONS | PAD_BUTTON_R2));
+	CHECK(pad.r2 == 255 && pad.l2 == 13 && pad.left_x == 0 && pad.left_y == 0 && pad.right_x == 128 && pad.right_y == 128);
+	PadData data {}; // no pad of its own
+	AddHeadsetPad(data, pad);
+	CHECK(data.connected && data.connected_count == 1 && data.buttons == pad.buttons && data.right_stick_x == 128 && data.analog_buttons_r2 == 255);
+	PadData own {};
+	own.connected       = true;
+	own.connected_count = 3;
+	own.buttons         = PAD_BUTTON_CIRCLE;
+	own.left_stick_x    = 200;
+	own.left_stick_y    = 128;
+	own.right_stick_x   = 10;
+	own.right_stick_y   = 128;
+	AddHeadsetPad(own, pad);
+	CHECK(own.buttons == (pad.buttons | PAD_BUTTON_CIRCLE) && own.left_stick_x == 0 && own.right_stick_x == 10 && own.connected_count == 3);
+	PadData untouched {};
+	AddHeadsetPad(untouched, {});
+	CHECK(!untouched.connected && untouched.left_stick_x == 0);
+}
+
 void Optics() {
 	using namespace Libs::Vr;
 	VrOptics o;
@@ -263,6 +298,7 @@ int main() {
 	Flips();
 	FlatRect();
 	Heads();
+	HeadsetAsAPad();
 	Optics();
 	Spread();
 	std::printf(g_failed == 0 ? "headset picture tests passed\n" : "headset picture tests: %d failed\n", g_failed);

@@ -1,4 +1,5 @@
 #include "libs/controller.h"
+#include "libs/headsetPad.h"
 
 #include <SDL3/SDL.h>
 #include <chrono>
@@ -2103,6 +2104,14 @@ uint8_t StickDeadZone() {
 	return zone;
 }
 
+// The headset's controllers, for player 1's own pad port. Not connected for other ports and for a title that takes them as Sense controllers.
+static HeadsetPad HeadsetPadFor(int handle) {
+	if (handle != PAD_HANDLE || PadVrPortsOpen()) {
+		return {};
+	}
+	return HeadsetAsPad(Vr::OpenXrGetController(0), Vr::OpenXrGetController(1));
+}
+
 int KYTY_SYSV_ABI PadGetControllerInformation(int handle, PadControllerInformation* info) {
 	PRINT_NAME();
 
@@ -2116,6 +2125,10 @@ int KYTY_SYSV_ABI PadGetControllerInformation(int handle, PadControllerInformati
 	int  connected_count = 0;
 	bool connected       = false;
 	PlayerForHandle(handle)->GetConnectionInfo(&connected, &connected_count);
+	if (HeadsetPadFor(handle).connected) {
+		connected       = true;
+		connected_count = std::max(connected_count, 1);
+	}
 
 	std::memset(info, 0, sizeof(*info));
 
@@ -2164,6 +2177,7 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PlayerForHandle(handle)->ReadState(&state, &connected, &connected_count);
 
 	pad_fill_data(data, state, connected, connected_count);
+	AddHeadsetPad(*data, HeadsetPadFor(handle));
 
 	return OK;
 }
@@ -2185,6 +2199,7 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 	bool            connected       = false;
 	ControllerState states[64]      = {};
 
+	const auto headset = HeadsetPadFor(handle);
 	auto* player  = PlayerForHandle(handle);
 	int   ret_num = player->ReadStates(states, num, &connected, &connected_count);
 
@@ -2197,6 +2212,7 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 
 	for (int i = 0; i < ret_num; i++) {
 		pad_fill_data(&data[i], states[i], connected, connected_count);
+		AddHeadsetPad(data[i], headset);
 	}
 
 	return ret_num;
@@ -2219,6 +2235,9 @@ int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 	     static_cast<int>(param->large_motor), static_cast<int>(param->small_motor));
 
 	PlayerForHandle(handle)->SetVibration(param->large_motor, param->small_motor);
+	if (handle == PAD_HANDLE) {
+		Vr::OpenXrVibrateMotors(static_cast<float>(param->large_motor) / 255.0f, static_cast<float>(param->small_motor) / 255.0f);
+	}
 
 	return OK;
 }

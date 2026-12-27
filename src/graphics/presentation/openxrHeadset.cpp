@@ -124,6 +124,12 @@ struct State {
 	VrOptics          optics;
 	VrPose            origin_in_stage;
 	uint64_t          state = 0; // The link's State::sequence of `head`.
+	bool              worn  = false; // The link: as the app says.
+	struct {
+		float    motors[2] {};
+		float    sound[2] {};
+		uint64_t sound_until = 0; // ms
+	} shake;
 	// GPU thread: the reading the next picture was drawn for (OpenXrPictureHead).
 	std::optional<HeadReading>                picture_head;
 	std::shared_ptr<const Hmd2::SpreadTables> picture_tables;
@@ -696,7 +702,41 @@ void GotState(const Link::State& s) {
 	g.origin_in_stage = pose(s.origin_in_stage);
 	g.gaze            = {s.gaze_valid != 0, {s.gaze[0], s.gaze[1], s.gaze[2]}};
 	g.state           = s.sequence;
+	g.worn            = s.worn != 0;
+	const uint32_t both = s.hands[0].buttons | s.hands[1].buttons;
+	const auto     down = [&](uint32_t mask) { return (both & mask) != 0; };
+	for (int i = 0; i < 2; i++) {
+		const auto& h = s.hands[i];
+		auto&       c = g.input[i];
+		c.connected   = h.connected != 0;
+		c.pose        = pose(h.pose);
+		c.trigger     = h.trigger;
+		c.squeeze     = (h.buttons & Link::HAND_BUMPER) != 0 ? 1.0f : h.squeeze;
+		c.stick_x     = h.stick_x;
+		c.stick_y     = h.stick_y;
+		c.stick_click = (h.buttons & Link::HAND_STICK) != 0;
+		c.buttons     = h.buttons;
+	}
+	// A Sense controller has Square and Triangle on the left, Cross and Circle on the right, Options on the right.
+	g.input[0].primary   = down(Link::HAND_X | Link::HAND_LEFT);
+	g.input[0].secondary = down(Link::HAND_Y | Link::HAND_UP);
+	g.input[1].primary   = down(Link::HAND_A);
+	g.input[1].secondary = down(Link::HAND_B);
+	g.input[0].menu      = down(Link::HAND_MENU);
 	(void)CombineEyes(left, right, o.eye_offset_m * 2.0f, g.optics);
+}
+
+uint64_t NowMs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// How the controllers shake now, in 16 steps, so that nearby values are not sent.
+Link::Vibrate Shake() {
+	std::lock_guard lock(g.input_mutex);
+	const auto&     k     = g.shake;
+	const bool      sound = NowMs() < k.sound_until;
+	const auto      step  = [](float v) { return std::round(std::clamp(v, 0.0f, 1.0f) * 16.0f) / 16.0f; };
+	return {step(std::max(k.motors[0], sound ? k.sound[0] : 0.0f)), step(std::max(k.motors[1], sound ? k.sound[1] : 0.0f))};
 }
 
 // Images large enough for what the title shows. Commands recorded before may still write the ones there.
@@ -756,7 +796,8 @@ void LinkMain() {
             g.link->Listen(GotState);
             there = false;
         });
-		uint64_t sent = 0, number = 0;
+		uint64_t      sent = 0, number = 0;
+		Link::Vibrate shaken;
 		float    sum = 0.0f, most = 0.0f;
 		while (there && g.link_open) {
 			bool too_small = false;
@@ -767,6 +808,12 @@ void LinkMain() {
 			if (too_small && !LinkImages(slots)) {
 				Log::WriteToConsoleAndLog("headset link: no images for the title's pictures; the headset app is not used\n");
 				break;
+			}
+			if (const auto shake = Shake(); shake.left != shaken.left || shake.right != shaken.right) {
+				shaken = shake;
+				if (!g.link->SendVibrate(shake)) {
+					break;
+				}
 			}
 			const int index = g.link->WaitReceived(number) ? HoldLatest(sent) : -1;
 			if (index < 0) {
@@ -809,6 +856,9 @@ void LinkMain() {
 		{
 			std::scoped_lock lock(g.mutex, g.input_mutex);
 			g.running = false;
+			g.worn    = false;
+			g.input[0] = {};
+			g.input[1] = {};
 			g.head    = {};
 			g.gaze    = {};
 		}
@@ -1037,6 +1087,49 @@ HeadReading OpenXrReadHead() {
 void OpenXrPictureHead(const std::optional<HeadReading>& head, std::shared_ptr<const Hmd2::SpreadTables> tables) {
 	g.picture_head   = head;
 	g.picture_tables = std::move(tables);
+}
+
+void OpenXrVibrateMotors(float left, float right) {
+	std::lock_guard lock(g.input_mutex);
+	g.shake.motors[0] = left;
+	g.shake.motors[1] = right;
+}
+
+void OpenXrVibrateSound(float left, float right) {
+	std::lock_guard lock(g.input_mutex);
+	g.shake.sound[0]    = left;
+	g.shake.sound[1]    = right;
+	g.shake.sound_until = NowMs() + 60;
+}
+
+static std::atomic_bool g_switched_on {true};
+
+void OpenXrSwitch(bool on) {
+	if (g_switched_on.exchange(on) != on) {
+		Log::WriteToConsoleAndLog(fmt::format("headset: switched {}\n", on ? "on" : "off"));
+	}
+}
+
+bool OpenXrSwitchedOn() {
+	return g_switched_on;
+}
+
+bool OpenXrConnected() {
+	return g.running;
+}
+
+HeadsetState OpenXrHeadsetState() {
+	if (!Config::VrEnabled() || !g_switched_on) {
+		return HeadsetState::Absent;
+	}
+	if (g.link == nullptr) {
+		return HeadsetState::Worn; // a runtime here, or none: the virtual headset of --vr
+	}
+	if (!g.running) {
+		return HeadsetState::Absent;
+	}
+	std::lock_guard lock(g.input_mutex);
+	return g.worn ? HeadsetState::Worn : HeadsetState::NotWorn;
 }
 
 bool OpenXrSpreadsOut() {

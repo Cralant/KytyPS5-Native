@@ -39,6 +39,8 @@ public:
 	virtual bool WaitReceived(uint64_t number) = 0;
 	// Codes the picture in slot `slot`, whose pixels are complete, in at most `bytes` (0: black, nothing is coded), and sends it. False when the connection is gone.
 	virtual bool Send(int slot, Picture& picture, std::span<const uint16_t> tables, uint32_t bytes) = 0;
+	// From the thread that sends pictures.
+	virtual bool SendVibrate(const Vibrate& v) = 0;
 	// Ends the connection; Listen and Send return.
 	virtual void Hang() = 0;
 	// Frees the images. Before the device goes.

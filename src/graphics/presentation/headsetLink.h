@@ -12,12 +12,12 @@
 namespace Libs::Vr::Link {
 
 inline constexpr uint32_t MAGIC        = 0x4c56594bu; // "KYVL"
-inline constexpr uint16_t VERSION      = 3;
+inline constexpr uint16_t VERSION      = 5;
 inline constexpr uint32_t MAX_MESSAGE  = 32u * 1024u * 1024u;
 inline constexpr uint32_t MAX_EYE_SIZE = 4096; // of a texture for one eye, and of its tables
 inline constexpr uint16_t DEFAULT_PORT = 5290;
 
-enum class Kind : uint16_t { Hello = 1, State = 2, Picture = 3, Received = 4 };
+enum class Kind : uint16_t { Hello = 1, State = 2, Picture = 3, Received = 4, Vibrate = 5 };
 
 struct Header {
 	uint32_t magic   = MAGIC;
@@ -39,6 +39,27 @@ struct Optics {
 	float out = 0.0f, in = 0.0f, top = 0.0f, bottom = 0.0f, eye_offset_m = 0.0f;
 };
 
+// What is pressed on a controller, by meaning and whichever hand has it.
+enum HandButton : uint32_t {
+	HAND_A = 1u << 0u, HAND_B = 1u << 1u, HAND_X = 1u << 2u, HAND_Y = 1u << 3u,
+	HAND_UP = 1u << 4u, HAND_DOWN = 1u << 5u, HAND_LEFT = 1u << 6u, HAND_RIGHT = 1u << 7u,
+	HAND_BUMPER = 1u << 8u, HAND_MENU = 1u << 9u, HAND_VIEW = 1u << 10u, HAND_STICK = 1u << 11u
+};
+
+// One of the headset's controllers. Sticks are -1 to 1 with +y up, trigger and squeeze 0 to 1.
+struct Hand {
+	uint32_t connected = 0;
+	uint32_t buttons   = 0;
+	Pose     pose; // from the seat, as the head
+	float    trigger = 0.0f, squeeze = 0.0f, stick_x = 0.0f, stick_y = 0.0f;
+};
+static_assert(sizeof(Hand) == 56);
+
+// Emulator to app, at each change: how strongly the controllers shake from now on, 0 to 1, until the next one.
+struct Vibrate {
+	float left = 0.0f, right = 0.0f;
+};
+
 // App to emulator, first.
 struct Hello {
 	uint32_t eye_width      = 0; // the size of an eye's picture the app makes; for the log
@@ -52,14 +73,15 @@ static_assert(sizeof(Hello) == 80);
 // App to emulator, for each picture the headset shows.
 struct State {
 	uint64_t sequence = 0; // from 1; a Picture names the State it was drawn for
-	Pose     head;         // where the head will be when the picture is shown
-	Pose     origin_in_stage;
+	Pose     head;         // where the head will be when the picture is shown, from the player's seat: its forward, at head height
+	Pose     origin_in_stage; // the seat in the room: the room's middle and forward, or where the player recentred
 	uint32_t gaze_valid = 0;
 	float    gaze[3]    = {0.0f, 0.0f, -1.0f}; // a direction in head space
 	Optics   optics;                          // zero until measured
-	uint32_t reserved = 0;
+	uint32_t worn = 0;                        // whether the headset is on the player's head
+	Hand     hands[2];                        // left, right
 };
-static_assert(sizeof(State) == 112);
+static_assert(sizeof(State) == 224);
 
 // App to emulator, as soon as a Picture is there: its number.
 struct Received {

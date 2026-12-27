@@ -5,6 +5,8 @@
 // --no-headset: no OpenXR; a made-up head turns slowly. For tests. With --moves it moves in one way at a time, 5 s each: turns
 // (yaw, pitch, roll: 12 degrees), then shifts (right, up, back: 10 cm), 2.5 s a swing; then the head is still while the gaze
 // jumps every 0.4 s, then while it circles once a second.
+// --drive: with --no-headset, made-up controllers that drive: throttle on the right trigger as soon as there is a 3D picture.
+// --off <from>,<to>: with --no-headset, seconds after the first 3D picture between which the headset is off the head.
 // --record: up to 2400 3D pictures at a quarter of their size, grey, each behind its Picture header, to compare what a
 // title drew with the head pose it goes with.
 #include "headsetLink.h"
@@ -100,10 +102,13 @@ struct Wire {
 	bool             fresh  = false;
 	uint32_t         missed = 0;
 	std::atomic_bool up {false};
+	std::atomic<float> shake_left {0}, shake_right {0}; // how the controllers shake now
+	std::atomic<uint32_t> shakes {0};
 	std::thread      thread;
 
 	bool Send(Link::Kind kind, const void* data, uint32_t size) {
 		uint8_t      message[sizeof(Link::Header) + 256];
+		static_assert(sizeof(Link::State) <= 256);
 		Link::Header header;
 		header.kind = kind;
 		header.size = size;
@@ -155,6 +160,12 @@ struct Wire {
 				Link::Header header;
 				if (!Read(s, &header, sizeof(header))) { break; }
 				in.first = Now();
+				if (header.magic == Link::MAGIC && header.version == Link::VERSION && header.kind == Link::Kind::Vibrate && header.size == sizeof(Link::Vibrate)) {
+					Link::Vibrate v;
+					if (!Read(s, &v, sizeof(v))) { break; }
+					shake_left = v.left, shake_right = v.right, shakes++;
+					continue;
+				}
 				if (header.magic != Link::MAGIC || header.version != Link::VERSION || header.kind != Link::Kind::Picture ||
 				    header.size < sizeof(Link::Picture) || header.size > Link::MAX_MESSAGE) {
 					std::printf("the other end speaks another version of the link\n");
@@ -179,6 +190,7 @@ struct Wire {
 			std::lock_guard lock(mutex);
 			closesocket(s);
 			socket = INVALID_SOCKET;
+			shake_left = shake_right = 0;
 			if (up.exchange(false)) { std::printf("connection lost\n"); told = false; }
 			latest.bits.clear(); // black
 			latest.tables.clear();
@@ -635,6 +647,7 @@ struct Figures {
 		if (pictures != 0 || shown != 0) {
 			std::printf("%5.1f pictures/s (%u skipped, %u broken), headset %5.1f/s | ms: encode %.1f, wire %.1f, waiting %.1f, decode %.1f, head to picture %.1f\n",
 			            pictures * 1000 / (now - since), missed, broken, shown * 1000 / (now - since), Mid(encode), Mid(wire), Mid(age), Mid(decode), Mid(loop));
+			if (const auto n = wire_.shakes.exchange(0); n != 0) { std::printf("      controllers shake: %u changes, now %.2f left %.2f right\n", n, wire_.shake_left.load(), wire_.shake_right.load()); }
 			if (seen != 0) { std::printf("      eyes seen %3u %%, looking %+.0f to %+.0f degrees sideways, %+.0f to %+.0f up\n", seen * 100 / states, gaze[0], gaze[1], gaze[2], gaze[3]); }
 			else { std::printf("      eyes not seen: the title's sharp part stays in the middle\n"); }
 			if (!across.empty()) { std::printf("      detail where you look: %.0f %% of the title's finest sideways, %.0f %% up and down\n", Mid(across) * 100, Mid(along) * 100); }
@@ -650,7 +663,7 @@ struct Figures {
 
 // ---- OpenXR
 
-// A flat picture hangs upright in the room, this far away and this wide, in front of where the player looked when it came.
+// A flat picture hangs upright straight ahead of the seat, this far away and this wide.
 constexpr float PLANE_DISTANCE_M = 2.5f;
 constexpr float PLANE_WIDTH_M    = 3.2f;
 
@@ -659,6 +672,11 @@ struct Headset {
 	XrSystemId  system   = XR_NULL_SYSTEM_ID;
 	XrSession   session  = XR_NULL_HANDLE;
 	XrSpace     view = XR_NULL_HANDLE, local = XR_NULL_HANDLE, stage = XR_NULL_HANDLE, gaze_space = XR_NULL_HANDLE;
+	// Where the player sits: everything is placed from here. The room's middle and forward at head height, or, once the
+	// player recentres in the headset, the place and direction chosen there.
+	XrSpace     seat          = XR_NULL_HANDLE;
+	bool        recentred     = false, has_presence = false, present = true;
+	double      seated_at     = 0, last_worn = 0;
 	XrActionSet actions = XR_NULL_HANDLE;
 	XrAction    gaze    = XR_NULL_HANDLE;
 	struct Chain {
@@ -667,7 +685,7 @@ struct Headset {
 		uint32_t                               width = 0, height = 0, layers = 0;
 	};
 	Chain       eyes_chain, flat_chain; // two layers, one for each eye; one layer, for both
-	XrPosef     plane {{0, 0, 0, 1}, {0, 0, -PLANE_DISTANCE_M}}; // where a flat picture hangs, in local space
+	XrPosef     plane {{0, 0, 0, 1}, {0, 0, -PLANE_DISTANCE_M}}; // where a flat picture hangs, from the seat: straight ahead
 	bool        has_gaze = false, running = false, focused = false, over = false;
 	std::string name;
 	uint32_t    wanted_width = 0, wanted_height = 0;
@@ -696,12 +714,17 @@ struct Headset {
 		std::vector<XrExtensionProperties> offered(n, {XR_TYPE_EXTENSION_PROPERTIES});
 		xrEnumerateInstanceExtensionProperties(nullptr, n, &n, offered.data());
 		has_gaze = std::any_of(offered.begin(), offered.end(), [](const auto& e) { return std::strcmp(e.extensionName, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0; });
-		const char*          use[] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME};
+		has_presence = std::any_of(offered.begin(), offered.end(), [](const auto& e) { return std::strcmp(e.extensionName, XR_EXT_USER_PRESENCE_EXTENSION_NAME) == 0; });
+		std::vector<const char*> use {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
+		if (has_gaze) { use.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME); }
+		if (has_presence) { use.push_back(XR_EXT_USER_PRESENCE_EXTENSION_NAME); }
+		frame_profile = std::any_of(offered.begin(), offered.end(), [](const auto& e) { return std::strcmp(e.extensionName, "XR_VALVE_frame_controller_interaction") == 0; });
+		if (frame_profile) { use.push_back("XR_VALVE_frame_controller_interaction"); }
 		XrInstanceCreateInfo ii {XR_TYPE_INSTANCE_CREATE_INFO};
 		std::strcpy(ii.applicationInfo.applicationName, "Kyty headset");
 		ii.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-		ii.enabledExtensionCount      = has_gaze ? 2 : 1;
-		ii.enabledExtensionNames      = use;
+		ii.enabledExtensionCount      = static_cast<uint32_t>(use.size());
+		ii.enabledExtensionNames      = use.data();
 		Check(xrCreateInstance(&ii, &instance), "xrCreateInstance");
 		XrSystemGetInfo si {XR_TYPE_SYSTEM_GET_INFO};
 		si.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
@@ -747,31 +770,142 @@ struct Headset {
 		Check(xrCreateReferenceSpace(session, &rs, &local), "local space");
 		rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
 		if (XR_FAILED(xrCreateReferenceSpace(session, &rs, &stage))) { stage = XR_NULL_HANDLE; }
-		if (has_gaze) { MakeGaze(); }
+		std::printf("the room: %s, whether it is worn: %s\n", stage != XR_NULL_HANDLE ? "known" : "not known, the place where the headset started counts", has_presence ? "the runtime says" : "by whether it shows pictures");
+		MakeInput();
 	}
-	void MakeGaze() {
-		XrActionSetCreateInfo as {XR_TYPE_ACTION_SET_CREATE_INFO};
-		std::strcpy(as.actionSetName, "eyes");
-		std::strcpy(as.localizedActionSetName, "Eyes");
-		Check(xrCreateActionSet(instance, &as, &actions), "xrCreateActionSet");
+	// The controllers' actions, each with its place on the Steam Frame's controllers and on Touch ones, which other headsets
+	// are taken for. A place that starts with "l" or "r" is on that hand.
+	enum Pad { TRIGGER, SQUEEZE, STICK, STICK_CLICK, BUMPER, A, B, X, Y, UP, DOWN, LEFT, RIGHT, MENU, VIEW, GRIP, SHAKE, PAD_COUNT };
+	struct Place { const char* name; XrActionType type; uint32_t button; const char *frame[2], *touch[2]; };
+	static constexpr Place PADS[PAD_COUNT] = {
+	    {"trigger", XR_ACTION_TYPE_FLOAT_INPUT, 0, {"input/trigger/value", "input/trigger/value"}, {"input/trigger/value", "input/trigger/value"}},
+	    {"squeeze", XR_ACTION_TYPE_FLOAT_INPUT, 0, {"input/squeeze/value", "input/squeeze/value"}, {nullptr, nullptr}},
+	    {"stick", XR_ACTION_TYPE_VECTOR2F_INPUT, 0, {"input/thumbstick", "input/thumbstick"}, {"input/thumbstick", "input/thumbstick"}},
+	    {"stick_click", XR_ACTION_TYPE_BOOLEAN_INPUT, Link::HAND_STICK, {"input/thumbstick/click", "input/thumbstick/click"}, {"input/thumbstick/click", "input/thumbstick/click"}},
+	    {"bumper", XR_ACTION_TYPE_BOOLEAN_INPUT, Link::HAND_BUMPER, {"input/bumper/click", "input/bumper/click"}, {"input/squeeze/value", "input/squeeze/value"}},
+	    {"a", XR_ACTION_TYPE_BOOLEAN_INPUT, Link::HAND_A, {nullptr, "input/a/click"}, {nullptr, "input/a/click"}},
+	    {"b", XR_ACTION_TYPE_BOOLEAN_INPUT, Link::HAND_B, {nullptr, "input/b/click"}, {nullptr, "input/b/click"}},
+	    {"x", XR_ACTION_TYPE_BOOLEAN_INPUT, Link::HAND_X, {nullptr, "input/x/click"}, {"input/x/click", nullptr}},
+	    {"y", XR_ACTION_TYPE_BOOLEAN_INPUT, Link::HAND_Y, {nullptr, "input/y/click"}, {"input/y/click", nullptr}},
+	    {"up", XR_ACTION_TYPE_BOOLEAN_INPUT, Link::HAND_UP, {"input/dpad_up/click", nullptr}, {nullptr, nullptr}},
+	    {"down", XR_ACTION_TYPE_BOOLEAN_INPUT, Link::HAND_DOWN, {"input/dpad_down/click", nullptr}, {nullptr, nullptr}},
+	    {"left", XR_ACTION_TYPE_BOOLEAN_INPUT, Link::HAND_LEFT, {"input/dpad_left/click", nullptr}, {nullptr, nullptr}},
+	    {"right", XR_ACTION_TYPE_BOOLEAN_INPUT, Link::HAND_RIGHT, {"input/dpad_right/click", nullptr}, {nullptr, nullptr}},
+	    {"menu", XR_ACTION_TYPE_BOOLEAN_INPUT, Link::HAND_MENU, {nullptr, "input/menu/click"}, {"input/menu/click", nullptr}},
+	    {"view", XR_ACTION_TYPE_BOOLEAN_INPUT, Link::HAND_VIEW, {"input/view/click", nullptr}, {nullptr, nullptr}},
+	    {"hand", XR_ACTION_TYPE_POSE_INPUT, 0, {"input/grip/pose", "input/grip/pose"}, {"input/grip/pose", "input/grip/pose"}},
+	    {"shake", XR_ACTION_TYPE_VIBRATION_OUTPUT, 0, {"output/haptic", "output/haptic"}, {"output/haptic", "output/haptic"}},
+	};
+	XrAction pads[PAD_COUNT] {};
+	XrPath   hand_path[2] {};
+	XrSpace  hand_space[2] {};
+	bool     frame_profile = false;
+	uint32_t hands_seen    = 0;
+
+	XrAction MakeAction(const char* n, XrActionType type, bool hands) {
 		XrActionCreateInfo ac {XR_TYPE_ACTION_CREATE_INFO};
-		ac.actionType = XR_ACTION_TYPE_POSE_INPUT;
-		std::strcpy(ac.actionName, "gaze");
-		std::strcpy(ac.localizedActionName, "Gaze");
-		Check(xrCreateAction(actions, &ac, &gaze), "xrCreateAction");
-		XrActionSuggestedBinding b {gaze, XR_NULL_PATH};
-		xrStringToPath(instance, "/user/eyes_ext/input/gaze_ext/pose", &b.binding);
+		ac.actionType = type;
+		std::strcpy(ac.actionName, n);
+		std::strcpy(ac.localizedActionName, n);
+		if (hands) { ac.countSubactionPaths = 2, ac.subactionPaths = hand_path; }
+		XrAction made = XR_NULL_HANDLE;
+		Check(xrCreateAction(actions, &ac, &made), n);
+		return made;
+	}
+	bool Suggest(const char* profile, const std::vector<XrActionSuggestedBinding>& b) {
 		XrInteractionProfileSuggestedBinding sb {XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-		xrStringToPath(instance, "/interaction_profiles/ext/eye_gaze_interaction", &sb.interactionProfile);
-		sb.countSuggestedBindings = 1;
-		sb.suggestedBindings      = &b;
-		Check(xrSuggestInteractionProfileBindings(instance, &sb), "gaze binding");
+		if (XR_FAILED(xrStringToPath(instance, profile, &sb.interactionProfile))) { return false; }
+		sb.countSuggestedBindings = static_cast<uint32_t>(b.size());
+		sb.suggestedBindings      = b.data();
+		const auto r = xrSuggestInteractionProfileBindings(instance, &sb);
+		std::printf("controls of %s: %s\n", profile, XR_SUCCEEDED(r) ? "taken" : "not known to the runtime");
+		return XR_SUCCEEDED(r);
+	}
+	void MakeInput() {
+		XrActionSetCreateInfo as {XR_TYPE_ACTION_SET_CREATE_INFO};
+		std::strcpy(as.actionSetName, "player");
+		std::strcpy(as.localizedActionSetName, "Player");
+		Check(xrCreateActionSet(instance, &as, &actions), "xrCreateActionSet");
+		const char* HANDS[2] = {"/user/hand/left", "/user/hand/right"};
+		for (int i = 0; i < 2; i++) { xrStringToPath(instance, HANDS[i], &hand_path[i]); }
+		std::vector<XrActionSuggestedBinding> frame, touch;
+		for (int i = 0; i < PAD_COUNT; i++) {
+			pads[i] = MakeAction(PADS[i].name, PADS[i].type, true);
+			for (int hand = 0; hand < 2; hand++) {
+				const auto add = [&](const char* place, auto& to) {
+					XrPath path = XR_NULL_PATH;
+					if (place != nullptr && XR_SUCCEEDED(xrStringToPath(instance, (std::string(HANDS[hand]) + "/" + place).c_str(), &path))) { to.push_back({pads[i], path}); }
+				};
+				add(PADS[i].frame[hand], frame);
+				add(PADS[i].touch[hand], touch);
+			}
+		}
+		if (frame_profile) { Suggest("/interaction_profiles/valve/frame_controller_valve", frame); }
+		Suggest("/interaction_profiles/oculus/touch_controller", touch);
 		XrActionSpaceCreateInfo sp {XR_TYPE_ACTION_SPACE_CREATE_INFO};
-		sp.action                          = gaze;
 		sp.poseInActionSpace.orientation.w = 1;
-		Check(xrCreateActionSpace(session, &sp, &gaze_space), "gaze space");
+		if (has_gaze) {
+			gaze = MakeAction("gaze", XR_ACTION_TYPE_POSE_INPUT, false);
+			XrPath path = XR_NULL_PATH;
+			xrStringToPath(instance, "/user/eyes_ext/input/gaze_ext/pose", &path);
+			if (Suggest("/interaction_profiles/ext/eye_gaze_interaction", {{gaze, path}})) {
+				sp.action = gaze;
+				Check(xrCreateActionSpace(session, &sp, &gaze_space), "gaze space");
+			}
+		}
+		for (int i = 0; i < 2; i++) {
+			sp.action        = pads[GRIP];
+			sp.subactionPath = hand_path[i];
+			Check(xrCreateActionSpace(session, &sp, &hand_space[i]), "hand space");
+		}
 		XrSessionActionSetsAttachInfo at {XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, nullptr, 1, &actions};
 		Check(xrAttachSessionActionSets(session, &at), "attaching actions");
+	}
+	// After xrSyncActions.
+	void ReadHands(XrTime time, Link::State& s) {
+		for (int i = 0; i < 2; i++) {
+			auto&      h    = s.hands[i];
+			const auto info = [&](Pad p) { XrActionStateGetInfo g {XR_TYPE_ACTION_STATE_GET_INFO}; g.action = pads[p]; g.subactionPath = hand_path[i]; return g; };
+			const auto number = [&](Pad p) { const auto g = info(p); XrActionStateFloat v {XR_TYPE_ACTION_STATE_FLOAT}; xrGetActionStateFloat(session, &g, &v); return v.isActive == XR_TRUE ? v.currentState : 0.0f; };
+			const auto g = info(GRIP);
+			XrActionStatePose there {XR_TYPE_ACTION_STATE_POSE};
+			xrGetActionStatePose(session, &g, &there);
+			h.connected = there.isActive == XR_TRUE ? 1 : 0;
+			if (h.connected == 0) { continue; }
+			h.trigger = number(TRIGGER), h.squeeze = number(SQUEEZE);
+			const auto sg = info(STICK);
+			XrActionStateVector2f stick {XR_TYPE_ACTION_STATE_VECTOR2F};
+			xrGetActionStateVector2f(session, &sg, &stick);
+			if (stick.isActive == XR_TRUE) { h.stick_x = stick.currentState.x, h.stick_y = stick.currentState.y; }
+			for (int p = 0; p < PAD_COUNT; p++) {
+				if (PADS[p].button == 0) { continue; }
+				const auto bg = info(static_cast<Pad>(p));
+				XrActionStateBoolean v {XR_TYPE_ACTION_STATE_BOOLEAN};
+				xrGetActionStateBoolean(session, &bg, &v);
+				if (v.isActive == XR_TRUE && v.currentState == XR_TRUE) { h.buttons |= PADS[p].button; }
+			}
+			XrPosef p;
+			if (Locate(hand_space[i], seat, time, XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT, p)) { h.pose = FromXr(p); }
+		}
+		const uint32_t seen = s.hands[0].connected | s.hands[1].connected << 1u;
+		if (seen != hands_seen) {
+			hands_seen = seen;
+			XrInteractionProfileState now {XR_TYPE_INTERACTION_PROFILE_STATE};
+			char     profile[XR_MAX_PATH_LENGTH] = "?";
+			uint32_t n = 0;
+			if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(session, hand_path[(seen & 2u) != 0 ? 1 : 0], &now)) && now.interactionProfile != XR_NULL_PATH) { xrPathToString(instance, now.interactionProfile, sizeof(profile), &n, profile); }
+			std::printf("controllers: left %s, right %s (%s)\n", (seen & 1u) != 0 ? "on" : "off", (seen & 2u) != 0 ? "on" : "off", profile);
+		}
+	}
+	// Each frame while they shake; a little longer than a frame, so that it does not stutter.
+	void ShakeHands(float left, float right) {
+		for (int i = 0; i < 2; i++) {
+			const float how = i == 0 ? left : right;
+			if (how <= 0 || !focused) { continue; }
+			XrHapticVibration v {XR_TYPE_HAPTIC_VIBRATION, nullptr, 30000000, XR_FREQUENCY_UNSPECIFIED, std::min(how, 1.0f)};
+			XrHapticActionInfo to {XR_TYPE_HAPTIC_ACTION_INFO, nullptr, pads[SHAKE], hand_path[i]};
+			xrApplyHapticFeedback(session, &to, reinterpret_cast<const XrHapticBaseHeader*>(&v));
+		}
 	}
 	void MakeSwapchain(Chain& chain, uint32_t w, uint32_t h, uint32_t layers) const {
 		if (chain.width == w && chain.height == h) { return; }
@@ -797,6 +931,9 @@ struct Headset {
 	void Events() {
 		for (XrEventDataBuffer e {XR_TYPE_EVENT_DATA_BUFFER}; xrPollEvent(instance, &e) == XR_SUCCESS; e = {XR_TYPE_EVENT_DATA_BUFFER}) {
 			if (e.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) { over = true; }
+			if (e.type == XR_TYPE_EVENT_DATA_USER_PRESENCE_CHANGED_EXT) { present = reinterpret_cast<const XrEventDataUserPresenceChangedEXT&>(e).isUserPresent == XR_TRUE; }
+			if (e.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING && seat != XR_NULL_HANDLE && Now() - seated_at > 2000 &&
+			    reinterpret_cast<const XrEventDataReferenceSpaceChangePending&>(e).referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) { recentred = true; }
 			if (e.type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) { continue; }
 			const auto state = reinterpret_cast<const XrEventDataSessionStateChanged&>(e).state;
 			focused          = state == XR_SESSION_STATE_FOCUSED;
@@ -825,15 +962,16 @@ struct Headset {
 		eyes[0] = eyes[1] = {XR_TYPE_VIEW};
 		return XR_SUCCEEDED(xrLocateViews(session, &li, &vs, 2, &n, eyes)) && (vs.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0;
 	}
-	void Read(XrTime time, Link::State& s) const {
+	void Read(XrTime time, Link::State& s) {
 		XrPosef p;
-		if (Locate(view, local, time, XR_SPACE_LOCATION_ORIENTATION_VALID_BIT, p)) { s.head = FromXr(p); }
-		if (Locate(local, stage, time, XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT, p)) { s.origin_in_stage = FromXr(p); }
-		if (gaze_space != XR_NULL_HANDLE && focused) {
+		if (Locate(view, seat, time, XR_SPACE_LOCATION_ORIENTATION_VALID_BIT, p)) { s.head = FromXr(p); }
+		if (Locate(seat, stage, time, XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT, p)) { s.origin_in_stage = FromXr(p); }
+		if (focused) {
 			XrActiveActionSet active {actions, XR_NULL_PATH};
 			XrActionsSyncInfo sync {XR_TYPE_ACTIONS_SYNC_INFO, nullptr, 1, &active};
 			xrSyncActions(session, &sync);
-			if (Locate(gaze_space, view, time, XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT, p)) {
+			ReadHands(time, s);
+			if (gaze_space != XR_NULL_HANDLE && Locate(gaze_space, view, time, XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT, p)) {
 				const auto d = Turn(p.orientation, {0, 0, -1});
 				s.gaze_valid = 1;
 				s.gaze[0] = d.x, s.gaze[1] = d.y, s.gaze[2] = d.z;
@@ -881,18 +1019,34 @@ struct Headset {
 			v.fov      = {std::atan(eye == 0 ? -o.out : -o.in), std::atan(eye == 0 ? o.in : o.out), std::atan(o.top), std::atan(-o.bottom)};
 			v.subImage = {eyes_chain.handle, {{0, 0}, {static_cast<int32_t>(eyes_chain.width), static_cast<int32_t>(eyes_chain.height)}}, static_cast<uint32_t>(eye)};
 		}
-		return p.head.valid != 0 ? local : view;
+		return p.head.valid != 0 && seat != XR_NULL_HANDLE ? seat : view;
 	}
-	// Hangs the plane for flat pictures upright in front of the head, at its height.
-	void HangPlane(XrTime time) {
-		XrPosef head;
-		if (!Locate(view, local, time, XR_SPACE_LOCATION_ORIENTATION_VALID_BIT, head)) { return; }
-		const auto  ahead  = Turn(head.orientation, {0, 0, -1});
-		const float length = std::hypot(ahead.x, ahead.z);
-		if (length < 0.2f) { return; } // looking straight up or down: it stays where it was
-		const float turn = std::atan2(-ahead.x, -ahead.z);
-		plane            = {{0, std::sin(turn / 2), 0, std::cos(turn / 2)},
-		                    {head.position.x + ahead.x / length * PLANE_DISTANCE_M, head.position.y, head.position.z + ahead.z / length * PLANE_DISTANCE_M}};
+	// Takes the seat when the headset is first worn, and again when the player recentres. Only the direction and the place
+	// count, never a tilt.
+	void Sit(XrTime time, bool worn) {
+		if ((seat != XR_NULL_HANDLE && !recentred) || !worn) { return; }
+		const XrSpace room = stage != XR_NULL_HANDLE ? stage : local;
+		XrPosef       head, chosen {{0, 0, 0, 1}, {0, 0, 0}};
+		if (!Locate(view, room, time, XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT, head)) { return; }
+		if (recentred && !Locate(local, room, time, XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT, chosen)) { return; }
+		const auto  ahead = Turn(chosen.orientation, {0, 0, -1});
+		const float turn  = std::hypot(ahead.x, ahead.z) > 0.2f ? std::atan2(-ahead.x, -ahead.z) : 0.0f;
+		XrReferenceSpaceCreateInfo rs {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+		rs.referenceSpaceType   = stage != XR_NULL_HANDLE ? XR_REFERENCE_SPACE_TYPE_STAGE : XR_REFERENCE_SPACE_TYPE_LOCAL;
+		rs.poseInReferenceSpace = {{0, std::sin(turn / 2), 0, std::cos(turn / 2)}, {chosen.position.x, head.position.y, chosen.position.z}};
+		XrSpace made = XR_NULL_HANDLE;
+		if (XR_FAILED(xrCreateReferenceSpace(session, &rs, &made))) { return; }
+		if (seat != XR_NULL_HANDLE) { xrDestroySpace(seat); }
+		std::printf("%s: %.2f m right and %.2f m back of the room's middle, turned %.0f degrees, head %.2f m up\n", recentred ? "recentred" : "seat",
+		            chosen.position.x, chosen.position.z, turn * 57.2958f, head.position.y);
+		seat      = made;
+		recentred = false;
+		seated_at = Now();
+	}
+	// A short moment without pictures is not taking it off.
+	bool Worn(bool shows) {
+		if (has_presence ? present : shows) { last_worn = Now(); }
+		return Now() - last_worn < 1000;
 	}
 };
 
@@ -908,16 +1062,21 @@ int main(int argc, char** argv) {
 	std::vector<uint8_t> recorded;
 	uint32_t    records = 0;
 	uint64_t    taken   = 0;
+	uint32_t    worn    = 0;
+	bool        drive   = false;
+	double      off_from = -1, off_to = -1, in_3d = 0; // --off
 	for (int i = 1; i < argc; i++) {
 		const std::string a = argv[i];
 		const char*       v = i + 1 < argc ? argv[i + 1] : "";
 		if (a == "--no-headset") { no_headset = true; continue; }
 		if (a == "--moves") { moves = true; continue; }
+		if (a == "--drive") { drive = true; continue; }
 		i++;
 		if (a == "--connect" && std::strchr(v, ':') != nullptr) { wire.host.assign(v, std::strchr(v, ':')); wire.port = std::strchr(v, ':') + 1; }
 		else if (a == "--eye") { eye_max = static_cast<uint32_t>(std::atoi(v)); }
 		else if (a == "--bits") { bits = std::atof(v); }
 		else if (a == "--dump") { dump = v; }
+		else if (a == "--off" && std::sscanf(v, "%lf,%lf", &off_from, &off_to) == 2) {}
 		else if (a == "--record") { record = v; }
 		else if (a == "--seconds") { seconds = std::atof(v); }
 		else { Die("unknown option " + a + " (see the head of main.cpp)"); }
@@ -1008,6 +1167,17 @@ int main(int argc, char** argv) {
 			state.optics     = {1.376f, 0.839f, 1.0f, 1.0f, 0.032f};
 			state.gaze_valid = 1;
 			figures.Look(state);
+			if (have && shown.flat_width == 0 && in_3d == 0) { in_3d = Now(); }
+			if (drive) { // made-up controllers: in 3D full throttle on the right trigger, steering a little to the left and right
+				for (auto& h: state.hands) { h.connected = 1; h.pose.valid = 1; }
+				if (in_3d != 0) {
+					state.hands[1].trigger = 1.0f;
+					state.hands[0].stick_x = 0.35f * static_cast<float>(std::sin((Now() - in_3d) / 1000.0));
+				}
+			}
+			const double since = in_3d != 0 ? (Now() - in_3d) / 1000 : -1;
+			state.worn         = since >= off_from && since < off_to && off_to > 0 ? 0 : 1;
+			if (state.worn != worn) { worn = state.worn; std::printf("the headset is %s (made up)\n", worn != 0 ? "worn" : "not worn"); }
 			if (wire.Send(Link::Kind::State, &state, sizeof(state))) { figures.Sent(sequence); }
 			take([&] { gpu.Run(); });
 			if (have && !record.empty() && in.info.number != taken && in.info.flat_width == 0 && records < 2400) {
@@ -1031,7 +1201,11 @@ int main(int argc, char** argv) {
 		XrFrameWaitInfo  fw {XR_TYPE_FRAME_WAIT_INFO};
 		XrFrameBeginInfo fb {XR_TYPE_FRAME_BEGIN_INFO};
 		headset.Check(xrWaitFrame(headset.session, &fw, &frame), "xrWaitFrame");
+		state.worn = headset.Worn(frame.shouldRender == XR_TRUE) ? 1 : 0;
+		if (state.worn != worn) { worn = state.worn; std::printf("the headset is %s\n", worn != 0 ? "worn" : "not worn"); }
+		headset.Sit(frame.predictedDisplayTime, worn != 0);
 		headset.Read(frame.predictedDisplayTime, state);
+		headset.ShakeHands(wire.shake_left, wire.shake_right);
 		figures.Look(state);
 		if (wire.Send(Link::Kind::State, &state, sizeof(state))) { figures.Sent(sequence); }
 		headset.Check(xrBeginFrame(headset.session, &fb), "xrBeginFrame");
@@ -1041,7 +1215,6 @@ int main(int argc, char** argv) {
 			auto&       to   = flat ? headset.flat_chain : headset.eyes_chain;
 			headset.MakeSwapchain(to, flat ? p.flat_width : w, flat ? p.flat_height : h, flat ? 1 : 2);
 			headset.Show(gpu, decoder, to);
-			if (flat && (!have || shown.flat_width == 0)) { headset.HangPlane(frame.predictedDisplayTime); }
 		});
 		XrCompositionLayerProjection       layer {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
 		XrCompositionLayerProjectionView   views[2];
@@ -1051,7 +1224,7 @@ int main(int argc, char** argv) {
 		if (have && frame.shouldRender == XR_TRUE) {
 			if (shown.flat_width != 0) {
 				const auto& chain  = headset.flat_chain;
-				quad.space         = headset.local;
+				quad.space         = headset.seat != XR_NULL_HANDLE ? headset.seat : headset.local;
 				quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
 				quad.subImage      = {chain.handle, {{0, 0}, {static_cast<int32_t>(chain.width), static_cast<int32_t>(chain.height)}}, 0};
 				quad.pose          = headset.plane;
