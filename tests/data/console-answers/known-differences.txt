@@ -49,7 +49,6 @@ deleted-wait | G330 | waits for ever on the freed semaphore
 # ---- Kernel: the rest ----
 file-close-bad | G331 | EBADF there, EPERM here
 file-read-bad | G331 | EBADF there, EPERM here
-file-open-null | G345 | EFAULT there, EINVAL here
 memory-unmap-null | G329 | EINVAL there, EACCES here
 unmap-not-mapped | G329 | nothing to unmap is not an error there
 memory-query-past-the-end | G345 | a buffer larger than the record is accepted there

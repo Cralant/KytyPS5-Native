@@ -446,6 +446,14 @@ TEST_F(LibraryAnswers, SystemStatusAndNoEvent) {
 	EXPECT_EQ(event[8196], 0xa1);
 }
 
+// obSCEne's log of a PS5 (12.40).
+TEST_F(LibraryAnswers, OpenWithoutAPath) {
+	Libs::InitLibKernel_1(&m_symbols);
+	const auto open = Find<int(KYTY_SYSV_ABI*)(const char*, int, int)>("1G3lF1Gg1k8");
+
+	EXPECT_EQ(open(nullptr, 0, 0), Libs::LibKernel::KERNEL_ERROR_EFAULT);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
