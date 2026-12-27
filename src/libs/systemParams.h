@@ -117,13 +117,11 @@ struct Zone {
 	int summertime; // 1 while daylight saving is in effect
 };
 
-// From a broken-down local time's tm_gmtoff (seconds east of UTC, daylight saving included) and tm_isdst.
+// From the zone's standard offset and the daylight saving in force, in seconds (libs/hostZone.h).
 // The console keeps the zone and the daylight-saving state as two settings; that the zone is the standard-time
 // offset in minutes is an inference (the fixed answer of before, +180, is UTC+3 in minutes), not a documented fact.
-// Daylight saving is taken as one hour, which holds everywhere but Lord Howe Island (30 minutes).
-inline Zone ZoneOf(long gmtoff_seconds, int isdst) {
-	const bool dst = isdst > 0;
-	return {static_cast<int>((gmtoff_seconds - (dst ? 3600 : 0)) / 60), dst ? 1 : 0};
+inline Zone ZoneOf(int standard_seconds, int daylight_seconds) {
+	return {standard_seconds / 60, daylight_seconds != 0 ? 1 : 0};
 }
 
 // The value of KEY in the text of a locale.conf (systemd's /etc/locale.conf, or ~/.config/locale.conf): lines of

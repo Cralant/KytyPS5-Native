@@ -907,6 +907,13 @@ add_kyty_full_emulator_test(event_flag_tests
 add_kyty_full_emulator_test(semaphore_tests
 	"${KYTY_TESTS_DIR}/SemaphoreTests.cpp")
 
+# libkernel's answers where a console's were measured. Each case is a child process.
+if(NOT WIN32)
+	add_kyty_full_emulator_test(kernel_console_rules_tests "${KYTY_TESTS_DIR}/KernelConsoleRulesTests.cpp")
+	# The cost of the kernel objects' calls: run by hand.
+	add_kyty_full_emulator_test(kernel_sync_bench "${KYTY_TESTS_DIR}/KernelSyncBench.cpp")
+endif()
+
 add_kyty_full_emulator_test(kernel_module_info_tests "${KYTY_TESTS_DIR}/KernelModuleInfoTests.cpp")
 target_link_libraries(kernel_module_info_tests kyty_test_gtest)
 
@@ -1074,6 +1081,9 @@ if(BUILD_TESTING)
 	add_test(NAME kernel_file_system_mutex_fast COMMAND $<TARGET_FILE:kernel_file_system_tests>)
 	set_tests_properties(kernel_file_system_mutex_fast PROPERTIES ENVIRONMENT "KYTY_GUEST_MUTEX_FAST=1")
 	add_test(NAME event_flag COMMAND $<TARGET_FILE:event_flag_tests>)
+	if(TARGET kernel_console_rules_tests)
+		add_test(NAME kernel_console_rules COMMAND $<TARGET_FILE:kernel_console_rules_tests>)
+	endif()
 	add_test(NAME sync_on_address COMMAND $<TARGET_FILE:sync_on_address_tests>)
 	if(TARGET guest_signal_dispatch_block_tests)
 		add_test(NAME guest_signal_dispatch_block COMMAND $<TARGET_FILE:guest_signal_dispatch_block_tests>)

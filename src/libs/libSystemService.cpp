@@ -15,6 +15,7 @@
 #include "libs/errno.h"
 #include "libs/hdrCalibration.h"
 #include "libs/hdrCalibrationStore.h"
+#include "libs/hostZone.h"
 #include "libs/libs.h"
 #include "libs/systemParams.h"
 #include "libs/systemService.h"
@@ -105,10 +106,8 @@ static HostParams::Zone HostZoneNow() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	return {+180, 0};
 #else
-	const std::time_t now = std::time(nullptr);
-	std::tm           local {};
-	localtime_r(&now, &local);
-	return HostParams::ZoneOf(local.tm_gmtoff, local.tm_isdst);
+	const auto offset = HostZone::At(std::time(nullptr));
+	return HostParams::ZoneOf(offset.standard, offset.daylight);
 #endif
 }
 

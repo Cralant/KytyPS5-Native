@@ -1,6 +1,7 @@
 #include "common/abi.h"
 #include "common/liveFlags.h"
 #include "libs/errno.h"
+#include "libs/hostZone.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 
@@ -266,35 +267,6 @@ static int KYTY_SYSV_ABI RtcGetCurrentClock(RtcDateTime* time, int time_zone_min
 	return RtcSetTick(time, &tick);
 }
 
-// Seconds the host's zone is ahead of UTC at this moment of UTC, daylight saving of that moment included.
-static int64_t HostZoneSecondsAt(std::time_t utc) {
-	std::tm local {};
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	if (_localtime64_s(&local, &utc) != 0) {
-		return 0;
-	}
-	return static_cast<int64_t>(_mkgmtime64(&local)) - static_cast<int64_t>(utc);
-#else
-	if (localtime_r(&utc, &local) == nullptr) {
-		return 0;
-	}
-	return local.tm_gmtoff;
-#endif
-}
-
-// The zone's offset for a local time. A local time that comes twice (the clock went back) is its first occurrence; one
-// that never was (the clock went forward) counts on with the offset from before the change.
-static int64_t HostZoneSecondsAtLocal(int64_t local) {
-	constexpr int64_t DAY    = 86400;
-	const auto        before = HostZoneSecondsAt(static_cast<std::time_t>(local - DAY));
-	const auto        after  = HostZoneSecondsAt(static_cast<std::time_t>(local + DAY));
-	if (before != after && HostZoneSecondsAt(static_cast<std::time_t>(local - before)) != before &&
-	    HostZoneSecondsAt(static_cast<std::time_t>(local - after)) == after) {
-		return after;
-	}
-	return before;
-}
-
 // KYTY_RTC_ZONE=0: the two conversions hand the tick back unchanged, as they did before 2026-12-25.
 static bool ZoneConversionOn() {
 	static const bool on = [] {
@@ -313,8 +285,8 @@ static int ConvertZone(const RtcTick& from, RtcTick* to, ZoneDirection direction
 	}
 	constexpr int64_t SECOND  = 1000000;
 	const auto        seconds = static_cast<int64_t>(from.tick / SECOND) - static_cast<int64_t>(RTC_UNIX_EPOCH_TICKS / SECOND);
-	const auto        offset  = direction == ZoneDirection::ToLocal ? HostZoneSecondsAt(static_cast<std::time_t>(seconds))
-	                                                                : -HostZoneSecondsAtLocal(seconds);
+	const int64_t     offset  = direction == ZoneDirection::ToLocal ? HostZone::TotalAt(seconds)
+	                                                                : -HostZone::TotalAtLocal(seconds);
 	const auto        moved   = offset * SECOND;
 	if (moved < 0 ? from.tick < static_cast<uint64_t>(-moved)
 	              : from.tick > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(moved)) {
@@ -333,7 +305,7 @@ static int ConvertZone(const RtcTick& from, RtcTick* to, ZoneDirection direction
 static int KYTY_SYSV_ABI RtcGetCurrentClockLocalTime(RtcDateTime* time) {
 	PRINT_NAME();
 
-	return RtcGetCurrentClock(time, static_cast<int>(HostZoneSecondsAt(std::time(nullptr)) / 60));
+	return RtcGetCurrentClock(time, HostZone::TotalAt(std::time(nullptr)) / 60);
 }
 
 static int KYTY_SYSV_ABI RtcConvertUtcToLocalTime(const RtcTick* utc, RtcTick* local_time) {

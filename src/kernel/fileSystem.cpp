@@ -911,11 +911,16 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 	return descriptor;
 }
 
+// The standard streams, 0 to 2, are not the title's to use; below them there is no descriptor.
+static int ReservedDescriptorError(int d) {
+	return d < 0 ? KERNEL_ERROR_EBADF : KERNEL_ERROR_EPERM;
+}
+
 int KYTY_SYSV_ABI KernelClose(int d) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (::Libs::Network::Net::IsSocket(d)) {
@@ -969,7 +974,7 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (buf == nullptr) {
@@ -1108,7 +1113,7 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (buf == nullptr) {
@@ -1273,7 +1278,7 @@ int64_t KYTY_SYSV_ABI KernelPwrite(int d, const void* buf, size_t nbytes, int64_
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (buf == nullptr) {
@@ -1527,7 +1532,7 @@ int KYTY_SYSV_ABI KernelFstat(int d, FileStat* sb) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (sb == nullptr) {
