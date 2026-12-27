@@ -517,15 +517,14 @@ void CancelAsynchronousAfterWait() {
 
 struct Mode {
 	const char* name;
-	const char* env[3];
-	const char* value = "1";
+	const char* env[3]; // "NAME=value"
 };
 const Mode kModes[] = {
     {"", {}},
-    {"_with_timer", {"KYTY_WAIT_NO_TIMER"}, "0"},
-    {"_fastpath", {"KYTY_SYNC_FASTPATH"}},
-    {"_console_rules", {"KYTY_KERNEL_CONSOLE_RULES"}},
-    {"_both", {"KYTY_SYNC_FASTPATH", "KYTY_KERNEL_CONSOLE_RULES"}},
+    {"_with_timer", {"KYTY_WAIT_NO_TIMER=0"}},
+    {"_fastpath", {"KYTY_SYNC_FASTPATH=1"}},
+    {"_old_rules", {"KYTY_KERNEL_CONSOLE_RULES=0"}},
+    {"_fastpath_old_rules", {"KYTY_SYNC_FASTPATH=1", "KYTY_KERNEL_CONSOLE_RULES=0"}},
 };
 
 struct Test {
@@ -543,7 +542,7 @@ void RunChild(const Mode& mode, const Kind& kind, const Test& test) {
 	alarm(static_cast<unsigned>(test.seconds));
 	for (const char* env: mode.env) {
 		if (env != nullptr) {
-			setenv(env, mode.value, 1);
+			putenv(const_cast<char*>(env));
 		}
 	}
 	Common::InitializeThreads();

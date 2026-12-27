@@ -877,7 +877,6 @@ TEST(ConsoleAnswers, OursAreTheConsoles) {
 	reader.ReadRows("obscene.txt");
 	reader.ReadRows("single-values.txt");
 	reader.ReadRows("ps5-pro-probe.txt");
-	reader.ReadRows("with-switches.txt");
 	reader.ReadKnown("known-differences.txt");
 	if (const auto extra = ExtraFile("KYTY_CONSOLE_ANSWERS_EXTRA"); !extra.empty()) {
 		reader.ReadRows(extra);

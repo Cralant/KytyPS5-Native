@@ -657,7 +657,7 @@ void AdaptiveStaticUnusedDestroy() {
 void PlainStaticUnusedDestroy() {
 	const char*  rules = std::getenv("KYTY_KERNEL_CONSOLE_RULES");
 	PthreadMutex mutex = nullptr;
-	Equal(PthreadMutexDestroy(&mutex), rules != nullptr && rules[0] == '1' ? OK : KERNEL_ERROR_EINVAL, "destroy it unused");
+	Equal(PthreadMutexDestroy(&mutex), rules == nullptr || rules[0] != '0' ? OK : KERNEL_ERROR_EINVAL, "destroy it unused");
 	Equal(PthreadMutexLock(&mutex), OK, "its first use still makes it");
 	Equal(PthreadMutexUnlock(&mutex), OK, "unlock");
 	Equal(PthreadMutexDestroy(&mutex), OK, "destroy it used");
@@ -988,7 +988,7 @@ void RwlockCodesOff() {
 
 // A mutex tried again by its holder (obSCEne, PS5 12.40, MIT; xXPBSXx, 11.60, AnyPS5 PR 32958).
 void AdaptiveTrylock() {
-	const bool       on   = std::getenv("KYTY_KERNEL_CONSOLE_RULES") != nullptr;
+	const bool       on   = std::getenv("KYTY_KERNEL_CONSOLE_RULES") == nullptr;
 	PthreadMutexattr attr = nullptr;
 	Equal(PthreadMutexattrInit(&attr), OK, "init");
 	for (int type = 1; type <= 4; type++) {
@@ -1050,7 +1050,7 @@ void UserEventOrder() {
 // 11.60, our own probe). Off: flexible memory takes the protection.
 void BatchRetype() {
 	const char* rules  = std::getenv("KYTY_KERNEL_CONSOLE_RULES");
-	const bool  on     = rules != nullptr && rules[0] == '1';
+	const bool  on     = rules == nullptr || rules[0] != '0';
 	void*       memory = nullptr;
 	Equal(Memory::KernelMapNamedFlexibleMemory(&memory, 0x4000, 3, 0, "m"), OK, "map flexible memory");
 	Memory::KernelBatchMapEntry entry {memory, 0, 0x4000, 1, 3, 0, 4};
@@ -1191,22 +1191,22 @@ const Case kCases[] = {
     {"mutex_unlock_then_destroy_fast", MutexUnlockThenDestroy, "KYTY_GUEST_MUTEX_FAST=1"},
     {"destroyed_through_a_copy", DestroyedThroughACopy, nullptr},
     {"destroyed_by_two_threads", DestroyedByTwoThreads, nullptr},
-    {"rules_off_sema_queue_head", SemaQueueHeadOff, nullptr},
-    {"rules_off_destroyed_locks", DestroyedLocksOff, nullptr},
-    {"rules_off_rwlock_codes", RwlockCodesOff, nullptr},
-    {"rules_off_adaptive_trylock", AdaptiveTrylock, nullptr},
-    {"rules_off_batch_retype", BatchRetype, nullptr},
-    {"rules_off_unused_mutex", PlainStaticUnusedDestroy, nullptr},
-    {"rules_unused_mutex", PlainStaticUnusedDestroy, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_batch_retype", BatchRetype, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_sema_queue_head", SemaQueueHead, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_sema_queue_head_timeout", SemaQueueHeadTimeout, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_destroyed_locks", DestroyedLocks, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_rwlock_try_by_holder", RwlockTryByHolder, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_rwlock_timed_by_writer", RwlockTimedByWriter, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_adaptive_static_kept", AdaptiveStaticKept, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_adaptive_trylock", AdaptiveTrylock, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_user_event_order", UserEventOrder, "KYTY_KERNEL_CONSOLE_RULES=1"},
+    {"rules_off_sema_queue_head", SemaQueueHeadOff, "KYTY_KERNEL_CONSOLE_RULES=0"},
+    {"rules_off_destroyed_locks", DestroyedLocksOff, "KYTY_KERNEL_CONSOLE_RULES=0"},
+    {"rules_off_rwlock_codes", RwlockCodesOff, "KYTY_KERNEL_CONSOLE_RULES=0"},
+    {"rules_off_adaptive_trylock", AdaptiveTrylock, "KYTY_KERNEL_CONSOLE_RULES=0"},
+    {"rules_off_batch_retype", BatchRetype, "KYTY_KERNEL_CONSOLE_RULES=0"},
+    {"rules_off_unused_mutex", PlainStaticUnusedDestroy, "KYTY_KERNEL_CONSOLE_RULES=0"},
+    {"rules_unused_mutex", PlainStaticUnusedDestroy, nullptr},
+    {"rules_batch_retype", BatchRetype, nullptr},
+    {"rules_sema_queue_head", SemaQueueHead, nullptr},
+    {"rules_sema_queue_head_timeout", SemaQueueHeadTimeout, nullptr},
+    {"rules_destroyed_locks", DestroyedLocks, nullptr},
+    {"rules_rwlock_try_by_holder", RwlockTryByHolder, nullptr},
+    {"rules_rwlock_timed_by_writer", RwlockTimedByWriter, nullptr},
+    {"rules_adaptive_static_kept", AdaptiveStaticKept, nullptr},
+    {"rules_adaptive_trylock", AdaptiveTrylock, nullptr},
+    {"rules_user_event_order", UserEventOrder, nullptr},
 };
 
 int RunChild(const Case& c) {
