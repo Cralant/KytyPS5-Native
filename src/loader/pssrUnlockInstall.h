@@ -160,10 +160,6 @@ inline bool Install(Program* p) {
 	};
 	constexpr const char* kSaidFile  = "this game's settings file rules it out";
 	constexpr const char* kSaidPatch = "a patch that is on for this game is in the way";
-	const auto eq = [](const char* key, const char* value) {
-		const char* v = std::getenv(key);
-		return v != nullptr && std::strcmp(v, value) == 0;
-	};
 	if (p == nullptr || !p->elf || p->elf->IsShared() || p->file_name.filename() != "eboot.bin") return refuse("no executable");
 	if (SystemContentIsTrinityMode()) return refuse("Pro mode is on (the title takes its own PSSR path)", "", "Pro console mode is on");
 	if (!named) return refuse("no title id or version");
@@ -177,8 +173,8 @@ inline bool Install(Program* p) {
 	if (up == nullptr || Choice::UpscalerOfKey(up) == Choice::UpscalerKind::Game) {
 		return refuse("the upscaler is not one the native boundary serves: ", up != nullptr ? up : "(unset)", "it needs one of Kyty's upscalers");
 	}
-	if (eq("KYTY_NATIVE_GPU", "0") || std::getenv("KYTY_NATIVE_GPU_NULL") != nullptr) {
-		return refuse("the native GPU path is off", "", kSaidFile);
+	if (std::getenv("KYTY_NATIVE_GPU_NULL") != nullptr) {
+		return refuse("nothing renders (KYTY_NATIVE_GPU_NULL)", "", kSaidFile);
 	}
 	// Frame generation: any that takes the guides and the HUD-less frame that this route provides (Guides::ForPackets), so every one but MAKO FG's own
 	// program. A name nobody knows is refused too.
