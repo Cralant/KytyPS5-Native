@@ -47,12 +47,14 @@ struct MessageDialog {
 	std::vector<std::string> buttons;
 	int                      focus  = 0;
 	int                      button = 1; // the answer, by position from 1
+	bool                     wait      = false; // a wait box: up until the title closes it
+	bool                     cancelled = false; // a wait box's Cancel was pressed
 	int                      bar    = -1; // percent; -1: no bar
 };
 MessageDialog g_message;
 
-// The title's message boxes are shown and wait for the player. KYTY_MSG_DIALOG=0: they are answered with their first button at once,
-// unseen, as they were before 2026-12-25. Read once.
+// The title's message boxes are shown and wait for the player. KYTY_MSG_DIALOG=0: they are answered at once, unseen, with the button that
+// has the focus: the first, or the second where the title asked for that, which is how it marks a question whose Yes does harm. Read once.
 bool ShowMessages() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_MSG_DIALOG");
@@ -248,6 +250,10 @@ bool HostAnswer(uint64_t generation, int button) {
 	// instead is not known, and to a title both mean that the first button was not pressed.
 	g_message.button = button == 0 ? count : button;
 	Common::Live::Stat(("[dialog] answered: " + g_message.buttons[static_cast<size_t>(g_message.button - 1)]).c_str());
+	if (g_message.wait) { // Cancel is all it has
+		g_message.cancelled = true;
+		g_message.button    = 0;
+	}
 	SetDialogStatus(g_message.state, DIALOG_STATUS_FINISHED, lock);
 	return true;
 }
@@ -559,6 +565,7 @@ constexpr int STATUS_INITIALIZED = 1;
 constexpr int STATUS_RUNNING     = 2;
 constexpr int STATUS_FINISHED    = 3;
 constexpr int RESULT_OK          = 0;
+constexpr int RESULT_CANCELLED   = 1;
 constexpr int MODE_PROGRESS_BAR  = 2;
 
 struct MsgDialogParam {
@@ -624,14 +631,31 @@ constexpr int MODE_SYSTEM_MESSAGE = 3;
 // GetResult before the player has answered (another emulator's value, handled by titles).
 constexpr int ERROR_NOT_FINISHED = static_cast<int>(0x80b80005u);
 
+// The button types are those of the PS4's public header (OpenOrbis, msg_dialog.h); types 0, 1, 2, 3 and 9 are used the same way by PS5
+// titles, 5 to 8 have not been seen on a PS5. The header has no 4: it came to Kyty from another emulator's notes as "Yes / No, on No", and
+// stays that, which is the careful answer to a question nobody can name.
 static void SetUserMessage(const MsgDialogUserMessage& user) {
 	g_message.text = ReadTitleText(user.message);
 	switch (user.button_type) {
+		case 0: g_message.buttons = {"OK"}; break;
 		case 1: g_message.buttons = {"Yes", "No"}; break;
 		case 2: g_message.buttons = {}; break; // up until the title closes it
 		case 3: g_message.buttons = {"OK", "Cancel"}; break;
+		case 5: // the title is busy
+			g_message.buttons = {};
+			g_message.wait    = true;
+			break;
+		case 6: // the same, and the player may stop it
+			g_message.buttons = {"Cancel"};
+			g_message.wait    = true;
+			break;
 		case 4:
+		case 7:
 			g_message.buttons = {"Yes", "No"};
+			g_message.focus   = 1;
+			break;
+		case 8:
+			g_message.buttons = {"OK", "Cancel"};
 			g_message.focus   = 1;
 			break;
 		case 9:
@@ -640,8 +664,13 @@ static void SetUserMessage(const MsgDialogUserMessage& user) {
 				g_message.buttons = {ReadTitleText(user.labels->first, 256), ReadTitleText(user.labels->second, 256)};
 			}
 			break;
-		default: g_message.buttons = {"OK"}; break;
+		default:
+			g_message.buttons = {"OK"};
+			Common::Live::StatOnce("dialog-unknown-type", ("[dialog] message box with an unknown button type (" +
+			                                               std::to_string(user.button_type) + "): given one OK").c_str());
+			break;
 	}
+	g_message.button = g_message.focus + 1; // the answer until the player gives one
 }
 
 // The console writes these texts itself; the words here are Kyty's.
@@ -720,12 +749,13 @@ int KYTY_SYSV_ABI MsgDialogOpen(const void* param) {
 		}
 	}
 
-	const bool waits = p != nullptr && (p->mode == MODE_PROGRESS_BAR || ShowMessages());
+	const bool waits = p != nullptr && (p->mode == MODE_PROGRESS_BAR || g_message.wait || ShowMessages());
 	LogBox(what, g_message.text, g_message.buttons,
 	       ShowMessages()             ? "shown"
 	       : waits                    ? "not shown (KYTY_MSG_DIALOG=0)"
 	       : g_message.buttons.empty() ? "not shown, over at once (KYTY_MSG_DIALOG=0)"
-	                                  : "not shown, answered with the first button (KYTY_MSG_DIALOG=0)");
+	       : g_message.focus == 0      ? "not shown, answered with the first button (KYTY_MSG_DIALOG=0)"
+	                                  : "not shown, answered with the second button, which has the focus (KYTY_MSG_DIALOG=0)");
 	SetMessageStatus(waits ? STATUS_RUNNING : STATUS_FINISHED, lock);
 
 	return OK;
@@ -755,7 +785,7 @@ int KYTY_SYSV_ABI MsgDialogGetResult(void* result) {
 	if (result != nullptr) {
 		auto* r      = static_cast<MsgDialogResult*>(result);
 		r->mode      = g_message.mode;
-		r->result    = RESULT_OK;
+		r->result    = g_message.cancelled ? RESULT_CANCELLED : RESULT_OK;
 		r->button_id = g_message.button;
 	}
 
