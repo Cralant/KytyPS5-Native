@@ -734,6 +734,7 @@ const char* RefuseWhyName(RefuseWhy why) {
 	    "COND_EXEC form",
 	    "ATOMIC_MEM form",
 	    "COPY_DATA form",
+	    "COND_WRITE form",
 	    "MEM_SEMAPHORE form",
 	    "run in place with ours around it",
 	    "packet check",
@@ -791,6 +792,25 @@ bool CpuAtomicMem(void* addr, uint32_t control, uint64_t src, uint64_t cmp) {
 		return CpuAtomic(static_cast<uint64_t*>(addr), op, src, cmp, loop);
 	}
 	return CpuAtomic(static_cast<uint32_t*>(addr), op, static_cast<uint32_t>(src), static_cast<uint32_t>(cmp), loop);
+}
+
+// COND_WRITE (9 dwords, libSceAgc's AgcCbCondWrite): control (FUNCTION bits 2:0, POLL_SPACE bit 4, WRITE_SPACE bits 9:8), poll
+// address, reference, mask, write address, data. Memory on both sides only: WRITE_SPACE 0 is a register, 2 scratch.
+bool CondWriteToMemory(std::span<const uint32_t> body) {
+	return body.size() == 8 && (body[0] & 0x10u) != 0u && ((body[0] >> 8u) & 0x3u) == 1u && (body[0] & 0x7u) != 7u &&
+	       (body[1] & 3u) == 0u && (body[1] | body[2]) != 0u && (body[5] & 3u) == 0u && (body[5] | body[6]) != 0u;
+}
+
+bool CpuCondWrite(std::span<const uint32_t> body) {
+	if (!CondWriteToMemory(body)) {
+		return false;
+	}
+	const auto at = [&](size_t i) { return reinterpret_cast<uint32_t*>(body[i] | (static_cast<uint64_t>(body[i + 1]) << 32u)); };
+	if (!WaitConditionMet(body[0] & 0x7u, __atomic_load_n(at(1), __ATOMIC_SEQ_CST) & body[4], body[3])) {
+		return false;
+	}
+	__atomic_store_n(at(5), body[7], __ATOMIC_SEQ_CST);
+	return true;
 }
 
 uint64_t SatisfyingValue(const WaitCond& w, uint64_t current) {
@@ -2132,6 +2152,12 @@ bool ValidateNativeIbStrict(std::span<const uint32_t> ib, bool lod_stats, uint32
 			case IT_ACQUIRE_MEM:
 			case IT_SET_SH_REG:
 				if (compute && (header & 2u) == 0 && !MecPlainOp((header >> 8u) & 0xffu)) {
+					return bad();
+				}
+				break;
+			// A title's COND_WRITE from memory to memory, as written; the shader-type bit on MEC.
+			case IT_COND_WRITE:
+				if (!CondWriteToMemory({b, size - 1u}) || (compute && (header & 2u) == 0 && !MecPlainOp(IT_COND_WRITE))) {
 					return bad();
 				}
 				break;
@@ -6219,6 +6245,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				case IT_WRITE_DATA:
 				case IT_MEM_SEMAPHORE:
 				case IT_COPY_DATA:
+				case IT_COND_WRITE:
 				case IT_GET_LOD_STATS:
 				case IT_COND_EXEC: return 0;
 				default: break;
@@ -10172,6 +10199,50 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					}
 					return fail(op, dw, *why);
 				}
+				break;
+			}
+			case IT_COND_WRITE: {
+				// Compares a dword of memory and writes another when that holds: as written where the GPU may write the
+				// destination, else the tracker does both on the CPU (CpuCondWrite). Whether it writes is not known when
+				// translating, so no wait is planned as met on it.
+				if (!labels) {
+					soft_unknown(op, dw);
+					break;
+				}
+				const std::span<const uint32_t> packet_body {bptr, body_count};
+				if (!CondWriteToMemory(packet_body)) {
+					if (drop_refused(op, dw, RefuseWhy::CondWriteForm)) {
+						break;
+					}
+					return fail(op, dw, RefuseWhy::CondWriteForm);
+				}
+				const uint64_t poll = bptr[1] | (static_cast<uint64_t>(bptr[2]) << 32u);
+				const uint64_t dst  = bptr[5] | (static_cast<uint64_t>(bptr[6]) << 32u);
+				const bool     gpu  = label_gpu(dst, 4) && label_gpu(poll, 4);
+				TrackerPoint   point;
+				if (gpu) {
+					if (direct && !m_compute_ring) {
+						in_place = true;
+					} else {
+						const size_t at = body.size();
+						body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
+						if (m_compute_ring) {
+							body[at] |= 2u; // SHADER_TYPE compute
+						}
+					}
+					note_gpu_written(dst, dst + 4u);
+					point.kind = TrackerPoint::Kind::Wake; // a guest asleep on the label is woken once the GPU has been here
+				} else {
+					point.kind = TrackerPoint::Kind::CondWrite;
+					point.data.assign(packet_body.begin(), packet_body.end());
+					NoteOnce(51, "COND_WRITE performed by the tracker (memory the GPU cannot reach)");
+				}
+				point.addr = dst;
+				tracker_point(std::move(point));
+				note_write({dst, 0, false, gpu, false});
+				r.label_writes.emplace_back(dst, 0u);
+				stats.cond_writes++;
+				seg_effects = true;
 				break;
 			}
 			case IT_CLEAR_STATE:

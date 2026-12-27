@@ -13916,6 +13916,11 @@ private:
 				}
 				break;
 			}
+			case TrackerPoint::Kind::CondWrite:
+				if (CpuCondWrite(p.data)) {
+					WakeAddress(p.addr);
+				}
+				break;
 			case TrackerPoint::Kind::Timestamp: {
 				const uint64_t clock = HostCallbacks().reference_clock ? HostCallbacks().reference_clock() : 0;
 				std::memcpy(reinterpret_cast<void*>(p.addr), &clock, std::min<uint32_t>(p.size, 8));

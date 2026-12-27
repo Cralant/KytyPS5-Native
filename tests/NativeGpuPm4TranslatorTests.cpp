@@ -21,6 +21,7 @@ using Libs::Graphics::NativeGpu::LabelOracle;
 using Libs::Graphics::NativeGpu::Pm4Segment;
 using Libs::Graphics::NativeGpu::TrackerPoint;
 using Libs::Graphics::NativeGpu::WaitCond;
+using Libs::Graphics::NativeGpu::CpuCondWrite;
 using Libs::Graphics::NativeGpu::ForEachMemoryWait;
 using Libs::Graphics::NativeGpu::LodStatsHandoff;
 using Libs::Graphics::NativeGpu::LodStatsMode;
@@ -7206,6 +7207,88 @@ void TestCopyDataForms() {
 	Check(!rm.ok && RefusedFor(rm, RefuseWhy::CopyDataForm), "COPY_DATA on MEC with ENGINE_SEL 2 refused, as on the gfx ring");
 }
 
+// COND_WRITE from memory to memory (libSceAgc's AgcCbCondWrite; the packet's fields as in Mesa's cp_pm4_table_data_gfx11.json):
+// as the title wrote it, or by the tracker; a register or scratch on either side is refused.
+void TestCondWrite() {
+	constexpr uint32_t         IT_COND_WRITE_T = 0x45u;
+	alignas(8) static uint32_t words[2]        = {5u, 0u};
+	const uint64_t             poll            = reinterpret_cast<uint64_t>(&words[0]);
+	const uint64_t             dst             = reinterpret_cast<uint64_t>(&words[1]);
+	auto body = [&](uint32_t control, uint32_t ref, uint32_t mask, uint64_t from, uint64_t to) {
+		return std::vector<uint32_t> {control, static_cast<uint32_t>(from), static_cast<uint32_t>(from >> 32u), ref, mask,
+		                              static_cast<uint32_t>(to), static_cast<uint32_t>(to >> 32u), 0x77u};
+	};
+	auto packet = [&](const std::vector<uint32_t>& b) {
+		std::vector<uint32_t> cb;
+		Append(cb, IT_COND_WRITE_T, b, false);
+		return cb;
+	};
+	for (const bool mec: {false, true}) {
+		Pm4Translator t;
+		TestOracle    o;
+		t.SetNativeLabels(&o, kTrackerVa);
+		t.SetAudit(true); // the refusals' reasons
+		t.SetComputeQueue(mec);
+		t.SetComputeRing(mec);
+		const NativeIbKind kind = mec ? NativeIbKind::Compute : NativeIbKind::Gfx;
+		const auto         b    = body(0x115u, 5u, 0xffu, poll, dst);
+		const auto         r    = t.Translate(packet(b));
+		Check(r.ok && r.stats.cond_writes == 1 && Count(Decode(r.ib), IT_COND_WRITE_T) == 1 &&
+		          std::search(r.ib.begin(), r.ib.end(), b.begin(), b.end()) != r.ib.end() && PassesBothChecks(r.ib, kind),
+		      "COND_WRITE from memory to memory goes to the GPU with the title's body");
+		// A register or scratch written, a register polled, the reserved function, an address off a dword.
+		for (const auto& bad: {body(0x013u, 5u, ~0u, poll, dst), body(0x213u, 5u, ~0u, poll, dst), body(0x103u, 5u, ~0u, poll, dst),
+		                       body(0x117u, 5u, ~0u, poll, dst), body(0x113u, 5u, ~0u, poll + 1u, dst), body(0x113u, 5u, ~0u, poll, dst + 2u)}) {
+			const auto rb = t.Translate(packet(bad));
+			Check(!rb.ok && RefusedFor(rb, RefuseWhy::CondWriteForm), "COND_WRITE outside the memory form refused");
+		}
+	}
+	{
+		// A wait behind it is not planned as met: nobody knows yet whether it writes.
+		Pm4Translator t;
+		TestOracle    o;
+		t.SetNativeLabels(&o, kTrackerVa);
+		auto cb = packet(body(0x113u, 5u, ~0u, poll, dst));
+		Append(cb, 0x3Cu, {0x13u, static_cast<uint32_t>(dst), static_cast<uint32_t>(dst >> 32u), 0x77u, ~0u, 4u}, false);
+		const auto r = t.Translate(cb);
+		bool unknown = false;
+		for (const auto& s: r.segments) {
+			for (const auto& w: s.writes) {
+				unknown = unknown || (w.addr == dst && !w.known && w.gpu);
+			}
+		}
+		Check(r.ok && unknown, "COND_WRITE's label is written by the GPU with a value not known when translating");
+	}
+	{
+		Pm4Translator t;
+		TestOracle    o;
+		o.unwritable = dst;
+		t.SetNativeLabels(&o, kTrackerVa);
+		const auto b   = body(0x113u, 5u, ~0u, poll, dst);
+		const auto r   = t.Translate(packet(b));
+		bool       cpu = false;
+		for (const auto& p: AllPoints(r)) {
+			cpu = cpu || (p.kind == TrackerPoint::Kind::CondWrite && p.addr == dst && p.data == b);
+		}
+		Check(r.ok && Count(Decode(r.ib), IT_COND_WRITE_T) == 0 && cpu, "the tracker gets the COND_WRITE the GPU cannot do");
+	}
+	// The tracker's side: a compare that holds writes, one that does not leaves the word.
+	struct Case {
+		uint32_t function, value, ref, mask;
+		bool     met;
+	};
+	for (const Case& c: {Case {3, 5, 5, ~0u, true}, Case {3, 6, 5, ~0u, false}, Case {5, 6, 5, ~0u, true}, Case {5, 4, 5, ~0u, false},
+	                     Case {1, 4, 5, ~0u, true}, Case {2, 6, 5, ~0u, false}, Case {4, 5, 5, ~0u, false}, Case {6, 6, 5, ~0u, true},
+	                     Case {0, 9, 5, ~0u, true}, Case {3, 0x105, 5, 0xffu, true}}) {
+		words[0] = c.value;
+		words[1] = 0x11u;
+		Check(CpuCondWrite(body(0x110u | c.function, c.ref, c.mask, poll, dst)) == c.met && words[1] == (c.met ? 0x77u : 0x11u),
+		      "COND_WRITE on the CPU writes when, and only when, the compare holds");
+	}
+	words[1] = 0x11u;
+	Check(!CpuCondWrite(body(0x013u, words[0], ~0u, poll, dst)) && words[1] == 0x11u, "the register form is not run on the CPU either");
+}
+
 // The hang dump's reading of an IB: every wait on memory, 32 and 64 bits, by its own compare function.
 void TestReadMemoryWaits() {
 	const uint64_t        addr = 0x1004278860ull;
@@ -8999,6 +9082,7 @@ void RunAllCases() {
 	TestCondExecMec();
 	TestFlattenCondExecCount();
 	TestCopyDataForms();
+	TestCondWrite();
 	TestReadMemoryWaits();
 	TestRegisterForms();
 	TestAtomicOpTable();
