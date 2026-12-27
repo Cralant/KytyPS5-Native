@@ -1,0 +1,42 @@
+#version 450
+// The decoded planes as the headset's picture: BT.709, full range, display-encoded. Each eye of a title that draws
+// foveated is squeezed at its edges; the tables say for each column and row of the even picture where it lies in the eye.
+// Four samples a pixel: where the title drew finest, more than one of its pixels falls on one here.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D y_plane;
+layout(set = 0, binding = 1) uniform sampler2D cb_plane;
+layout(set = 0, binding = 2) uniform sampler2D cr_plane;
+layout(set = 0, binding = 3, rgba8) uniform writeonly image2D rgb;
+layout(set = 0, binding = 4) readonly buffer Tables { float place[]; };
+layout(push_constant) uniform Push {
+	vec2 coded;     // the coded picture's size
+	vec2 part;      // of one eye in it, or of the flat picture
+	ivec2 made;     // of one eye in `rgb`, or of the flat picture
+	ivec2 entries;  // of an eye's tables: columns, rows; 0: evenly spaced already
+	int parts;      // eyes side by side
+};
+float Look(int first, int count, float s) {
+	float at = clamp(s * float(count) - 0.5, 0.0, float(count - 1));
+	int   k  = min(int(at), count - 2);
+	return mix(place[first + k], place[first + k + 1], at - float(k));
+}
+vec3 Sample(vec2 s, int eye) {
+	if (entries.x > 1 && entries.y > 1) {
+		int first = eye * (entries.x + entries.y);
+		s = vec2(Look(first, entries.x, s.x), Look(first + entries.x, entries.y, s.y));
+	}
+	// (colour has half the pixels: a whole one from the edge, so that the other eye does not bleed in)
+	vec2  at = vec2(float(eye) * part.x, 0.0) + clamp(s * part, vec2(0.5), part - 0.5);
+	vec2  co = vec2(float(eye) * part.x, 0.0) + clamp(s * part, vec2(1.0), part - 1.0);
+	float y = textureLod(y_plane, at / coded, 0.0).x, cb = textureLod(cb_plane, co / coded, 0.0).x - 0.5, cr = textureLod(cr_plane, co / coded, 0.0).x - 0.5;
+	return vec3(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb);
+}
+void main() {
+	ivec2 to = ivec2(gl_GlobalInvocationID.xy);
+	if (to.x >= made.x * parts || to.y >= made.y) return;
+	int  eye = to.x / made.x;
+	vec2 p   = vec2(to.x - eye * made.x, to.y);
+	vec3 sum = vec3(0.0);
+	for (int i = 0; i < 4; i++) sum += Sample((p + vec2(0.25) + 0.5 * vec2(i & 1, i >> 1)) / vec2(made), eye);
+	imageStore(rgb, to, vec4(clamp(sum * 0.25, 0.0, 1.0), 1.0));
+}

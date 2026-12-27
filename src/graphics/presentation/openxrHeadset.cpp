@@ -11,6 +11,7 @@
 #include "graphics/presentation/headsetLinkHost.h"
 #include "graphics/presentation/vrInput.h"
 #include "libs/hmd2.h"
+#include "libs/hmd2Picture.h"
 
 #define XR_USE_GRAPHICS_API_VULKAN
 #include <algorithm>
@@ -29,6 +30,8 @@
 #include <openxr/openxr_platform.h>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace Libs::Vr {
 
@@ -66,7 +69,10 @@ struct Staging {
 	VrPose head; // The head pose the game last read, so the picture can be placed in the world.
 	VrOptics optics; // The optics it last read: the field of view it drew the picture for.
 	uint64_t state = 0; // The link's State::sequence of that head pose.
-	EyeRect  flat;      // The link: where a flat picture is in the image; empty for both eyes.
+	// The link: what of the image is shown, whether that is one flat picture, and the tables of squeezed eyes.
+	uint32_t                                  width = 0, height = 0;
+	bool                                      flat  = false;
+	std::shared_ptr<const Hmd2::SpreadTables> tables;
 };
 
 struct State {
@@ -119,12 +125,14 @@ struct State {
 	VrPose            origin_in_stage;
 	uint64_t          state = 0; // The link's State::sequence of `head`.
 	// GPU thread: the reading the next picture was drawn for (OpenXrPictureHead).
-	std::optional<HeadReading> picture_head;
+	std::optional<HeadReading>                picture_head;
+	std::shared_ptr<const Hmd2::SpreadTables> picture_tables;
 
 	// With KYTY_VR_LINK the headset is on another machine and `thread` is LinkMain; `running` holds while an app is there.
 	std::unique_ptr<Link::Host> link;
 	std::atomic_bool            link_open {false};
-	std::condition_variable     queued; // a new `latest`, under `mutex`
+	std::condition_variable     queued; // a new `latest` or `wanted`, under `mutex`
+	vk::Extent2D                wanted; // the size the title's pictures need, when the images are too small
 };
 
 State g;
@@ -657,7 +665,7 @@ void ThreadMain() {
 int HoldLatest(uint64_t sent) {
 	std::unique_lock lock(g.mutex);
 	const auto       fresh = [&] { return g.latest >= 0 && g.staging[g.latest].tick != sent; };
-	if (!g.queued.wait_for(lock, std::chrono::milliseconds(100), [&] { return !g.running || fresh(); }) || !g.running) {
+	if (!g.queued.wait_for(lock, std::chrono::milliseconds(100), [&] { return !g.running || g.wanted.width != 0 || fresh(); }) || !g.running || !fresh()) {
 		return -1;
 	}
 	g.held = g.latest;
@@ -691,6 +699,40 @@ void GotState(const Link::State& s) {
 	(void)CombineEyes(left, right, o.eye_offset_m * 2.0f, g.optics);
 }
 
+// Images large enough for what the title shows. Commands recorded before may still write the ones there.
+bool LinkImages(VulkanImage* const (&slots)[Link::Host::SLOTS]) {
+	uint64_t     last = 0;
+	vk::Extent2D size;
+	{
+		std::lock_guard lock(g.mutex);
+		size     = {std::max(g.wanted.width, slots[0]->image != nullptr ? slots[0]->extent.width : 0u), std::max(g.wanted.height, slots[0]->image != nullptr ? slots[0]->extent.height : 0u)};
+		g.latest = -1; // (nothing is recorded into them while `wanted` is set)
+		for (const auto& slot: g.staging) {
+			last = std::max(last, slot.tick);
+		}
+	}
+	if ((last != 0 && !WaitForTick(last)) || !g.link->MakeImages(size.width, size.height, slots)) {
+		return false;
+	}
+	std::lock_guard lock(g.mutex);
+	g.wanted = {};
+	return true;
+}
+
+// The tables of both eyes as the link carries them.
+std::vector<uint16_t> LinkTables(const Hmd2::SpreadTables& t) {
+	std::vector<uint16_t> out;
+	out.reserve(2 * (t.columns[0].size() + t.rows[0].size()));
+	for (size_t eye = 0; eye < 2; eye++) {
+		for (const auto* table: {&t.columns[eye], &t.rows[eye]}) {
+			for (const float v: *table) {
+				out.push_back(static_cast<uint16_t>(v * 65535.0f + 0.5f));
+			}
+		}
+	}
+	return out;
+}
+
 // The headset of an app on another machine: its state comes in on a thread of its own, the pictures go out here, always
 // the newest. Between two apps the title sees no headset tracking, as without a runtime.
 void LinkMain() {
@@ -701,28 +743,14 @@ void LinkMain() {
 		if (!g.link->Accept(hello, g.link_open)) {
 			break;
 		}
-		// Commands recorded for the last app may still write its images.
-		uint64_t last = 0;
 		{
 			std::lock_guard lock(g.mutex);
-			for (const auto& slot: g.staging) {
-				last = std::max(last, slot.tick);
-			}
-		}
-		if ((last != 0 && !WaitForTick(last)) || !g.link->MakeImages(hello.eye_width * 2, hello.eye_height, hello.picture_bytes, slots)) {
-			Log::WriteToConsoleAndLog("headset link: no images for the headset app; it is not used\n");
-			g.link->Hang();
-			continue;
-		}
-		{
-			std::lock_guard lock(g.mutex);
-			g.eye     = {hello.eye_width, hello.eye_height};
 			g.latest  = -1;
 			g.held    = -1;
 			g.running = true;
 		}
-		Log::WriteToConsoleAndLog(fmt::format("headset link: '{}' connected, {}x{} an eye, {} bytes a picture\n", hello.name, hello.eye_width,
-		                                      hello.eye_height, hello.picture_bytes));
+		Log::WriteToConsoleAndLog(fmt::format("headset link: '{}' connected, shows {}x{} an eye, {:.2f} bits a pixel and at most {} bytes a picture\n", hello.name, hello.eye_width,
+		                                      hello.eye_height, hello.bits_per_pixel, hello.picture_bytes));
 		std::atomic_bool there {true};
 		std::thread      listener([&] {
             g.link->Listen(GotState);
@@ -731,6 +759,15 @@ void LinkMain() {
 		uint64_t sent = 0, number = 0;
 		float    sum = 0.0f, most = 0.0f;
 		while (there && g.link_open) {
+			bool too_small = false;
+			{
+				std::lock_guard lock(g.mutex);
+				too_small = g.wanted.width != 0;
+			}
+			if (too_small && !LinkImages(slots)) {
+				Log::WriteToConsoleAndLog("headset link: no images for the title's pictures; the headset app is not used\n");
+				break;
+			}
 			const int index = g.link->WaitReceived(number) ? HoldLatest(sent) : -1;
 			if (index < 0) {
 				continue;
@@ -743,9 +780,16 @@ void LinkMain() {
 			picture.state  = slot.state;
 			picture.head   = {h.valid ? 1u : 0u, {h.orientation[0], h.orientation[1], h.orientation[2], h.orientation[3]}, {h.position[0], h.position[1], h.position[2]}};
 			picture.optics = {o.out, o.in, o.top, o.bottom, o.eye_offset_m};
-			picture.flat_width  = static_cast<uint32_t>(slot.flat.x1);
-			picture.flat_height = static_cast<uint32_t>(slot.flat.y1);
-			const bool ok  = WaitForTick(slot.tick) && g.link->Send(index, picture);
+			(slot.flat ? picture.flat_width : picture.eye_width)   = slot.flat ? slot.width : slot.width / 2;
+			(slot.flat ? picture.flat_height : picture.eye_height) = slot.height;
+			std::vector<uint16_t> tables;
+			if (slot.tables != nullptr && !slot.flat) {
+				tables          = LinkTables(*slot.tables);
+				picture.columns = static_cast<uint32_t>(slot.tables->columns[0].size());
+				picture.rows    = static_cast<uint32_t>(slot.tables->rows[0].size());
+			}
+			const auto bytes = static_cast<uint32_t>(std::min<double>(hello.picture_bytes, static_cast<double>(slot.width) * slot.height * hello.bits_per_pixel / 8.0)) & ~3u;
+			const bool ok  = WaitForTick(slot.tick) && g.link->Send(index, picture, tables, slot.width != 0 ? std::max(bytes, 16384u) : 0u);
 			sent           = slot.tick;
 			sum += picture.encode_ms;
 			most = std::max(most, picture.encode_ms);
@@ -990,8 +1034,13 @@ HeadReading OpenXrReadHead() {
 	return reading;
 }
 
-void OpenXrPictureHead(const std::optional<HeadReading>& head) {
-	g.picture_head = head;
+void OpenXrPictureHead(const std::optional<HeadReading>& head, std::shared_ptr<const Hmd2::SpreadTables> tables) {
+	g.picture_head   = head;
+	g.picture_tables = std::move(tables);
+}
+
+bool OpenXrSpreadsOut() {
+	return g.link != nullptr;
 }
 
 // KYTY_VR_TEST_GAZE
@@ -1013,7 +1062,7 @@ static VrGaze TestGaze() {
 }
 
 vk::Extent2D OpenXrEyeSize() {
-	return g.running ? g.eye : vk::Extent2D {};
+	return g.running && g.link == nullptr ? g.eye : vk::Extent2D {};
 }
 
 VrGaze OpenXrGetGaze() {
@@ -1057,6 +1106,21 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 	if (!g.running) { // (the link's app may have gone in between)
 		return;
 	}
+	const auto tables = std::exchange(g.picture_tables, nullptr);
+	if (g.link != nullptr) {
+		// The image has to hold the title's picture as it is.
+		const vk::Extent2D need  = source != nullptr ? vk::Extent2D {(source->extent.width + 3u) & ~3u, (source->extent.height + 1u) & ~1u} : vk::Extent2D {256, 256};
+		const auto&        first = g.staging[0].image;
+		if (need.width > 2 * Link::MAX_EYE_SIZE || need.height > Link::MAX_EYE_SIZE) {
+			return;
+		}
+		if (g.wanted.width != 0 || first.image == nullptr || first.extent.width < need.width || first.extent.height < need.height) {
+			g.wanted = {std::max(g.wanted.width, need.width), std::max(g.wanted.height, need.height)};
+			g.picture_head.reset();
+			g.queued.notify_all();
+			return; // (this picture is not sent; the next ones are, once there are images)
+		}
+	}
 	int index = 0;
 	while (index == g.held || index == g.latest) {
 		index++;
@@ -1075,7 +1139,7 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 	slot.state            = reading.state;
 	Barrier(vk_command, slot.image.image, vk::ImageLayout::eUndefined,
 	        vk::ImageLayout::eTransferDstOptimal, 1, TRANSFER, TRANSFER_WRITE);
-	if (source == nullptr || flat) {
+	if (source == nullptr || flat || g.link != nullptr) {
 		vk::ClearColorValue black {};
 		black.float32[3] = 1.0f;
 		const vk::ImageSubresourceRange whole {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
@@ -1083,7 +1147,10 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 		Barrier(vk_command, slot.image.image, vk::ImageLayout::eTransferDstOptimal,
 		        vk::ImageLayout::eTransferDstOptimal, 1, TRANSFER_WRITE, TRANSFER_WRITE);
 	}
-	slot.flat = {};
+	slot.flat   = flat || source == nullptr;
+	slot.width  = source != nullptr ? source->extent.width : 0; // 0: black
+	slot.height = source != nullptr ? source->extent.height : 0;
+	slot.tables = tables;
 	if (source != nullptr) {
 		vk::ImageBlit blit {};
 		blit.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
@@ -1094,9 +1161,8 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 		                                    static_cast<int32_t>(slot.image.extent.height), 1};
 		std::array<vk::ImageBlit, 2> blits {blit, blit};
 		const EyeTangents            fov {optics.out, optics.in, optics.top, optics.bottom};
-		slot.flat = flat && g.link != nullptr ? FitFlatPicture(source->extent.width, source->extent.height, slot.image.extent.width, slot.image.extent.height) : EyeRect {};
-		if (slot.flat.x1 != 0) {
-			blits[0].dstOffsets[1] = vk::Offset3D {slot.flat.x1, slot.flat.y1, 1};
+		if (g.link != nullptr) {
+			blits[0].dstOffsets[1] = blits[0].srcOffsets[1]; // pixel for pixel
 		}
 		for (int eye = 0; flat && g.link == nullptr && eye < 2; eye++) {
 			const auto r = FlatPictureRect(eye, source->extent.width, source->extent.height, slot.image.extent.width / 2,

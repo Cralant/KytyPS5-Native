@@ -145,8 +145,7 @@ public:
 			setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
 			Header header;
 			if (ReadAll(fd, &header, sizeof(header)) && header.magic == MAGIC && header.version == VERSION && header.kind == Kind::Hello &&
-			    header.size == sizeof(Hello) && ReadAll(fd, &hello, sizeof(hello)) && hello.eye_width >= 256 && hello.eye_height >= 256 &&
-			    hello.eye_width <= MAX_EYE_SIZE && hello.eye_height <= MAX_EYE_SIZE && (hello.eye_width | hello.eye_height) % 16 == 0 &&
+			    header.size == sizeof(Hello) && ReadAll(fd, &hello, sizeof(hello)) && hello.bits_per_pixel >= 0.1f && hello.bits_per_pixel <= 8.0f &&
 			    hello.picture_bytes >= 16384 && hello.picture_bytes <= MAX_MESSAGE / 2) {
 				hello.name[sizeof(hello.name) - 1] = '\0';
 				std::lock_guard lock(m_mutex);
@@ -162,9 +161,7 @@ public:
 		return false;
 	}
 
-	bool MakeImages(uint32_t width, uint32_t height, uint32_t picture_bytes, Graphics::VulkanImage* const (&slots)[SLOTS]) override {
-		m_bytes = picture_bytes;
-		m_bits.resize(size_t {picture_bytes} + 65536);
+	bool MakeImages(uint32_t width, uint32_t height, Graphics::VulkanImage* const (&slots)[SLOTS]) override {
 		if (m_encoder != nullptr && m_width == width && m_height == height) {
 			return true;
 		}
@@ -289,7 +286,8 @@ public:
 		return m_got.wait_for(lock, std::chrono::milliseconds(100), [&] { return m_received >= number; });
 	}
 
-	bool Send(int slot, Picture& picture) override {
+	bool Send(int slot, Picture& picture, std::span<const uint16_t> tables, uint32_t bytes) override {
+		m_bits.resize(std::max(m_bits.size(), size_t {bytes} + 65536));
 		const auto                  start = std::chrono::steady_clock::now();
 		pyrowave_scaled_encode_info from {};
 		if (m_codec.image_get_image_view(m_slots[slot].shared, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_SAMPLED_BIT, &from.view) != PYROWAVE_SUCCESS) {
@@ -303,12 +301,13 @@ public:
 		from.skip_dither               = true;
 		const pyrowave_gpu_external_reference image {m_slots[slot].shared, VK_QUEUE_FAMILY_EXTERNAL};
 		const pyrowave_gpu_sync_operation     acquire {&image, 1, {VK_NULL_HANDLE, 0}};
-		const pyrowave_rate_control           rate {m_bytes};
+		const pyrowave_rate_control           rate {bytes};
 		pyrowave_packet                       packet {};
 		size_t                                packets = 0;
-		if (m_codec.encoder_encode_gpu_scaled(m_encoder, &acquire, nullptr, &from, &rate) != PYROWAVE_SUCCESS ||
+		if (bytes != 0 &&
+		    (m_codec.encoder_encode_gpu_scaled(m_encoder, &acquire, nullptr, &from, &rate) != PYROWAVE_SUCCESS ||
 		    m_codec.encoder_compute_num_packets(m_encoder, m_bits.size(), &packets) != PYROWAVE_SUCCESS || packets != 1 ||
-		    m_codec.encoder_packetize(m_encoder, &packet, m_bits.size(), &packets, m_bits.data(), m_bits.size()) != PYROWAVE_SUCCESS) {
+		    m_codec.encoder_packetize(m_encoder, &packet, m_bits.size(), &packets, m_bits.data(), m_bits.size()) != PYROWAVE_SUCCESS)) {
 			std::fprintf(stderr, "headset link: a picture could not be coded\n");
 			return false;
 		}
@@ -317,11 +316,11 @@ public:
 		picture.encode_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
 		Header header;
 		header.kind = Kind::Picture;
-		header.size = static_cast<uint32_t>(sizeof(picture) + packet.size);
-		iovec  parts[3] {{&header, sizeof(header)}, {&picture, sizeof(picture)}, {m_bits.data() + packet.offset, packet.size}};
+		header.size = static_cast<uint32_t>(sizeof(picture) + tables.size_bytes() + packet.size);
+		iovec  parts[4] {{&header, sizeof(header)}, {&picture, sizeof(picture)}, {const_cast<uint16_t*>(tables.data()), tables.size_bytes()}, {m_bits.data() + packet.offset, packet.size}};
 		msghdr message {};
 		message.msg_iov    = parts;
-		message.msg_iovlen = 3;
+		message.msg_iovlen = 4;
 		while (message.msg_iovlen != 0) {
 			auto n = sendmsg(m_fd, &message, MSG_NOSIGNAL);
 			if (n <= 0) {
@@ -353,7 +352,7 @@ private:
 	pyrowave_device           m_device  = nullptr;
 	pyrowave_encoder          m_encoder = nullptr;
 	Slot                      m_slots[SLOTS];
-	uint32_t                  m_width = 0, m_height = 0, m_bytes = 0;
+	uint32_t                  m_width = 0, m_height = 0;
 	std::vector<uint8_t>      m_bits;
 	int                       m_listen = -1;
 	std::mutex                m_mutex; // m_fd's changes, m_received

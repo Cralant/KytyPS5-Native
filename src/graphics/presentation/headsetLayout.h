@@ -41,17 +41,6 @@ inline constexpr float FLAT_HALF_WIDTH_TAN = 0.7f;
 	        start + clamped((centre + FLAT_HALF_WIDTH_TAN) * per_x, eye_width), clamped((fov.top + half_h) * per_y, eye_height)};
 }
 
-// The largest size with a flat picture's shape that fits an image, in even numbers: for a headset app that hangs the
-// picture in the room itself.
-[[nodiscard]] inline EyeRect FitFlatPicture(uint32_t width, uint32_t height, uint32_t image_width, uint32_t image_height) {
-	if (width == 0 || height == 0) {
-		return {};
-	}
-	const uint64_t w = std::min<uint64_t>(image_width, uint64_t {image_height} * width / height);
-	const uint64_t h = std::min<uint64_t>(image_height, w * height / width);
-	return {0, 0, static_cast<int32_t>(w & ~1ull), static_cast<int32_t>(h & ~1ull)};
-}
-
 } // namespace Libs::Vr
 
 #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_HEADSETLAYOUT_H_

@@ -2191,9 +2191,13 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		if (!Hmd2::TakeFlipPicture(index, flip_arg, eyes)) {
 			eyes = registered_picture;
 		}
+		std::shared_ptr<const Hmd2::SpreadTables> tables; // for the headset's end, which then gets the eyes as they are
+		if (Vr::OpenXrSpreadsOut()) {
+			tables.swap(eyes.spread);
+		}
 		black            = !ComposeHeadsetPicture(index, eyes, source_info); // (waits for the GPU: not under the port's lock)
 		picture          = eyes.stereo ? Graphics::HeadsetPicture::SideBySide : Graphics::HeadsetPicture::Flat;
-		Vr::OpenXrPictureHead(eyes.head);
+		Vr::OpenXrPictureHead(eyes.head, std::move(tables));
 		video_out_format = eyes.pixel_format;
 	}
 	if (headset && (special || black)) {

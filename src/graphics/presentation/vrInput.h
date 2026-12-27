@@ -6,8 +6,13 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
+
+namespace Libs::Hmd2 {
+struct SpreadTables; // libs/hmd2Picture.h
+} // namespace Libs::Hmd2
 
 namespace Libs::Vr {
 
@@ -135,8 +140,11 @@ struct VrControllerInput {
 // Latest head pose; not valid, at the origin, while no headset session tracks the head.
 [[nodiscard]] HeadReading OpenXrReadHead();
 
-// GPU thread, before the headset picture is queued: the reading it was drawn for. Without one, the last reading of all.
-void OpenXrPictureHead(const std::optional<HeadReading>& head);
+// GPU thread, before the headset picture is queued: the reading it was drawn for (without one, the last reading of all),
+// and for eyes that are queued as the title squeezed them the tables to spread them out with.
+void OpenXrPictureHead(const std::optional<HeadReading>& head, std::shared_ptr<const Hmd2::SpreadTables> tables);
+// Whether the headset's end spreads a title's foveated eyes out itself and wants them as they were drawn.
+[[nodiscard]] bool OpenXrSpreadsOut();
 
 // The tracking origin in the stage space, whose floor is at y = 0; not valid without a stage.
 [[nodiscard]] VrPose OpenXrGetOriginInStage();

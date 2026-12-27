@@ -12,9 +12,9 @@
 namespace Libs::Vr::Link {
 
 inline constexpr uint32_t MAGIC        = 0x4c56594bu; // "KYVL"
-inline constexpr uint16_t VERSION      = 2;
+inline constexpr uint16_t VERSION      = 3;
 inline constexpr uint32_t MAX_MESSAGE  = 32u * 1024u * 1024u;
-inline constexpr uint32_t MAX_EYE_SIZE = 4096;
+inline constexpr uint32_t MAX_EYE_SIZE = 4096; // of a texture for one eye, and of its tables
 inline constexpr uint16_t DEFAULT_PORT = 5290;
 
 enum class Kind : uint16_t { Hello = 1, State = 2, Picture = 3, Received = 4 };
@@ -41,10 +41,10 @@ struct Optics {
 
 // App to emulator, first.
 struct Hello {
-	uint32_t eye_width     = 0; // the size of an eye's picture the app wants
-	uint32_t eye_height    = 0;
-	uint32_t picture_bytes = 0; // the most bytes a coded picture may have
-	float    refresh_hz    = 0.0f;
+	uint32_t eye_width      = 0; // the size of an eye's picture the app makes; for the log
+	uint32_t eye_height     = 0;
+	uint32_t picture_bytes  = 0;    // the most bytes a coded picture may have
+	float    bits_per_pixel = 0.0f; // and how many bits for each pixel of what it shows
 	char     name[64]      = {};
 };
 static_assert(sizeof(Hello) == 80);
@@ -67,20 +67,27 @@ struct Received {
 };
 
 // Emulator to app; the coded picture follows (PyroWave, 4:2:0, BT.709 full range, the title's display-encoded pixels).
-// It holds both eyes side by side, or, with a flat size, one picture for both eyes in its upper left corner, which the
-// app hangs in the room. No bytes: show black.
+// The title's own pixels, not scaled: from the upper left corner both eyes side by side, or, with a flat size, one picture
+// for both eyes, which the app hangs in the room. A title that draws foveated squeezes the edges of its eyes; the picture
+// goes out like that, and the app spreads it out at its headset's size, with the tables between this and the coded picture:
+// `columns` and `rows` places from 0 to 65535 over the eye, one for each pixel of an evenly spaced picture, first the left
+// eye's columns and rows, then the right one's. No bytes: show black.
 struct Picture {
 	uint64_t number     = 0;
 	uint64_t state      = 0; // State::sequence of the head pose
-	uint32_t width      = 0; // of both eyes together
+	uint32_t width      = 0; // of the coded picture, which can be larger than what is shown
 	uint32_t height     = 0;
 	Pose     head;           // what the title drew the picture for
 	Optics   optics;
 	float    encode_ms   = 0.0f; // from the title's picture being ready to the coded one
 	uint32_t flat_width  = 0; // not 0: a flat picture of this size
 	uint32_t flat_height = 0;
+	uint32_t eye_width   = 0; // not 0: both eyes, each of this size
+	uint32_t eye_height  = 0;
+	uint32_t columns     = 0; // of an eye's table; 0: evenly spaced already
+	uint32_t rows        = 0;
 };
-static_assert(sizeof(Picture) == 88);
+static_assert(sizeof(Picture) == 104);
 
 } // namespace Libs::Vr::Link
 

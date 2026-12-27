@@ -1,8 +1,12 @@
 // headset-app: shows the emulator's headset pictures in a headset of this machine, through OpenXR (SteamVR on a PC; the
 // same source is meant for the headset itself). It receives coded pictures (headsetLink.h), decodes them with PyroWave
 // on the GPU and hands them to the runtime at the head pose they were drawn for; back go head, gaze and optics.
-//   headset-app [--connect host:port] [--eye <largest width>] [--bits <per pixel>] [--no-headset] [--dump file.bmp] [--seconds n]
-// --no-headset: no OpenXR; a made-up head turns slowly. For tests.
+//   headset-app [--connect host:port] [--record file] [--moves] [--eye <largest width>] [--bits <per pixel>] [--no-headset] [--dump file.bmp] [--seconds n]
+// --no-headset: no OpenXR; a made-up head turns slowly. For tests. With --moves it moves in one way at a time, 5 s each: turns
+// (yaw, pitch, roll: 12 degrees), then shifts (right, up, back: 10 cm), 2.5 s a swing; then the head is still while the gaze
+// jumps every 0.4 s, then while it circles once a second.
+// --record: up to 2400 3D pictures at a quarter of their size, grey, each behind its Picture header, to compare what a
+// title drew with the head pose it goes with.
 #include "headsetLink.h"
 
 #include "volk.h"
@@ -43,7 +47,7 @@ using Clock    = std::chrono::steady_clock;
 
 namespace {
 
-#include "yuv.inc"
+#include "spread.inc"
 
 std::atomic_bool g_run {true};
 
@@ -83,6 +87,7 @@ XrPosef Compose(const XrPosef& a, const XrPosef& b) {
 struct Received {
 	Link::Picture        info;
 	std::vector<uint8_t> bits;
+	std::vector<uint16_t> tables;
 	double               first = 0, last = 0; // when its first and last bytes came
 };
 
@@ -155,8 +160,13 @@ struct Wire {
 					std::printf("the other end speaks another version of the link\n");
 					break;
 				}
-				in.bits.resize(header.size - sizeof(Link::Picture));
-				if (!Read(s, &in.info, sizeof(in.info)) || !Read(s, in.bits.data(), in.bits.size())) { break; }
+				if (!Read(s, &in.info, sizeof(in.info))) { break; }
+				const size_t rest = header.size - sizeof(Link::Picture);
+				if (in.info.columns > Link::MAX_EYE_SIZE || in.info.rows > Link::MAX_EYE_SIZE || (in.info.columns == 0) != (in.info.rows == 0)) { std::printf("tables of no known size\n"); break; }
+				in.tables.resize(2 * size_t(in.info.columns + in.info.rows));
+				if (in.tables.size() * 2 > rest) { std::printf("a picture shorter than its tables\n"); break; }
+				in.bits.resize(rest - in.tables.size() * 2);
+				if (!Read(s, in.tables.data(), in.tables.size() * 2) || !Read(s, in.bits.data(), in.bits.size())) { break; }
 				in.last = Now();
 				const Link::Received received {in.info.number};
 				Send(Link::Kind::Received, &received, sizeof(received));
@@ -171,6 +181,7 @@ struct Wire {
 			socket = INVALID_SOCKET;
 			if (up.exchange(false)) { std::printf("connection lost\n"); told = false; }
 			latest.bits.clear(); // black
+			latest.tables.clear();
 			latest.info = {};
 			fresh = true;
 			if (g_run) { std::this_thread::sleep_for(std::chrono::milliseconds(300)); }
@@ -381,15 +392,17 @@ struct Decoder {
 		s.magFilter = s.minFilter = VK_FILTER_LINEAR;
 		s.addressModeU = s.addressModeV = s.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 		Vk(vkCreateSampler(gpu.device, &s, nullptr, &sampler), "vkCreateSampler");
-		VkDescriptorSetLayoutBinding b[4] {};
+		VkDescriptorSetLayoutBinding b[5] {};
+		b[4] = {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
 		for (uint32_t i = 0; i < 4; i++) {
 			b[i] = {i, i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
 		}
-		VkDescriptorSetLayoutCreateInfo l {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, b};
+		VkDescriptorSetLayoutCreateInfo l {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5, b};
 		Vk(vkCreateDescriptorSetLayout(gpu.device, &l, nullptr, &set_layout), "descriptor layout");
-		VkPipelineLayoutCreateInfo p {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &set_layout};
+		const VkPushConstantRange  pushed {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
+		VkPipelineLayoutCreateInfo p {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &set_layout, 1, &pushed};
 		Vk(vkCreatePipelineLayout(gpu.device, &p, nullptr, &layout), "pipeline layout");
-		VkShaderModuleCreateInfo m {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(YUV_SPV), YUV_SPV};
+		VkShaderModuleCreateInfo m {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(SPREAD_SPV), SPREAD_SPV};
 		VkShaderModule           shader = VK_NULL_HANDLE;
 		Vk(vkCreateShaderModule(gpu.device, &m, nullptr, &shader), "shader");
 		VkComputePipelineCreateInfo c {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -397,35 +410,69 @@ struct Decoder {
 		c.layout = layout;
 		Vk(vkCreateComputePipelines(gpu.device, VK_NULL_HANDLE, 1, &c, nullptr, &pipeline), "pipeline");
 		vkDestroyShaderModule(gpu.device, shader, nullptr);
-		const VkDescriptorPoolSize sizes[2] {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
-		VkDescriptorPoolCreateInfo dp {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, sizes};
+		const VkDescriptorPoolSize sizes[3] {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+		VkDescriptorPoolCreateInfo dp {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 3, sizes};
 		Vk(vkCreateDescriptorPool(gpu.device, &dp, nullptr, &pool), "descriptor pool");
 		VkDescriptorSetAllocateInfo da {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1, &set_layout};
 		Vk(vkAllocateDescriptorSets(gpu.device, &da, &set), "descriptor set");
 	}
-	void Size(uint32_t w, uint32_t h) {
-		if (rgb.width == w && rgb.height == h) { return; }
+	struct Push {
+		float   coded[2], part[2];
+		int32_t made[2], entries[2], parts;
+	} push {};
+	VkBuffer       tables        = VK_NULL_HANDLE;
+	VkDeviceMemory tables_memory = VK_NULL_HANDLE;
+	float*         places        = nullptr;
+
+	void MakeTables() {
+		VkBufferCreateInfo bi {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		bi.size  = sizeof(float) * 4 * Link::MAX_EYE_SIZE;
+		bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		Vk(vkCreateBuffer(gpu.device, &bi, nullptr, &tables), "vkCreateBuffer");
+		VkMemoryRequirements r;
+		vkGetBufferMemoryRequirements(gpu.device, tables, &r);
+		VkMemoryAllocateInfo a {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, r.size,
+		                        gpu.Memory(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+		Vk(vkAllocateMemory(gpu.device, &a, nullptr, &tables_memory), "vkAllocateMemory");
+		Vk(vkBindBufferMemory(gpu.device, tables, tables_memory, 0), "vkBindBufferMemory");
+		Vk(vkMapMemory(gpu.device, tables_memory, 0, bi.size, 0, reinterpret_cast<void**>(&places)), "vkMapMemory");
+	}
+	// For a coded picture of w x h, made into an image of made_w x made_h.
+	void Size(uint32_t w, uint32_t h, uint32_t made_w, uint32_t made_h) {
+		const bool same_coded = plane[0].width == w && plane[0].height == h, same_made = rgb.width == made_w && rgb.height == made_h;
+		if (same_coded && same_made) { return; }
+		if (places == nullptr) { MakeTables(); }
 		vkQueueWaitIdle(gpu.queue);
+		if (!same_made) {
+			if (rgb.width != 0) { rgb.Free(gpu); }
+			rgb.Make(gpu, made_w, made_h, VK_FORMAT_R8G8B8A8_UNORM);
+		}
+		if (!same_coded) { Planes(w, h); }
+		Bind();
+	}
+	void Planes(uint32_t w, uint32_t h) {
 		if (pyro != nullptr) {
 			pyrowave_decoder_destroy(pyro);
 			pyro = nullptr;
 			for (auto& p: plane) { p.Free(gpu); }
-			rgb.Free(gpu);
 		}
 		pyrowave_decoder_create_info d {gpu.pyro, static_cast<int>(w), static_cast<int>(h), PYROWAVE_CHROMA_SUBSAMPLING_420, false};
 		if (pyrowave_decoder_create(&d, &pyro) != PYROWAVE_SUCCESS) { Die("PyroWave has no decoder for this size"); }
 		plane[0].Make(gpu, w, h, VK_FORMAT_R8_UNORM);
 		plane[1].Make(gpu, w / 2, h / 2, VK_FORMAT_R8_UNORM);
 		plane[2].Make(gpu, w / 2, h / 2, VK_FORMAT_R8_UNORM);
-		rgb.Make(gpu, w, h, VK_FORMAT_R8G8B8A8_UNORM);
+	}
+	void Bind() {
 		VkDescriptorImageInfo info[4];
-		VkWriteDescriptorSet  write[4];
+		VkWriteDescriptorSet  write[5];
+		const VkDescriptorBufferInfo buffer {tables, 0, VK_WHOLE_SIZE};
+		write[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffer, nullptr};
 		for (uint32_t i = 0; i < 4; i++) {
 			info[i]  = {i < 3 ? sampler : VK_NULL_HANDLE, i < 3 ? plane[i].view : rgb.view, VK_IMAGE_LAYOUT_GENERAL};
 			write[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, i, 0, 1,
 			            i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &info[i], nullptr, nullptr};
 		}
-		vkUpdateDescriptorSets(gpu.device, 4, write, 0, nullptr);
+		vkUpdateDescriptorSets(gpu.device, 5, write, 0, nullptr);
 	}
 	static bool Refused(const char* what, int code) { // said at most 8 times
 		static int told = 0;
@@ -451,11 +498,18 @@ struct Decoder {
 		for (auto& p: plane) { gpu.Barrier(p.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL); }
 		vkCmdBindPipeline(gpu.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 		vkCmdBindDescriptorSets(gpu.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+		const auto& i    = in.info;
+		const bool  flat = i.flat_width != 0;
+		push = {{float(i.width), float(i.height)}, {float(flat ? i.flat_width : i.eye_width), float(flat ? i.flat_height : i.eye_height)},
+		        {int32_t(flat ? rgb.width : rgb.width / 2), int32_t(rgb.height)}, {int32_t(i.columns), int32_t(i.rows)}, flat ? 1 : 2};
+		for (size_t k = 0; k < in.tables.size(); k++) { places[k] = float(in.tables[k]) / 65535.0f; } // (the GPU is idle: every picture is waited for)
+		vkCmdPushConstants(gpu.cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
 		vkCmdDispatch(gpu.cmd, (rgb.width + 7) / 8, (rgb.height + 7) / 8, 1);
 		gpu.Barrier(rgb.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
 		return true;
 	}
-	void Dump(const char* path) const {
+	// The picture's pixels, four bytes each, for `use`.
+	template <class F> void Pixels(F use) const {
 		const VkDeviceSize size = VkDeviceSize(rgb.width) * rgb.height * 4;
 		VkBufferCreateInfo bi {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
 		bi.size  = size;
@@ -465,7 +519,7 @@ struct Decoder {
 		VkMemoryRequirements r;
 		vkGetBufferMemoryRequirements(gpu.device, buffer, &r);
 		VkMemoryAllocateInfo a {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, r.size,
-		                        gpu.Memory(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+		                        gpu.Memory(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)};
 		VkDeviceMemory memory;
 		Vk(vkAllocateMemory(gpu.device, &a, nullptr, &memory), "vkAllocateMemory");
 		Vk(vkBindBufferMemory(gpu.device, buffer, memory, 0), "vkBindBufferMemory");
@@ -477,6 +531,26 @@ struct Decoder {
 		gpu.Run();
 		uint8_t* p = nullptr;
 		Vk(vkMapMemory(gpu.device, memory, 0, size, 0, reinterpret_cast<void**>(&p)), "vkMapMemory");
+		use(p, size);
+		vkDestroyBuffer(gpu.device, buffer, nullptr);
+		vkFreeMemory(gpu.device, memory, nullptr);
+	}
+	void Record(const Link::Picture& info, std::vector<uint8_t>& to) const {
+		Pixels([&](const uint8_t* p, VkDeviceSize) {
+			const auto* head = reinterpret_cast<const uint8_t*>(&info);
+			to.insert(to.end(), head, head + sizeof(info));
+			const uint32_t n = std::max(rgb.height / 432u, 1u); // 432 rows
+			for (uint32_t y = 0; y < 432; y++) {
+				for (uint32_t x = 0; x < 432 * rgb.width / rgb.height; x++) {
+					uint32_t sum = 0;
+					for (uint32_t k = 0; k < n * n; k++) { sum += p[((size_t(y) * n + k / n) * rgb.width + size_t(x) * n + k % n) * 4 + 1]; }
+					to.push_back(static_cast<uint8_t>(sum / (n * n)));
+				}
+			}
+		});
+	}
+	void Dump(const char* path) const {
+		Pixels([&](uint8_t* p, VkDeviceSize size) {
 		if (FILE* f = std::fopen(path, "wb")) {
 			uint8_t h[54] = {'B', 'M'};
 			const auto put = [&](int at, uint32_t v) { std::memcpy(h + at, &v, 4); };
@@ -487,8 +561,7 @@ struct Decoder {
 			std::fclose(f);
 			std::printf("wrote %s\n", path);
 		}
-		vkDestroyBuffer(gpu.device, buffer, nullptr);
-		vkFreeMemory(gpu.device, memory, nullptr);
+		});
 	}
 };
 
@@ -496,7 +569,11 @@ struct Decoder {
 
 struct Figures {
 	std::vector<float> decode, wire, encode, loop, age;
-	uint32_t           shown = 0, pictures = 0, broken = 0;
+	uint32_t           shown = 0, pictures = 0, broken = 0, states = 0, seen = 0;
+	float              gaze[4] = {9, -9, 9, -9}; // degrees: left, right, down, up, where the eyes looked
+	std::vector<float> across, along; // Sharp
+	struct Looked { uint64_t sequence; float x, y; };
+	std::vector<Looked> looked;
 	double             since = Now();
 	std::vector<std::pair<uint64_t, double>> sent; // when each State went out
 
@@ -509,7 +586,38 @@ struct Figures {
 		sent.emplace_back(sequence, Now());
 		if (sent.size() > 512) { sent.erase(sent.begin(), sent.begin() + 256); }
 	}
+	void Look(const Link::State& s) {
+		states++;
+		if (s.gaze_valid == 0) { return; }
+		const float x = std::atan2(s.gaze[0], -s.gaze[2]) * 57.2958f, y = std::atan2(s.gaze[1], -s.gaze[2]) * 57.2958f;
+		looked.push_back({s.sequence, x, y});
+		if (looked.size() > 512) { looked.erase(looked.begin(), looked.begin() + 256); }
+		if (seen++ == 0) { gaze[0] = gaze[1] = x, gaze[2] = gaze[3] = y; }
+		gaze[0] = std::min(gaze[0], x), gaze[1] = std::max(gaze[1], x), gaze[2] = std::min(gaze[2], y), gaze[3] = std::max(gaze[3], y);
+	}
+	// How fine the title drew at a place (0 to 1) of an evenly spaced eye: its pixels for one of the picture, against the most it has.
+	static float Fineness(const uint16_t* t, uint32_t n, float at) {
+		constexpr uint32_t W = 32;
+		int      most = 1;
+		for (uint32_t i = W; i < n; i++) { most = std::max(most, t[i] - t[i - W]); }
+		const auto i = std::clamp(static_cast<int>(at * static_cast<float>(n)) + int(W / 2), int(W), int(n) - 1);
+		return static_cast<float>(t[i] - t[i - W]) / static_cast<float>(most);
+	}
+	// Where the player looked when the title asked: how much of its finest detail did it draw there, sideways and up.
+	void Sharp(const Received& in) {
+		const auto& i = in.info;
+		if (i.columns < 64 || i.rows < 64) { return; }
+		for (const auto& l: looked) {
+			if (l.sequence != i.state) { continue; }
+			const float x = std::tan(l.x / 57.2958f), y = std::tan(l.y / 57.2958f), wide = i.optics.out + i.optics.in, high = i.optics.top + i.optics.bottom;
+			const auto* right = in.tables.data() + i.columns + i.rows;
+			const float v     = (i.optics.top - y) / high;
+			across.push_back(std::min(Fineness(in.tables.data(), i.columns, (x + i.optics.out) / wide), Fineness(right, i.columns, (x + i.optics.in) / wide)));
+			along.push_back(std::min(Fineness(in.tables.data() + i.columns, i.rows, v), Fineness(right + i.columns, i.rows, v)));
+		}
+	}
 	void Got(const Received& in, float decode_ms) {
+		Sharp(in);
 		pictures++;
 		decode.push_back(decode_ms);
 		wire.push_back(static_cast<float>(in.last - in.first));
@@ -527,11 +635,16 @@ struct Figures {
 		if (pictures != 0 || shown != 0) {
 			std::printf("%5.1f pictures/s (%u skipped, %u broken), headset %5.1f/s | ms: encode %.1f, wire %.1f, waiting %.1f, decode %.1f, head to picture %.1f\n",
 			            pictures * 1000 / (now - since), missed, broken, shown * 1000 / (now - since), Mid(encode), Mid(wire), Mid(age), Mid(decode), Mid(loop));
+			if (seen != 0) { std::printf("      eyes seen %3u %%, looking %+.0f to %+.0f degrees sideways, %+.0f to %+.0f up\n", seen * 100 / states, gaze[0], gaze[1], gaze[2], gaze[3]); }
+			else { std::printf("      eyes not seen: the title's sharp part stays in the middle\n"); }
+			if (!across.empty()) { std::printf("      detail where you look: %.0f %% of the title's finest sideways, %.0f %% up and down\n", Mid(across) * 100, Mid(along) * 100); }
 			std::fflush(stdout);
 		}
 		auto keep = std::move(sent);
+		auto eyes = std::move(looked);
 		*this     = {};
 		sent      = std::move(keep);
+		looked    = std::move(eyes);
 	}
 };
 
@@ -788,18 +901,24 @@ struct Headset {
 int main(int argc, char** argv) {
 	Wire        wire;
 	bool        no_headset = false;
-	uint32_t    eye_max    = 1728;
-	double      bits = 1.5, seconds = 0;
-	std::string dump;
+	uint32_t    eye_max    = Link::MAX_EYE_SIZE;
+	double      bits = 1.0, seconds = 0;
+	std::string dump, record;
+	bool        moves = false;
+	std::vector<uint8_t> recorded;
+	uint32_t    records = 0;
+	uint64_t    taken   = 0;
 	for (int i = 1; i < argc; i++) {
 		const std::string a = argv[i];
 		const char*       v = i + 1 < argc ? argv[i + 1] : "";
 		if (a == "--no-headset") { no_headset = true; continue; }
+		if (a == "--moves") { moves = true; continue; }
 		i++;
 		if (a == "--connect" && std::strchr(v, ':') != nullptr) { wire.host.assign(v, std::strchr(v, ':')); wire.port = std::strchr(v, ':') + 1; }
 		else if (a == "--eye") { eye_max = static_cast<uint32_t>(std::atoi(v)); }
 		else if (a == "--bits") { bits = std::atof(v); }
 		else if (a == "--dump") { dump = v; }
+		else if (a == "--record") { record = v; }
 		else if (a == "--seconds") { seconds = std::atof(v); }
 		else { Die("unknown option " + a + " (see the head of main.cpp)"); }
 	}
@@ -815,7 +934,7 @@ int main(int argc, char** argv) {
 #endif
 	Gpu     gpu;
 	Headset headset;
-	uint32_t w = eye_max, h = eye_max;
+	uint32_t w = eye_max == Link::MAX_EYE_SIZE ? 1728u : eye_max, h = w; // of an eye of the headset's picture
 	if (no_headset) {
 		gpu.MakeInstance();
 		gpu.PickGpu();
@@ -827,9 +946,10 @@ int main(int argc, char** argv) {
 	}
 	w &= ~15u, h &= ~15u;
 	wire.hello.eye_width = w, wire.hello.eye_height = h;
-	wire.hello.picture_bytes = static_cast<uint32_t>(2.0 * w * h * bits / 8) & ~3u;
+	wire.hello.bits_per_pixel = static_cast<float>(bits);
+	wire.hello.picture_bytes  = 1600000; // 768 Mbit/s at 60
 	std::snprintf(wire.hello.name, sizeof(wire.hello.name), "%s", no_headset ? "test" : headset.name.c_str());
-	std::printf("asking for %ux%u an eye, %u bytes a picture (%.0f Mbit/s at 60)\n", w, h, wire.hello.picture_bytes, wire.hello.picture_bytes * 8 * 60 / 1e6);
+	std::printf("making %ux%u an eye, %.2f bits for each pixel of the title\n", w, h, bits);
 	Decoder decoder(gpu);
 	wire.thread = std::thread([&] { wire.Main(); });
 
@@ -846,9 +966,10 @@ int main(int argc, char** argv) {
 		if (in.bits.empty()) { have = false; return; }
 		const auto& p = in.info;
 		if (p.width == 0 || p.width > 2 * Link::MAX_EYE_SIZE || p.height == 0 || p.height > Link::MAX_EYE_SIZE || p.width % 4 != 0 || p.height % 2 != 0 ||
-		    p.flat_width > p.width || p.flat_height > p.height || (p.flat_width == 0) != (p.flat_height == 0)) { figures.broken++; return; }
+		    p.flat_width > p.width || p.flat_height > p.height || (p.flat_width == 0) != (p.flat_height == 0) ||
+		    p.eye_width > p.width / 2 || p.eye_height > p.height || (p.eye_width == 0) != (p.eye_height == 0) || (p.eye_width == 0) == (p.flat_width == 0)) { figures.broken++; return; }
 		const double t = Now();
-		decoder.Size(p.width, p.height);
+		if (p.flat_width != 0) { decoder.Size(p.width, p.height, p.flat_width, p.flat_height); } else { decoder.Size(p.width, p.height, 2 * w, h); }
 		gpu.Begin();
 		if (!decoder.Record(in)) { Vk(vkEndCommandBuffer(gpu.cmd), "vkEndCommandBuffer"); figures.broken++; return; }
 		show();
@@ -867,10 +988,39 @@ int main(int argc, char** argv) {
 			std::this_thread::sleep_until(next);
 			const float half = 0.25f * static_cast<float>(std::sin((Now() - start) / 1000.0)); // turns 29 degrees to each side
 			state.head       = {1, {0, std::sin(half), 0, std::cos(half)}, {0, 0, 0}};
+			if (moves) {
+				const double t     = (Now() - start) / 1000.0;
+				const int    way   = static_cast<int>(t / 5.0) % 8;
+				const float  swing = static_cast<float>(std::sin(t * 6.283185307 / 2.5));
+				const float  turn  = swing * 0.10472f; // half of 12 degrees
+				state.head         = {1, {0, 0, 0, way < 3 ? std::cos(turn) : 1.0f}, {0, 0, 0}};
+				if (way < 3) { state.head.orientation[way == 0 ? 1 : way == 1 ? 0 : 2] = std::sin(turn); } else if (way < 6) { state.head.position[way - 3] = swing * 0.1f; }
+				if (way >= 6) {
+					constexpr float SPOTS[6][2] = {{0.5f, 0.0f}, {-0.6f, 0.2f}, {0.0f, -0.5f}, {-0.3f, 0.5f}, {0.4f, -0.4f}, {-0.6f, -0.3f}};
+					const auto&     spot        = SPOTS[static_cast<int>(t / 0.4) % 6];
+					const float     x           = way == 6 ? spot[0] : 0.5f * static_cast<float>(std::cos(t * 6.283185307));
+					const float     y           = way == 6 ? spot[1] : 0.5f * static_cast<float>(std::sin(t * 6.283185307));
+					const float     length      = std::sqrt(x * x + y * y + 1.0f);
+					state.gaze_valid = 1;
+					state.gaze[0] = x / length, state.gaze[1] = y / length, state.gaze[2] = -1.0f / length;
+				}
+			}
 			state.optics     = {1.376f, 0.839f, 1.0f, 1.0f, 0.032f};
 			state.gaze_valid = 1;
+			figures.Look(state);
 			if (wire.Send(Link::Kind::State, &state, sizeof(state))) { figures.Sent(sequence); }
 			take([&] { gpu.Run(); });
+			if (have && !record.empty() && in.info.number != taken && in.info.flat_width == 0 && records < 2400) {
+				taken = in.info.number;
+				decoder.Record(in.info, recorded);
+				if (records == 600 && !dump.empty()) { // one at the size a Steam Frame asks for
+					decoder.Size(in.info.width, in.info.height, 2 * 3504, 3504);
+					gpu.Begin();
+					if (decoder.Record(in)) { gpu.Run(); decoder.Dump(dump.c_str()); } else { gpu.Run(); }
+					dump.clear();
+				}
+				if (++records == 2400) { std::printf("recorded 2400 pictures\n"); std::fflush(stdout); }
+			}
 			figures.shown++;
 			figures.Say(wire);
 			continue;
@@ -882,13 +1032,14 @@ int main(int argc, char** argv) {
 		XrFrameBeginInfo fb {XR_TYPE_FRAME_BEGIN_INFO};
 		headset.Check(xrWaitFrame(headset.session, &fw, &frame), "xrWaitFrame");
 		headset.Read(frame.predictedDisplayTime, state);
+		figures.Look(state);
 		if (wire.Send(Link::Kind::State, &state, sizeof(state))) { figures.Sent(sequence); }
 		headset.Check(xrBeginFrame(headset.session, &fb), "xrBeginFrame");
 		take([&] {
 			const auto& p    = in.info;
 			const bool  flat = p.flat_width != 0;
 			auto&       to   = flat ? headset.flat_chain : headset.eyes_chain;
-			headset.MakeSwapchain(to, flat ? p.flat_width : p.width / 2, flat ? p.flat_height : p.height, flat ? 1 : 2);
+			headset.MakeSwapchain(to, flat ? p.flat_width : w, flat ? p.flat_height : h, flat ? 1 : 2);
 			headset.Show(gpu, decoder, to);
 			if (flat && (!have || shown.flat_width == 0)) { headset.HangPlane(frame.predictedDisplayTime); }
 		});
@@ -918,6 +1069,13 @@ int main(int argc, char** argv) {
 		}
 		headset.Check(xrEndFrame(headset.session, &fe), "xrEndFrame");
 		figures.Say(wire);
+	}
+	if (records != 0) {
+		if (FILE* f = std::fopen(record.c_str(), "wb")) {
+			std::fwrite(recorded.data(), 1, recorded.size(), f);
+			std::fclose(f);
+			std::printf("wrote %u pictures to %s\n", records, record.c_str());
+		}
 	}
 	if (!dump.empty() && have) { decoder.Dump(dump.c_str()); }
 	g_run = false;
