@@ -280,6 +280,8 @@ struct VideoOutConfig {
 	GuestTimes                          vblank_given, flip_given;         // ... and the times themselves
 	double                              waited_from  = 0;                 // when the last sceVideoOutWaitVblank began
 	uint64_t                            pre_vblanks = 0;
+	uint64_t                            ticks       = 0;    // of the vblank thread, which runs at the fastest port's rate
+	bool                                on_vblank   = true; // whether the tick now is a vblank of this port
 	uint64_t                            flip_vblank = 0; // vblank_status.count at the last flip.
 	double                              vrr_flip_time = 0; // VRR: monotonic seconds of the last flip shown
 	VideoOutFlipStatus                  flip_status;
@@ -800,9 +802,10 @@ static std::atomic<int> g_flip_rate_override {[] {
 
 // The flip rate that holds for a port, whether its title ever asks for one or not: the override, else the title's, else every vblank.
 static uint32_t TitleVblankHzNow();
+static uint32_t PortVblankHz(const VideoOutConfig& cfg);
 static int      FlipRateOf(const VideoOutConfig& cfg) {
 	const int forced = VideoOutFlipRateOverride();
-	if (forced == Vrr::CAP_40) return Vrr::FlipRateOfCap(forced, TitleVblankHzNow(), Vrr::Takes40(Vrr::Active(), Vrr::DisplayHz()));
+	if (forced == Vrr::CAP_40) return Vrr::FlipRateOfCap(forced, PortVblankHz(cfg), Vrr::Takes40(Vrr::Active(), Vrr::DisplayHz()));
 	return forced >= 0 ? forced : std::max(cfg.title_flip_rate, 0);
 }
 
@@ -810,6 +813,9 @@ static int      FlipRateOf(const VideoOutConfig& cfg) {
 // at the next vblank.
 static bool IsFlipDueLocked(const VideoOutConfig& cfg) {
 	const auto interval = static_cast<uint64_t>(FlipRateOf(cfg)) + 1;
+	if (!cfg.on_vblank) {
+		return false;
+	}
 
 	return interval <= 1 || cfg.vblank_status.count - cfg.flip_vblank >= interval;
 }
@@ -827,6 +833,10 @@ static void SetOutputModeLocked(VideoOutConfig& cfg, uint64_t mode) {
 	cfg.output_mode = mode;
 	if (was != is) {
 		g_high_rate_ports.fetch_add(is ? 1 : -1, std::memory_order_relaxed);
+		if (cfg.bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN) {
+			Vrr::SetHeadset(is);
+		}
+		std::fprintf(stderr, "video out: the port of bus %d %s the high-rate output mode\n", cfg.bus, is ? "takes" : "leaves");
 	}
 }
 
@@ -849,6 +859,13 @@ static uint32_t OutputHzNow() {
 
 static uint32_t TitleVblankHzNow() {
 	return Vrr::TitleVblankHz(OutputHzNow(), g_high_rate_ports.load(std::memory_order_relaxed) > 0,
+	                          Vrr::HighRateAlwaysApplies(HighRateAlways(), Config::VblankFrequencyAuto()));
+}
+
+// The vblank rate of one port. A title with a headset has its port at 120 a second and the TV's at 60, and counts time
+// in the TV's: PPSA01317 ran at twice its speed when both had 120.
+static uint32_t PortVblankHz(const VideoOutConfig& cfg) {
+	return Vrr::TitleVblankHz(OutputHzNow(), cfg.output_mode != VIDEO_OUT_OUTPUT_MODE_DEFAULT,
 	                          Vrr::HighRateAlwaysApplies(HighRateAlways(), Config::VblankFrequencyAuto()));
 }
 
@@ -1527,8 +1544,11 @@ void VideoOutDriver::Impl::VblankBegin() {
 		auto& ctx = m_video_out_ctx[i];
 		if (ctx.opened) {
 			ctx.mutex.Lock();
-			TriggerVideoOutEvents(ctx, VideoOutEventKind::PreVblankStart,
-			                      reinterpret_cast<void*>(++ctx.pre_vblanks));
+			ctx.on_vblank = ctx.ticks++ % Vrr::TicksPerVblank(TitleVblankHzNow(), PortVblankHz(ctx)) == 0;
+			if (ctx.on_vblank) {
+				TriggerVideoOutEvents(ctx, VideoOutEventKind::PreVblankStart,
+				                      reinterpret_cast<void*>(++ctx.pre_vblanks));
+			}
 			ctx.mutex.Unlock();
 		}
 	}
@@ -1554,7 +1574,7 @@ void VideoOutDriver::Impl::TellVrrChange() {
 
 // The shortest time a frame of the title stays on the screen, in seconds; 0: its own rate holds, and it has not said which.
 static double ShortestFrame(const VideoOutConfig& cfg) {
-	const uint32_t hz = TitleVblankHzNow();
+	const uint32_t hz = PortVblankHz(cfg);
 	if (hz == 0 || (VideoOutFlipRateOverride() < 0 && cfg.title_flip_rate < 0)) return 0.0;
 	const double vblanks = static_cast<double>(FlipRateOf(cfg) + 1) / static_cast<double>(hz);
 	return VideoOutFlipRateOverride() == Vrr::CAP_40 ? std::max(vblanks, Vrr::CAP_40_FRAME) : vblanks;
@@ -1570,6 +1590,10 @@ void VideoOutDriver::Impl::VblankEnd(double due, double period) {
 		auto& ctx = m_video_out_ctx[i];
 		if (ctx.opened) {
 			ctx.mutex.Lock();
+			if (!ctx.on_vblank) {
+				ctx.mutex.Unlock();
+				continue;
+			}
 			ctx.vblank_status.count++;
 			ctx.vblank_stamp                     = std::max({Stamp::Vblank(due, now, period), ctx.vblank_stamp, ctx.waited_from});
 			const auto times                     = TimesAt(ctx.vblank_stamp, ctx.vblank_given);
@@ -4348,7 +4372,7 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	status->dynamicRange = (attribute & 0x20000000) != 0 && driver.IsHdrSupported() ? 2u : 1u;
 	NativeUpscaler::NoteTitleHdr(status->dynamicRange == 2u);
 	status->refreshRate =
-	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || TitleVblankHzNow() >= Vrr::HIGH_RATE_HZ
+	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || PortVblankHz(*ctx) >= Vrr::HIGH_RATE_HZ
 	         ? VIDEO_OUT_REFRESH_RATE_119_88HZ
 	         : VIDEO_OUT_REFRESH_RATE_59_94HZ);
 	status->flags       = Vrr::TitleSees() ? Vrr::OUTPUT_FLAG_VRR : 0;
