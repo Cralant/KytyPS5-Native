@@ -1,6 +1,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/liveFlags.h"
 #include "common/localization.h"
 #include "libs/controller.h"
 #include "libs/errno.h"
@@ -8,6 +9,8 @@
 #include "loader/symbolDatabase.h"
 
 #include <algorithm>
+#include <cinttypes>
+#include <cstdio>
 #include <cstring>
 #include <span>
 #include <string>
@@ -320,9 +323,23 @@ static KYTY_SYSV_ABI int UserServiceGetAccessibilityZoomFollowFocus(int      use
 	return OK;
 }
 
-static KYTY_SYSV_ABI int UserServicePlatformPrivacyWs1Stub(uint64_t, uint64_t, uint64_t, uint64_t,
-                                                           uint64_t, uint64_t) {
-	return OK;
+// Whether the user lets a title collect data about them: 1 is yes, 0 is no. The meaning is read from six titles' own code: each starts its
+// telemetry for 1 (two of them for anything but 0) and leaves it off for 0. Nobody was asked here, so the answer is no. It is written before
+// the user is looked up: a title that ignores an error must not find consent in what its stack held.
+static KYTY_SYSV_ABI int UserServiceGetPlatformPrivacyWs1(int user_id, int32_t* allowed) {
+	PRINT_NAME();
+
+	if (allowed == nullptr) {
+		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+	}
+	char line[160];
+	std::snprintf(line, sizeof(line), "[user] the title asks whether it may collect data: answered no (its variable held %" PRId32 " before)",
+	              *allowed);
+	Common::Live::StatOnce("user:privacy-ws1", line);
+
+	*allowed = 0;
+
+	return GetLoggedInPlayer(user_id) < 0 ? USER_SERVICE_ERROR_NOT_LOGGED_IN : OK;
 }
 
 } // namespace UserService
@@ -346,7 +363,7 @@ LIB_DEFINE(InitUserService_1) {
 	LIB_FUNC("-3Y5GO+-i78", UserService::UserServiceGetAccessibilityTriggerEffect);
 	LIB_FUNC("hD-H81EN9Vg", UserService::UserServiceGetAccessibilityZoomEnabled);
 	LIB_FUNC("O6IW1-Dwm-w", UserService::UserServiceGetAccessibilityZoomFollowFocus);
-	LIB_FUNC("D-CzAxQL0XI", UserService::UserServicePlatformPrivacyWs1Stub);
+	LIB_FUNC("D-CzAxQL0XI", UserService::UserServiceGetPlatformPrivacyWs1);
 }
 
 } // namespace Libs

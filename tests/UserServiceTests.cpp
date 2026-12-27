@@ -53,6 +53,19 @@ TEST_F(UserService, NoParentalRestriction) {
 	EXPECT_EQ(focus, 1);
 }
 
+// Data collection: what the title's variable held before must not be taken for the user's consent.
+TEST_F(UserService, DataCollectionIsNotAllowed) {
+	const auto get_privacy = Find<int(KYTY_SYSV_ABI*)(int, int32_t*)>("D-CzAxQL0XI");
+
+	int32_t allowed = 0x5a5a5a5a;
+	EXPECT_EQ(get_privacy(Config::GetUserId(), &allowed), OK);
+	EXPECT_EQ(allowed, 0);
+	EXPECT_EQ(get_privacy(Config::GetUserId(), nullptr), USER_SERVICE_ERROR_INVALID_ARGUMENT);
+	allowed = 1;
+	EXPECT_EQ(get_privacy(-1, &allowed), USER_SERVICE_ERROR_NOT_LOGGED_IN);
+	EXPECT_EQ(allowed, 0);
+}
+
 TEST_F(UserService, ForegroundUserIsThePrimaryUser) {
 	const auto get_foreground_user = Find<int(KYTY_SYSV_ABI*)(int*)>("eNb53LQJmIM");
 
