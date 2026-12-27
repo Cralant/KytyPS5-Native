@@ -1855,17 +1855,18 @@ const char* KYTY_SYSV_ABI NetInetNtop(int af, const void* src, char* dst, uint32
 		return nullptr;
 	}
 
-	if (af != 2 && af != 28) {
+	// The guest's number for IPv6 is not the host's.
+	const int host_family = ConvertFamily(af);
+	if (host_family < 0) {
 		return nullptr;
 	}
 
 #if defined(_WIN32)
-	const int win_af = (af == 28 ? AF_INET6 : AF_INET);
-	if (::InetNtopA(win_af, const_cast<void*>(src), dst, size) == nullptr) {
+	if (::InetNtopA(host_family, const_cast<void*>(src), dst, size) == nullptr) {
 		return nullptr;
 	}
 #else
-	if (::inet_ntop(af, src, dst, size) == nullptr) {
+	if (::inet_ntop(host_family, src, dst, size) == nullptr) {
 		return nullptr;
 	}
 #endif

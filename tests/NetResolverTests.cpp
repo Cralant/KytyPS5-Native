@@ -19,6 +19,10 @@ namespace Libs::LibSsl {
 void InitNet_1_Ssl(Loader::SymbolDatabase *symbols);
 }
 
+namespace Libs {
+void InitLibKernel_1(Loader::SymbolDatabase *symbols);
+}
+
 namespace {
 
 namespace Network = Libs::Network;
@@ -214,6 +218,27 @@ TEST_F(NetResolverTest, ClosedNetworkLooksConnectedAndBlocksEverything) {
   EXPECT_EQ(Network::Net::Connect(tcp, remote_https.data(), remote_https.size()), -1);
   EXPECT_EQ(*Libs::Posix::GetErrorAddr(), Libs::Posix::POSIX_ENETUNREACH);
   EXPECT_EQ(Network::Net::SocketClose(tcp), 0);
+}
+
+// 28 is IPv6 to a title, as to any FreeBSD program, whatever the host's number is.
+TEST_F(NetResolverTest, AddressesOfBothFamiliesBecomeText) {
+  using Ntop = const char *(KYTY_SYSV_ABI *)(int, const void *, char *,
+                                             uint32_t);
+  Libs::InitLibKernel_1(&symbols);
+  for (const char *nid : {"9vA2aW+CHuA", "5jRCs2axtr4"}) {
+    const auto ntop = Function<Ntop>(nid);
+    ASSERT_NE(ntop, nullptr);
+    const std::array<uint8_t, 4> v4{192, 0, 2, 7};
+    std::array<uint8_t, 16> v6{0x20, 0x01, 0x0d, 0xb8};
+    v6[15] = 0x2a;
+    std::array<char, 64> text{};
+    EXPECT_EQ(ntop(2, v4.data(), text.data(), 32), text.data());
+    EXPECT_STREQ(text.data(), "192.0.2.7");
+    EXPECT_EQ(ntop(28, v6.data(), text.data(), 64), text.data());
+    EXPECT_STREQ(text.data(), "2001:db8::2a");
+    EXPECT_EQ(ntop(2, v4.data(), text.data(), 4), nullptr);
+    EXPECT_EQ(ntop(10, v6.data(), text.data(), 64), nullptr);
+  }
 }
 
 } // namespace
