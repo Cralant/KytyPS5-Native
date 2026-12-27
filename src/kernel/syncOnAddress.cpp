@@ -17,19 +17,18 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-template <typename T>
-[[nodiscard]] bool IsValidWaitAddress(const volatile T* address) {
-	return address != nullptr && (reinterpret_cast<uintptr_t>(address) & (alignof(T) - 1u)) == 0;
-}
-
 // The top four address bits carry the wait's width in the console's system call.
-[[nodiscard]] bool IsWaitAddressInRange(const volatile void* address) {
-	return (reinterpret_cast<uintptr_t>(address) >> 60u) == 0;
+[[nodiscard]] bool IsWaitAddress(const volatile void* address) {
+	return address != nullptr && (reinterpret_cast<uintptr_t>(address) >> 60u) == 0;
 }
 
+// One load, at any alignment, as the console does it: a title may wait on a misaligned value, which C++ has no atomic
+// load for. (An x86 load is an acquire. Across a cache line it can tear, the console's as well.)
 template <typename T>
 [[nodiscard]] T ReadValue(const volatile T* address) {
-	return __atomic_load_n(address, __ATOMIC_ACQUIRE);
+	T value;
+	asm volatile("mov %1, %0" : "=q"(value) : "m"(*address) : "memory");
+	return value;
 }
 
 struct WaitDeadline {
@@ -167,7 +166,7 @@ bool SleepUntil(WaitSlot* slot, const WaitDeadline& deadline, signal_poll_func_t
 template <typename T>
 int WaitQueued(volatile T* address, T expected, const WaitDeadline& deadline, signal_poll_func_t signal_poll) {
 	if (ReadValue(address) != expected) {
-		return OK;
+		return KERNEL_ERROR_EAGAIN;
 	}
 
 	Waiter waiter(address);
@@ -190,22 +189,20 @@ int WaitQueued(volatile T* address, T expected, const WaitDeadline& deadline, si
 		t_waiting = waiter.outer;
 		if (waiter.queued) {
 			queue.Remove(&waiter);
-			return differs ? OK : KERNEL_ERROR_ETIMEDOUT;
+			return differs ? KERNEL_ERROR_EAGAIN : KERNEL_ERROR_ETIMEDOUT;
 		}
 	}
 	if (differs) {
 		// It never slept: the wake it got meanwhile was for the next of those that waited here then.
 		(void)Release(waiter.address, waiter.address + 1, 1, waiter.last);
+		return KERNEL_ERROR_EAGAIN;
 	}
 	return OK;
 }
 
 template <typename T>
 int WaitImpl(volatile T* address, T expected, const WaitDeadline& deadline, signal_poll_func_t signal_poll) {
-	if (!IsValidWaitAddress(address)) {
-		return KERNEL_ERROR_EINVAL;
-	}
-	if (!IsWaitAddressInRange(address)) {
+	if (!IsWaitAddress(address)) {
 		return KERNEL_ERROR_EFAULT;
 	}
 	const int result = WaitQueued(address, expected, deadline, signal_poll);
@@ -213,18 +210,12 @@ int WaitImpl(volatile T* address, T expected, const WaitDeadline& deadline, sign
 	return result;
 }
 
-// The timeout goes in and out: what is left of it after a wake, 0 after a timeout. A timeout of 0 has
-// already passed: the wait times out without looking at the value.
+// The timeout goes in and out: what is left of it after a wake, 0 after a timeout, as it was when the value differs. A
+// timeout of 0 has already passed: the wait times out without looking at the value or its address.
 template <typename T>
 int WaitMicros(volatile T* address, T expected, uint32_t* timeout_micros, signal_poll_func_t signal_poll) {
 	if (timeout_micros == nullptr) {
 		return WaitImpl(address, expected, WaitDeadline {}, signal_poll);
-	}
-	if (!IsValidWaitAddress(address)) {
-		return KERNEL_ERROR_EINVAL;
-	}
-	if (!IsWaitAddressInRange(address)) {
-		return KERNEL_ERROR_EFAULT;
 	}
 	if (*timeout_micros == 0) {
 		return KERNEL_ERROR_ETIMEDOUT;
@@ -264,11 +255,9 @@ int Wait64(volatile uint64_t* address, uint64_t expected, std::chrono::nanosecon
 }
 
 int Wake(volatile void* address, int32_t count) {
-	if (address == nullptr || count < 0) {
-		return KERNEL_ERROR_EINVAL;
-	}
 	const auto first = reinterpret_cast<uintptr_t>(address);
-	return Release(first, first + 1, count);
+	// 0 and below wake one, as 1 does.
+	return first == 0 ? 0 : Release(first, first + 1, std::max(count, 1));
 }
 
 void WakeStoredWord(volatile void* address) {

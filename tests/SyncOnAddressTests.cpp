@@ -37,58 +37,99 @@ void CountSignalPoll() {
   g_signal_poll_count.fetch_add(1, std::memory_order_relaxed);
 }
 
+// The answers of a PS5 (payload on firmware 13.60, AnyPS5 PR 8725).
 void TestInvalidAddress() {
-  uint32_t timeout = 1;
-  Check(Wait32(nullptr, 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
-        "wait32 rejects a null address");
-  Check(Wait64(nullptr, 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
-        "wait64 rejects a null address");
-  Check(Wake(nullptr, 1) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
-        "wake rejects a null address");
-
-  alignas(uint64_t) uint8_t bytes[16] = {};
-  auto *misaligned = reinterpret_cast<uint32_t *>(bytes + 1);
-  Check(Wait32(misaligned, 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
-        "wait32 rejects a misaligned address");
-  Check(Wait64(reinterpret_cast<uint64_t *>(bytes + 4), 0, &timeout) ==
-            Libs::LibKernel::KERNEL_ERROR_EINVAL,
-        "wait64 rejects a misaligned address");
-  Check(Wake(misaligned, 1) == 0, "wake takes any address: a byte wait's may be odd");
+  uint32_t timeout = 1000;
+  Check(Wait32(nullptr, 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_EFAULT && timeout == 1000,
+        "wait32 on a null address faults and leaves the timeout");
+  Check(Wait64(nullptr, 0, nullptr) == Libs::LibKernel::KERNEL_ERROR_EFAULT, "wait64 on a null address faults");
+  timeout = 0;
+  Check(Wait32(nullptr, 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_ETIMEDOUT,
+        "a timeout of 0 has passed, whatever the address");
+  Check(Wake(nullptr, 1) == 0 && Wake(nullptr, -1) == 0, "nobody waits on a null address");
   uint64_t aligned = 0;
-  Check(Wake(&aligned, -1) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
-        "wake rejects a negative count");
+  Check(Wake(&aligned, 1) == 0 && Wake(&aligned, 0) == 0 && Wake(&aligned, -1) == 0, "nobody waits here");
+}
+
+// Waits in a thread until it is told, and says what the wait returned.
+template <typename Wait> struct Waiter {
+  std::atomic<int> result{1};
+  std::atomic<bool> finished{false};
+  std::atomic<bool> started{false};
+  std::thread thread;
+  explicit Waiter(Wait wait)
+      : thread([this, wait] {
+          started.store(true);
+          result.store(wait());
+          finished.store(true);
+        }) {
+    while (!started.load()) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  }
+};
+
+// A wake of waiters that end only by one: again until it finds somebody, as a thread may not sleep yet.
+int WakeSoon(volatile void *address, int count) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  int woken = 0;
+  while ((woken = Wake(address, count)) == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  return woken;
 }
 
 void TestByteAndHalfwordWaits() {
+  using Libs::LibKernel::SyncOnAddress::Wait16;
+  using Libs::LibKernel::SyncOnAddress::Wait8;
   alignas(uint64_t) uint8_t bytes[8] = {};
   uint32_t timeout = 20000;
-  Check(Libs::LibKernel::SyncOnAddress::Wait8(bytes + 1, 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_ETIMEDOUT,
+  Check(Wait8(bytes + 1, 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_ETIMEDOUT,
         "a byte wait on an odd address times out");
   timeout = 1000;
-  Check(Libs::LibKernel::SyncOnAddress::Wait8(bytes + 1, 1, &timeout) == OK, "a mismatched byte returns at once");
-  auto* half = reinterpret_cast<uint16_t*>(bytes + 2);
-  timeout    = 1000;
-  Check(Libs::LibKernel::SyncOnAddress::Wait16(half + 1, 1, &timeout) == OK, "a mismatched halfword returns at once");
-  Check(Libs::LibKernel::SyncOnAddress::Wait16(reinterpret_cast<uint16_t*>(bytes + 1), 0, &timeout) ==
-            Libs::LibKernel::KERNEL_ERROR_EINVAL,
-        "a misaligned halfword is rejected");
+  Check(Wait8(bytes + 1, 1, &timeout) == Libs::LibKernel::KERNEL_ERROR_EAGAIN, "a mismatched byte returns at once");
+  timeout = 1000;
+  Check(Wait16(reinterpret_cast<uint16_t *>(bytes + 4), 1, &timeout) == Libs::LibKernel::KERNEL_ERROR_EAGAIN,
+        "a mismatched halfword returns at once");
 
   // A store to a neighbour in the futex word does not end the wait; the wake of the waited byte does.
-  std::atomic<int> result {1};
-  std::atomic_bool finished {false};
-  std::thread      waiter([&] {
+  Waiter waiter([&] {
     uint32_t long_timeout = 5000000;
-    result.store(Libs::LibKernel::SyncOnAddress::Wait8(bytes + 1, 0, &long_timeout));
-    finished.store(true);
+    return Wait8(bytes + 1, 0, &long_timeout);
   });
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
   __atomic_store_n(bytes, 9, __ATOMIC_RELEASE);
   std::this_thread::sleep_for(std::chrono::milliseconds(40));
-  Check(!finished.load(), "a neighbour's store does not end a byte wait");
+  Check(!waiter.finished.load(), "a neighbour's store does not end a byte wait");
   __atomic_store_n(bytes + 1, 1, __ATOMIC_RELEASE);
-  (void)Wake(bytes + 1, INT_MAX);
-  waiter.join();
-  Check(result.load() == OK, "the byte wait ends with OK");
+  Check(Wake(bytes + 1, INT_MAX) == 1, "the wake finds the byte's waiter");
+  waiter.thread.join();
+  Check(waiter.result.load() == OK, "the byte wait ends with OK");
+}
+
+// A misaligned value compares and waits like an aligned one; a wake must name the same address.
+void TestMisalignedWaits() {
+  alignas(uint64_t) uint8_t bytes[24] = {};
+  uint32_t timeout = 2000;
+  Check(Wait32(reinterpret_cast<uint32_t *>(bytes + 1), 7, &timeout) == Libs::LibKernel::KERNEL_ERROR_EAGAIN &&
+            timeout == 2000, "a misaligned word that differs");
+  Check(Wait32(reinterpret_cast<uint32_t *>(bytes + 1), 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_ETIMEDOUT &&
+            timeout == 0, "a misaligned word times out");
+  timeout = 2000;
+  Check(Wait64(reinterpret_cast<uint64_t *>(bytes + 9), 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_ETIMEDOUT,
+        "a misaligned doubleword times out");
+  for (const int offset : {1, 2, 3, 4}) {
+    Waiter waiter([&, offset] {
+      uint32_t long_timeout = 5000000;
+      return offset == 4 ? Wait64(reinterpret_cast<uint64_t *>(bytes + 4), 0, &long_timeout)
+                         : Wait32(reinterpret_cast<uint32_t *>(bytes + offset), 0, &long_timeout);
+    });
+    Check(Wake(bytes + offset - 1, INT_MAX) == 0 && Wake(bytes + offset + 1, INT_MAX) == 0,
+          "a wake of a neighbour's address finds nobody");
+    Check(WakeSoon(bytes + offset, 1) == 1, "a wake of the same address does");
+    waiter.thread.join();
+    Check(waiter.result.load() == OK, "the misaligned wait ends with OK");
+  }
 }
 
 // Four bytes of one word with a waiter each: a wake of one goes to its own waiter, never to a neighbour's.
@@ -205,9 +246,9 @@ void TestMismatchReturnsImmediately() {
   uint64_t word64 = UINT64_C(0x100000000);
   uint32_t timeout = 500000;
   const auto start = std::chrono::steady_clock::now();
-  Check(Wait32(&word, 6, &timeout, CountSignalPoll) == OK,
-        "mismatch succeeds without parking");
-  Check(Wait64(&word64, 0, &timeout, CountSignalPoll) == OK,
+  Check(Wait32(&word, 6, &timeout, CountSignalPoll) == Libs::LibKernel::KERNEL_ERROR_EAGAIN,
+        "a mismatch says so without parking");
+  Check(Wait64(&word64, 0, &timeout, CountSignalPoll) == Libs::LibKernel::KERNEL_ERROR_EAGAIN,
         "wait64 compares all 64 bits");
   Check(std::chrono::steady_clock::now() - start <
             std::chrono::milliseconds(100),
@@ -238,8 +279,14 @@ void TestTimeout() {
   Check(Wait32(&word, 1, &timeout) == Libs::LibKernel::KERNEL_ERROR_ETIMEDOUT && timeout == 0,
         "a timeout leaves nothing of it");
   timeout = 5000000;
-  Check(Wait32(&word, 0, &timeout) == OK && timeout > 4000000 && timeout <= 5000000,
-        "a mismatched value leaves what is left of the timeout");
+  Check(Wait32(&word, 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_EAGAIN && timeout == 5000000,
+        "a mismatched value leaves the timeout as it was");
+  timeout = 5000000;
+  Waiter waiter([&] { return Wait32(&word, 1, &timeout); });
+  Check(WakeSoon(&word, 1) == 1, "wake it");
+  waiter.thread.join();
+  Check(waiter.result.load() == OK && timeout > 3000000 && timeout < 5000000,
+        "a wake leaves what is left of the timeout");
 }
 
 void TestValueChangeAndWake() {
@@ -255,6 +302,7 @@ void TestValueChangeAndWake() {
   while (!ready.load(std::memory_order_acquire)) {
     std::this_thread::yield();
   }
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
   Store(&word, UINT64_C(0x100000000));
   Check(Wake(&word, 1) >= 0, "wake-one succeeds");
   waiter.join();
@@ -272,8 +320,8 @@ void TestNanosecondTimeout() {
   Check(Wait64(&word, 0, std::chrono::nanoseconds(0)) ==
             Libs::LibKernel::KERNEL_ERROR_ETIMEDOUT,
         "zero timespec polls a matching value");
-  Check(Wait64(&word, 1, std::chrono::nanoseconds(0)) == OK,
-        "zero timespec succeeds on mismatch");
+  Check(Wait64(&word, 1, std::chrono::nanoseconds(0)) == Libs::LibKernel::KERNEL_ERROR_EAGAIN,
+        "zero timespec looks at the value (_umtx_op makes this a 0)");
 
   g_signal_poll_count.store(0, std::memory_order_relaxed);
   std::thread waker([&] {
@@ -394,40 +442,37 @@ void TestCompareRegisterWakeRace() {
     Store(&word, uint32_t{1});
     (void)Wake(&word, 1);
     waiter.join();
-    Check(result == OK, "compare/register/wake race never loses progress");
+    Check(result == OK || result == Libs::LibKernel::KERNEL_ERROR_EAGAIN,
+          "compare/register/wake race never loses progress");
   }
 }
 
-void TestWakeZeroIsNoOp() {
-  constexpr int WAITER_COUNT = 2;
+// A count of 0 or less wakes one, as 1 does. (The test of before had 0 wake nobody, which nobody had measured.)
+void TestWakeCountsBelowOne() {
   uint32_t word = 0;
-  uint32_t timeout = 1000000;
-  std::atomic<int> ready{0};
   std::atomic<int> returned{0};
-  int results[WAITER_COUNT] = {};
   std::vector<std::thread> waiters;
-
-  for (int i = 0; i < WAITER_COUNT; i++) {
-    waiters.emplace_back([&, i] {
-      ready.fetch_add(1, std::memory_order_release);
-      results[i] = Wait32(&word, 0, &timeout);
-      returned.fetch_add(1, std::memory_order_release);
+  for (int i = 0; i < 4; i++) {
+    waiters.emplace_back([&] {
+      uint32_t timeout = 5000000;
+      Check(Wait32(&word, 0, &timeout) == OK, "a waiter is woken");
+      returned.fetch_add(1);
     });
   }
-  while (ready.load(std::memory_order_acquire) != WAITER_COUNT) {
-    std::this_thread::yield();
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  int woken = 0;
+  for (const int count : {0, -1, -2, INT_MIN}) {
+    Check(WakeSoon(&word, count) == 1, "a count below one wakes one");
+    woken++;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (returned.load() < woken && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Check(returned.load() == woken, "exactly one");
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(55));
-  Check(Wake(&word, 0) >= 0, "zero-count wake succeeds");
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  Check(returned.load(std::memory_order_acquire) == 0,
-        "zero-count wake releases no waiters");
-  Check(Wake(&word, INT_MAX) >= 0, "wake-all succeeds after zero-count wake");
   for (auto &waiter : waiters) {
     waiter.join();
-  }
-  for (int result : results) {
-    Check(result == OK, "wake-all releases waiters after zero-count no-op");
   }
 }
 
@@ -441,6 +486,7 @@ int main() {
   TestMismatchReturnsImmediately();
   TestTimeout();
   TestByteAndHalfwordWaits();
+  TestMisalignedWaits();
   TestBytesOfOneWord();
   TestUpperHalfIsNotMissed();
   TestStoredWord();
@@ -450,7 +496,7 @@ int main() {
   TestWakeOneThenAll();
   TestAddressesAreIsolated();
   TestCompareRegisterWakeRace();
-  TestWakeZeroIsNoOp();
+  TestWakeCountsBelowOne();
   std::printf("SyncOnAddressTests: all passed\n");
   return 0;
 }

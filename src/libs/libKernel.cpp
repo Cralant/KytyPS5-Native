@@ -2445,6 +2445,9 @@ int KYTY_SYSV_ABI UmtxOp(volatile void* address, int operation, uint64_t value,
 
 	EXIT_NOT_IMPLEMENTED(uaddr != nullptr);
 
+	// A value that already differs is a wait that is over: 0 here, where the sceKernelSyncOnAddress calls say EAGAIN.
+	const auto wait_result = [](int answer) { return POSIX_CALL(answer == LibKernel::KERNEL_ERROR_EAGAIN ? OK : answer); };
+
 	switch (operation) {
 		case UMTX_OP_WAIT:
 			if (timeout != nullptr) {
@@ -2458,11 +2461,11 @@ int KYTY_SYSV_ABI UmtxOp(volatile void* address, int operation, uint64_t value,
 				const auto timeout_ns = duration.tv_sec > (max_ns - duration.tv_nsec) / 1000000000
 				                            ? max_ns
 				                            : duration.tv_sec * 1000000000 + duration.tv_nsec;
-				return POSIX_CALL(LibKernel::SyncOnAddress::Wait64(
+				return wait_result(LibKernel::SyncOnAddress::Wait64(
 				    static_cast<volatile uint64_t*>(address), value, std::chrono::nanoseconds(timeout_ns),
 				    LibKernel::KernelPollPendingSignalsForCurrentThread));
 			}
-			return POSIX_CALL(LibKernel::SyncOnAddress::Wait64(
+			return wait_result(LibKernel::SyncOnAddress::Wait64(
 			    static_cast<volatile uint64_t*>(address), value, nullptr,
 			    LibKernel::KernelPollPendingSignalsForCurrentThread));
 		case UMTX_OP_WAKE:

@@ -433,6 +433,48 @@ void WaitLeftByExit() {
 	next.join();
 }
 
+// _umtx_op's wait is over with 0 when the value already differs, its wake answers 0.
+void UmtxDiffers() {
+	const auto umtx = Export<int(KYTY_SYSV_ABI*)(volatile void*, int, uint64_t, void*, const void*)>("04AjkP0jO9U");
+	uint64_t   word = 5;
+	const KernelTimespec none {0, 0};
+	Equal(umtx(&word, 2, 4, nullptr, nullptr), 0, "wait for another value");
+	Equal(umtx(&word, 2, 4, nullptr, &none), 0, "the same with a timeout");
+	Equal(umtx(&word, 2, 5, nullptr, &none), -1, "the value it has times out");
+	Equal(umtx(&word, 3, 1, nullptr, nullptr), 0, "wake nobody");
+	Equal(umtx(nullptr, 3, 1, nullptr, nullptr), 0, "wake on a null address");
+	Equal(umtx(nullptr, 2, 0, nullptr, nullptr), -1, "wait on a null address");
+}
+
+// _umtx_op's wake answers 0 whatever it woke; a count of 0 or less wakes one, as FreeBSD's loop does.
+void UmtxWakeCounts() {
+	const auto               umtx = Export<int(KYTY_SYSV_ABI*)(volatile void*, int, uint64_t, void*, const void*)>("04AjkP0jO9U");
+	uint64_t                 word = 5;
+	std::atomic<int>         returned {0};
+	std::vector<std::thread> waiters;
+	for (int i = 0; i < 5; i++) {
+		waiters.emplace_back([&] {
+			Equal(umtx(&word, 2, 5, nullptr, nullptr), 0, "woken");
+			returned++;
+		});
+	}
+	Settle();
+	Settle();
+	int expected = 0;
+	for (const int32_t count: {0, -1, 1, 2}) {
+		expected += count > 1 ? count : 1;
+		Equal(umtx(&word, 3, static_cast<uint64_t>(static_cast<int64_t>(count)), nullptr, nullptr), 0, "wake");
+		while (returned.load() < expected) {
+			std::this_thread::yield();
+		}
+		Settle();
+		Equal(returned.load(), expected, "as many as the count, at least one");
+	}
+	for (auto& waiter: waiters) {
+		waiter.join();
+	}
+}
+
 struct Case {
 	const char* name;
 	void (*run)();
@@ -458,6 +500,8 @@ const Case kCases[] = {
     {"zone_without_daylight", ZoneWithoutDaylight, nullptr},
     {"zone_now", ZoneNow, nullptr},
     {"wait_left_by_exit", WaitLeftByExit, nullptr},
+    {"umtx_differs", UmtxDiffers, nullptr},
+    {"umtx_wake_counts", UmtxWakeCounts, nullptr},
 };
 
 int RunChild(const Case& c) {
