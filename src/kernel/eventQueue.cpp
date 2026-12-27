@@ -27,7 +27,6 @@ LIB_NAME("libkernel", "libkernel");
 constexpr uint16_t EV_ADD     = 0x01;
 constexpr uint16_t EV_ONESHOT = 0x10;
 constexpr uint16_t EV_CLEAR   = 0x20;
-constexpr uint16_t EV_ERROR   = 0x4000;
 
 static std::unordered_map<KernelEqueue, KernelEqueueRef> g_equeues;
 static Common::Mutex                                     g_equeues_mutex;
@@ -707,11 +706,12 @@ void* KYTY_SYSV_ABI KernelGetEventUserData(const KernelEvent* ev) {
 int KYTY_SYSV_ABI KernelGetEventError(const KernelEvent* ev) {
 	PRINT_NAME();
 
-	if (ev != nullptr && (ev->flags & EV_ERROR) != 0) {
-		return static_cast<int>(ev->data);
+	// fflags is the error's number; flags and data have no say. Flips and GPU interrupts carry a count of occurrences in
+	// their fflags here, where a console's have 0: no error either.
+	if (ev == nullptr || ev->fflags == 0 || ev->filter == KERNEL_EVFILT_VIDEO_OUT || ev->filter == KERNEL_EVFILT_GRAPHICS) {
+		return OK;
 	}
-
-	return 0;
+	return static_cast<int>(0x80020000u | ev->fflags);
 }
 
 } // namespace Libs::LibKernel::EventQueue

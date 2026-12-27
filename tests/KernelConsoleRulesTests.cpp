@@ -7,6 +7,7 @@
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "kernel/eventFlag.h"
+#include "kernel/eventQueue.h"
 #include "kernel/fileSystem.h"
 #include "kernel/pthread.h"
 #include "kernel/semaphore.h"
@@ -542,6 +543,33 @@ void BadDescriptors() {
 	Equal(FileSystem::KernelClose(1), KERNEL_ERROR_EPERM, "the standard ones stay as they are");
 }
 
+// The error of an event is its fflags; flags and data say nothing (PS5 13.40, AnyPS5 PR 7965).
+void EventError() {
+	struct {
+		uint16_t flags;
+		uint32_t fflags;
+		intptr_t data;
+		uint32_t want;
+	} const cases[] = {{0x4000, 0, 22, 0},          {0x4000, 0, -1, 0},         {0, 0, 0, 0},
+	                   {0x4000, 5, 0, 0x80020005},  {0x4000, 5, 22, 0x80020005}, {0, 7, 22, 0x80020007},
+	                   {0x8000, 3, 9, 0x80020003}};
+	for (const auto& c: cases) {
+		EventQueue::KernelEvent event {};
+		event.filter = EventQueue::KERNEL_EVFILT_USER;
+		event.flags  = c.flags;
+		event.fflags = c.fflags;
+		event.data   = c.data;
+		Equal(EventQueue::KernelGetEventError(&event), static_cast<int>(c.want), "the event's error");
+	}
+	// Kyty counts occurrences in the fflags of these two; a console's hold 0, so there is no error to report.
+	for (const int16_t filter: {EventQueue::KERNEL_EVFILT_VIDEO_OUT, EventQueue::KERNEL_EVFILT_GRAPHICS}) {
+		EventQueue::KernelEvent event {};
+		event.filter = filter;
+		event.fflags = 1;
+		Equal(EventQueue::KernelGetEventError(&event), 0, "a flip or an interrupt is no error");
+	}
+}
+
 // _umtx_op's wait is over with 0 when the value already differs, its wake answers 0.
 void UmtxDiffers() {
 	const auto umtx = Export<int(KYTY_SYSV_ABI*)(volatile void*, int, uint64_t, void*, const void*)>("04AjkP0jO9U");
@@ -621,6 +649,7 @@ const Case kCases[] = {
     {"sema_signal_counts", SemaSignalCounts, nullptr},
     {"sema_signal_counts_fastpath", SemaSignalCounts, "KYTY_SYNC_FASTPATH=1"},
     {"bad_descriptors", BadDescriptors, nullptr},
+    {"event_error", EventError, nullptr},
 };
 
 int RunChild(const Case& c) {
