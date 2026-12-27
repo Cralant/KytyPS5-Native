@@ -2544,6 +2544,18 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventDeleteHandle(int lib_ctx_id, int hand
 	return 0;
 }
 
+// A push context is a channel PSN opens for a signed-in user, and its name, a text, comes from there. No request reaches PSN here
+// (NpWebApi2SendRequest), so there is none to give out. Five titles' code goes on without one after an error; after a success they read the
+// name, which nobody had written.
+static int KYTY_SYSV_ABI NpWebApi2PushEventCreatePushContext(int user_context_id, char* push_context_id) {
+	PRINT_NAME();
+
+	LOGF("\t user_context_id = %d\n", user_context_id);
+	LOGF("\t push_context_id = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(push_context_id));
+
+	return push_context_id == nullptr ? NP_WEBAPI2_ERROR_INVALID_ARGUMENT : NP_WEBAPI2_ERROR_NOT_SIGNED_IN;
+}
+
 static int KYTY_SYSV_ABI NpWebApi2PushEventDeletePushContext(int         user_context_id,
                                                              const void* push_context_id) {
 	PRINT_NAME();
@@ -2639,6 +2651,7 @@ LIB_DEFINE(InitNet_1_NpWebApi2) {
 	LIB_FUNC("HwP3aM+c85c", LibNpWebApi2::NpWebApi2GetHttpResponseHeaderValueLength);
 	LIB_FUNC("hksbskNToEA", LibNpWebApi2::NpWebApi2GetHttpResponseHeaderValue);
 	LIB_FUNC("fIATVMo4Y1w", LibNpWebApi2::NpWebApi2PushEventDeleteHandle);
+	LIB_FUNC("NNVf18SlbT8", LibNpWebApi2::NpWebApi2PushEventCreatePushContext);
 	LIB_FUNC("QafxeZM3WK4", LibNpWebApi2::NpWebApi2PushEventDeletePushContext);
 	LIB_FUNC("MsaFhR+lPE4", LibNpWebApi2::NpWebApi2PushEventCreateFilter);
 	LIB_FUNC("fY3QqeNkF8k", LibNpWebApi2::NpWebApi2PushEventRegisterCallback);

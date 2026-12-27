@@ -25,6 +25,9 @@ void InitSystemService_1(Loader::SymbolDatabase* symbols);
 namespace LibNetCtl {
 void InitNet_1_NetCtl(Loader::SymbolDatabase* symbols);
 } // namespace LibNetCtl
+namespace LibNpWebApi2 {
+void InitNet_1_NpWebApi2(Loader::SymbolDatabase* symbols);
+} // namespace LibNpWebApi2
 } // namespace Libs
 
 namespace {
@@ -187,6 +190,20 @@ TEST_F(LibraryAnswers, DevLogFolder) {
 	std::ofstream(root / "file") << "";
 	EXPECT_FALSE(FileSystem::MountDevLog(root / "file" / "below", 100));
 	std::filesystem::remove_all(root);
+}
+
+// Without PSN there is no push context: an error, not a success with nothing written.
+TEST_F(LibraryAnswers, NoPushContextWithoutPsn) {
+	Libs::LibNpWebApi2::InitNet_1_NpWebApi2(&m_symbols);
+	const auto create = Find<int(KYTY_SYSV_ABI*)(int, char*)>("NNVf18SlbT8");
+	ASSERT_NE(create, nullptr);
+
+	std::array<char, 64> id;
+	id.fill('x');
+	const auto untouched = id;
+	EXPECT_LT(create(1001, id.data()), 0);
+	EXPECT_EQ(id, untouched);
+	EXPECT_LT(create(1001, nullptr), 0);
 }
 
 } // namespace
