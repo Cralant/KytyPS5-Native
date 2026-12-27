@@ -115,6 +115,8 @@ uint32_t* KYTY_SYSV_ABI AgcDcbClearState(CommandBuffer* buf, uint32_t mode);
 uint32_t* KYTY_SYSV_ABI AgcDcbSetCfRegisterDirect(CommandBuffer* buf, ShaderRegister reg);
 uint32_t* KYTY_SYSV_ABI AgcDcbSetWorkloadStreamInactive(CommandBuffer* buf, uint32_t stream_id);
 uint32_t* KYTY_SYSV_ABI AgcAcbSetWorkloadStreamInactive(CommandBuffer* buf, uint32_t stream_id);
+uint32_t* KYTY_SYSV_ABI AgcCbMemSemaphore(CommandBuffer* buf, const volatile void* address, uint8_t mailbox, uint8_t signal_type,
+                                          uint8_t op);
 void KYTY_SYSV_ABI      AgcGetIsTrinityMode(uint8_t* result);
 
 uint32_t KYTY_SYSV_ABI AgcDriverGetDefaultOwner();

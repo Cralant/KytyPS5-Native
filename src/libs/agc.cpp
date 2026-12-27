@@ -3700,6 +3700,28 @@ uint32_t* KYTY_SYSV_ABI AgcAcbWaitRegMem(CommandBuffer* buf, uint8_t size, uint8
 	return cmd;
 }
 
+// MEM_SEMAPHORE itself. NOT CONFIRMED on a console (G348): sceAgcCbMemSemaphore is assumed to write it alone, without markers.
+static void write_mem_semaphore(uint32_t* cmd, uint64_t address, uint8_t mailbox, uint8_t signal_type, uint8_t op) {
+	cmd[0] = KYTY_PM4(4, Pm4::IT_MEM_SEMAPHORE, 0u);
+	cmd[1] = static_cast<uint32_t>(address) & ~0x7u;
+	cmd[2] = static_cast<uint32_t>(address >> 32u);
+	cmd[3] = (static_cast<uint32_t>(op) << 29u) | ((signal_type & 0x1u) << 20u) | ((mailbox & 0x1u) << 16u);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcCbMemSemaphore(CommandBuffer* buf, const volatile void* address, uint8_t mailbox, uint8_t signal_type,
+                                          uint8_t op) {
+	PRINT_NAME();
+
+	auto* cmd = buf != nullptr ? buf->AllocateDW(4) : nullptr;
+	if (cmd != nullptr) {
+		write_mem_semaphore(cmd, reinterpret_cast<uint64_t>(address), mailbox, signal_type, op);
+	}
+	return cmd;
+}
+
+// The DCB and ACB forms: a begin marker, then for a signal
+// (6) a NOP of the end marker's size, the packet, and for a wait (7) the end marker. NOT CONFIRMED on a console (G348): the begin marker's
+// header bit 2 is assumed to be clear in a DCB too, and another operation to be written with neither.
 static uint32_t* agc_mem_semaphore(CommandBuffer* buf, const volatile void* address, uint8_t mailbox,
                                    uint8_t signal_type, uint8_t op, bool acb) {
 	EXIT_NOT_IMPLEMENTED(op != 6u && op != 7u);

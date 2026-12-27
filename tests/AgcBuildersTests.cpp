@@ -252,6 +252,13 @@ void TestIndexBufferOdd() {
 	Words(b, {0xc0012600u, 0x10000100u, 0x56u}, "SetIndexBuffer");
 }
 
+// NOT CONFIRMED on a console (G348): pins what ours writes.
+void TestCbMemSemaphore() {
+	Buffer b;
+	(void)Gen5::AgcCbMemSemaphore(b(), At(0x561000123cull), 1, 1, 2);
+	Words(b, {0xc0023900u, 0x10001238u, 0x56u, 0x40110000u}, "CbMemSemaphore");
+}
+
 // An ACB's wait carries its marker without header bit 2, a DCB's with it (a PS5 12.40, obSCEne's 166-agc/acb-wait-reg-mem and
 // dcb-wait-reg-mem); the patch calls refused the ACB's.
 void TestPatchAcbWait() {
@@ -311,6 +318,7 @@ int main() {
 	TestInactiveStream();
 	TestCondExecFields();
 	TestIndexBufferOdd();
+	TestCbMemSemaphore();
 	TestQueues();
 	TestOnceTable();
 	if (g_failures != 0) {
