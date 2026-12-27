@@ -34,6 +34,7 @@ namespace Gen5 = Graphics::Gen5;
 static void InitAgcShared(Loader::SymbolDatabase* s) {
 	AGC_FUNC("pdEV7bI6COI", Gen5::AgcCreateInterpolantMappingFlat); // sceAgcCreateInterpolantMapping
 	AGC_FUNC("MqAdbRMdNz4", Gen5::AgcLinkShaders);
+	AGC_FUNC("AAeX-U5-P3M", Gen5::AgcGetDefaultCxStateFlat);
 }
 
 static void InitAgcWords(Loader::SymbolDatabase* s) {

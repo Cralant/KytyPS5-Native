@@ -66,6 +66,7 @@ uint32_t AgcRegisterDefaultsVersion();
 int KYTY_SYSV_ABI   AgcInit(uint32_t* state, uint32_t ver);
 void* KYTY_SYSV_ABI AgcGetRegisterDefaults2(uint32_t ver);
 void* KYTY_SYSV_ABI AgcGetRegisterDefaults2Internal(uint32_t ver);
+int KYTY_SYSV_ABI   AgcGetDefaultCxStateFlat(uint32_t* out, uint32_t first, uint32_t end, uint32_t instance);
 int KYTY_SYSV_ABI   AgcCreateShader(Shader** dst, void* header, const volatile void* code);
 int KYTY_SYSV_ABI   AgcGetFusedShaderSize(SizeAlign* dst, const Shader* front,
                                                  const Shader* back);

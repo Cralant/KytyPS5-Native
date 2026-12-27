@@ -727,6 +727,28 @@ static void patch_shader_register_address(ShaderRegister* regs, uint32_t num_reg
 	hi->value |= static_cast<uint32_t>((address >> 40u) & 0xffu);
 }
 
+// sceAgcGetDefaultCxStateFlat: the default values of the context registers [first, end) as an array, from which a title
+// that skips writes of unchanged values starts (PPSA26344 and PPSA10112 import it; no recorded run called it). Not done: the
+// register defaults here cover about half of the 0x400 registers, and what the array holds for the rest is not known. A title
+// that calls it keeps its old array and may skip a write it needs, so the call is named with what is missing.
+int KYTY_SYSV_ABI AgcGetDefaultCxStateFlat(uint32_t* out, uint32_t first, uint32_t end, uint32_t instance) {
+	PRINT_NAME();
+
+	static std::atomic<uint32_t> told {0};
+	if (told.fetch_add(1) < 4) {
+		uint32_t known = 0;
+		for (const auto& [reg, value]: AgcStartStateDefaults(AgcRegisterDefaultsVersion()).context) {
+			known += reg >= first && reg < end ? 1u : 0u;
+		}
+		std::fprintf(stderr,
+		             "agc: sceAgcGetDefaultCxStateFlat(%p, 0x%x, 0x%x, 0x%x) is not done, the array stays as it is: defaults known for %u of %u "
+		             "registers. Registers the title sets after this may stay at old values: please report the title\n",
+		             static_cast<void*>(out), first, end, instance, known, end > first ? end - first : 0u);
+	}
+
+	return OK;
+}
+
 int KYTY_SYSV_ABI AgcCreateShader(Shader** dst, void* header, const volatile void* code) {
 	PRINT_NAME();
 
