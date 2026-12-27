@@ -36,13 +36,8 @@ if(CMAKE_SYSTEM_NAME MATCHES ".*Linux")
 	set(LINUX TRUE)
 endif()
 
-if (NOT (WIN32 OR LINUX OR APPLE))
-    message(FATAL_ERROR "only Windows, Linux, and macOS builds are supported")
-endif()
-
-if(WIN32)
-	# Prevent Windows headers from defining min/max macros in all targets.
-	add_compile_definitions(NOMINMAX)
+if (NOT LINUX)
+    message(FATAL_ERROR "only Linux builds are supported")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -90,33 +85,15 @@ else()
 	set(KYTY_BUILD KYTY_BUILD_RELEASE)
 endif()
 
-if(LINUX OR APPLE)
-	# macOS rides the POSIX/Linux code paths until it gets a dedicated platform
-	set(KYTY_PLATFORM KYTY_PLATFORM_LINUX)
-else()
-	set(KYTY_PLATFORM KYTY_PLATFORM_WINDOWS)
-endif()
+set(KYTY_PLATFORM KYTY_PLATFORM_LINUX)
 
 set(CLANG FALSE)
 set(GCC FALSE)
-set(KYTY_CLANG_CL FALSE)
-get_filename_component(KYTY_CXX_COMPILER_NAME "${CMAKE_CXX_COMPILER}" NAME_WE)
-string(TOLOWER "${KYTY_CXX_COMPILER_NAME}" KYTY_CXX_COMPILER_NAME)
 
-if(CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 	set(CLANG TRUE)
 	set(KYTY_COMPILER CLANG)
-	if(WIN32 AND KYTY_CXX_COMPILER_NAME STREQUAL "clang-cl")
-		set(KYTY_CLANG_CL TRUE)
-		set(KYTY_LINKER LLD_LINK)
-	elseif(APPLE)
-		set(KYTY_LINKER LD64) # Apple's default linker; lld flags don't apply
-	else()
-		set(KYTY_LINKER LLD)
-	endif()
-	if ((CMAKE_AR MATCHES "llvm") AND (CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12.0.0) AND (CMAKE_CXX_COMPILER MATCHES "winlibs"))
-		string(REPLACE "llvm-ar.exe" "ar.exe" CMAKE_AR ${CMAKE_AR}) # llvm-ar.exe 11.0.0 from winlibs is broken
-	endif()
+	set(KYTY_LINKER LLD)
 elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 	set(GCC TRUE)
 	set(KYTY_COMPILER GCC)
@@ -132,10 +109,6 @@ string(TOLOWER ${KYTY_LINKER} KYTY_LINKER_ID)
 
 if (CLANG AND (KYTY_LINKER STREQUAL LLD))
 	set(KYTY_LD_OPTIONS "-fuse-ld=lld")
-endif()
-
-if (KYTY_LINKER STREQUAL LD AND NOT LINUX)
-	set(KYTY_LD_OPTIONS "-Wl,--image-base=0x100000000000")
 endif()
 
 project(Kyty${KYTY_PROJECT_NAME}${CMAKE_BUILD_TYPE}${KYTY_COMPILER} VERSION 0.3.0)
@@ -356,10 +329,6 @@ list(APPEND kyty_emulator_src
 )
 list(REMOVE_DUPLICATES kyty_emulator_src)
 
-if (KYTY_CLANG_CL)
-	set_source_files_properties(${kyty_emulator_src} PROPERTIES COMPILE_FLAGS "-Wno-pragma-pack -Wno-deprecated-declarations -D_TIMESPEC_DEFINED")
-endif()
-
 set(kyty_emulator_link_libraries common Vulkan::Headers spirv-tools-opt spirv-tools SDL3::SDL3-static imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus OpenXR::openxr_loader libzstd_static)
 
 # Linux system libraries.
@@ -381,13 +350,6 @@ set(inc_headers
 	${KYTY_THIRD_PARTY_DIR}/ffx-api
 )
 
-if (KYTY_CLANG_CL)
-	list(APPEND kyty_emulator_link_libraries winpthread)
-	list(APPEND inc_headers
-		${KYTY_THIRD_PARTY_DIR}/winpthread/include
-	)
-endif()
-
 list(APPEND check_headers
 	${KYTY_SOURCE_DIR}
 )
@@ -397,8 +359,8 @@ function(add_kyty_full_emulator_test target source)
 	# once per test: 14 tests each compiled all ~270 files, about 15,500 CPU-seconds of a full test build against
 	# 1,050 for the emulator itself. The tests' compile flags for those files differed only in unused include
 	# directories. A test that needs its own compile definitions inside the emulator's sources passes OWN_OBJECTS and
-	# compiles them itself, as does macOS (configure_macos_guest_address_space adds a definition per target).
-	if ("OWN_OBJECTS" IN_LIST ARGN OR APPLE)
+	# compiles them itself.
+	if ("OWN_OBJECTS" IN_LIST ARGN)
 		add_executable(${target} EXCLUDE_FROM_ALL ${source} ${kyty_emulator_src})
 	else()
 		if (NOT TARGET kyty_emulator_test_objs)
@@ -410,26 +372,6 @@ function(add_kyty_full_emulator_test target source)
 	endif()
 	target_link_libraries(${target} ${kyty_emulator_link_libraries})
 	target_include_directories(${target} PRIVATE ${inc_headers})
-	if (WIN32)
-		target_link_libraries(${target} iphlpapi dxgi)
-	endif()
-	if (KYTY_CLANG_CL)
-		target_link_libraries(${target} onecore)
-		add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${KYTY_THIRD_PARTY_DIR}/winpthread/bin/libwinpthread-1.dll" $<TARGET_FILE_DIR:${target}>/libwinpthread-1.dll)
-	endif()
-	# The macOS x86_64 guest address space needs its .zerofill segments anchored
-	# by linker flags, or the kernel kills the binary on load (posix_spawn EIO).
-	configure_macos_guest_address_space(${target})
-endfunction()
-
-function(configure_macos_guest_address_space target)
-	if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
-			(NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")))
-		target_sources(${target} PRIVATE "${KYTY_SOURCE_DIR}/kernel/macosGuestAddressSpace.cpp")
-		target_compile_definitions(${target} PRIVATE KYTY_LINKED_GUEST_ADDRESS_SPACE=1)
-		target_link_options(${target} PRIVATE
-			-Wl,-ld_classic,-no_pie,-no_fixup_chains,-no_huge,-pagezero_size,0x40000,-segaddr,SYSTEM_MANAGED,0x40000,-segaddr,SYSTEM_RESERVED,0x7ffffc000,-segaddr,USER_AREA,0x7000000000,-image_base,0x700000000000)
-	endif()
 endfunction()
 
 add_kyty_full_emulator_test(shader_cfg_tests "${KYTY_TESTS_DIR}/shaderCfgTests.cpp")
@@ -824,10 +766,8 @@ add_kyty_full_emulator_test(libc_environment_tests
 add_kyty_full_emulator_test(http2_abort_request_tests
 	"${KYTY_TESTS_DIR}/Http2AbortRequestTests.cpp")
 
-if (NOT WIN32)
-	add_kyty_full_emulator_test(web_client_tests
-		"${KYTY_TESTS_DIR}/WebClientTests.cpp")
-endif()
+add_kyty_full_emulator_test(web_client_tests
+	"${KYTY_TESTS_DIR}/WebClientTests.cpp")
 
 add_executable(rtc_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/RtcTests.cpp"
@@ -868,15 +808,13 @@ add_executable(pass_capture_clock_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/Pass
 target_include_directories(pass_capture_clock_tests PRIVATE ${inc_headers})
 
 # Where a patch file's writes go, on a made-up executable.
-if(NOT WIN32)
-	add_executable(game_patch_tests EXCLUDE_FROM_ALL
-		"${KYTY_TESTS_DIR}/GamePatchTests.cpp"
-		"${KYTY_SOURCE_DIR}/loader/elf.cpp"
-		"${KYTY_SOURCE_DIR}/loader/gamePatch.cpp"
-		"${KYTY_SOURCE_DIR}/loader/timer.cpp")
-	target_link_libraries(game_patch_tests common fmt::fmt nlohmann_json::nlohmann_json Zydis::Zydis)
-	target_include_directories(game_patch_tests PRIVATE ${inc_headers})
-endif()
+add_executable(game_patch_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GamePatchTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/elf.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gamePatch.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(game_patch_tests common fmt::fmt nlohmann_json::nlohmann_json Zydis::Zydis)
+target_include_directories(game_patch_tests PRIVATE ${inc_headers})
 
 # The smallest time step a game takes (loader/timeStep.h): the shipped entries, the search and who holds the number.
 add_executable(time_step_tests EXCLUDE_FROM_ALL
@@ -908,17 +846,15 @@ add_kyty_full_emulator_test(semaphore_tests
 	"${KYTY_TESTS_DIR}/SemaphoreTests.cpp")
 
 # libkernel's answers where a console's were measured. Each case is a child process.
-if(NOT WIN32)
-	add_kyty_full_emulator_test(kernel_console_rules_tests "${KYTY_TESTS_DIR}/KernelConsoleRulesTests.cpp")
-	# Guest waits without a timeout: what ends them, what a signal and a cancel do. Each case is a child process.
-	add_kyty_full_emulator_test(endless_wait_tests "${KYTY_TESTS_DIR}/EndlessWaitTests.cpp")
-	# Guest threads canceled in a wait. Each case is a child process.
-	add_kyty_full_emulator_test(cancel_wait_tests "${KYTY_TESTS_DIR}/CancelWaitTests.cpp")
-	# What KYTY_WAIT_NO_TIMER saves, and what a clock read and a label's wake cost: run by hand.
-	add_kyty_full_emulator_test(kernel_savings_bench "${KYTY_TESTS_DIR}/KernelSavingsBench.cpp")
-	# The cost of the kernel objects' calls: run by hand.
-	add_kyty_full_emulator_test(kernel_sync_bench "${KYTY_TESTS_DIR}/KernelSyncBench.cpp")
-endif()
+add_kyty_full_emulator_test(kernel_console_rules_tests "${KYTY_TESTS_DIR}/KernelConsoleRulesTests.cpp")
+# Guest waits without a timeout: what ends them, what a signal and a cancel do. Each case is a child process.
+add_kyty_full_emulator_test(endless_wait_tests "${KYTY_TESTS_DIR}/EndlessWaitTests.cpp")
+# Guest threads canceled in a wait. Each case is a child process.
+add_kyty_full_emulator_test(cancel_wait_tests "${KYTY_TESTS_DIR}/CancelWaitTests.cpp")
+# What KYTY_WAIT_NO_TIMER saves, and what a clock read and a label's wake cost: run by hand.
+add_kyty_full_emulator_test(kernel_savings_bench "${KYTY_TESTS_DIR}/KernelSavingsBench.cpp")
+# The cost of the kernel objects' calls: run by hand.
+add_kyty_full_emulator_test(kernel_sync_bench "${KYTY_TESTS_DIR}/KernelSyncBench.cpp")
 
 add_kyty_full_emulator_test(kernel_module_info_tests "${KYTY_TESTS_DIR}/KernelModuleInfoTests.cpp")
 target_link_libraries(kernel_module_info_tests kyty_test_gtest)
@@ -931,29 +867,25 @@ target_link_libraries(sync_on_address_tests common)
 target_include_directories(sync_on_address_tests PRIVATE ${inc_headers})
 # The same with a wait that looks at the value before it is in the queue, or before it is in the count of all waits: each passes
 # when it sees wakes lost. Run by hand.
-if(NOT WIN32)
-	foreach(kyty_break order count)
-		set(kyty_broken "${CMAKE_CURRENT_BINARY_DIR}/syncOnAddressBroken_${kyty_break}.cpp")
-		add_custom_command(OUTPUT "${kyty_broken}"
-			COMMAND "${CMAKE_COMMAND}" "-DBREAK=${kyty_break}" "-DIN=${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp"
-				"-DOUT=${kyty_broken}" -P "${KYTY_TESTS_DIR}/BreakWakeOrder.cmake"
-			DEPENDS "${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp" "${KYTY_TESTS_DIR}/BreakWakeOrder.cmake")
-		add_executable(sync_on_address_broken_${kyty_break} EXCLUDE_FROM_ALL
-			"${KYTY_TESTS_DIR}/SyncOnAddressTests.cpp"
-			"${kyty_broken}")
-		target_compile_definitions(sync_on_address_broken_${kyty_break} PRIVATE KYTY_TEST_BROKEN_WAKE_ORDER)
-		target_link_libraries(sync_on_address_broken_${kyty_break} common)
-		target_include_directories(sync_on_address_broken_${kyty_break} PRIVATE ${inc_headers})
-	endforeach()
-endif()
+foreach(kyty_break order count)
+	set(kyty_broken "${CMAKE_CURRENT_BINARY_DIR}/syncOnAddressBroken_${kyty_break}.cpp")
+	add_custom_command(OUTPUT "${kyty_broken}"
+		COMMAND "${CMAKE_COMMAND}" "-DBREAK=${kyty_break}" "-DIN=${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp"
+			"-DOUT=${kyty_broken}" -P "${KYTY_TESTS_DIR}/BreakWakeOrder.cmake"
+		DEPENDS "${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp" "${KYTY_TESTS_DIR}/BreakWakeOrder.cmake")
+	add_executable(sync_on_address_broken_${kyty_break} EXCLUDE_FROM_ALL
+		"${KYTY_TESTS_DIR}/SyncOnAddressTests.cpp"
+		"${kyty_broken}")
+	target_compile_definitions(sync_on_address_broken_${kyty_break} PRIVATE KYTY_TEST_BROKEN_WAKE_ORDER)
+	target_link_libraries(sync_on_address_broken_${kyty_break} common)
+	target_include_directories(sync_on_address_broken_${kyty_break} PRIVATE ${inc_headers})
+endforeach()
 
 # The guest dispatch signal block that pthread.cpp holds with a thread's native_mutex (POSIX hosts only).
-if(NOT WIN32)
-	add_executable(guest_signal_dispatch_block_tests EXCLUDE_FROM_ALL
-		"${KYTY_TESTS_DIR}/GuestSignalDispatchBlockTests.cpp")
-	target_link_libraries(guest_signal_dispatch_block_tests common)
-	target_include_directories(guest_signal_dispatch_block_tests PRIVATE ${inc_headers})
-endif()
+add_executable(guest_signal_dispatch_block_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GuestSignalDispatchBlockTests.cpp")
+target_link_libraries(guest_signal_dispatch_block_tests common)
+target_include_directories(guest_signal_dispatch_block_tests PRIVATE ${inc_headers})
 
 add_executable(image_page_table_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImagePageTableTests.cpp"
@@ -1002,11 +934,9 @@ add_kyty_full_emulator_test(user_service_tests "${KYTY_TESTS_DIR}/UserServiceTes
 target_link_libraries(user_service_tests kyty_test_gtest)
 
 # Our libraries' answers beside a real console's; forks a child per group of calls.
-if (NOT WIN32)
-	add_kyty_full_emulator_test(console_answer_tests "${KYTY_TESTS_DIR}/ConsoleAnswerTests.cpp")
-	target_link_libraries(console_answer_tests kyty_test_gtest)
-	target_compile_definitions(console_answer_tests PRIVATE KYTY_CONSOLE_ANSWERS="${KYTY_TESTS_DIR}/data/console-answers")
-endif()
+add_kyty_full_emulator_test(console_answer_tests "${KYTY_TESTS_DIR}/ConsoleAnswerTests.cpp")
+target_link_libraries(console_answer_tests kyty_test_gtest)
+target_compile_definitions(console_answer_tests PRIVATE KYTY_CONSOLE_ANSWERS="${KYTY_TESTS_DIR}/data/console-answers")
 
 # Small answers of the system libraries, called as a title calls them.
 add_kyty_full_emulator_test(library_answers_tests "${KYTY_TESTS_DIR}/LibraryAnswersTests.cpp")
@@ -1017,15 +947,6 @@ add_executable(dlss_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlss.cpp")
 target_link_libraries(dlss_tests common Vulkan::Headers SDL3::SDL3-static kyty_test_gtest)
 target_include_directories(dlss_tests PRIVATE ${inc_headers})
-
-if (WIN32)
-	add_executable(fsr_tests EXCLUDE_FROM_ALL
-		"${KYTY_TESTS_DIR}/FsrTests.cpp"
-		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlss.cpp"
-		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/fsr.cpp")
-	target_link_libraries(fsr_tests common Vulkan::Headers SDL3::SDL3-static kyty_test_gtest)
-	target_include_directories(fsr_tests PRIVATE ${inc_headers})
-endif()
 
 add_executable(psml_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/PsmlTests.cpp"
@@ -1044,12 +965,10 @@ target_link_libraries(gpu_blit_shader_tests kyty_test_gtest Vulkan::Headers)
 target_include_directories(gpu_blit_shader_tests PRIVATE ${inc_headers})
 
 # These tests use exceptions.
-if(NOT KYTY_CLANG_CL)
-	foreach(kyty_exception_test scalar_provenance_tests resource_tracking_tests
-			virtual_memory_allocation_tests)
-		target_compile_options(${kyty_exception_test} PRIVATE -fexceptions)
-	endforeach()
-endif()
+foreach(kyty_exception_test scalar_provenance_tests resource_tracking_tests
+		virtual_memory_allocation_tests)
+	target_compile_options(${kyty_exception_test} PRIVATE -fexceptions)
+endforeach()
 
 if(BUILD_TESTING)
 	add_test(NAME emulator_user_name_cli
@@ -1341,23 +1260,6 @@ if(BUILD_TESTING)
 	endif()
 endif()
 
-# Test Darwin signal-context restoration for SSE4a instructions.
-if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
-		(NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")))
-	add_executable(macos_sse4a_tests EXCLUDE_FROM_ALL
-		"${KYTY_TESTS_DIR}/macosSse4aTests.cpp"
-		"${KYTY_SOURCE_DIR}/loader/x64InstructionEmulator.cpp"
-		"${KYTY_SOURCE_DIR}/loader/guestInstructionPatcher.cpp"
-	)
-	target_link_libraries(macos_sse4a_tests common fmt::fmt Zydis::Zydis xbyak::xbyak)
-	target_include_directories(macos_sse4a_tests PRIVATE ${inc_headers})
-	if(BUILD_TESTING)
-		add_test(NAME macos_sse4a COMMAND $<TARGET_FILE:macos_sse4a_tests>)
-		set_tests_properties(macos_sse4a PROPERTIES TIMEOUT 15)
-		add_dependencies(kyty_tests macos_sse4a_tests)
-	endif()
-endif()
-
 include("${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeGpu.cmake")
 
 # BC-250 fork: the native HLX upscaler, FSR 3.1 upscaling and FSR 3 frame generation (graphics/picture/run,
@@ -1372,7 +1274,6 @@ endif()
 
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" "${KYTY_SOURCE_DIR}/buildTime.cpp" "${KYTY_SOURCE_DIR}/profileCounts.cpp" ${kyty_executable_src})
 add_dependencies(kyty_emulator KytyBuildTime)
-configure_macos_guest_address_space(kyty_emulator)
 
 if(KYTY_NATIVE_UPSCALER AND LINUX)
 	add_subdirectory("${KYTY_THIRD_PARTY_DIR}/fidelityfx" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty/fidelityfx")
@@ -1472,17 +1373,7 @@ get_target_property(kyty_all_src kyty_emulator SOURCES)
 kyty_pgo(${kyty_all_src})
 
 target_link_libraries(kyty_emulator ${kyty_emulator_link_libraries})
-if (WIN32)
-	target_link_libraries(kyty_emulator opengl32)
-	target_link_libraries(kyty_emulator iphlpapi)
-	target_link_libraries(kyty_emulator setupapi)
-	target_link_libraries(kyty_emulator ws2_32)
-	target_link_libraries(kyty_emulator dxgi)
-endif()
-if (KYTY_CLANG_CL)
-	target_link_libraries(kyty_emulator onecore)
-endif()
-if (CLANG AND NOT KYTY_CLANG_CL)
+if (CLANG)
 	target_link_libraries(kyty_emulator pthread)
 endif()
 # dlopen/dlsym/dladdr for RenderDoc.
@@ -1523,17 +1414,8 @@ include_what_you_use(kyty_emulator "${inc_headers}")
 set(KYTY_EMULATOR_MAP_NAME "kyty_emulator_${KYTY_COMPILER_ID}_${KYTY_LINKER_ID}.map")
 
 set(KYTY_EMULATOR_MAP_LINK_PATH "${CMAKE_CURRENT_BINARY_DIR}/${KYTY_EMULATOR_MAP_NAME}")
-set(KYTY_EMULATOR_PDB_LINK_PATH "${CMAKE_CURRENT_BINARY_DIR}/kyty_emulator.pdb")
 
-if(KYTY_CLANG_CL)
-	target_link_options(kyty_emulator PRIVATE
-		"/DYNAMICBASE:NO"
-		"/DEBUG:FULL"
-		"/PDB:${KYTY_EMULATOR_PDB_LINK_PATH}"
-		"/lldmap:${KYTY_EMULATOR_MAP_LINK_PATH}"
-	)
-	add_custom_command(TARGET kyty_emulator POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${KYTY_THIRD_PARTY_DIR}/winpthread/bin/libwinpthread-1.dll" $<TARGET_FILE_DIR:kyty_emulator>/libwinpthread-1.dll)
-elseif(WIN32 OR LINUX)
+if(LINUX)
 	set_target_properties(kyty_emulator PROPERTIES LINK_FLAGS "${KYTY_LD_OPTIONS}")
 	# LINK_FLAGS is a space-delimited string: a -Map path containing spaces would
 	# be split into bogus arguments, so pass it as a discrete link option instead.
@@ -1548,18 +1430,6 @@ if(LINUX AND NOT KYTY_KEEP_SYMBOLS)
     )
 endif()
 
-if(APPLE)
-	# The emulator writes x86-64 trampolines/PLT stubs into memory and executes them, and
-	# runs guest code under Rosetta. That requires the JIT / unsigned-executable-memory
-	# entitlements, so re-sign the binary after every link (an unsigned/relinked binary
-	# reverts to the hardened defaults and aborts when it first executes written code).
-	add_custom_command(TARGET kyty_emulator POST_BUILD
-		COMMAND codesign -s - --force --options runtime
-			--entitlements "${KYTY_SOURCE_DIR}/macos_jit.entitlements"
-			$<TARGET_FILE:kyty_emulator>
-		COMMENT "Codesign kyty_emulator with JIT entitlements (macOS)")
-endif()
-
 install(TARGETS kyty_emulator DESTINATION .)
 if(KYTY_BUILD_LAUNCHER)
 	add_subdirectory("${KYTY_SOURCE_DIR}/launcher" "${CMAKE_CURRENT_BINARY_DIR}/launcher")
@@ -1568,7 +1438,4 @@ if(KYTY_BUILD_LAUNCHER)
 		target_link_options(launcher PRIVATE $<$<CONFIG:Release>:-Wl,--strip-all>)
 		target_link_options(kyty_updater PRIVATE $<$<CONFIG:Release>:-Wl,--strip-all>)
 	endif()
-endif()
-if(KYTY_CLANG_CL)
-	install(FILES "${KYTY_THIRD_PARTY_DIR}/winpthread/bin/libwinpthread-1.dll" DESTINATION .)
 endif()
