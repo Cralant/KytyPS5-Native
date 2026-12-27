@@ -185,11 +185,10 @@ inline bool Install(Program* p) {
 		return refuse("frame generation is on and neither FSR 3 nor MAKO FG in Kyty's runtime (the ones ported to this route): ", fg,
 		              "it does not work with the Original MAKO FG program");
 	}
-	// (2160 or a reduced output: the size the upscaler makes, stretched into the title's output, picture/run/upscaler.cpp; 1080 is
-	// the game's own upscaler told of a 1080p screen, which leaves nothing for the route)
+	// (2160 or a reduced output: the size the upscaler makes, stretched into the title's output, picture/run/upscaler.cpp)
 	if (const char* o = std::getenv("KYTY_UPSCALE_OUTPUT");
 	    o != nullptr && *o != '\0' && std::strcmp(o, "2160") != 0 && RenderResolution::ReducedOutput(std::atoi(o)) == 0) {
-		return refuse("an output size is set: ", o, "it does not work with Upscale to 1080p");
+		return refuse("an output size is set that no upscaler of Kyty's has: ", o, kSaidFile);
 	}
 	if (const char* m = std::getenv("KYTY_NATIVE_PSSR"); m != nullptr && *m != '\0' && std::strcmp(m, "hlx-hdr") != 0 &&
 	                                                     std::strcmp(m, "linear") != 0 && std::strcmp(m, "probe") != 0) {

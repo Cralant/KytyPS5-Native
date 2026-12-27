@@ -246,12 +246,17 @@ std::mutex g_next_mutex;
 NextStart  g_next;
 NextStart  g_next0; // what this start began with: the menu file's choices, else the start's own values (menu V2's restart count)
 
-// The start's KYTY_UPSCALE_OUTPUT as an Output row height (1800, 1440 or 1080; "2560x1440" counts as 1440), else 0.
+// The start's KYTY_UPSCALE_OUTPUT as an Output row height ("2560x1440" counts as 1440), else 0.
 int StartOutputHeight() {
 	const char* e = std::getenv("KYTY_UPSCALE_OUTPUT");
 	const char* x = e != nullptr ? std::strrchr(e, 'x') : nullptr;
 	const int   h = e != nullptr ? std::atoi(x != nullptr ? x + 1 : e) : 0;
-	return h == 1080 ? h : RenderResolution::ReducedOutput(h);
+	return RenderResolution::ReducedOutput(h);
+}
+// This start told the title of a 1080p screen, for its own upscaler (the run script).
+bool ScreenOf1080() {
+	const char* told = std::getenv("KYTY_VIDEO_OUT_RESOLUTION");
+	return StartOutputHeight() == 1080 && told != nullptr && told[0] != '\0';
 }
 
 // Window thread; the menu file's player choices, read once.
@@ -381,7 +386,7 @@ std::string OutputChoiceName(const std::string& h) {
 	if (h.empty()) return "4K";
 	if (h == "1800") return "1800p";
 	if (h == "1440") return "1440p";
-	if (h == "1080") return "1080p (game's upscaler)";
+	if (h == "1080") return "1080p";
 	return h;
 }
 
@@ -891,9 +896,8 @@ V2Image V2ImageNow(bool staged = true) {
 	const auto drs        = Loader::RenderDrsBounds::State();
 	c.output_caps_render  = drs.target;
 	c.output_live         = drs.target;
-	c.output_now          = drs.target ? drs.output_h : 0;
 	if (const int h = StartOutputHeight(); h > 0) { // the output this start runs at is one the title takes (G41)
-		auto& o = h == 1080 ? c.outputs_game : c.outputs_kyty;
+		auto& o = ScreenOf1080() ? c.outputs_game : c.outputs_kyty;
 		if (std::find(o.begin(), o.end(), h) == o.end()) o.push_back(h);
 	}
 	c.pssr_path           = Loader::PssrUnlock::Find(IP::Catalog::CanonicalTitle(t.id.c_str()), t.version.c_str()) != nullptr; // (pssrUnlock.h)
@@ -931,7 +935,10 @@ V2Image V2ImageNow(bool staged = true) {
 	const auto env_row    = [&](IP::RowKey k, const char* key) { return IP::EnvRowValue(n.env_set, k, std::getenv(key)); };
 	n.render              = RrShownChoice(v).c;
 	if (const char* e = env_row(IP::RowKey::Render, "KYTY_RENDER_RESOLUTION")) n.render = RR::Parse(e);
-	n.render_h            = v.backend != RrBackend::None ? RrHeight(v, n.render) : 0;
+	// (Game, with bounds of the engine's: the most its dynamic resolution goes to, which is what an upscaler is laid out for)
+	const auto size_of    = [&v](const RR::Choice& c) { return v.backend == RrBackend::Bounds ? RrCeilingHeight(v, c) : RrHeight(v, c); };
+	n.render_h            = v.backend != RrBackend::None ? size_of(n.render) : 0;
+	n.render_follows      = v.backend == RrBackend::Table && RrShownChoice(v).title_default && env_row(IP::RowKey::Render, "KYTY_RENDER_RESOLUTION") == nullptr;
 	if (v.backend == RrBackend::Live && v.live && v.now_h > 0) n.render_h = v.now_h; // the size the title renders at now: with a Kyty upscaler, its startup preset's (G39)
 	if (c.preset_rows) { // the next start's preset as Fixed at its height (none, or dynamic: the game's own)
 		const int h = PresetHeightOf(next.preset);
@@ -964,7 +971,8 @@ V2Image V2ImageNow(bool staged = true) {
 	im.want           = n;
 	if (st.rr) {
 		im.want.render   = st.render;
-		im.want.render_h = RrHeight(v, st.render);
+		im.want.render_h = size_of(st.render);
+		im.want.render_follows = false;
 	}
 	if (st.up) {
 		im.want.upscaler = st.upscaler;
@@ -1014,8 +1022,7 @@ V2Image V2ImageNow(bool staged = true) {
 	for (const auto& f: im.plan_run.fallbacks) {
 		stands_in = stands_in || (f.row == "upscaler" && (f.running == UpscalerName(UpscalerKind::Game) || f.running == "Plain scaling (softer)" || f.running == "Off"));
 	}
-	const char* told     = std::getenv("KYTY_VIDEO_OUT_RESOLUTION"); // (by the run script)
-	im.plan_run.output_h = IP::OutputNow(im.plan_run, im.run, {.screen_1080   = StartOutputHeight() == 1080 && told != nullptr && told[0] != '\0',
+	im.plan_run.output_h = IP::OutputNow(im.plan_run, im.run, {.screen_1080   = ScreenOf1080(),
 	                                                           .stands_in     = stands_in,
 	                                                           .made          = MadeLines(),
 	                                                           .engine_writes = drs.target,

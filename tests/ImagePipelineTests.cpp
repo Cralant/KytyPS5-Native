@@ -68,8 +68,7 @@ TitleCaps Ppsa38500() {
 	c.backend_live    = true;
 	c.profile         = true;
 	c.despeckle_route = true;
-	c.outputs_kyty    = {1800, 1440};
-	c.outputs_game    = {1080};
+	c.outputs_kyty    = {1800, 1440, 1080};
 	c.pssr_path       = Loader::PssrUnlock::Find("PPSA38500", "01.002.001") != nullptr;
 	c.fg_guides       = true;
 	c.hudless         = true;
@@ -237,8 +236,21 @@ void Ppsa38500Block() {
 	CHECK(p.Row(RowKey::Source).when == When::NextStart);
 	CHECK(Ok(p, RowKey::Source, "pssr"));
 	CHECK(Ok(p, RowKey::Output, "1800") && Ok(p, RowKey::Output, "1440"));
-	CHECK(Why(p, RowKey::Output, "1080") == "needs:upscaler=game");
-	CHECK(ReasonText(Why(p, RowKey::Output, "1080")) == "Works only with Upscaler: Game's own");
+	CHECK(Ok(p, RowKey::Output, "1080"));
+	{ // rendered larger than it
+		ImageSettings larger = s;
+		larger.render_h      = 1440;
+		CHECK(ReasonText(Why(R(c, larger), RowKey::Output, "1080")) == "Smaller than Render resolution: lower that first");
+	}
+	{ // the row's options below 4K are the sizes the emulator knows
+		size_t reduced = 0;
+		for (int i = 0; i < OptionCount(RowKey::Output); i++) {
+			const int h = std::atoi(OptionValue(RowKey::Output, i));
+			CHECK(RenderResolution::ReducedOutput(h) == h);
+			reduced += h != 0 ? 1 : 0;
+		}
+		CHECK(reduced == std::size(RenderResolution::kReducedOutputs));
+	}
 	// The Upscale to row runs from the lowest size to the screen's (2026-12-22, as Scale does); next start, and live
 	// where the engine takes the target itself (Capabilities::output_live).
 	CHECK(OptionIndex(RowKey::Output, "1080") == 0 && OptionIndex(RowKey::Output, "1440") == 1 && OptionIndex(RowKey::Output, "1800") == 2 &&
@@ -248,11 +260,9 @@ void Ppsa38500Block() {
 		TitleCaps live   = c;
 		live.output_live  = true;
 		CHECK(R(live, s).Row(RowKey::Output).when == When::Live && R(live, s).Row(RowKey::Output).options[1].when == When::Live);
-		// The row on the greyed 1080p (not taken here): the engine's 1440 goes on, and the status says so; 4K chosen is 4K.
 		ImageSettings on = s;
-		live.output_now  = 1440;
 		on.output        = 1080;
-		CHECK(!Ok(R(live, on), RowKey::Output, "1080") && R(live, on).output_h == 1440);
+		CHECK(Ok(R(live, on), RowKey::Output, "1080") && R(live, on).output_h == 1080);
 		on.output = 0;
 		CHECK(R(live, on).output_h == 2160);
 		on.output = 1800;
@@ -334,11 +344,11 @@ void Ppsa38500Block() {
 	p          = R(c, s);
 	CHECK(Ok(p, RowKey::Source, "pssr")); // (Upscale to 1440p: the route's HLX output)
 	s.output = 1080;
-	CHECK(Why(R(c, s), RowKey::Source, "pssr") == "needs:output=game"); // (the game's own upscaler at 1080p)
+	CHECK(Ok(R(c, s), RowKey::Source, "pssr") && R(c, s).output_h == 1080);
 	s.output = 1440;
 	p        = R(c, s);
 	CHECK(p.output_h == 1440);
-	// The game's upscaler: Image source shown on Standard with PSSR greyed; no despeckle; 1080 output ok; 1800/1440 greyed.
+	// The game's upscaler: Image source shown on Standard with PSSR greyed; no despeckle; the outputs below 4K greyed.
 	s        = ImageSettings {};
 	p        = R(c, s);
 	CHECK(Shown(p, RowKey::Source) && p.Row(RowKey::Source).selected == 0);
@@ -347,7 +357,7 @@ void Ppsa38500Block() {
 	CHECK(R(c, s).Row(RowKey::Source).selected == 0);
 	s.source = Source::Standard;
 	CHECK(!Shown(p, RowKey::Despeckle));
-	CHECK(Ok(p, RowKey::Output, "1080"));
+	CHECK(Why(p, RowKey::Output, "1080") == "not_with:upscaler=game");
 	CHECK(Why(p, RowKey::Output, "1800") == "not_with:upscaler=game");
 	CHECK(p.kyty_mib == 0);
 	// FSR 3 needs no package; MAKO FG without the package is greyed with its own reason.
@@ -399,10 +409,10 @@ void DesBlock() {
 	CHECK(!Shown(p, RowKey::FrameGen));                                               // no FG guides, no MAKO package
 	CHECK(Why(p, RowKey::Output, "1800") == "no_hook");
 	CHECK(Ok(p, RowKey::Output, "1440"));
-	CHECK(Why(p, RowKey::Output, "1080") == "needs:upscaler=game");
+	CHECK(Why(p, RowKey::Output, "1080") == "no_hook");
 	s.upscaler = UpscalerKind::Game;
 	p          = R(c, s);
-	CHECK(Why(p, RowKey::Output, "1080") == "untested");
+	CHECK(Why(p, RowKey::Output, "1080") == "no_hook");
 	TitleCaps cm    = c;
 	MakoPackage(cm) = true; // MAKO FG runs on any title with its program
 	p               = R(cm, s);

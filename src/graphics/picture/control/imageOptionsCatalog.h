@@ -107,7 +107,7 @@ inline constexpr Option kOptions_framegen[] = {
     {"mako_dynamic", "mako_dynamic", "MAKO FG (dynamic 60)", "Fills up to 60 frames a second with computed ones. Motion is less even than with 2x. MAKO FG by Eugenio Segala, CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/), non-commercial.", "missing:mako_package"},
 };
 inline constexpr Option kOptions_output[] = {
-    {"1080", "1080", "1080p (game's upscaler)", "The game draws for a 1080p screen with its own upscaler.", ""},
+    {"1080", "1080", "1080p", "A 1920 x 1080 picture.", ""},
     {"1440", "1440", "1440p", "A 2560 x 1440 picture.", ""},
     {"1800", "1800", "1800p", "A 3200 x 1800 picture.", ""},
     {"game", "", "4K", "The full 4K picture: the largest and the slowest.", ""},

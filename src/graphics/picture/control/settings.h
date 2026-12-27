@@ -26,7 +26,7 @@ struct Settings {
 	UpscalerKind upscaler  = UpscalerKind::Game;
 	Preset       preset    = Preset::Dynamic;
 	int          level     = Titles::kNoLevel; // the render size (titles/renderSize.h)
-	int          output_h  = 0;                // the upscaler's output: 1800 or 1440 lines, 0 the game's
+	int          output_h  = 0;                // the upscaler's output in lines (RenderResolution::kReducedOutputs), 0 the game's
 	int          sharpness = -1;               // of the upscaler, in tenths; -1: what the game asks for
 	friend bool  operator==(const Settings&, const Settings&) = default;
 };

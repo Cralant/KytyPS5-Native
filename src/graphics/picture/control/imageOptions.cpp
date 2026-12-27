@@ -75,13 +75,11 @@ void Off(OptionState& o, std::string reason) {
 }
 
 // ---- size and memory ----
-// The height of the upscaled picture, by the rule of the run (Choices::LinesWith). A size the title does not take changes nothing: the title's stays,
-// or the one the engine writes at now where the row works during play.
+// The height of the upscaled picture, by the rule of the run (Choices::LinesWith).
 int OutputHeight(const Ask& a, UpscalerKind u, int output) {
 	const bool kyty = u != UpscalerKind::Game;
 	if (kyty && a.caps.pass_output_h > 0) return a.caps.pass_output_h;
-	const int  now  = kyty && output == 1080 && a.caps.output_live && a.caps.output_now > 0 ? a.caps.output_now : a.caps.output_h;
-	return Titles::TargetLines(kyty, output, now);
+	return Titles::TargetLines(kyty, output, a.caps.output_h);
 }
 
 struct Added { // MiB Kyty adds to the game's memory
@@ -183,7 +181,6 @@ void SourceRow(const Ask& a, Plan& p) {
 	if (MakoChosen(a) && !s.mako_kyty) {
 		Off(o, a.pssr_only ? Needs(RowKey::FrameGen, "off") : "not_with_mako_program");
 	}
-	if (s.output == 1080) Off(o, Needs(RowKey::Output, "game"));
 	if (!a.caps.pssr_path) Off(o, "no_hook");
 	if (!a.kyty) Off(o, NotWith(RowKey::Upscaler, "game"));
 	SetMiB(o, AddedMiB(a, s.upscaler, s.output, s.framegen, Source::Pssr));
@@ -228,7 +225,7 @@ void FrameGenRow(const Ask& a, const OptionRoom& room, Plan& p) {
 	}
 }
 
-// The outputs below 4K with a Kyty upscaler where the title takes them, 1080 with the game's own where that was checked.
+// The outputs below 4K: with a Kyty upscaler where the title takes them, with the game's own where that was checked (1080: it is told of such a screen).
 void OutputRow(const Ask& a, const OptionRoom& room, Plan& p) {
 	const auto& caps     = a.caps;
 	const auto& s        = a.want;
@@ -239,15 +236,16 @@ void OutputRow(const Ask& a, const OptionRoom& room, Plan& p) {
 	auto&       r        = SetRow(p, RowKey::Output, false, caps.output_live ? When::Live : When::NextStart, asked >= 0 ? asked : titles);
 	for (const int h: RR::kReducedOutputs) {
 		auto& o = r.options[static_cast<size_t>(OptionIndex(RowKey::Output, std::to_string(h)))];
-		if (!has(caps.outputs_kyty, h)) Off(o, "no_hook");
-		if (a.kyty && !TakesOutput(caps, h, s.render_h)) Off(o, "below_render");
-		if (!a.kyty) Off(o, NotWith(RowKey::Upscaler, "game"));
-		if (!a.kyty) continue;
+		const bool kytys = has(caps.outputs_kyty, h), games = has(caps.outputs_game, h);
+		if (!kytys && !games) Off(o, "no_hook");
+		if (!a.kyty) {
+			if (!games) Off(o, NotWith(RowKey::Upscaler, "game"));
+			continue;
+		}
+		if (!kytys) Off(o, Needs(RowKey::Upscaler, "game"));
+		if (!s.render_follows && !TakesOutput(caps, h, s.render_h)) Off(o, "below_render");
 		SetMiB(o, AddedMiB(a, s.upscaler, h, s.framegen, s.source));
 	}
-	auto& o1080 = Option(p, {RowKey::Output, "1080"});
-	if (a.kyty) Off(o1080, Needs(RowKey::Upscaler, "game"));
-	if (!has(caps.outputs_game, 1080)) Off(o1080, any_size ? "untested" : "no_hook");
 	// (where the size changes at once the upscaler starts again for a larger one)
 	for (int i = 0; a.kyty && r.when == When::Live && i < OptionCount(RowKey::Output); i++) {
 		SayWaits(r.options[static_cast<size_t>(i)], "memory_size", room.For(s.upscaler, std::atoi(OptionValue(RowKey::Output, i))));

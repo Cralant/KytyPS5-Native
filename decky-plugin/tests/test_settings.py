@@ -357,6 +357,9 @@ class Launch(unittest.TestCase):
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["outputs_hlx"], [])
         self.put("kyty/kytyps5-run.sh", six + "export('KYTY_MENU_OUTPUT_HLX', '1800,1440')\nhlx_comp = bool(x)\n")
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["outputs_hlx"], ["1800", "1440"])
+        with open(os.path.join(REPO, "tools/kytyps5-native/kytyps5-run.sh")) as f:  # and all of them with one that has the list: this Kyty's
+            self.put("kyty/kytyps5-run.sh", f.read())
+        self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["outputs_hlx"], ["1800", "1440", "1080"])
         self.put("kyty/kytyps5-run.sh", six + "export('KYTY_MENU_OUTPUT_HLX', '1800,1440')\n")
         # A profile with neither render patches nor a mapped table (Wolverine): no HLX output sizes.
         q = {"schema": "kyty-upscaler-profile", "game": {"title_id": "PPSA00003", "version": "01.000.000"},

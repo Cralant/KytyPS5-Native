@@ -180,7 +180,7 @@ With a render size that is fixed at the start, Kyty's upscaler works here: the p
 | Field | Meaning | Unit, values | Without it |
 |---|---|---|---|
 | `taa.upscale_composite.kind` | both read a table and the constants it points to, which begin with the scene's width and height as floats. `scene_ui_bicubic_v1`: the scene's descriptor is in the constants. `table_bicubic_v1`: it is in the table | | no last pass is known |
-| `taa.upscale_composite.shader_hash` | the pass, a full-screen draw. Also read by the run script and the plugin: it offers outputs of 1800 and 1440 lines | hash | no last pass is known |
+| `taa.upscale_composite.shader_hash` | the pass, a full-screen draw. Also read by the run script and the plugin: it offers the outputs below 4K | hash | no last pass is known |
 | `taa.upscale_composite.scene` | for the first kind, as the next two lines: the scene's descriptor, by way of the constants. So it also says which registers have the table's address and where the pointer to the constants is in it | path of three numbers | no last pass is known |
 | `taa.upscale_composite.table_bytes`, `taa.upscale_composite.constants_bytes` | the sizes of the two | bytes, 8 to 64 and 40 to 256 | the same |
 | `taa.upscale_composite.inverse_size` | the constants go on with 1 / width and 1 / height | true, false | false |
@@ -200,7 +200,7 @@ With a render size that is fixed at the start, Kyty's upscaler works here: the p
 | `taa.upscale_composite.hdr.display_referred`, `taa.upscale_composite.hdr.keep_taa_shader_hashes` | as above, for that pass | | false, none |
 | `taa.startup_render_presets.patch` | the plans that fix the render size at the start, with `<preset>` in their name; read by the run script and the plugin. Kyty looks whether the object is there | file name | the game keeps its render size |
 | `taa.startup_render_presets.game_lines` | the height the game itself renders at with its 4K output, where that is one size. A Scale of the Render resolution is a share of it, and a plan for another output is not larger, since the game plans its memory for it. Read by the run script and the plugin | lines | only a Fixed size becomes a preset |
-| `taa.startup_render_presets.generator` | a script in this folder that makes such a plan for an output of 1800 or 1440 lines (`KYTY_RENDER_PRESET_SCALED=1`): `<preset> <output lines> <file> --version=<game.version>`; it prints the render size. Read by the run script | file name | the plans here, which are for 4K |
+| `taa.startup_render_presets.generator` | a script in this folder that makes such a plan for an output below 4K (`KYTY_RENDER_PRESET_SCALED=1`): `<preset> <output lines> <file> --version=<game.version>`; it prints the render size. Read by the run script | file name | the plans here, which are for 4K |
 | `kind`, `presets`, `render_pair`, `setup` in `taa.startup_render_presets` | the same as numbers in the profile, of which `tools/upscaler-scan/kyty-render-preset` makes a plan; no file here has them | | |
 
 ### Frame generation

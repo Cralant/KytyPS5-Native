@@ -40,8 +40,9 @@ constexpr int kScaleSteps[] = {150, 115, 100, 90, 85, 80, 75, 67, 60, 50};
 // Render heights, largest first. All are levels of Ghost of Yotei's 128x72 grid (2160 - 72 * level): 0, 5, 7, 10, 12,
 // 15, 20.
 constexpr int kFixedHeights[] = {2160, 1800, 1656, 1440, 1296, 1080, 720};
-// The outputs below 4K that an upscaler of Kyty's can fill (the player's Upscale to, KYTY_UPSCALE_OUTPUT), largest first.
-constexpr int kReducedOutputs[] = {1800, 1440};
+// The outputs below 4K that an upscaler of Kyty's can fill (the player's Upscale to, KYTY_UPSCALE_OUTPUT), largest first. The options of that row
+// (beta/image-options.json) are the same: image_pipeline_tests.
+constexpr int kReducedOutputs[] = {1800, 1440, 1080};
 // `lines` where it is one of them, else 0.
 constexpr int ReducedOutput(int lines) {
 	for (const int h: kReducedOutputs) {

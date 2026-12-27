@@ -119,7 +119,8 @@ PICTURE_TEST(SwitchesStart) {
 	CHECK(!c.automatic && c.upscaler == UpscalerKind::Hlx && c.automatic_upscaler == UpscalerKind::Hlx);
 	c = Read({{"KYTY_UPSCALE_OUTPUT", "1440"}, {"KYTY_UPSCALE_PRESET", "balanced"}, {"KYTY_RENDER_RESOLUTION", "scale:75"}, {"KYTY_FRAMEGEN", "mako"}}).start;
 	CHECK(c.output_h == 1440 && c.preset == Preset::Balanced && c.row == "scale:75" && c.framegen == FrameGenMode::Mako && !c.framegen_when_slow);
-	CHECK(Read({{"KYTY_UPSCALE_OUTPUT", "native"}}).start.output_h == 0 && Read({{"KYTY_UPSCALE_OUTPUT", "1080"}}).start.output_h == 0);
+	CHECK(Read({{"KYTY_UPSCALE_OUTPUT", "native"}}).start.output_h == 0 && Read({{"KYTY_UPSCALE_OUTPUT", "1080"}}).start.output_h == 1080 &&
+	      Read({{"KYTY_UPSCALE_OUTPUT", "900"}}).start.output_h == 0);
 	CHECK(!Read({{"KYTY_UPSCALE_PRESET", "best"}}).start.preset && Read({{"KYTY_FRAMEGEN", "no"}}).start.framegen == FrameGenMode::Off);
 	CHECK(Read({{"KYTY_NATIVE_UPSCALER_DRS_INDEX", "24"}}).start.level == 24 && Read({{"KYTY_NATIVE_UPSCALER_DRS_INDEX", "0"}}).start.level == 0);
 	CHECK(!Read({{"KYTY_NATIVE_UPSCALER_DRS_INDEX", "25"}}).start.level && !Read({{"KYTY_NATIVE_UPSCALER_DRS_INDEX", "-1"}}).start.level);

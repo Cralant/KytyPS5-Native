@@ -1208,6 +1208,20 @@ void CompositeFollows() {
 	}
 	small.Play(91, "the 30th in a row: the route takes that size");
 }
+void CompositeFollowsAboveOutput() { // (an output of 1080 lines: an upscaler makes no picture smaller)
+	CompositeGame g(1280, 720);
+	g.Start();
+	g.Play(61, "720 lines, upscaled to the output chosen");
+	CompositeGame larger(2560, 1440);
+	for (uint64_t n = 62; n < 91; n++) {
+		NextFrame();
+		Unrecorded([&] {
+			larger.taa.Dispatch(n);
+			larger.draw.Draw(n);
+		});
+	}
+	larger.Play(91, "1440 lines for the 30th time: the route takes that size");
+}
 void CompositeOtherSize(void (*then)(CompositeGame&)) {
 	CompositeGame g;
 	g.Start();
@@ -2033,7 +2047,7 @@ const std::vector<Case>& Cases() {
 		const Env packets = With(t, {"KYTY_NATIVE_PSSR=hlx-hdr"});
 		const Env old     = {"KYTY_UPSCALER_PROFILE=@old/PPSA38500-01.002.001-4a8b2d1dc72d.json",
 		                     "KYTY_UPSCALER_CALIBRATION=@profiles/PPSA38500-01.002.001-4a8b2d1dc72d.calibration.json"};
-		const Env fsr3 = {"KYTY_UPSCALER=fsr3"}, guides = {"KYTY_FRAMEGEN=fsr3"}, at_1440 = {"KYTY_UPSCALE_OUTPUT=1440"};
+		const Env fsr3 = {"KYTY_UPSCALER=fsr3"}, guides = {"KYTY_FRAMEGEN=fsr3"}, at_1440 = {"KYTY_UPSCALE_OUTPUT=1440"}, at_1080 = {"KYTY_UPSCALE_OUTPUT=1080"};
 		const Env full = {"KYTY_UPSCALER_FIT=0"}; // images for the largest size, where they would grow or start again for the frames of a case
 		const Env chosen = With(fsr3, {"KYTY_UPSCALE_PRESET=quality"});
 		// a helper that is there already
@@ -2043,6 +2057,7 @@ const std::vector<Case>& Cases() {
 		    {"pssr_output_1440", "an output of 1440 lines, stretched", table, With(With(planned, {"KYTY_NATIVE_PSSR=hlx-hdr"}), With(fsr3, at_1440)),
 		     PssrOneFrame, true},
 		    {"pssr_output_1440_no_plan", "the same setting without a render preset plan", table, With(packets, With(fsr3, at_1440)), PssrOneFrame, true},
+		    {"pssr_output_1080", "an output of 1080 lines, stretched", table, With(packets, With(fsr3, at_1080)), PssrOneFrame, true},
 		    {"pssr_menu", "what the menu says of the route in Pro mode", table, With(packets, fsr3), PssrMenu, true},
 		    {"pssr_plain", "the game's own upscaler chosen", table, packets, PssrOwn, true},
 		    {"pssr_linear", "plain scaling as a mode of its own", table, With(t, With(fsr3, {"KYTY_NATIVE_PSSR=linear"})), PssrLinear, true},
@@ -2088,6 +2103,7 @@ const std::vector<Case>& Cases() {
 		    {"fsr3_misfit_stand_in", "an image does not fit, and the game's FSR 3 has no memory", own_fsr3, With(o, chosen), Fsr3MisfitStandIn},
 		    {"fsr3_misfit_lasts", "no frame fits: the player is told", own_fsr3, With(o, With(chosen, full)), Fsr3MisfitLasts},
 		    {"fsr3_output_1440", "an output of 1440 lines, stretched", own_fsr3, With(o, With(chosen, at_1440)), Fsr3Scaled},
+		    {"fsr3_output_1080", "an output of 1080 lines, stretched", own_fsr3, With(o, With(chosen, at_1080)), Fsr3Scaled},
 		    {"fsr3_fitted", "images that grow", own_fsr3, With(o, fsr3), Fsr3Fitted},
 		    {"fsr3_fit_between", "a frame that fits among those that do not", own_fsr3, With(o, fsr3), Fsr3FitBetween},
 
@@ -2122,6 +2138,10 @@ const std::vector<Case>& Cases() {
 		    {"composite_compute_ring", "a TAA on a compute ring", table, With(planned, fsr3), CompositeComputeRing},
 		    {"composite_hdr_guides", "HDR with frame generation", table, With(planned, With(fsr3, guides)), CompositeHdrGuides},
 		    {"composite_output_1440", "the helper's picture at 1440 lines", table, With(planned, With(fsr3, at_1440)), CompositeOneFrame},
+		    {"composite_output_1080", "720 lines rendered, the helper's picture at 1080", table,
+		     With(With(t, {"KYTY_UPSCALE_PRESET=ultra_performance", "KYTY_RENDER_PRESET_PATCH=@profiles/PPSA38500-01.002.001-render-ultra_performance.json"}),
+		          With(fsr3, at_1080)), CompositeFollowsAboveOutput},
+		    {"composite_output_below_render", "1080 lines asked for where 1440 are rendered: 4K stays", table, With(planned, With(fsr3, at_1080)), CompositeOneFrame},
 		    {"composite_no_early_guides", "depth and motion not copied at the TAA: refused", table, With(planned, With(fsr3, {"KYTY_HLX_EARLY_GUIDES=0"})),
 		     CompositeOneFrame},
 		    {"composite_late_guides", "the same where it is allowed: copied at the composite", table,

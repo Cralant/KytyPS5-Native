@@ -52,6 +52,7 @@ PICTURE_TEST(RenderSizePresets) {
 	CHECK(AreLevels(2160, kTable, {0, 7, 10, 12, 15, 20}));
 	CHECK(AreLevels(1440, kTable, {10, 15, 17, 18, 20, 23}));
 	CHECK(AreLevels(1800, kTable, {5, 11, 13, 15, 17, 22}));
+	CHECK(AreLevels(1080, kTable, {15, 18, 20, 21, 22, 24}));
 	for (const Preset none: {Preset::Dynamic, Preset::Custom}) CHECK(LevelOfPreset(none, 2160, kTable) == kNoLevel);
 	for (const Preset p: kSized) CHECK(LevelOfPreset(p, 2160, {}) == kNoLevel); // nobody can set the size
 	// A size from before the start keeps its plan's output, also when the upscaler has another.
@@ -60,7 +61,7 @@ PICTURE_TEST(RenderSizePresets) {
 }
 
 PICTURE_TEST(RenderSizePresetOfLevel) {
-	for (const int target: {2160, 1800, 1440}) {
+	for (const int target: {2160, 1800, 1440, 1080}) {
 		std::set<int> levels;
 		for (const Preset p: kSized) {
 			const int level = LevelOfPreset(p, target, kTable);
@@ -73,8 +74,8 @@ PICTURE_TEST(RenderSizePresetOfLevel) {
 }
 
 PICTURE_TEST(RenderSizeTarget) {
-	CHECK(TargetLines(true, 1440, 2160) == 1440 && TargetLines(true, 1800, 2160) == 1800);
-	CHECK(TargetLines(true, 0, 2160) == 2160 && TargetLines(true, 1080, 2160) == 2160); // not an output an upscaler has
+	CHECK(TargetLines(true, 1440, 2160) == 1440 && TargetLines(true, 1800, 2160) == 1800 && TargetLines(true, 1080, 2160) == 1080);
+	CHECK(TargetLines(true, 0, 2160) == 2160 && TargetLines(true, 900, 2160) == 2160); // not an output an upscaler has
 	CHECK(TargetLines(false, 1440, 2160) == 2160);
 	CHECK(TargetLines(true, 0, 1440) == 1440 && TargetLines(false, 1800, 1080) == 1080); // the game's own is not always 4K
 }

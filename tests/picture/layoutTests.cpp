@@ -1,4 +1,5 @@
 #include "graphics/picture/upscale/imageLayout.h"
+#include "loader/renderResolution.h"
 #include "picture/check.h"
 
 #include <algorithm>
@@ -60,7 +61,7 @@ Expected Reference(const LayoutFacts& f, const Fit& fit) {
 			if (i == Role::Output) {
 				r.w = out_w, r.h = out_h;
 				const uint32_t in_h = e.plane[0].h, oh = f.output_lines;
-				if ((oh == 1800 || oh == 1440) && oh < out_h && out_h != 0 && !f.packet_keeps_output && in_h <= oh) {
+				if (RenderResolution::ReducedOutput(static_cast<int>(oh)) != 0 && oh < out_h && out_h != 0 && !f.packet_keeps_output && in_h <= oh) {
 					r.w = static_cast<uint32_t>(static_cast<uint64_t>(out_w) * oh / out_h), r.h = oh;
 				}
 			}
@@ -141,7 +142,7 @@ PICTURE_TEST(LayoutAsTheReference) {
 		f.output       = {any(0, 1920, 2560, 3840, 9000), any(0, 1080, 1440, 2160, 9000)};
 		f.fixed_render = yes(2) ? Size {} : Size {any(1280, 1920, 2560, 3840), any(720, 1080, 1440, 2160)};
 		f.target       = {any(0, 2560, 3200, 3840), any(1440, 1800, 2160)};
-		f.output_lines = any(1440, 1800, 2160);
+		f.output_lines = any(1080, 1440, 1800, 2160);
 		f.upscales     = !yes(4);
 		f.packet       = yes(3);
 		f.packet_render = {any(1280, 1920, 2560, 3840), any(720, 1080, 1440, 1620, 2160)};
