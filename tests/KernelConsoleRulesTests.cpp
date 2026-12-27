@@ -595,6 +595,199 @@ void AdaptiveStaticUnusedDestroy() {
 	Equal(PthreadMutexDestroy(&mutex), OK, "destroy it used");
 }
 
+// ---- Locks destroyed while a thread is on its way out ----
+
+// Memory the allocator takes from what was just freed, full of ones: a lock read from it is held for ever.
+struct Rubble {
+	std::vector<void*> pieces;
+	Rubble() {
+		for (size_t size = 320; size <= 512; size += 16) {
+			void* piece = std::malloc(size);
+			std::memset(piece, 0xff, size);
+			pieces.push_back(piece);
+		}
+	}
+	~Rubble() {
+		for (void* piece: pieces) {
+			std::free(piece);
+		}
+	}
+	Rubble(const Rubble&)            = delete;
+	Rubble& operator=(const Rubble&) = delete;
+};
+
+struct Broadcasts {
+	static constexpr int ROUNDS  = 20000;
+	static constexpr int WAITERS = 3;
+
+	PthreadMutex     mutex = nullptr;
+	PthreadCond      cond  = nullptr;
+	int              round = 0, waiting = 0; // under the mutex
+	std::atomic<int> ready {0}, out {0};
+
+	static void* KYTY_SYSV_ABI Wait(void* arg) {
+		auto& t = *static_cast<Broadcasts*>(arg);
+		for (int i = 1; i <= ROUNDS; i++) {
+			while (t.ready.load() != i) {
+				PthreadYield();
+			}
+			Equal(PthreadMutexLock(&t.mutex), OK, "lock");
+			t.waiting++;
+			while (t.round != i) {
+				Equal(PthreadCondWait(&t.cond, &t.mutex), OK, "wait");
+			}
+			Equal(PthreadMutexUnlock(&t.mutex), OK, "unlock");
+			t.out++;
+		}
+		return nullptr;
+	}
+};
+
+// Broadcast, then destroy at once: the woken threads are still leaving the condition.
+void CondBroadcastThenDestroy() {
+	Broadcasts  t;
+	GuestThread threads[Broadcasts::WAITERS];
+	Equal(PthreadMutexInit(&t.mutex, nullptr, "m"), OK, "init");
+	for (auto& thread: threads) {
+		thread.Start(Broadcasts::Wait, &t);
+	}
+	for (int i = 1; i <= Broadcasts::ROUNDS; i++) {
+		Equal(PthreadCondInit(&t.cond, nullptr, "c"), OK, "init");
+		t.ready = i;
+		for (bool all = false; !all;) {
+			Equal(PthreadMutexLock(&t.mutex), OK, "lock");
+			all = t.waiting == Broadcasts::WAITERS;
+			if (all) {
+				t.waiting = 0;
+				t.round   = i;
+			}
+			Equal(PthreadMutexUnlock(&t.mutex), OK, "unlock");
+		}
+		Equal(PthreadCondBroadcast(&t.cond), OK, "broadcast");
+		Equal(PthreadCondDestroy(&t.cond), OK, "destroy at once");
+		const Rubble rubble;
+		while (t.out.load() != i * Broadcasts::WAITERS) {
+			PthreadYield();
+		}
+	}
+	for (auto& thread: threads) {
+		thread.Join();
+	}
+}
+
+struct LastOneOut {
+	static constexpr int ROUNDS = 100000;
+
+	struct Shared {
+		PthreadMutex mutex = nullptr;
+		int          users = 2;
+	};
+	Shared           shared[2];
+	std::atomic<int> ready {0}, done {0};
+
+	static void Leave(Shared* s) {
+		Equal(PthreadMutexLock(&s->mutex), OK, "lock");
+		const bool last = --s->users == 0;
+		Equal(PthreadMutexUnlock(&s->mutex), OK, "unlock");
+		if (last) {
+			Equal(PthreadMutexDestroy(&s->mutex), OK, "the last one destroys it");
+			const Rubble rubble;
+		}
+	}
+	static void* KYTY_SYSV_ABI Run(void* arg) {
+		auto& t = *static_cast<LastOneOut*>(arg);
+		for (int i = 1; i <= ROUNDS; i++) {
+			while (t.ready.load() != i) {
+			}
+			Leave(&t.shared[i & 1]);
+			t.done = i;
+		}
+		return nullptr;
+	}
+};
+
+// Two threads give up a counted object; the last one destroys the mutex that guards the count, while the other may still
+// be in its unlock.
+void MutexUnlockThenDestroy() {
+	LastOneOut  t;
+	GuestThread thread;
+	thread.Start(LastOneOut::Run, &t);
+	for (int i = 1; i <= LastOneOut::ROUNDS; i++) {
+		auto& s = t.shared[i & 1];
+		s.users = 2;
+		Equal(PthreadMutexInit(&s.mutex, nullptr, "m"), OK, "init");
+		t.ready = i;
+		LastOneOut::Leave(&s);
+		while (t.done.load() != i) {
+		}
+	}
+	thread.Join();
+}
+
+// A handle copied and both copies destroyed: the title's error, refused the second time. The next locks are locks of their
+// own.
+void DestroyedThroughACopy() {
+	PthreadMutex mutex = nullptr;
+	Equal(PthreadMutexInit(&mutex, nullptr, "m"), OK, "init a mutex");
+	PthreadMutex copy = mutex;
+	Equal(PthreadMutexDestroy(&mutex), OK, "destroy it");
+	Equal(PthreadMutexDestroy(&copy), KERNEL_ERROR_EINVAL, "destroy the copy");
+	PthreadMutex mutexes[4] {};
+	for (auto& m: mutexes) {
+		Equal(PthreadMutexInit(&m, nullptr, "m"), OK, "init");
+		Equal(PthreadMutexTrylock(&m), OK, "nobody holds a new mutex");
+	}
+	for (auto& m: mutexes) {
+		Equal(PthreadMutexUnlock(&m), OK, "each has its own holder");
+	}
+	PthreadCond cond = nullptr;
+	Equal(PthreadCondInit(&cond, nullptr, "c"), OK, "init a condition");
+	PthreadCond cond_copy = cond;
+	Equal(PthreadCondDestroy(&cond), OK, "destroy it");
+	Equal(PthreadCondDestroy(&cond_copy), KERNEL_ERROR_EINVAL, "destroy the copy");
+	PthreadCond conds[2] {};
+	Equal(PthreadCondInit(&conds[0], nullptr, "c"), OK, "init");
+	Equal(PthreadCondInit(&conds[1], nullptr, "c"), OK, "init");
+	Check(conds[0] != conds[1], "two conditions are two");
+}
+
+// Two threads destroy the same lock at once: one does it, the other is refused, every time.
+void DestroyedByTwoThreads() {
+	constexpr int    ROUNDS = 100000;
+	PthreadMutex     mutex  = nullptr;
+	PthreadCond      cond   = nullptr;
+	std::atomic<int> round {0}, done {0}, destroyed {0};
+	const auto       destroy = [&] {
+		for (int destroys = 0; destroys < 2; destroys++) {
+			const int ret = destroys == 0 ? PthreadMutexDestroy(&mutex) : PthreadCondDestroy(&cond);
+			Check(ret == OK || ret == KERNEL_ERROR_EINVAL, "destroyed or refused");
+			destroyed += ret == OK ? 1 : 0;
+		}
+	};
+	std::thread other([&] {
+		for (int i = 1; i <= ROUNDS; i++) {
+			while (round.load() != i) {
+			}
+			destroy();
+			done = i;
+		}
+	});
+	for (int i = 1; i <= ROUNDS; i++) {
+		PthreadMutex second = nullptr;
+		Equal(PthreadMutexInit(&mutex, nullptr, "m"), OK, "init");
+		Equal(PthreadMutexInit(&second, nullptr, "m"), OK, "init another");
+		Equal(PthreadCondInit(&cond, nullptr, "c"), OK, "init");
+		Check(mutex != second, "two mutexes are two");
+		round = i;
+		destroy();
+		while (done.load() != i) {
+		}
+		Equal(destroyed.exchange(0), 2, "each lock is destroyed once");
+		Equal(PthreadMutexDestroy(&second), OK, "destroy the other");
+	}
+	other.join();
+}
+
 // ---- KYTY_KERNEL_CONSOLE_RULES ----
 
 // A destroyed lock is refused until it is initialized again (PS5 13.60: rwlock and mutex hugodearaujo, AnyPS5 PR 4080 and
@@ -877,6 +1070,11 @@ const Case kCases[] = {
     {"sema_signal_counts_fastpath", SemaSignalCounts, "KYTY_SYNC_FASTPATH=1"},
     {"bad_descriptors", BadDescriptors, nullptr},
     {"event_error", EventError, nullptr},
+    {"cond_broadcast_then_destroy", CondBroadcastThenDestroy, nullptr},
+    {"mutex_unlock_then_destroy", MutexUnlockThenDestroy, nullptr},
+    {"mutex_unlock_then_destroy_fast", MutexUnlockThenDestroy, "KYTY_GUEST_MUTEX_FAST=1"},
+    {"destroyed_through_a_copy", DestroyedThroughACopy, nullptr},
+    {"destroyed_by_two_threads", DestroyedByTwoThreads, nullptr},
     {"rules_off_sema_queue_head", SemaQueueHeadOff, nullptr},
     {"rules_off_destroyed_locks", DestroyedLocksOff, nullptr},
     {"rules_off_rwlock_codes", RwlockCodesOff, nullptr},

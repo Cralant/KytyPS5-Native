@@ -1,5 +1,6 @@
 #include "kernel/pthread.h"
 #include "kernel/consoleRules.h"
+#include "kernel/keptObjects.h"
 #include "kernel/longWait.h"
 
 #include "common/assert.h"
@@ -493,6 +494,9 @@ struct PthreadMutexPrivate {
 	int                     pprotocol = PTHREAD_PRIO_NONE;
 	Waiter*                 first_waiter = nullptr;
 	Waiter*                 last_waiter  = nullptr;
+	// KeptObjects:
+	std::atomic<PthreadMutexPrivate*> next_kept = nullptr;
+	std::atomic<bool>                 kept      = false;
 };
 
 struct PthreadMutexattrPrivate {
@@ -634,7 +638,20 @@ struct PthreadCondPrivate {
 	std::mutex              m;
 	KernelClockid           clock_id = KERNEL_CLOCK_REALTIME;
 	std::vector<Pthread>    waiters;
+	// KeptObjects:
+	std::atomic<PthreadCondPrivate*> next_kept = nullptr;
+	std::atomic<bool>                kept      = false;
 };
+
+static KeptObjects<PthreadMutexPrivate> g_mutex_places;
+static KeptObjects<PthreadCondPrivate>  g_cond_places;
+
+// A second destroy of an object that is gone, through another copy of its handle: the title's error, refused like one through
+// the same handle.
+static int DestroyedTwice() {
+	Common::Live::StatOnce("lock-destroyed-twice", "[kernel] a mutex or condition is destroyed through two copies of its handle: the second is refused (EINVAL)");
+	return KERNEL_ERROR_EINVAL;
+}
 
 static void CondAddWaiter(PthreadCondPrivate* cond, Pthread thread) {
 	EXIT_IF(cond == nullptr);
@@ -2477,11 +2494,13 @@ static int PthreadMutexInitNamed(PthreadMutex* mutex, const PthreadMutexattr* at
 		attr = g_pthread_context->GetDefaultMutexattr();
 	}
 
-	auto* new_mutex = new PthreadMutexPrivate {};
-
-	new_mutex->name      = (name != nullptr ? name : "");
-	new_mutex->type      = (*attr)->type;
-	new_mutex->pprotocol = (*attr)->pprotocol;
+	auto* new_mutex = g_mutex_places.Take();
+	{
+		std::lock_guard lock(new_mutex->m);
+		new_mutex->name      = (name != nullptr ? name : "");
+		new_mutex->type      = (*attr)->type;
+		new_mutex->pprotocol = (*attr)->pprotocol;
+	}
 
 	int result = 0;
 
@@ -2515,15 +2534,16 @@ int KYTY_SYSV_ABI PthreadMutexDestroy(PthreadMutex* mutex) {
 	if (mutex == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
-	if (!HasObject(*mutex)) {
+	auto* const gone = std::atomic_ref<PthreadMutex>(*mutex).load(std::memory_order_acquire);
+	if (!HasObject(gone)) {
 		// A static one of the adaptive kind that nobody used: nothing to free, and its first use still makes it.
-		return reinterpret_cast<uintptr_t>(*mutex) == MUTEX_ADAPTIVE_UNUSED ? OK : KERNEL_ERROR_EINVAL;
+		return reinterpret_cast<uintptr_t>(gone) == MUTEX_ADAPTIVE_UNUSED ? OK : KERNEL_ERROR_EINVAL;
 	}
 
-	int result = ((*mutex)->owner == nullptr ? 0 : EBUSY);
+	int result = (gone->owner == nullptr ? 0 : EBUSY);
 
 	if (result != 0) {
-		LOGF("\tmutex destroy: %s, %d\n", (*mutex)->name.c_str(), result);
+		LOGF("\tmutex destroy: %s, %d\n", gone->name.c_str(), result);
 		switch (result) {
 			case EBUSY: return KERNEL_ERROR_EBUSY;
 			case EINVAL:
@@ -2531,8 +2551,18 @@ int KYTY_SYSV_ABI PthreadMutexDestroy(PthreadMutex* mutex) {
 		}
 	}
 
-	delete *mutex;
-	*mutex = reinterpret_cast<PthreadMutex>(MUTEX_DESTROYED);
+	bool queued = false;
+	if (PthreadMutex there = gone; !std::atomic_ref<PthreadMutex>(*mutex).compare_exchange_strong(there, reinterpret_cast<PthreadMutex>(MUTEX_DESTROYED))) {
+		return KERNEL_ERROR_EINVAL; // another thread was quicker
+	}
+	{
+		std::lock_guard lock(gone->m);
+		queued = gone->first_waiter != nullptr;
+	}
+	// (destroyed under a thread that waits for it, the title's error: it is left to that thread)
+	if (!queued && !g_mutex_places.Give(gone)) {
+		return DestroyedTwice();
+	}
 
 	switch (result) {
 		case 0: return OK;
@@ -3571,17 +3601,28 @@ int KYTY_SYSV_ABI PthreadCondDestroy(PthreadCond* cond) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	if (!HasObject(*cond)) {
+	auto* const gone = std::atomic_ref<PthreadCond>(*cond).load(std::memory_order_acquire);
+	if (!HasObject(gone)) {
 		// Nobody used it: nothing to free. Destroyed already: refused.
-		return *cond == nullptr ? OK : KERNEL_ERROR_EINVAL;
+		return gone == nullptr ? OK : KERNEL_ERROR_EINVAL;
 	}
 
 	int result = 0;
 
-	LOGF("\tcond destroy: %s, %d\n", (*cond)->name.c_str(), result);
+	LOGF("\tcond destroy: %s, %d\n", gone->name.c_str(), result);
 
-	delete *cond;
-	*cond = reinterpret_cast<PthreadCond>(COND_DESTROYED);
+	bool queued = false;
+	if (PthreadCond there = gone; !std::atomic_ref<PthreadCond>(*cond).compare_exchange_strong(there, reinterpret_cast<PthreadCond>(COND_DESTROYED))) {
+		return KERNEL_ERROR_EINVAL; // another thread was quicker
+	}
+	{
+		std::lock_guard lock(gone->m);
+		queued = !gone->waiters.empty();
+	}
+	// (destroyed under a thread nobody woke, the title's error: it is left to that thread)
+	if (!queued && !g_cond_places.Give(gone)) {
+		return DestroyedTwice();
+	}
 
 	switch (result) {
 		case 0: return OK;
@@ -3605,10 +3646,12 @@ static int PthreadCondInitNamed(PthreadCond* cond, const PthreadCondattr* attr, 
 		attr = g_pthread_context->GetDefaultCondattr();
 	}
 
-	auto* new_cond = new PthreadCondPrivate {};
-
-	new_cond->name     = (name != nullptr ? name : "");
-	new_cond->clock_id = (*attr)->clock_id;
+	auto* new_cond = g_cond_places.Take();
+	{
+		std::lock_guard lock(new_cond->m);
+		new_cond->name     = (name != nullptr ? name : "");
+		new_cond->clock_id = (*attr)->clock_id;
+	}
 
 	int result = 0;
 
