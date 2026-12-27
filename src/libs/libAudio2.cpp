@@ -872,6 +872,9 @@ int KYTY_SYSV_ABI AudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t bloc
 				audioout2_queue_context_audio(ctx, submission, blocking != 0);
 				return OK;
 			}
+		} else { // (destroyed, by another thread while this one waited too, or never made: no entry of it will ever be free)
+			g_audioout2_state_mutex.Unlock();
+			return AUDIO_OUT2_ERROR_INVALID_PARAM;
 		}
 		g_audioout2_state_mutex.Unlock();
 

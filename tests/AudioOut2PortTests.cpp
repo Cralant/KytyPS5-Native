@@ -715,12 +715,9 @@ void TestQueueLevelResults() {
 	              invalid_param &&
 	          queued == 7 && available == 7,
 	      "a destroyed context answered the level query");
-	// Without the switch a synchronous push to an unknown context waits forever (as before).
-	if (g_push_wait_slot) {
-		Check(AudioOut2::AudioOut2ContextPush(context, 0) == invalid_param &&
-		          AudioOut2::AudioOut2ContextPush(context, 1) == invalid_param,
-		      "a destroyed context accepted a push");
-	}
+	Check(AudioOut2::AudioOut2ContextPush(context, 0) == invalid_param &&
+	          AudioOut2::AudioOut2ContextPush(context, 1) == invalid_param,
+	      "a destroyed context accepted a push");
 }
 
 // KYTY_AUDIO2_PUSH_WAIT_SLOT=1: the answers of a console to rounds of Advance, Push(0) and GetQueueLevel on a queue that does not drain: one entry more than the
