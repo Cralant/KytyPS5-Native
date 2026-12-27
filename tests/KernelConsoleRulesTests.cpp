@@ -9,6 +9,7 @@
 #include "kernel/pthread.h"
 #include "kernel/semaphore.h"
 #include "libs/errno.h"
+#include "loader/symbolDatabase.h"
 
 #include <atomic>
 #include <chrono>
@@ -16,11 +17,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <thread>
 #include <vector>
 
 #include <sys/wait.h>
 #include <unistd.h>
+
+namespace Libs {
+void InitLibKernel_1(Loader::SymbolDatabase* symbols);
+}
 
 namespace {
 
@@ -234,6 +240,137 @@ void HandleChurn() {
 	Check(hits.load() != 0 && misses.load() != 0, "the signals met live and dead handles");
 }
 
+// ---- Time zone ----
+
+struct ZoneRecord {
+	int64_t time;
+	int32_t standard; // seconds east of UTC
+	int32_t daylight; // seconds in force
+};
+struct Minutes {
+	int32_t east;
+	int32_t daylight;
+};
+using UtcToLocal = int(KYTY_SYSV_ABI*)(int64_t utc, int64_t* local, ZoneRecord* record, uint64_t* zone_daylight);
+using LocalToUtc = int(KYTY_SYSV_ABI*)(int64_t local, int64_t isdst, int64_t* utc, ZoneRecord* record, uint64_t* zone_daylight);
+using GetZone    = int(KYTY_SYSV_ABI*)(Minutes* zone);
+
+template <typename Function>
+Function Export(const char* nid) {
+	static Loader::SymbolDatabase* symbols = [] {
+		auto* s = new Loader::SymbolDatabase;
+		Libs::InitLibKernel_1(s);
+		return s;
+	}();
+	const auto* symbol = symbols->FindByNid(nid, Loader::SymbolType::Func);
+	Check(symbol != nullptr, "the export is there");
+	return reinterpret_cast<Function>(symbol->vaddr);
+}
+
+void Zone(const char* tz) {
+	setenv("TZ", tz, 1);
+	tzset();
+}
+
+int64_t Epoch(int year, int month, int day, int hour, int minute) {
+	std::tm tm {};
+	tm.tm_year = year - 1900;
+	tm.tm_mon  = month - 1;
+	tm.tm_mday = day;
+	tm.tm_hour = hour;
+	tm.tm_min  = minute;
+	return timegm(&tm);
+}
+
+constexpr uint64_t kCell = 0xababababababababull; // the last argument is 32 bits wide: the upper half stays
+constexpr uint64_t Cell(uint32_t value) { return (kCell & 0xffffffff00000000ull) | value; }
+
+// A January and a July instant, whatever day it is today. The records are those of a console set to Central European time
+// (PS5 11.60, AnyPS5's kernel-timezone-measured-1160).
+void ZoneBothSeasons() {
+	Zone("CET-1CEST,M3.5.0,M10.5.0/3");
+	const auto to_local = Export<UtcToLocal>("-o5uEDpN+oY");
+	const auto to_utc   = Export<LocalToUtc>("0NTHN1NKONI");
+	struct {
+		int64_t utc;
+		int32_t daylight;
+	} const instants[] = {{1767225600, 0}, {1782864000, 3600}, {1000000000, 3600}};
+	for (const auto& at: instants) {
+		int64_t    local = 0, utc = 0;
+		ZoneRecord record {-1, -1, -1};
+		uint64_t   amount = kCell;
+		Equal(to_local(at.utc, &local, &record, &amount), OK, "to local");
+		Check(local == at.utc + 3600 + at.daylight, "the local time has the daylight saving of its date");
+		Check(record.standard == 3600 && record.daylight == at.daylight, "the record of the date");
+		if (amount != Cell(3600)) {
+			Fail("the zone's daylight amount, 32 bits, in winter as in summer", static_cast<long long>(amount));
+		}
+		record = {-1, -1, -1};
+		amount = kCell;
+		Equal(to_utc(local, at.daylight != 0, &utc, &record, &amount), OK, "to UTC");
+		Check(utc == at.utc, "back to the instant");
+		Check(record.standard == 3600 && record.daylight == at.daylight, "the record is filled to its end");
+		Check(amount == Cell(3600), "the amount again");
+	}
+	Equal(to_local(0, nullptr, nullptr, nullptr), OK, "null outputs, to local");
+	Equal(to_utc(0, 0, nullptr, nullptr, nullptr), OK, "null outputs, to UTC");
+}
+
+// The hour that comes twice goes by tm_isdst, the hour that never comes counts on from before the change.
+void ZoneChangeHours() {
+	Zone("CET-1CEST,M3.5.0,M10.5.0/3");
+	const auto    to_utc = Export<LocalToUtc>("0NTHN1NKONI");
+	const int64_t twice  = Epoch(2026, 10, 25, 2, 30);
+	const int64_t never  = Epoch(2026, 3, 29, 2, 30);
+	int64_t       utc    = 0;
+	ZoneRecord    record {};
+	Equal(to_utc(twice, 1, &utc, &record, nullptr), OK, "twice, daylight saving");
+	Check(utc == Epoch(2026, 10, 25, 0, 30) && record.daylight == 3600, "the first of the two");
+	Equal(to_utc(twice, 0, &utc, &record, nullptr), OK, "twice, standard time");
+	Check(utc == Epoch(2026, 10, 25, 1, 30) && record.daylight == 0, "the second of the two");
+	Equal(to_utc(twice, -1, &utc, &record, nullptr), OK, "twice, not said");
+	Check(utc == Epoch(2026, 10, 25, 0, 30), "the first when the title does not say");
+	Equal(to_utc(never, -1, &utc, &record, nullptr), OK, "never");
+	Check(utc == Epoch(2026, 3, 29, 1, 30), "the offset from before the change");
+}
+
+void ZoneSouthAndNone() {
+	Zone("AEST-10AEDT,M10.1.0,M4.1.0/3");
+	const auto to_local = Export<UtcToLocal>("-o5uEDpN+oY");
+	int64_t    local    = 0;
+	ZoneRecord record {};
+	uint64_t   amount = kCell;
+	Equal(to_local(1767225600, &local, &record, &amount), OK, "January in the south");
+	Check(local == 1767225600 + 39600 && record.standard == 36000 && record.daylight == 3600 && amount == Cell(3600), "summer there");
+	Equal(to_local(1782864000, &local, &record, &amount), OK, "July in the south");
+	Check(local == 1782864000 + 36000 && record.standard == 36000 && record.daylight == 0, "winter there");
+}
+
+void ZoneWithoutDaylight() {
+	Zone("XXX-5:30");
+	const auto to_local = Export<UtcToLocal>("-o5uEDpN+oY");
+	int64_t    local    = 0;
+	ZoneRecord record {};
+	uint64_t   amount = kCell;
+	Equal(to_local(1782864000, &local, &record, &amount), OK, "to local");
+	Check(local == 1782864000 + 19800 && record.standard == 19800 && record.daylight == 0 && amount == Cell(0), "half an hour, no daylight");
+}
+
+// sceKernelGettimezone: minutes east of UTC and the daylight minutes in force (a PS5 on US Eastern answered -300 and 60 in
+// summer, one on Central European time 60 and 0 in winter).
+void ZoneNow() {
+	for (const char* tz: {"CET-1CEST,M3.5.0,M10.5.0/3", "AEST-10AEDT,M10.1.0,M4.1.0/3", "EST5EDT,M3.2.0,M11.1.0"}) {
+		Zone(tz);
+		const std::time_t now = std::time(nullptr);
+		std::tm           tm {};
+		localtime_r(&now, &tm);
+		const int daylight = tm.tm_isdst > 0 ? 60 : 0;
+		Minutes   zone {-1, -1};
+		Equal(Export<GetZone>("kOcnerypnQA")(&zone), OK, "get the zone");
+		Check(zone.east == tm.tm_gmtoff / 60 - daylight && zone.daylight == daylight, "minutes east, daylight minutes");
+	}
+}
+
 struct Case {
 	const char* name;
 	void (*run)();
@@ -253,6 +390,11 @@ const Case kCases[] = {
     {"flag_set_against_delete_fastpath", FlagSetAgainstDelete, "KYTY_SYNC_FASTPATH=1"},
     {"handle_churn", HandleChurn, nullptr},
     {"handle_churn_fastpath", HandleChurn, "KYTY_SYNC_FASTPATH=1"},
+    {"zone_both_seasons", ZoneBothSeasons, nullptr},
+    {"zone_change_hours", ZoneChangeHours, nullptr},
+    {"zone_south", ZoneSouthAndNone, nullptr},
+    {"zone_without_daylight", ZoneWithoutDaylight, nullptr},
+    {"zone_now", ZoneNow, nullptr},
 };
 
 int RunChild(const Case& c) {

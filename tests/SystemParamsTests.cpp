@@ -1,5 +1,8 @@
+#include "libs/hostZone.h"
 #include "libs/systemParams.h"
 
+#include <ctime>
+#include <cstdlib>
 #include <gtest/gtest.h>
 
 // KYTY_SYSPARAM_HOST: the console's date format, time format, time zone and daylight saving from the host's.
@@ -50,20 +53,28 @@ TEST(SystemParamsHost, TimeFormat) {
 }
 
 TEST(SystemParamsHost, ZoneIsStandardTimeInMinutes) {
-	// Europe/Bucharest: winter UTC+2, summer UTC+3 with daylight saving.
-	EXPECT_EQ(Host::ZoneOf(7200, 0).minutes, 120);
-	EXPECT_EQ(Host::ZoneOf(7200, 0).summertime, 0);
-	EXPECT_EQ(Host::ZoneOf(10800, 1).minutes, 120);
-	EXPECT_EQ(Host::ZoneOf(10800, 1).summertime, 1);
-	// Moscow: UTC+3, no daylight saving: the fixed answer of before.
-	EXPECT_EQ(Host::ZoneOf(10800, 0).minutes, 180);
-	// New York, Kolkata, UTC, and an unknown tm_isdst (-1).
-	EXPECT_EQ(Host::ZoneOf(-14400, 1).minutes, -300);
-	EXPECT_EQ(Host::ZoneOf(-18000, 0).minutes, -300);
-	EXPECT_EQ(Host::ZoneOf(19800, 0).minutes, 330);
-	EXPECT_EQ(Host::ZoneOf(0, 0).minutes, 0);
-	EXPECT_EQ(Host::ZoneOf(3600, -1).minutes, 60);
-	EXPECT_EQ(Host::ZoneOf(3600, -1).summertime, 0);
+	const auto zone = [](const char* tz, int64_t utc) {
+		setenv("TZ", tz, 1);
+		tzset();
+		const auto offset = Libs::HostZone::At(utc);
+		return Host::ZoneOf(offset.standard, offset.daylight);
+	};
+	constexpr int64_t WINTER = 1767225600, SUMMER = 1782864000; // 2026-01-01, 2026-07-01
+	const auto        is = [](Host::Zone z, int minutes, int summertime) { return z.minutes == minutes && z.summertime == summertime; };
+	EXPECT_TRUE(is(zone("EET-2EEST,M3.5.0/3,M10.5.0/4", WINTER), 120, 0));
+	EXPECT_TRUE(is(zone("EET-2EEST,M3.5.0/3,M10.5.0/4", SUMMER), 120, 1));
+	// UTC+3 without daylight saving: the fixed answer of before.
+	EXPECT_TRUE(is(zone("MSK-3", SUMMER), 180, 0));
+	EXPECT_TRUE(is(zone("EST5EDT,M3.2.0,M11.1.0", SUMMER), -300, 1));
+	EXPECT_TRUE(is(zone("EST5EDT,M3.2.0,M11.1.0", WINTER), -300, 0));
+	EXPECT_TRUE(is(zone("IST-5:30", SUMMER), 330, 0));
+	EXPECT_TRUE(is(zone("UTC0", SUMMER), 0, 0));
+	// Half an hour of daylight saving, in the southern summer (Lord Howe Island).
+	EXPECT_TRUE(is(zone("LHST-10:30LHDT-11,M10.1.0,M4.1.0", WINTER), 630, 1));
+	EXPECT_TRUE(is(zone("LHST-10:30LHDT-11,M10.1.0,M4.1.0", SUMMER), 630, 0));
+	// A winter time that is the exception counts as standard time as a whole (Dublin's rule).
+	EXPECT_TRUE(is(zone("IST-1GMT0,M10.5.0,M3.5.0/1", WINTER), 0, 0));
+	EXPECT_TRUE(is(zone("IST-1GMT0,M10.5.0,M3.5.0/1", SUMMER), 60, 0));
 }
 
 TEST(SystemParamsHost, TimeLocalePrecedence) {

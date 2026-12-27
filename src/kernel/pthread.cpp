@@ -15,6 +15,7 @@
 #include "common/timer.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
+#include "libs/hostZone.h"
 #include "libs/libs.h"
 #include "loader/runtimeLinker.h"
 
@@ -1867,22 +1868,6 @@ static void PthreadAttrDbgPrint(const PthreadAttr* src) {
 	     "\tstack_size    = %" PRIu64 "\n",
 	     mask, state, guard_size, inherit_sched, param.sched_priority, policy, solosched,
 	     reinterpret_cast<uint64_t>(stack_addr), static_cast<uint64_t>(stack_size));
-}
-
-static constexpr int32_t DST_NONE = 0;
-static constexpr int32_t DST_MET  = 4;
-
-static int32_t GetDstSeconds() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	TIME_ZONE_INFORMATION tzi {};
-	const DWORD           result = GetTimeZoneInformation(&tzi);
-	return (result == TIME_ZONE_ID_DAYLIGHT ? -tzi.DaylightBias * 60 : 0);
-#else
-	const std::time_t now = std::time(nullptr);
-	std::tm           local_tm {};
-	localtime_r(&now, &local_tm);
-	return (local_tm.tm_isdst > 0 ? 3600 : 0);
-#endif
 }
 
 static bool GetPosixClockId(KernelClockid clock_id, clockid_t* out) {
@@ -4653,79 +4638,48 @@ int KYTY_SYSV_ABI KernelGettimezone(KernelTimezone* tz) {
 		return KERNEL_ERROR_EFAULT;
 	}
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	TIME_ZONE_INFORMATION tzi {};
-	const DWORD           result = GetTimeZoneInformation(&tzi);
-
-	tz->tz_minuteswest = tzi.Bias;
-	tz->tz_dsttime     = (result == TIME_ZONE_ID_UNKNOWN ? DST_NONE : DST_MET);
-#else
-	const std::time_t now = std::time(nullptr);
-	std::tm           local_tm {};
-	std::tm           utc_tm {};
-	localtime_r(&now, &local_tm);
-	gmtime_r(&now, &utc_tm);
-	const auto local = std::mktime(&local_tm);
-	const auto utc   = std::mktime(&utc_tm);
-
-	tz->tz_minuteswest = static_cast<int32_t>((utc - local) / 60);
-	tz->tz_dsttime     = (local_tm.tm_isdst > 0 ? DST_MET : DST_NONE);
-#endif
+	// Not what BSD's gettimeofday has there: a PS5 (13.40) set to US Eastern answered -300 and 60 in summer.
+	const auto offset = HostZone::At(static_cast<int64_t>(std::time(nullptr)));
+	tz->minutes_east     = offset.standard / 60;
+	tz->daylight_minutes = offset.daylight / 60;
 
 	return OK;
 }
 
-int KYTY_SYSV_ABI KernelConvertLocaltimeToUtc(int64_t  local_time, int64_t /*reserved*/,
-                                              int64_t* utc_time, KernelTimezone* timezone,
-                                              int32_t* dst_seconds) {
+// The two conversions. The record tells the offset at the converted moment, `daylight_amount` what the zone adds in summer
+// whatever the season: a title's own C library takes its _timezone and its daylight hour from them.
+static void WriteZoneRecord(int64_t utc_time, const HostZone::Offset& offset, KernelTimesec* record, uint32_t* daylight_amount) {
+	if (record != nullptr) {
+		*record = {.t = utc_time, .standard_sec = offset.standard, .daylight_sec = offset.daylight};
+	}
+	if (daylight_amount != nullptr) {
+		*daylight_amount = static_cast<uint32_t>(HostZone::DaylightAmount());
+	}
+}
+
+int KYTY_SYSV_ABI KernelConvertLocaltimeToUtc(int64_t local_time, int32_t isdst, int64_t* utc_time,
+                                              KernelTimesec* record, uint32_t* daylight_amount) {
 	// Hot path in Unity's time/date code.
 
-	if (timezone == nullptr) {
-		return KERNEL_ERROR_EINVAL;
-	}
-
-	KernelTimezone local_timezone {};
-	auto           ret = KernelGettimezone(&local_timezone);
-	if (ret != OK) {
-		return ret;
-	}
-
-	const auto dst_sec = GetDstSeconds();
-	*timezone          = local_timezone;
-
+	const auto offset = HostZone::AtLocal(local_time, isdst);
+	const auto utc    = local_time - offset.Total();
 	if (utc_time != nullptr) {
-		*utc_time = local_time + static_cast<int64_t>(local_timezone.tz_minuteswest) * 60 - dst_sec;
+		*utc_time = utc;
 	}
-	if (dst_seconds != nullptr) {
-		*dst_seconds = dst_sec;
-	}
+	WriteZoneRecord(utc, offset, record, daylight_amount);
 
 	return OK;
 }
 
 int KYTY_SYSV_ABI KernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_time,
-                                              KernelTimesec* st, uint64_t* dst_sec) {
+                                              KernelTimesec* record, uint32_t* daylight_amount) {
 	// Hot path in Unity's time/date code.
 
-	KernelTimezone tz {};
-	auto           ret = KernelGettimezone(&tz);
-	if (ret != OK) {
-		return ret;
-	}
-
-	const auto dst  = static_cast<int64_t>(GetDstSeconds());
-	const auto west = static_cast<int64_t>(tz.tz_minuteswest) * 60;
+	const auto offset = HostZone::At(utc_time);
 	if (local_time != nullptr) {
-		*local_time = utc_time - west + dst;
+		*local_time = utc_time + offset.Total();
 	}
-	if (st != nullptr) {
-		st->t        = utc_time;
-		st->west_sec = static_cast<uint32_t>(-west);
-		st->dst_sec  = static_cast<uint32_t>(dst);
-	}
-	if (dst_sec != nullptr) {
-		*dst_sec = static_cast<uint64_t>(dst);
-	}
+	WriteZoneRecord(utc_time, offset, record, daylight_amount);
 
 	return OK;
 }
