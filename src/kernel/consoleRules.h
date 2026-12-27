@@ -22,6 +22,8 @@ enum class ConsoleRule {
 	RwlockTimedHeld,
 	SemaphoreQueueHead,
 	UserEventOrder,
+	BatchRetypeFlexible,
+	UnusedMutexDestroy,
 	Count,
 };
 
@@ -49,9 +51,11 @@ inline bool ConsoleRuleApplies(ConsoleRule rule) {
 	    {"rule-held-rwlock", "[kernel] a held rwlock is destroyed: a console would do it, here it is refused (EBUSY)"},
 	    {"rule-adaptive-trylock", "[kernel] the holder of an adaptive mutex tries it again: a console would answer EINVAL, here it is EBUSY"},
 	    {"rule-rwlock-try", "[kernel] the holder of a rwlock tries it again: a console would answer EBUSY, here a writer reads (0) and a try to write is EDEADLK"},
-	    {"rule-rwlock-timed", "[kernel] the writer of a rwlock waits for it with a timeout: a console would time out, here a writer reads (0) and a write is EDEADLK at once"},
+	    {"rule-rwlock-timed", "[kernel] the holder of a rwlock waits for it with a timeout: a console would time out, here a writer reads (0) and a write is EDEADLK at once"},
 	    {"rule-sema-head", "[kernel] a semaphore serves a waiter behind one that needs more: a console would keep both asleep"},
 	    {"rule-user-order", "[kernel] several user events are set at once: a console would report them in the order they were triggered, here it is the order they were added"},
+	    {"rule-batch-retype", "[kernel] a batch map gives flexible memory a type: a console would refuse it (EOPNOTSUPP), here its protection is taken"},
+	    {"rule-unused-mutex", "[kernel] a static mutex nobody used is destroyed: a console would do it (0), here it is refused (EINVAL)"},
 	};
 	static_assert(sizeof(TEXTS) / sizeof(TEXTS[0]) == static_cast<size_t>(ConsoleRule::Count));
 	static std::atomic<bool> told[static_cast<size_t>(ConsoleRule::Count)] {};
