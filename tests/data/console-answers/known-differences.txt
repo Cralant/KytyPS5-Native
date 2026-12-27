@@ -12,7 +12,6 @@ rtc-format-zone-1440 | G336 | a zone of a whole day is refused there
 
 # ---- User and system service ----
 user-name-is-padded | G345 | the whole buffer is cleared behind the name there
-system-no-event | G345 | the event is cleared although there is none; the console leaves it alone
 dialog-initialize-again | G345 | a second initialize is refused there
 
 # ---- Keyboard ----

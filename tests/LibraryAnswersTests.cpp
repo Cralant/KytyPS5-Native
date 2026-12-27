@@ -6,6 +6,7 @@
 #include "kernel/fileSystem.h"
 #include "libs/controller.h"
 #include "libs/errno.h"
+#include "libs/systemService.h"
 #include "loader/symbolDatabase.h"
 
 #include <gtest/gtest.h>
@@ -416,6 +417,33 @@ TEST_F(LibraryAnswers, ModuleNumbers) {
 		EXPECT_EQ(is_loaded(id), NOT_LOADED) << id;
 		EXPECT_EQ(unload(id), NOT_LOADED) << id;
 	}
+}
+
+// obSCEne's log of a PS5 (12.40): the status fills its 136 bytes, and without an event the event record is left alone.
+TEST_F(LibraryAnswers, SystemStatusAndNoEvent) {
+	Libs::InitSystemService_1(&m_symbols);
+	const auto get_status = Find<int(KYTY_SYSV_ABI*)(void*)>("rPo6tV8D9bM");
+	const auto receive    = Find<int(KYTY_SYSV_ABI*)(void*)>("656LMQSrg6U");
+
+	std::array<uint8_t, 160> status;
+	status.fill(0xa1);
+	EXPECT_EQ(get_status(status.data()), OK);
+	for (size_t i = 0; i < status.size(); i++) {
+		EXPECT_EQ(status[i], i < 136 ? 0 : 0xa1) << i;
+	}
+
+	std::vector<uint8_t> event(8200, 0xa1);
+	EXPECT_EQ(receive(event.data()), static_cast<int>(0x80a10004u));
+	EXPECT_EQ(event, std::vector<uint8_t>(8200, 0xa1));
+
+	Libs::SystemService::NotifyEvent(0x10000001);
+	EXPECT_EQ(receive(event.data()), OK);
+	int32_t type = 0;
+	std::memcpy(&type, event.data(), sizeof(type));
+	EXPECT_EQ(type, 0x10000001);
+	EXPECT_EQ(event[4], 0);
+	EXPECT_EQ(event[8195], 0);
+	EXPECT_EQ(event[8196], 0xa1);
 }
 
 } // namespace

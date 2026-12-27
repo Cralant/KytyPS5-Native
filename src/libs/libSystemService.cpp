@@ -62,8 +62,9 @@ struct SystemServiceStatus {
 	bool    is_system_ui_overlaid      = false;
 	bool    is_in_background_execution = false;
 	bool    is_vr_play_area_overlaid   = false;
-	uint8_t reserved[127]              = {};
+	uint8_t reserved[129]              = {};
 };
+static_assert(sizeof(SystemServiceStatus) == 136); // a console clears all of them
 
 struct SystemServiceEvent {
 	int32_t event_type;
@@ -268,13 +269,11 @@ static int KYTY_SYSV_ABI SystemServiceReceiveEvent(SystemServiceEvent* event) {
 		return SYSTEM_SERVICE_ERROR_PARAMETER;
 	}
 
-	event->event_type = -1;
-	std::memset(event->data, 0, sizeof(event->data));
-
 	std::scoped_lock lock(g_event_mutex);
 	if (g_events.empty()) {
-		return SYSTEM_SERVICE_ERROR_NO_EVENT;
+		return SYSTEM_SERVICE_ERROR_NO_EVENT; // and the record stays as it is
 	}
+	std::memset(event->data, 0, sizeof(event->data));
 	event->event_type = g_events.front();
 	g_events.pop_front();
 	LOGF("\t SystemService event = 0x%08x\n", static_cast<uint32_t>(event->event_type));
