@@ -136,7 +136,7 @@ struct State {
 	struct {
 		float    motors[2] {};
 		uint64_t motors_until[2] {}; // ms; a pad's rumble ends by itself too when a title never ends it
-		float    sound[2] {};
+		HandTouch sound[2];
 		uint64_t sound_until = 0; // ms
 	} shake;
 	// GPU thread: the reading the next picture was drawn for (OpenXrPictureHead).
@@ -145,6 +145,7 @@ struct State {
 
 	// With KYTY_VR_LINK the headset is on another machine and `thread` is LinkMain; `running` holds while an app is there.
 	std::unique_ptr<Link::Host> link;
+	std::atomic_bool            shaken {false}; // a new piece of haptic sound
 	std::atomic_bool            link_open {false};
 	std::condition_variable     queued; // a new `latest` or `wanted`, under `mutex`
 	bool                        blank = false; // tell the app to show nothing, under `mutex`
@@ -754,17 +755,20 @@ void GotState(const Link::State& s) {
 	(void)CombineEyes(left, right, o.eye_offset_m * 2.0f, g.optics);
 }
 
-// How the controllers shake now, in 16 steps, so that nearby values are not sent.
+// How the controllers shake now, in steps, so that nearby values are not sent.
 Link::Vibrate Shake() {
 	const float     strength = Controller::GetSettingScale(Controller::Setting::VibrationIntensity); // (the sound has it in it already)
 	std::lock_guard lock(g.input_mutex);
 	const auto&     k     = g.shake;
 	const uint64_t  now   = NowMs();
-	const auto      side  = [&](int i) {
-        const float v = std::max(now < k.motors_until[i] ? k.motors[i] * strength : 0.0f, now < k.sound_until ? k.sound[i] : 0.0f);
-        return std::round(std::clamp(v, 0.0f, 1.0f) * 16.0f) / 16.0f;
-	};
-	return HeadsetTalksLocked() ? Link::Vibrate {side(0), side(1)} : Link::Vibrate {};
+	Link::Vibrate   v;
+	for (int i = 0; i < 2 && HeadsetTalksLocked(); i++) {
+		const float motor = now < k.motors_until[i] ? std::clamp(k.motors[i] * strength, 0.0f, 1.0f) : 0.0f;
+		const float sound = now < k.sound_until ? k.sound[i].strength : 0.0f;
+		(i == 0 ? v.left : v.right)       = std::round(std::max(motor, sound) * 32.0f) / 32.0f;
+		(i == 0 ? v.left_hz : v.right_hz) = std::round((sound >= motor ? k.sound[i].hz : i == 0 ? 65.0f : 180.0f) / 4.0f) * 4.0f; // (a pad's large motor is slow, its small one fast)
+	}
+	return v;
 }
 
 // Images large enough for what the title shows. Commands recorded before may still write the ones there.
@@ -872,6 +876,47 @@ private:
 	uint64_t                m_left_out = 0;
 };
 
+// Sends how the controllers shake: at each piece of the title's haptic sound (about 190 a second), when its motors change, and twice a second as a
+// sign of life, by which the app sees that the emulator is there.
+class ShakeSender {
+public:
+	ShakeSender(): m_thread([this] { Main(); }) {}
+	~ShakeSender() {
+		m_run    = false;
+		g.shaken = true;
+		g.shaken.notify_all();
+		m_thread.join();
+	}
+	ShakeSender(const ShakeSender&)            = delete;
+	ShakeSender& operator=(const ShakeSender&) = delete;
+	// A look at the motors, which come without a sign of their own.
+	static void Look() {
+		g.shaken = true;
+		g.shaken.notify_one();
+	}
+
+private:
+	void Main() {
+		Link::Vibrate last;
+		uint64_t      last_ms = 0;
+		while (true) {
+			g.shaken.wait(false);
+			g.shaken = false;
+			if (!m_run) {
+				return;
+			}
+			const auto now = Shake();
+			if (std::memcmp(&now, &last, sizeof(now)) != 0 || NowMs() - last_ms > 500) {
+				last    = now;
+				last_ms = NowMs();
+				(void)g.link->SendVibrate(now); // (a lost connection is noticed by the pictures' side)
+			}
+		}
+	}
+	std::atomic_bool m_run {true};
+	std::thread      m_thread; // last: it uses what stands above
+};
+
 // The headset of an app on another machine: its state comes in on a thread of its own, the pictures go out here, always
 // the newest. Between two apps the title sees no headset tracking, as without a runtime.
 void LinkMain() {
@@ -902,8 +947,8 @@ void LinkMain() {
 			sound.emplace();
 		}
 		uint64_t      sent = 0, number = 0;
-		uint64_t      shaken_ms = 0;
-		Link::Vibrate shaken;
+		std::optional<ShakeSender> shake;
+		shake.emplace();
 		float    sum = 0.0f, most = 0.0f;
 		while (there && g.link_open) {
 			bool too_small = false;
@@ -925,14 +970,7 @@ void LinkMain() {
 			if (std::strcmp(hello.name, "test") != 0) { // (a made-up headset's are not kept)
 				KeepLenses();
 			}
-			// At each change, and twice a second as a sign of life: the app stops shaking and looks for the emulator without it.
-			if (const auto shake = Shake(); shake.left != shaken.left || shake.right != shaken.right || NowMs() - shaken_ms > 500) {
-				shaken    = shake;
-				shaken_ms = NowMs();
-				if (!g.link->SendVibrate(shake)) {
-					break;
-				}
-			}
+			ShakeSender::Look();
 			const bool ready = g.link->WaitReceived(number);
 			bool       blank = false;
 			if (ready) {
@@ -985,6 +1023,7 @@ void LinkMain() {
 		}
 		g.link->Hang();
 		sound.reset();
+		shake.reset();
 		listener.join();
 		{
 			std::scoped_lock lock(g.mutex, g.input_mutex);
@@ -1232,11 +1271,15 @@ void OpenXrVibrateHand(int hand, float strength) {
 	g.shake.motors_until[hand] = NowMs() + 65500; // (RUMBLE_DURATION_MS of controller.cpp)
 }
 
-void OpenXrVibrateSound(float left, float right) {
-	std::lock_guard lock(g.input_mutex);
-	g.shake.sound[0]    = left;
-	g.shake.sound[1]    = right;
-	g.shake.sound_until = NowMs() + 60;
+void OpenXrVibrateSound(const HandTouch& left, const HandTouch& right) {
+	{
+		std::lock_guard lock(g.input_mutex);
+		g.shake.sound[0]    = left;
+		g.shake.sound[1]    = right;
+		g.shake.sound_until = NowMs() + 60;
+	}
+	g.shaken = true;
+	g.shaken.notify_one();
 }
 
 static std::atomic_bool g_switched_on {true};

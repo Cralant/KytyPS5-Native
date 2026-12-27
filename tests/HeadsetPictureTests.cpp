@@ -1,6 +1,7 @@
 // What a title gives the headset to show (libs/hmd2Picture.h), and where a flat picture goes in the eyes' image
 // (graphics/presentation/headsetLayout.h). The structures are those PPSA01317 passed (run of 2026-12-27).
 #include "libs/audioMix.h"
+#include "libs/hapticShape.h"
 #include "libs/headsetPad.h"
 #include "graphics/presentation/headsetLayout.h"
 #include "graphics/presentation/vrInput.h"
@@ -302,6 +303,43 @@ void Spread() {
 	CHECK(exact);
 }
 
+// Haptic sound as strength and frequency: tones keep theirs, a knock is felt at once and ends, silence is silence.
+void HapticShape() {
+	const auto play = [](Libs::Haptics::Shaper& s, float hz, float volume, float seconds, double& phase) {
+		Libs::Haptics::Touch t;
+		std::vector<float>   piece(256 * 2);
+		for (int k = 0; k < static_cast<int>(seconds * 48000 / 256); k++) {
+			for (size_t i = 0; i < 256; i++) {
+				phase += 6.283185307 * static_cast<double>(hz) / 48000;
+				piece[i * 2] = volume * static_cast<float>(std::sin(phase));
+			}
+			t = s.Add(piece.data(), 256, 2, 48000);
+		}
+		return t;
+	};
+	for (const float hz: {40.0f, 80.0f, 160.0f, 300.0f}) {
+		Libs::Haptics::Shaper s;
+		double                phase = 0;
+		const auto            t     = play(s, hz, 0.5f, 0.3f, phase);
+		CHECK(std::abs(t.hz / hz - 1.0f) < 0.15f);
+		CHECK(t.strength > 0.2f && t.strength < 0.55f);
+	}
+	Libs::Haptics::Shaper s;
+	double                phase = 0;
+	CHECK(play(s, 100, 0.0f, 0.1f, phase).strength == 0.0f);
+	phase            = 1.5; // near its top: a knock
+	const auto knock = play(s, 60, 0.8f, 0.006f, phase);
+	CHECK(knock.strength > 0.3f);
+	CHECK(play(s, 60, 0.0f, 0.1f, phase).strength < 0.02f); // over within a tenth of a second
+	(void)play(s, 60, 11.0f, 0.05f, phase); // far over full scale: no longer felt after it than any other
+	CHECK(play(s, 60, 0.0f, 0.06f, phase).strength < 0.05f);
+	std::vector<float> standing(4800 * 2, 0.7f);
+	for (int k = 0; k < 10; k++) {
+		(void)s.Add(standing.data(), 4800, 2, 48000);
+	}
+	CHECK(s.Add(standing.data(), 4800, 2, 48000).strength < 0.02f); // an offset is not felt
+}
+
 // What was drawn counts, not what the headset has by now: PPSA01317 keeps the field of view of its start.
 void DrawnFieldOfView() {
 	SceHmd2ReprojectionSettingVr3d layer {};
@@ -379,6 +417,7 @@ int main() {
 	Spread();
 	Mix();
 	DrawnFieldOfView();
+	HapticShape();
 	std::printf(g_failed == 0 ? "headset picture tests passed\n" : "headset picture tests: %d failed\n", g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

@@ -267,7 +267,7 @@ namespace Libs::Vr {
 VrControllerInput OpenXrGetController(int) {
 	return {};
 }
-void OpenXrVibrateSound(float, float) {}
+void OpenXrVibrateSound(const HandTouch&, const HandTouch&) {}
 } // namespace Libs::Vr
 
 #define SDL_GetTicks                Fake::GetTicks

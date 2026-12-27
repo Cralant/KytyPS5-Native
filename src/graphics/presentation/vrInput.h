@@ -182,7 +182,10 @@ void OpenXrPictureHead(const std::optional<HeadReading>& head, std::shared_ptr<c
 // Shakes the headset's controllers (0 to 1, left and right). Motors: as a title set them, until it sets them again. Sound: what
 // a title plays on a pad's actuators, for the next moment only.
 void OpenXrVibrateHand(int hand, float strength); // 0 left, 1 right
-void OpenXrVibrateSound(float left, float right);
+struct HandTouch {
+	float strength = 0.0f, hz = 0.0f;
+};
+void OpenXrVibrateSound(const HandTouch& left, const HandTouch& right); // a title's haptic sound, piece by piece (libs/hapticShape.h)
 
 } // namespace Libs::Vr
 

@@ -9,11 +9,16 @@
 // jumps every 0.4 s, then while it circles once a second.
 // --drive: with --no-headset, made-up controllers that drive: throttle on the right trigger as soon as there is a 3D picture.
 // --off <from>,<to>: with --no-headset, seconds after the first 3D picture between which the headset is off the head.
+// --feel <folder>: no emulator: four short questions on a screen in the headset about what the controllers in the hands can make felt: whether the
+// frequency matters, the weakest hum and the weakest knock that is felt, and which of two ways to play an engine is the better one. The answers go
+// to the log. The folder holds the pages as page1.rgba to page5.rgba, 1600 x 900.
 // --lens <out>,<in>,<up>,<down>,<half the eye distance in mm>, several times: with --no-headset, the made-up headset's lenses, each for 8 s after
 // the first 3D picture, the head still and the wheel straight; with --dump a picture of each goes to <file>-1.bmp and so on, to measure what a title does with them.
 // --record: up to 2400 3D pictures at a quarter of their size, grey, each behind its Picture header, to compare what a
 // title drew with the head pose it goes with.
 #include "headsetLink.h"
+#include "handDrive.h"
+#include "../../src/libs/hapticShape.h"
 
 #include "volk.h"
 #include "pyrowave.h"
@@ -223,12 +228,34 @@ struct Wire {
 	bool             fresh  = false;
 	uint32_t         missed = 0;
 	std::atomic_bool up {false};
-	std::atomic<float> shake_left {0}, shake_right {0}; // how the controllers shake now
+	struct Shake {
+		float strength = 0, hz = 0;
+	};
+	std::mutex shake_mutex; // the three below
+	Shake      shake_now[2], shake_most[2]; // how the controllers shake; the strongest since the last look: a knock may be over before a picture is due
+	double     shake_since = 0; // the emulator says it at least twice a second
 	std::atomic<uint32_t> shakes {0};
-	std::atomic<double> shake_at {0}; // the emulator says it at least twice a second
 	std::thread      thread;
 	Speaker          speaker; // the wire's thread, but for its figures
 
+	void TakeShake(const Link::Vibrate& v) {
+		const Shake     hands[2] {{v.left, v.left_hz}, {v.right, v.right_hz}};
+		std::lock_guard lock(shake_mutex);
+		for (int i = 0; i < 2; i++) {
+			shakes += hands[i].strength != shake_now[i].strength || hands[i].hz != shake_now[i].hz ? 1 : 0;
+			shake_now[i] = hands[i];
+			if (hands[i].strength >= shake_most[i].strength) { shake_most[i] = hands[i]; }
+		}
+		shake_since = Now();
+	}
+	void LookAtShake(Shake (&out)[2]) {
+		std::lock_guard lock(shake_mutex);
+		const bool      alive = Now() - shake_since < 2000;
+		for (int i = 0; i < 2; i++) {
+			out[i]        = alive ? shake_most[i] : Shake {};
+			shake_most[i] = shake_now[i];
+		}
+	}
 	bool Send(Link::Kind kind, const void* data, uint32_t size) {
 		std::lock_guard lock(mutex);
 		return SendTo(socket, kind, data, size);
@@ -300,8 +327,7 @@ struct Wire {
 				if (header.magic == Link::MAGIC && header.version == Link::VERSION && header.kind == Link::Kind::Vibrate && header.size == sizeof(Link::Vibrate)) {
 					Link::Vibrate v;
 					if (!Read(s, &v, sizeof(v))) { break; }
-					shakes += v.left != shake_left || v.right != shake_right ? 1 : 0;
-					shake_left = v.left, shake_right = v.right, shake_at = Now();
+					TakeShake(v);
 					continue;
 				}
 				if (header.magic == Link::MAGIC && header.version == Link::VERSION && header.kind == Link::Kind::Sound) {
@@ -342,7 +368,7 @@ struct Wire {
 				latest.info = {};
 				fresh = true;
 			}
-			shake_left = shake_right = 0;
+			TakeShake({});
 			if (up.exchange(false)) { std::printf("connection lost\n"); told = false; }
 			if (!heard && !told) { std::printf("waiting for the emulator at %s:%s\n", host.c_str(), port.c_str()); std::fflush(stdout); told = true; } // (a tunnel takes the call without one)
 			if (g_run) { std::this_thread::sleep_for(std::chrono::milliseconds(300)); }
@@ -796,7 +822,10 @@ struct Figures {
 		if (pictures != 0 || shown != 0) {
 			std::printf("%5.1f pictures/s (%u skipped, %u broken), headset %5.1f/s | ms: encode %.1f, wire %.1f, waiting %.1f, decode %.1f, head to picture %.1f\n",
 			            pictures * 1000 / (now - since), missed, broken, shown * 1000 / (now - since), Mid(encode), Mid(wire), Mid(age), Mid(decode), Mid(loop));
-			if (const auto n = wire_.shakes.exchange(0); n != 0) { std::printf("      controllers shake: %u changes, now %.2f left %.2f right\n", n, wire_.shake_left.load(), wire_.shake_right.load()); }
+			if (const auto n = wire_.shakes.exchange(0); n != 0) {
+				std::lock_guard lock(wire_.shake_mutex);
+				std::printf("      controllers shake: %u changes, now %.2f at %.0f Hz left, %.2f at %.0f Hz right\n", n, wire_.shake_now[0].strength, wire_.shake_now[0].hz, wire_.shake_now[1].strength, wire_.shake_now[1].hz);
+			}
 			if (seen != 0) { std::printf("      eyes seen %3u %%, looking %+.0f to %+.0f degrees sideways, %+.0f to %+.0f up\n", seen * 100 / states, gaze[0], gaze[1], gaze[2], gaze[3]); }
 			else { std::printf("      eyes not seen: the title's sharp part stays in the middle\n"); }
 			if (!across.empty()) { std::printf("      detail where you look: %.0f %% of the title's finest sideways, %.0f %% up and down\n", Mid(across) * 100, Mid(along) * 100); }
@@ -1050,14 +1079,30 @@ struct Headset {
 		}
 	}
 	// Each frame while they shake; a little longer than a frame, so that it does not stutter.
-	void ShakeHands(float left, float right) {
-		for (int i = 0; i < 2; i++) {
-			const float how = i == 0 ? left : right;
-			if (how <= 0 || !focused) { continue; }
-			XrHapticVibration v {XR_TYPE_HAPTIC_VIBRATION, nullptr, 30000000, XR_FREQUENCY_UNSPECIFIED, std::min(how, 1.0f)};
-			XrHapticActionInfo to {XR_TYPE_HAPTIC_ACTION_INFO, nullptr, pads[SHAKE], hand_path[i]};
-			xrApplyHapticFeedback(session, &to, reinterpret_cast<const XrHapticBaseHeader*>(&v));
+	HandDrive drives[2];
+	float     driven[2] {};    // how strong each motor runs, as last sent
+	double    driven_at[2] {}; // and when: a vibration lasts 40 ms and is sent again before it ends
+	// What the title makes felt, in the way these controllers can give it.
+	void DriveHands(const Wire::Shake (&hands)[2]) {
+		const double now = Now();
+		for (int i = 0; i < 2; i++) { const float drive = drives[i].Next(hands[i].strength, now); ShakeHand(i, drive, now, 0, drives[i].run_ms); }
+	}
+	// As it is told, for the feel test.
+	void ShakeHands(const Wire::Shake (&hands)[2]) {
+		for (int i = 0; i < 2; i++) { ShakeHand(i, hands[i].strength, Now(), hands[i].hz); }
+	}
+	void ShakeHand(int i, float strength, double now, float hz = 0, double ms = 40) {
+		if (!focused) { return; }
+		XrHapticActionInfo to {XR_TYPE_HAPTIC_ACTION_INFO, nullptr, pads[SHAKE], hand_path[i]};
+		if (strength <= 0) {
+			if (driven[i] > 0) { xrStopHapticFeedback(session, &to); }
+			driven[i] = 0;
+			return;
 		}
+		if (std::abs(strength - driven[i]) < 0.04f && now - driven_at[i] < 24) { return; }
+		driven[i] = strength, driven_at[i] = now;
+		XrHapticVibration v {XR_TYPE_HAPTIC_VIBRATION, nullptr, static_cast<XrDuration>(ms * 1e6), hz > 0 ? hz : XR_FREQUENCY_UNSPECIFIED, std::min(strength, 1.0f)};
+		xrApplyHapticFeedback(session, &to, reinterpret_cast<const XrHapticBaseHeader*>(&v));
 	}
 	void MakeSwapchain(Chain& chain, uint32_t w, uint32_t h, uint32_t layers) const {
 		if (chain.width == w && chain.height == h) { return; }
@@ -1211,6 +1256,151 @@ struct Headset {
 	}
 };
 
+// ---- The feel test (--feel)
+
+struct FeelTest {
+	static constexpr uint32_t W = 1600, H = 900;
+	const Gpu&  gpu;
+	Headset&    headset;
+	std::string folder;
+	Link::State state, before; // the controllers now and a picture ago
+	double      phase = 0;
+	VkBuffer       buffer = VK_NULL_HANDLE;
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	uint8_t*       pixels = nullptr;
+
+	void MakeBuffer() {
+		VkBufferCreateInfo bi {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		bi.size  = VkDeviceSize(W) * H * 4;
+		bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		Vk(vkCreateBuffer(gpu.device, &bi, nullptr, &buffer), "vkCreateBuffer");
+		VkMemoryRequirements r;
+		vkGetBufferMemoryRequirements(gpu.device, buffer, &r);
+		VkMemoryAllocateInfo a {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, r.size, gpu.Memory(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+		Vk(vkAllocateMemory(gpu.device, &a, nullptr, &memory), "vkAllocateMemory");
+		Vk(vkBindBufferMemory(gpu.device, buffer, memory, 0), "vkBindBufferMemory");
+		Vk(vkMapMemory(gpu.device, memory, 0, bi.size, 0, reinterpret_cast<void**>(&pixels)), "vkMapMemory");
+	}
+	void Page(int n) {
+		if (buffer == VK_NULL_HANDLE) { MakeBuffer(); }
+		const std::string name = folder + "/page" + std::to_string(n) + ".rgba";
+		FILE*             f    = std::fopen(name.c_str(), "rb");
+		if (f == nullptr || std::fread(pixels, 1, size_t(W) * H * 4, f) != size_t(W) * H * 4) { Die("no page " + name); }
+		std::fclose(f);
+		auto& chain = headset.flat_chain;
+		headset.MakeSwapchain(chain, W, H, 1);
+		uint32_t i = 0;
+		XrSwapchainImageAcquireInfo ai {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+		XrSwapchainImageWaitInfo    wi {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+		XrSwapchainImageReleaseInfo ri {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+		headset.Check(xrAcquireSwapchainImage(chain.handle, &ai, &i), "acquiring an image");
+		headset.Check(xrWaitSwapchainImage(chain.handle, &wi), "waiting for an image");
+		const VkImage to = chain.images[i].image;
+		gpu.Begin();
+		gpu.Barrier(to, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		VkBufferImageCopy c {};
+		c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		c.imageExtent      = {W, H, 1};
+		vkCmdCopyBufferToImage(gpu.cmd, buffer, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+		gpu.Barrier(to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		gpu.Run();
+		headset.Check(xrReleaseSwapchainImage(chain.handle, &ri), "releasing an image");
+	}
+	// One picture of the headset's loop, with what the hands feel. False when it is over.
+	bool Frame(const Wire::Shake& shake) {
+		headset.Events();
+		if (headset.over || !g_run) { return false; }
+		if (!headset.running) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); return true; }
+		XrFrameState     frame {XR_TYPE_FRAME_STATE};
+		XrFrameWaitInfo  fw {XR_TYPE_FRAME_WAIT_INFO};
+		XrFrameBeginInfo fb {XR_TYPE_FRAME_BEGIN_INFO};
+		headset.Check(xrWaitFrame(headset.session, &fw, &frame), "xrWaitFrame");
+		headset.Sit(frame.predictedDisplayTime, headset.Worn(frame.shouldRender == XR_TRUE));
+		before = state;
+		state  = {};
+		headset.Read(frame.predictedDisplayTime, state);
+		headset.ShakeHands({shake, shake});
+		headset.Check(xrBeginFrame(headset.session, &fb), "xrBeginFrame");
+		const auto&            chain = headset.flat_chain;
+		XrCompositionLayerQuad quad {XR_TYPE_COMPOSITION_LAYER_QUAD};
+		quad.space         = headset.seat != XR_NULL_HANDLE ? headset.seat : headset.local;
+		quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+		quad.subImage      = {chain.handle, {{0, 0}, {static_cast<int32_t>(W), static_cast<int32_t>(H)}}, 0};
+		quad.pose          = headset.plane;
+		quad.size          = {2.2f, 2.2f * H / W};
+		const auto*    layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+		XrFrameEndInfo fe {XR_TYPE_FRAME_END_INFO, nullptr, frame.predictedDisplayTime, XR_ENVIRONMENT_BLEND_MODE_OPAQUE, frame.shouldRender == XR_TRUE && chain.handle != XR_NULL_HANDLE ? 1u : 0u, &layer};
+		headset.Check(xrEndFrame(headset.session, &fe), "xrEndFrame");
+		return true;
+	}
+	// Either hand.
+	static bool  Down(const Link::State& s, uint32_t buttons) { return ((s.hands[0].buttons | s.hands[1].buttons) & buttons) != 0; }
+	static float Trigger(const Link::State& s) { return std::max(s.hands[0].trigger, s.hands[1].trigger); }
+	static float Grip(const Link::State& s) { return std::max(s.hands[0].squeeze, s.hands[1].squeeze); }
+	bool         Pulled() const { return Trigger(state) > 0.7f && Trigger(before) <= 0.7f; }
+	bool         Gripped() const { return Grip(state) > 0.7f && Grip(before) <= 0.7f; }
+	float        Stick() const { const float a = state.hands[0].stick_y, b = state.hands[1].stick_y; return std::abs(a) > std::abs(b) ? a : b; }
+	bool         First() const { return Down(state, Link::HAND_A | Link::HAND_X | Link::HAND_DOWN | Link::HAND_LEFT); }
+	bool         Second() const { return Down(state, Link::HAND_B | Link::HAND_Y | Link::HAND_UP | Link::HAND_RIGHT); }
+
+	// The weakest strength that is felt: a hum, or knocks of `length_ms` twice a second.
+	bool Weakest(const char* what, double length_ms) {
+		float  how  = 0.6f;
+		double last = Now();
+		while (true) {
+			const double now = Now();
+			how              = std::clamp(how + (std::abs(Stick()) > 0.2f ? Stick() : 0.0f) * 0.35f * static_cast<float>((now - last) / 1000), 0.0f, 1.0f);
+			last             = now;
+			if (!Frame({length_ms == 0 || std::fmod(now, 500) < length_ms ? how : 0.0f, 0})) { return false; }
+			if (Pulled()) { std::printf("feel: weakest %s felt: %.2f\n", what, how); return true; }
+		}
+	}
+	void Run() {
+		std::printf("feel test: waits for the headset\n");
+		std::fflush(stdout);
+		while (!headset.focused || headset.seat == XR_NULL_HANDLE) { if (!Frame({})) { return; } }
+		Page(1);
+		while (true) { // does the frequency matter
+			if (!Frame({First() || Second() ? 0.6f : 0.0f, First() ? 60.0f : 240.0f})) { return; }
+			if (Pulled() || Gripped()) { std::printf("feel: 60 and 240 Hz: %s\n", Pulled() ? "different" : "the same"); break; }
+		}
+		std::fflush(stdout);
+		Page(2);
+		if (!Weakest("hum", 0)) { return; }
+		Page(3);
+		if (!Weakest("knock of 25 ms", 25)) { return; }
+		std::fflush(stdout);
+		Page(4);
+		const bool            swapped = (static_cast<int64_t>(Now()) & 1) != 0; // not told
+		Libs::Haptics::Shaper shaper;
+		double                made = Now() / 1000;
+		std::vector<float>    piece;
+		while (true) {
+			const double t = Now() / 1000;
+			piece.clear();
+			for (made = std::max(made, t - 0.05); made < t; made += 1.0 / 48000) {
+				const double in = std::fmod(made, 4.0), up = in < 2 ? in / 2 : 2 - in / 2;
+				phase += 6.283185307 * (35 + 150 * up) / 48000;
+				piece.push_back(0.45f * static_cast<float>(std::sin(phase)) + 0.15f * static_cast<float>(std::sin(2 * phase)));
+			}
+			Wire::Shake shake;
+			const bool  a = First(), shaped = a != swapped;
+			double      sum = 0;
+			for (const float v: piece) { sum += static_cast<double>(v) * v; }
+			const auto touch = shaper.Add(piece.data(), piece.size(), 1, 48000);
+			if (a || Second()) { shake = shaped ? Wire::Shake {touch.strength, touch.hz} : Wire::Shake {piece.empty() ? 0.0f : std::min(1.0f, static_cast<float>(std::sqrt(2 * sum / static_cast<double>(piece.size())))), 0}; }
+			if (!Frame(shake)) { return; }
+			if (Pulled() && (a || Second())) { std::printf("feel: engine: %s\n", shaped ? "with the frequency" : "strength alone"); break; }
+			if (Gripped()) { std::printf("feel: engine: no difference\n"); break; }
+		}
+		std::fflush(stdout);
+		Page(5);
+		const double until = Now() + 5000;
+		while (Now() < until) { if (!Frame({})) { return; } }
+		std::printf("feel test: ends\n");
+	}
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1225,6 +1415,7 @@ int main(int argc, char** argv) {
 	uint64_t    taken   = 0;
 	uint32_t    worn    = 0;
 	bool        drive   = false;
+	std::string feel; // --feel
 	double      off_from = -1, off_to = -1, in_3d = 0; // --off
 	std::vector<Link::Optics> lenses; // --lens
 	size_t      lens_dumped = 0;
@@ -1248,6 +1439,7 @@ int main(int argc, char** argv) {
 			lenses.push_back(o);
 		}
 		else if (a == "--record") { record = v; }
+		else if (a == "--feel") { feel = v; }
 		else if (a == "--speaker") { wire.speaker.want = v; }
 		else if (a == "--sound") { wire.speaker.file = v; }
 		else if (a == "--seconds") { seconds = std::atof(v); }
@@ -1281,6 +1473,12 @@ int main(int argc, char** argv) {
 	wire.hello.picture_bytes  = 1600000; // 768 Mbit/s at 60
 	wire.speaker.silent = no_headset;
 	wire.speaker.Start();
+	if (!feel.empty() && !no_headset) {
+		FeelTest {gpu, headset, feel, {}, {}}.Run();
+		std::fflush(stdout);
+		if (headset.instance != XR_NULL_HANDLE) { xrDestroyInstance(headset.instance); }
+		std::_Exit(0);
+	}
 	std::snprintf(wire.hello.name, sizeof(wire.hello.name), "%s", no_headset ? "test" : headset.name.c_str());
 	std::printf("making %ux%u an eye, %.2f bits for each pixel of the title\n", w, h, bits);
 	Decoder decoder(gpu);
@@ -1401,8 +1599,9 @@ int main(int argc, char** argv) {
 		if (state.worn != worn) { worn = state.worn; std::printf("the headset is %s\n", worn != 0 ? "worn" : "not worn"); }
 		headset.Sit(frame.predictedDisplayTime, worn != 0);
 		headset.Read(frame.predictedDisplayTime, state);
-		const bool shake = Now() - wire.shake_at < 2000;
-		headset.ShakeHands(shake ? wire.shake_left.load() : 0.0f, shake ? wire.shake_right.load() : 0.0f);
+		Wire::Shake shake[2];
+		wire.LookAtShake(shake);
+		headset.DriveHands(shake);
 		figures.Look(state);
 		if (wire.Send(Link::Kind::State, &state, sizeof(state))) { figures.Sent(sequence); }
 		headset.Check(xrBeginFrame(headset.session, &fb), "xrBeginFrame");

@@ -1,4 +1,5 @@
 #include "graphics/presentation/vrInput.h"
+#include "libs/hapticShape.h"
 #include "libs/dualSenseHaptics.h"
 
 #include "common/logging/log.h"
@@ -430,18 +431,30 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 		return 0;
 	}
 	if (!stream->speaker && controller == Controller::GetActiveControllerId() && Controller::HeadsetPadsInUse()) {
-		// The headset's controllers have motors, no actuators for sound: they get how loud it is.
-		double sum[2] = {};
+		// The headset's controllers take vibrations of a strength and a frequency, no sound: each piece of it becomes one a hand.
+		static Haptics::Shaper shapers[2];
+		static std::vector<float> piece;
+		piece.resize(static_cast<size_t>(frames) * 2);
 		for (uint32_t frame = 0; frame < frames; frame++) {
 			for (uint32_t ch = 0; ch < 2; ch++) {
-				const auto  src_ch = channels == 1 ? 0 : ch;
-				const auto  index  = (static_cast<size_t>(first_frame) + frame) * channels + src_ch;
-				const float value  = (is_float ? static_cast<const float*>(data)[index] : static_cast<const int16_t*>(data)[index] / 32768.0f) *
-				                     (volume[src_ch] / 32768.0f) * gain * (gains != nullptr ? gains[src_ch] : 1.0f);
-				sum[ch] += static_cast<double>(value) * value;
+				const auto src_ch = channels == 1 ? 0 : ch;
+				const auto index  = (static_cast<size_t>(first_frame) + frame) * channels + src_ch;
+				piece[static_cast<size_t>(frame) * 2 + ch] = (is_float ? static_cast<const float*>(data)[index] : static_cast<const int16_t*>(data)[index] / 32768.0f) *
+				                                            (volume[src_ch] / 32768.0f) * gain * (gains != nullptr ? gains[src_ch] : 1.0f);
 			}
 		}
-		Vr::OpenXrVibrateSound(static_cast<float>(std::sqrt(2.0 * sum[0] / frames)), static_cast<float>(std::sqrt(2.0 * sum[1] / frames)));
+		// KYTY_VR_HAPTICS_DUMP=<file>: the haptic sound as it came, 32 bit float stereo (test).
+		static FILE* const dump = [] {
+			const char* path = SDL_getenv("KYTY_VR_HAPTICS_DUMP");
+			return path != nullptr && path[0] != '\0' ? std::fopen(path, "wb") : nullptr;
+		}();
+		if (dump != nullptr) {
+			(void)std::fwrite(piece.data(), sizeof(float), piece.size(), dump);
+			(void)std::fflush(dump);
+		}
+		const auto left  = shapers[0].Add(piece.data(), frames, 2, static_cast<float>(stream->freq));
+		const auto right = shapers[1].Add(piece.data() + 1, frames, 2, static_cast<float>(stream->freq));
+		Vr::OpenXrVibrateSound({left.strength, left.hz}, {right.strength, right.hz});
 		gain = 0.0f; // the machine's own pad lies on the table: it gets silence, and the title its usual pace
 	}
 	const bool is_dualsense = IsDualSenseId(controller);

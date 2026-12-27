@@ -12,7 +12,7 @@
 namespace Libs::Vr::Link {
 
 inline constexpr uint32_t MAGIC        = 0x4c56594bu; // "KYVL"
-inline constexpr uint16_t VERSION      = 6;
+inline constexpr uint16_t VERSION      = 7;
 inline constexpr uint32_t MAX_MESSAGE  = 32u * 1024u * 1024u;
 inline constexpr uint32_t MAX_EYE_SIZE = 4096; // of a texture for one eye, and of its tables
 inline constexpr uint16_t DEFAULT_PORT = 5290;
@@ -55,9 +55,11 @@ struct Hand {
 };
 static_assert(sizeof(Hand) == 56);
 
-// Emulator to app, at each change: how strongly the controllers shake from now on, 0 to 1, until the next one.
+// Emulator to app, at each change and at least twice a second: how strongly the controllers shake from now on, 0 to 1, and how fast (0: as the
+// controller likes), until the next one.
 struct Vibrate {
 	float left = 0.0f, right = 0.0f;
+	float left_hz = 0.0f, right_hz = 0.0f;
 };
 
 // Emulator to app, while the headset is worn: what the emulator's machine would play. `frames` stereo samples follow, 16
