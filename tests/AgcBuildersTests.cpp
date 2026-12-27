@@ -259,6 +259,22 @@ void TestCbMemSemaphore() {
 	Words(b, {0xc0023900u, 0x10001238u, 0x56u, 0x40110000u}, "CbMemSemaphore");
 }
 
+// NOT CONFIRMED on a console (G348): pins what ours writes.
+void TestMemSemaphore() {
+	const auto* address = At(0x561000123cull);
+	Buffer      dcb, acb, wait, signal;
+	(void)Gen5::AgcDcbMemSemaphore(dcb(), address, 1, 1, 2);
+	(void)Gen5::AgcAcbMemSemaphore(acb(), address, 1, 1, 2);
+	Words(dcb, {0xc0027900u, 0x342u, 0xc9020056u, 0x1000123cu, 0xc0023900u, 0x10001238u, 0x56u, 0x40110000u}, "another operation in a DCB");
+	Words(acb, {0xc0027900u, 0x342u, 0xc9020056u, 0x1000123cu, 0xc0023900u, 0x10001238u, 0x56u, 0x40110000u}, "another operation in an ACB");
+	(void)Gen5::AgcDcbMemSemaphore(wait(), At(0x1000u), 0, 0, 7);
+	(void)Gen5::AgcDcbMemSemaphore(signal(), At(0x1000u), 0, 1, 6);
+	Words(wait, {0xc0027900u, 0x342u, 0xc9020000u, 0x1000u, 0xc0023900u, 0x1000u, 0u, 0xe0000000u, 0xc0017904u, 0x342u, 0xc9000000u}, "a wait");
+	Check(signal.Used() == 11u && signal.mem[2] == 0xc9010000u && signal.mem[7] == 0xc0023900u, "a signal");
+	Check(Gen5::AgcIsInternalDataPacket(wait.mem[0], &wait.mem[1]) && Gen5::AgcIsInternalDataPacket(signal.mem[0], &signal.mem[1]),
+	      "the begin marker is known as one");
+}
+
 // An ACB's wait carries its marker without header bit 2, a DCB's with it (a PS5 12.40, obSCEne's 166-agc/acb-wait-reg-mem and
 // dcb-wait-reg-mem); the patch calls refused the ACB's.
 void TestPatchAcbWait() {
@@ -319,6 +335,7 @@ int main() {
 	TestCondExecFields();
 	TestIndexBufferOdd();
 	TestCbMemSemaphore();
+	TestMemSemaphore();
 	TestQueues();
 	TestOnceTable();
 	if (g_failures != 0) {

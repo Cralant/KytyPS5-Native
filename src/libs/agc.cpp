@@ -3724,35 +3724,29 @@ uint32_t* KYTY_SYSV_ABI AgcCbMemSemaphore(CommandBuffer* buf, const volatile voi
 // header bit 2 is assumed to be clear in a DCB too, and another operation to be written with neither.
 static uint32_t* agc_mem_semaphore(CommandBuffer* buf, const volatile void* address, uint8_t mailbox,
                                    uint8_t signal_type, uint8_t op, bool acb) {
-	EXIT_NOT_IMPLEMENTED(op != 6u && op != 7u);
+	const bool signal = (op == 6u);
+	const bool wait   = (op == 7u);
+	auto*      cmd =
+	    buf->AllocateDW(AGC_WAIT_USER_DATA_BEGIN_DW + 4u + (signal || wait ? AGC_INTERNAL_DATA_PACKET_SIZE_DW : 0u));
 
-	auto* cmd =
-	    buf->AllocateDW(AGC_WAIT_USER_DATA_BEGIN_DW + AGC_INTERNAL_DATA_PACKET_SIZE_DW + 4u);
 	if (cmd == nullptr) {
 		return nullptr;
 	}
 
 	const auto address_value = reinterpret_cast<uint64_t>(address);
-	const bool signal        = (op == 6u);
-	// The markers' header bit 2: set in a DCB, clear in an ACB, as libSceAgc writes them.
-	cmd[0] = KYTY_PM4(AGC_WAIT_USER_DATA_BEGIN_DW, Pm4::IT_SET_UCONFIG_REG, acb ? 0u : 1u);
+	cmd[0] = KYTY_PM4(AGC_WAIT_USER_DATA_BEGIN_DW, Pm4::IT_SET_UCONFIG_REG, 0u);
 	cmd[1] = Pm4::SQ_THREAD_TRACE_USERDATA_2;
 	cmd[2] = (signal ? AGC_MEM_SEMAPHORE_SIGNAL_BEGIN_TAG : AGC_MEM_SEMAPHORE_WAIT_BEGIN_TAG) |
 	         static_cast<uint32_t>((address_value >> 32u) & 0xffffu);
 	cmd[3] = static_cast<uint32_t>(address_value);
 
-	// A signal pads with a NOP header where a wait ends with its end marker.
 	auto* semaphore = cmd + AGC_WAIT_USER_DATA_BEGIN_DW;
 	if (signal) {
 		semaphore[0] = KYTY_PM4(AGC_INTERNAL_DATA_PACKET_SIZE_DW, Pm4::IT_NOP, 0u);
 		semaphore += AGC_INTERNAL_DATA_PACKET_SIZE_DW;
 	}
-	semaphore[0] = KYTY_PM4(4, Pm4::IT_MEM_SEMAPHORE, 0u);
-	semaphore[1] = static_cast<uint32_t>(address_value) & ~0x7u;
-	semaphore[2] = static_cast<uint32_t>(address_value >> 32u);
-	semaphore[3] = (static_cast<uint32_t>(op) << 29u) | ((signal_type & 0x1u) << 20u) |
-	               ((mailbox & 0x1u) << 16u);
-	if (!signal) {
+	write_mem_semaphore(semaphore, address_value, mailbox, signal_type, op);
+	if (wait) {
 		const bool was_acb         = g_agc_internal_data_in_acb;
 		g_agc_internal_data_in_acb = acb;
 		write_agc_internal_data_packet(semaphore + 4, AGC_MEM_SEMAPHORE_END_TAG);
