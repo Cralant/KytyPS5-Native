@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <span>
 #include <vector>
 
@@ -301,6 +302,22 @@ void Spread() {
 	CHECK(exact);
 }
 
+// What was drawn counts, not what the headset has by now: PPSA01317 keeps the field of view of its start.
+void DrawnFieldOfView() {
+	SceHmd2ReprojectionSettingVr3d layer {};
+	const float                    drawn[2][4] = {{1.376f, 0.839f, 1.0f, 1.1f}, {0.839f, 1.376f, 1.0f, 1.1f}};
+	std::memcpy(layer.fov, drawn, sizeof(drawn));
+	Libs::Vr::VrOptics o;
+	o.out = 1.68f, o.in = 1.22f, o.top = 1.72f, o.bottom = 1.18f, o.eye_offset_m = 0.035f;
+	const auto headset = o;
+	TakeDrawnFieldOfView(layer, o);
+	CHECK(o.out == 1.376f && o.in == 0.839f && o.top == 1.0f && o.bottom == 1.1f && o.eye_offset_m == 0.035f);
+	o              = headset;
+	layer.fov[0][2] = 0.0f; // nothing there
+	TakeDrawnFieldOfView(layer, o);
+	CHECK(o.out == headset.out && o.top == headset.top);
+}
+
 // The sound for the headset: the output's streams in turn, period after period.
 void Mix() {
 	Libs::Audio::StreamMixer        mixer;
@@ -361,6 +378,7 @@ int main() {
 	Optics();
 	Spread();
 	Mix();
+	DrawnFieldOfView();
 	std::printf(g_failed == 0 ? "headset picture tests passed\n" : "headset picture tests: %d failed\n", g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

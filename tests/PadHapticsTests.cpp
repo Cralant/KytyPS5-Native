@@ -334,6 +334,9 @@ void OpenXrVibrateSound(float, float) {}
 #undef SDL_GetGamepadConnectionState
 
 namespace Libs::Controller {
+bool HeadsetPadsInUse() {
+	return false;
+}
 int GetActiveControllerId() {
 	return active_controller;
 }

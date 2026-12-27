@@ -146,6 +146,10 @@ VrControllerInput OpenXrGetController(int hand) {
 void OpenXrVibrateHand(int hand, float strength) {
 	headset_shake[hand] = strength;
 }
+HeadsetState headset_state = HeadsetState::Absent;
+HeadsetState OpenXrHeadsetState() {
+	return headset_state;
+}
 } // namespace Libs::Vr
 
 namespace Libs::Controller::DualSenseHaptics {
@@ -1492,6 +1496,14 @@ static void HeadsetControllersUnderTheMenu() {
 	right.buttons = Vr::VR_BUTTON_A;
 	Check(HeadsetPadFor(PAD_HANDLE).buttons == PAD_BUTTON_CROSS, "pressed again it counts");
 	Check(!HeadsetPadFor(PAD_HANDLE + 1).connected, "other players' pads are their own");
+	// Vibration goes to what the player holds.
+	Check(!HeadsetPadsInUse(), "not worn: the machine's pad");
+	Vr::headset_state = Vr::HeadsetState::Worn;
+	Check(HeadsetPadsInUse(), "worn: the headset's controllers");
+	g_own_pad_used = g_headset_used + 1;
+	Check(!HeadsetPadsInUse(), "the machine's pad was used after them");
+	g_own_pad_used    = 0;
+	Vr::headset_state = Vr::HeadsetState::Absent;
 	Vr::headset_hands[0] = Vr::headset_hands[1] = {};
 }
 

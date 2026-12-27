@@ -216,6 +216,8 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data);
 // Kyty's menu or a dialog of the system has the pads (`who`: a bit for each). The headset's controllers do not come as events that
 // can be kept from the title: they are read at rest then, and what is still pressed afterwards counts once it has been let go.
 void HoldHeadsetPads(uint32_t who, bool on);
+// Whether player 1 plays with the headset's controllers now and not with a pad of this machine: vibration goes there only.
+[[nodiscard]] bool HeadsetPadsInUse();
 int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num);
 int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param);
 int KYTY_SYSV_ABI PadSetTriggerEffect(int handle, const PadTriggerEffectParam* param);

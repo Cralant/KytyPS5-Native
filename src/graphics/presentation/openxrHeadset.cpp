@@ -40,6 +40,8 @@
 
 namespace Libs::Vr {
 
+void KeepLenses(); // writes them down when they changed
+
 namespace {
 
 using namespace Libs::Graphics;
@@ -920,6 +922,9 @@ void LinkMain() {
 					Audio::Headphones::SetHeadset(worn);
 				}
 			}
+			if (std::strcmp(hello.name, "test") != 0) { // (a made-up headset's are not kept)
+				KeepLenses();
+			}
 			// At each change, and twice a second as a sign of life: the app stops shaking and looks for the emulator without it.
 			if (const auto shake = Shake(); shake.left != shaken.left || shake.right != shaken.right || NowMs() - shaken_ms > 500) {
 				shaken    = shake;
@@ -1305,7 +1310,49 @@ VrGaze OpenXrGetGaze() {
 	return g.gaze;
 }
 
+// The lenses of the headset that was there last. A title may ask for them once, at its start, before an app has connected; what it draws for the
+// wrong ones is shown right, but covers less of the headset's view, or draws what nobody sees.
+static std::string LensesFile() {
+	const char* config = std::getenv("XDG_CONFIG_HOME");
+	const char* home   = std::getenv("HOME");
+	return (config != nullptr && config[0] != '\0' ? std::string(config) : std::string(home != nullptr ? home : ".") + "/.config") + "/KytyPS5-Native/headset-lenses";
+}
+
+static void LoadLenses() {
+	float o[5] = {};
+	if (FILE* f = std::fopen(LensesFile().c_str(), "r")) {
+		const bool all = std::fscanf(f, "%f %f %f %f %f", &o[0], &o[1], &o[2], &o[3], &o[4]) == 5;
+		std::fclose(f);
+		const float left[4] = {o[0], o[1], o[2], o[3]}, right[4] = {o[1], o[0], o[2], o[3]};
+		std::lock_guard lock(g.input_mutex);
+		if (all && g.state_ms == 0 && CombineEyes(left, right, o[4], g.optics)) {
+			std::fprintf(stderr, "headset link: the lenses of the last headset: %.3f out, %.3f in, %.3f up, %.3f down, %.1f mm apart\n", o[0], o[1], o[2], o[3], o[4] * 1000.0f);
+		}
+	}
+}
+
+void KeepLenses() {
+	VrOptics now;
+	{
+		std::lock_guard lock(g.input_mutex);
+		now = g.optics;
+	}
+	static VrOptics kept;
+	if (std::abs(now.out - kept.out) + std::abs(now.in - kept.in) + std::abs(now.top - kept.top) + std::abs(now.bottom - kept.bottom) + std::abs(now.eye_offset_m - kept.eye_offset_m) < 0.0003f) {
+		return;
+	}
+	kept = now;
+	if (FILE* f = std::fopen(LensesFile().c_str(), "w")) {
+		std::fprintf(f, "%.5f %.5f %.5f %.5f %.5f\n", now.out, now.in, now.top, now.bottom, now.eye_offset_m * 2.0f);
+		std::fclose(f);
+	}
+}
+
 VrOptics OpenXrGetOptics() {
+	if (LinkPort() != 0) {
+		static std::once_flag once;
+		std::call_once(once, LoadLenses);
+	}
 	std::lock_guard lock(g.input_mutex);
 	return g.optics;
 }

@@ -9,6 +9,8 @@
 // jumps every 0.4 s, then while it circles once a second.
 // --drive: with --no-headset, made-up controllers that drive: throttle on the right trigger as soon as there is a 3D picture.
 // --off <from>,<to>: with --no-headset, seconds after the first 3D picture between which the headset is off the head.
+// --lens <out>,<in>,<up>,<down>,<half the eye distance in mm>, several times: with --no-headset, the made-up headset's lenses, each for 8 s after
+// the first 3D picture, the head still and the wheel straight; with --dump a picture of each goes to <file>-1.bmp and so on, to measure what a title does with them.
 // --record: up to 2400 3D pictures at a quarter of their size, grey, each behind its Picture header, to compare what a
 // title drew with the head pose it goes with.
 #include "headsetLink.h"
@@ -824,7 +826,9 @@ struct Headset {
 	// player recentres in the headset, the place and direction chosen there.
 	XrSpace     seat          = XR_NULL_HANDLE;
 	bool        recentred     = false, has_presence = false, present = true;
+	XrTime      recentred_at  = 0; // the runtime's time from which the new place holds
 	double      seated_at     = 0, last_worn = 0;
+	float       told_mm       = 0;
 	XrActionSet actions = XR_NULL_HANDLE;
 	XrAction    gaze    = XR_NULL_HANDLE;
 	struct Chain {
@@ -1081,7 +1085,10 @@ struct Headset {
 			if (e.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) { over = true; }
 			if (e.type == XR_TYPE_EVENT_DATA_USER_PRESENCE_CHANGED_EXT) { present = reinterpret_cast<const XrEventDataUserPresenceChangedEXT&>(e).isUserPresent == XR_TRUE; }
 			if (e.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING && seat != XR_NULL_HANDLE && Now() - seated_at > 2000 &&
-			    reinterpret_cast<const XrEventDataReferenceSpaceChangePending&>(e).referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) { recentred = true; }
+			    reinterpret_cast<const XrEventDataReferenceSpaceChangePending&>(e).referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) {
+				recentred    = true;
+				recentred_at = reinterpret_cast<const XrEventDataReferenceSpaceChangePending&>(e).changeTime;
+			}
 			if (e.type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) { continue; }
 			const auto state = reinterpret_cast<const XrEventDataSessionStateChanged&>(e).state;
 			focused          = state == XR_SESSION_STATE_FOCUSED;
@@ -1133,6 +1140,11 @@ struct Headset {
 			s.optics = {std::max(std::tan(-l.angleLeft), std::tan(r.angleRight)), std::max(std::tan(l.angleRight), std::tan(-r.angleLeft)),
 			            std::max(std::tan(l.angleUp), std::tan(r.angleUp)), std::max(std::tan(-l.angleDown), std::tan(-r.angleDown)),
 			            std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)) / 2};
+			const float mm = s.optics.eye_offset_m * 2000;
+			if (std::abs(mm - told_mm) > 0.3f) {
+				told_mm = mm;
+				std::printf("lenses: %.1f mm apart, out %.3f in %.3f up %.3f down %.3f\n", mm, s.optics.out, s.optics.in, s.optics.top, s.optics.bottom);
+			}
 		}
 	}
 	// The decoder's picture into the next image of the swapchain. Records into gpu.cmd and runs it.
@@ -1173,7 +1185,7 @@ struct Headset {
 	// Takes the seat when the headset is first worn, and again when the player recentres. Only the direction and the place
 	// count, never a tilt.
 	void Sit(XrTime time, bool worn) {
-		if ((seat != XR_NULL_HANDLE && !recentred) || !worn) { return; }
+		if ((seat != XR_NULL_HANDLE && (!recentred || time < recentred_at)) || !worn) { return; }
 		const XrSpace room = stage != XR_NULL_HANDLE ? stage : local;
 		XrPosef       head, chosen {{0, 0, 0, 1}, {0, 0, 0}};
 		if (!Locate(view, room, time, XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT, head)) { return; }
@@ -1214,6 +1226,8 @@ int main(int argc, char** argv) {
 	uint32_t    worn    = 0;
 	bool        drive   = false;
 	double      off_from = -1, off_to = -1, in_3d = 0; // --off
+	std::vector<Link::Optics> lenses; // --lens
+	size_t      lens_dumped = 0;
 	for (int i = 1; i < argc; i++) {
 		const std::string a = argv[i];
 		const char*       v = i + 1 < argc ? argv[i + 1] : "";
@@ -1227,6 +1241,12 @@ int main(int argc, char** argv) {
 		else if (a == "--bits") { bits = std::atof(v); }
 		else if (a == "--dump") { dump = v; }
 		else if (a == "--off" && std::sscanf(v, "%lf,%lf", &off_from, &off_to) == 2) {}
+		else if (a == "--lens") {
+			Link::Optics o;
+			if (std::sscanf(v, "%f,%f,%f,%f,%f", &o.out, &o.in, &o.top, &o.bottom, &o.eye_offset_m) != 5) { Die("--lens takes five numbers"); }
+			o.eye_offset_m /= 1000;
+			lenses.push_back(o);
+		}
 		else if (a == "--record") { record = v; }
 		else if (a == "--speaker") { wire.speaker.want = v; }
 		else if (a == "--sound") { wire.speaker.file = v; }
@@ -1319,6 +1339,11 @@ int main(int argc, char** argv) {
 				}
 			}
 			state.optics     = {1.376f, 0.839f, 1.0f, 1.0f, 0.032f};
+			const size_t lens = in_3d != 0 ? static_cast<size_t>((Now() - in_3d) / 8000) : 0;
+			if (!lenses.empty()) {
+				state.head   = {1, {0, 0, 0, 1}, {0, 0, 0}};
+				state.optics = lenses[std::min(lens, lenses.size() - 1)];
+			}
 			state.gaze_valid = 1;
 			figures.Look(state);
 			if (have && shown.flat_width == 0 && in_3d == 0) { in_3d = Now(); }
@@ -1326,7 +1351,7 @@ int main(int argc, char** argv) {
 				for (auto& h: state.hands) { h.connected = 1; h.pose.valid = 1; }
 				if (in_3d != 0) {
 					state.hands[1].trigger = 1.0f;
-					state.hands[0].stick_x = 0.35f * static_cast<float>(std::sin((Now() - in_3d) / 1000.0));
+					state.hands[0].stick_x = !lenses.empty() ? 0.0f : 0.35f * static_cast<float>(std::sin((Now() - in_3d) / 1000.0));
 				}
 			}
 			const double since = in_3d != 0 ? (Now() - in_3d) / 1000 : -1;
@@ -1334,6 +1359,17 @@ int main(int argc, char** argv) {
 			if (state.worn != worn) { worn = state.worn; std::printf("the headset is %s (made up)\n", worn != 0 ? "worn" : "not worn"); }
 			if (wire.Send(Link::Kind::State, &state, sizeof(state))) { figures.Sent(sequence); }
 			take([&] { gpu.Run(); });
+			if (!lenses.empty() && !dump.empty() && have && in.info.flat_width == 0 && lens_dumped < lenses.size() && in_3d != 0 && Now() - in_3d > 8000.0 * static_cast<double>(lens_dumped) + 6500) {
+				const auto& o = in.info.optics;
+				std::printf("lens %zu: the picture says out %.4f in %.4f up %.4f down %.4f, eyes %.1f mm apart\n", lens_dumped + 1, o.out, o.in, o.top, o.bottom, o.eye_offset_m * 2000);
+				decoder.Size(in.info.width, in.info.height, 2 * 3504, 3504);
+				gpu.Begin();
+				const bool ok = decoder.Record(in);
+				gpu.Run();
+				if (ok) { decoder.Dump((dump + "-" + std::to_string(lens_dumped + 1) + ".bmp").c_str()); }
+				lens_dumped++;
+				std::fflush(stdout);
+			}
 			if (have && !record.empty() && in.info.number != taken && in.info.flat_width == 0 && records < 2400) {
 				taken = in.info.number;
 				decoder.Record(in.info, recorded);
@@ -1411,7 +1447,7 @@ int main(int argc, char** argv) {
 			std::printf("wrote %u pictures to %s\n", records, record.c_str());
 		}
 	}
-	if (!dump.empty() && have) { decoder.Dump(dump.c_str()); }
+	if (!dump.empty() && lenses.empty() && have) { decoder.Dump(dump.c_str()); }
 	g_run = false;
 	wire.Stop();
 	wire.speaker.Keep();

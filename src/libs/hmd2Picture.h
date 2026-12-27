@@ -51,10 +51,13 @@ struct SceHmd2ReprojectionSettingVr3d {
 		uint32_t textures[2][8]; // columns, rows
 		uint32_t reserved[8];
 	} spread[2]; // left, right
-	uint32_t reserved[34];
+	uint32_t reserved1[12];
+	float    fov[2][4]; // left eye, right eye: tangents of what was drawn, to the left, right, and (as it seems) up and down
+	uint32_t reserved2[14];
 	uint32_t foveated; // 1 with `spread`
 };
 static_assert(offsetof(SceHmd2ReprojectionSettingVr3d, spread) == 0x58);
+static_assert(offsetof(SceHmd2ReprojectionSettingVr3d, fov) == 0x148);
 static_assert(offsetof(SceHmd2ReprojectionSettingVr3d, foveated) == 0x1a0);
 
 // Where the tables of `spread` lie in the title's memory: for the left and the right eye the columns' and the rows'.
@@ -81,6 +84,25 @@ struct ReprojectionPicture {
 	std::shared_ptr<const SpreadTables>    spread;           // read from it when the picture flips; null: the textures are taken as evenly spaced
 	std::optional<Vr::HeadReading>         head;             // what it was drawn for, when the title asked for this flip
 };
+
+// The field of view a layer says it was drawn for, over the optics the title was given; those stay where it says none that can be. PPSA01317
+// reads the headset's field of view once, at its start, and draws for that whatever headset comes later; the eyes' distance it follows.
+inline void TakeDrawnFieldOfView(const SceHmd2ReprojectionSettingVr3d& layer, Vr::VrOptics& optics) {
+	const auto& l = layer.fov[0];
+	const auto& r = layer.fov[1];
+	const auto  near = [](float a, float b) { return std::abs(a - b) < 0.001f; };
+	for (const float v: {l[0], l[1], l[2], l[3]}) {
+		if (!(v > 0.2f && v < 4.0f)) {
+			return;
+		}
+	}
+	if (near(l[0], r[1]) && near(l[1], r[0]) && near(l[2], r[2]) && near(l[3], r[3])) { // (the eyes mirror each other: VrOptics can say no more)
+		optics.out    = l[0];
+		optics.in     = l[1];
+		optics.top    = l[2];
+		optics.bottom = l[3];
+	}
+}
 
 // `textures` points to the layer's descriptors. False, with the reason, for what cannot be shown.
 [[nodiscard]] inline bool ReadReprojectionPicture(uint32_t layer_type, const void* textures, ReprojectionPicture& out,

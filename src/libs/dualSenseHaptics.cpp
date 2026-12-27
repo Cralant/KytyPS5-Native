@@ -429,7 +429,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 	if (frames == 0) {
 		return 0;
 	}
-	if (!stream->speaker && controller == Controller::GetActiveControllerId() && (Vr::OpenXrGetController(0).connected || Vr::OpenXrGetController(1).connected)) {
+	if (!stream->speaker && controller == Controller::GetActiveControllerId() && Controller::HeadsetPadsInUse()) {
 		// The headset's controllers have motors, no actuators for sound: they get how loud it is.
 		double sum[2] = {};
 		for (uint32_t frame = 0; frame < frames; frame++) {
@@ -442,6 +442,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 			}
 		}
 		Vr::OpenXrVibrateSound(static_cast<float>(std::sqrt(2.0 * sum[0] / frames)), static_cast<float>(std::sqrt(2.0 * sum[1] / frames)));
+		gain = 0.0f; // the machine's own pad lies on the table: it gets silence, and the title its usual pace
 	}
 	const bool is_dualsense = IsDualSenseId(controller);
 	// The DualSense backend drives one pad, player 1's. Another player's DualSense gets no haptic audio (a vibration port

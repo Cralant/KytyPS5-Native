@@ -513,6 +513,19 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParamWithBuffer(int32_t index, i
 		}
 	}
 	picture.head = g_heads.Find(flip_arg);
+	if (picture.count == 2 && picture.head) {
+		SceHmd2ReprojectionSettingVr3d layer {};
+		std::memcpy(&layer, param->settings, sizeof(layer));
+		auto&      drawn = picture.head->optics;
+		const auto given = drawn;
+		TakeDrawnFieldOfView(layer, drawn);
+		static std::atomic<uint32_t> told {0}; // (the width, as a mark of a change)
+		const auto                   mark = static_cast<uint32_t>((drawn.out + drawn.in) * 1000.0f) << 16u | static_cast<uint32_t>((given.out + given.in) * 1000.0f);
+		if (told.exchange(mark) != mark) {
+			std::fprintf(stderr, "Hmd2: the title draws for %.3f out, %.3f in, %.3f up, %.3f down; the headset has %.3f, %.3f, %.3f, %.3f; eyes %.1f mm apart\n", drawn.out, drawn.in,
+			             drawn.top, drawn.bottom, given.out, given.in, given.top, given.bottom, given.eye_offset_m * 2000.0f);
+		}
+	}
 	if (picture.count == 2) {
 		g_stereo_seen = true;
 		if (!picture.head) {
