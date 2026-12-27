@@ -22,6 +22,7 @@
 namespace Libs {
 void InitPad_1(Loader::SymbolDatabase* symbols);
 void InitSystemService_1(Loader::SymbolDatabase* symbols);
+void InitWebBrowserDialog_1(Loader::SymbolDatabase* symbols);
 namespace LibNetCtl {
 void InitNet_1_NetCtl(Loader::SymbolDatabase* symbols);
 } // namespace LibNetCtl
@@ -204,6 +205,20 @@ TEST_F(LibraryAnswers, NoPushContextWithoutPsn) {
 	EXPECT_LT(create(1001, id.data()), 0);
 	EXPECT_EQ(id, untouched);
 	EXPECT_LT(create(1001, nullptr), 0);
+}
+
+TEST_F(LibraryAnswers, NoWebBrowser) {
+	Libs::InitWebBrowserDialog_1(&m_symbols);
+	const auto open     = Find<int(KYTY_SYSV_ABI*)(const void*)>("FraP7debcdg");
+	const auto open_for = Find<int(KYTY_SYSV_ABI*)(const void*, const void*)>("O7dIZQrwVFY");
+	const auto status   = Find<int(KYTY_SYSV_ABI*)()>("h1dR-t5ISgg");
+	ASSERT_NE(open, nullptr);
+	ASSERT_NE(open_for, nullptr);
+
+	const std::array<uint8_t, 256> param {};
+	EXPECT_LT(open(param.data()), 0);
+	EXPECT_LT(open_for(param.data(), param.data()), 0);
+	EXPECT_NE(status(), 2); // not running
 }
 
 } // namespace
