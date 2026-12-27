@@ -1746,10 +1746,11 @@ bool RareOps() {
 	return on;
 }
 
-// Packets of the kernel and of queue management (KIQ), which a title never writes and which reprogram the CP, the VM
-// or the queues: ME_INITIALIZE, PREAMBLE_CNTL, INTERRUPT, GEN_PDEPTE, INDIRECT_BUFFER_PASID, PRIME_UTCL2,
-// LOAD_CONFIG_REG, SET_CONFIG_REG, SET_QUEUE_REG, INVALIDATE_TLBS, INDIRECT_BUFFER_PRIV, REG_RMW, and 0xA0-0xAF
-// (SET_RESOURCES, MAP_PROCESS, MAP_QUEUES, UNMAP_QUEUES, QUERY_STATUS, RUN_LIST ...).
+// Packets of the kernel and of queue management (KIQ), which reprogram the CP, the VM or the queues: ME_INITIALIZE,
+// PREAMBLE_CNTL, INTERRUPT, GEN_PDEPTE, INDIRECT_BUFFER_PASID, LOAD_CONFIG_REG, SET_QUEUE_REG, INVALIDATE_TLBS,
+// INDIRECT_BUFFER_PRIV, REG_RMW, and 0xA0-0xAF (SET_RESOURCES, MAP_PROCESS, MAP_QUEUES, UNMAP_QUEUES, QUERY_STATUS, RUN_LIST
+// ...). Two of the list a title can write (libSceAgc has builders for them): PRIME_UTCL2, a page-table prefetch the
+// translator leaves out, and SET_CONFIG_REG, which killed the board from an IB.
 bool PrivilegedOp(uint32_t op) {
 	switch (op) {
 		case 0x21u:

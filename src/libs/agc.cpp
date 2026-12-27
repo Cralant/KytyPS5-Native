@@ -2612,6 +2612,20 @@ uint32_t* KYTY_SYSV_ABI AgcDcbResetQueue(CommandBuffer* buf, uint32_t op, uint32
 	return first;
 }
 
+// SET_CONFIG_REG (a PS5 12.40 wrote the same three words, obSCEne's 166-agc/dcb-set-cf-reg). The native path refuses the packet: one from an IB killed the board (nativeSafeForms.cpp).
+uint32_t* KYTY_SYSV_ABI AgcDcbSetCfRegisterDirect(CommandBuffer* buf, ShaderRegister reg) {
+	PRINT_NAME();
+
+	auto* cmd = buf != nullptr ? buf->AllocateDW(3) : nullptr;
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	cmd[0] = KYTY_PM4(3, Pm4::IT_SET_CONFIG_REG, 0u);
+	cmd[1] = reg.offset & 0xffffu;
+	cmd[2] = reg.value;
+	return cmd;
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbSetShRegisterDirect(CommandBuffer* buf, ShaderRegister reg) {
 	PRINT_NAME();
 

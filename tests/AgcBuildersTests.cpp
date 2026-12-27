@@ -145,6 +145,16 @@ void TestInterpolants() {
 	}
 }
 
+// A PS5 12.40 (obSCEne, 166-agc/dcb-set-cf-reg) wrote header, offset and value like this for its own register; the offset field is 16
+// bits wide (Mesa).
+void TestSetCfRegister() {
+	for (const auto& [offset, field, value]: {std::tuple {0x2c4u, 0x2c4u, 0x00c0ffeeu}, std::tuple {0x123456u, 0x3456u, 7u}}) {
+		Buffer b;
+		Check(Gen5::AgcDcbSetCfRegisterDirect(b(), {offset, value}) == b.mem.data(), "SetCfRegisterDirect returns its packet");
+		Words(b, {0xc0016800u, field, value}, "SetCfRegisterDirect");
+	}
+}
+
 // An ACB's wait carries its marker without header bit 2, a DCB's with it (a PS5 12.40, obSCEne's 166-agc/acb-wait-reg-mem and
 // dcb-wait-reg-mem); the patch calls refused the ACB's.
 void TestPatchAcbWait() {
@@ -186,6 +196,7 @@ int main() {
 	unsetenv("KYTY_AGC_WORDS");
 	InitSubsystems();
 	TestInterpolants();
+	TestSetCfRegister();
 	TestPatchAcbWait();
 	TestQueues();
 	if (g_failures != 0) {
