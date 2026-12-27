@@ -893,6 +893,40 @@ class Launch(unittest.TestCase):
             f.write("%s=0\n" % former)
         self.assertEqual(main._flags("")["global"], {new: "0"})
 
+    def test_former_standard_is_dropped_once(self):
+        """The PS5 register row's old "Standard" was a list without align: it must not turn off what the default has on."""
+        settings = settings_file(self)
+        saved = main.ENV_DEFAULT, main.ENV_DIR, main._ids
+        main.ENV_DEFAULT, main.ENV_DIR = os.path.join(self.root, "env-default-s"), os.path.join(self.root, "env-s")
+        main._ids = lambda: (os.getuid(), os.getgid())
+        self.addCleanup(lambda: [setattr(main, k, v) for k, v in zip(("ENV_DEFAULT", "ENV_DIR", "_ids"), saved)])
+        os.makedirs(main.ENV_DIR)
+        key, old = "KYTY_NATIVE_GPU_PS5_REGS", main.FLAG_FORMER_STANDARD["KYTY_NATIVE_GPU_PS5_REGS"]
+        files = {main.ENV_DEFAULT: "%s=%s\n" % (key, old),
+                 os.path.join(main.ENV_DIR, "PPSA00001"): "# mine\n%s=%s  # Standard\nKYTY_A=1\n" % (key, old),
+                 os.path.join(main.ENV_DIR, "PPSA00002"): "%s=hqd\n" % key,
+                 os.path.join(main.ENV_DIR, "PPSA00003"): "KYTYPS5_PIN=%s\n%s=%s\n" % (key, key, old),
+                 os.path.join(main.ENV_DIR, "PPSA00001.bak-mine"): "%s=%s\n" % (key, old)}
+        for path, text in files.items():
+            with open(path, "w") as f:
+                f.write(text)
+        main._drop_former_standards()
+        self.assertFalse(os.path.exists(main.ENV_DEFAULT))
+        self.assertEqual(main._keys_read(os.path.join(main.ENV_DIR, "PPSA00001")), {"KYTY_A": "1"})
+        self.assertEqual(main._keys_read(os.path.join(main.ENV_DIR, "PPSA00002")), {key: "hqd"})  # a list of one's own stays
+        self.assertEqual(main._keys_read(os.path.join(main.ENV_DIR, "PPSA00003"))[key], old)  # and a pinned line
+        self.assertEqual(main._keys_read(os.path.join(main.ENV_DIR, "PPSA00001.bak-mine")), {key: old})  # and a copy
+        kept = [main.ENV_DEFAULT, os.path.join(main.ENV_DIR, "PPSA00001")]
+        for path in kept:  # what was changed is kept as it was, nothing else is
+            with open(path + ".bak-align-default") as f:
+                self.assertEqual(f.read(), files[path])
+        self.assertEqual(sorted(n for n in os.listdir(main.ENV_DIR) if n.endswith(".bak-align-default")), ["PPSA00001.bak-align-default"])
+        self.assertTrue(settings()["former_standards_dropped"])
+        # "Without align" is the same list: chosen from now on, it stays.
+        self.assertTrue(asyncio.run(main.Plugin().set_flag("PPSA00001", key, old))["ok"])
+        main._drop_former_standards()
+        self.assertEqual(main._keys_read(os.path.join(main.ENV_DIR, "PPSA00001"))[key], old)
+
     def test_image_row_with_a_former_name(self):
         """A menu or env file from before 2026-12-23 has the pacing rows under MAKO FG's names (a pin too)."""
         saved = main.MENU_DIR, main.ENV_DIR, main.ENV_DEFAULT, main._ids

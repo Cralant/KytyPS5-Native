@@ -13,6 +13,7 @@
 #include "graphics/native_gpu/nativeBlackbox.h"
 #include "graphics/native_gpu/nativeJobsAhead.h"
 #include "graphics/native_gpu/nativePm4.h"
+#include "graphics/native_gpu/nativePs5Regs.h"
 #include "graphics/native_gpu/nativeRecord.h"
 #include "graphics/native_gpu/nativeScanShadow.h" // KYTY_NATIVE_GPU_SCAN_SHADOW (superkeka's scan beside the translator)
 #include "graphics/native_gpu/nativeStreamFlush.h"
@@ -7922,18 +7923,23 @@ private:
 	//   align     SH_MEM_CONFIG.ALIGNMENT_MODE = DWORD on the game's VMIDs (amdgpu and KFD set UNALIGNED): the hardware then
 	//             rounds a memory access's address down to its element or a dword, whichever is smaller. A buffer
 	//             atomic at an address that is not a multiple of four halts its wave in UNALIGNED mode on the BC-250,
-	//             and here lands on the dword below, as KYTY_NATIVE_GPU_ATOMIC_ALIGN's instructions make it. Not in
-	//             the default: it applies to every access of the VMID, and which mode the PS5 runs is not known.
+	//             and here lands on the dword below, as KYTY_NATIVE_GPU_ATOMIC_ALIGN's instructions make it. A PS5
+	//             (13.40, one compute kernel run inside a title, frankea in AnyPS5 PR 7965) did as this mode does in
+	//             the three cases tried: an atomic at byte 0x0D changed the dword at 0x0C, and two unaligned raw dword
+	//             loads returned the aligned dword. Not measured there: bytes and shorts, loads of two to four dwords,
+	//             64-bit atomics, graphics shaders. This board (tools/bc250-native-probe/sample_adjust_probe.py, loads):
+	//             Linux's mode reads the exact bytes, unlike the PS5 in those two loads; this mode reads the dword below for
+	//             loads of one, two and four dwords, the even address below for shorts, and bytes as they are. The kernel keeps the mode where it can (gemBacking.h,
+	//             KernelKeepsAlignDword), without the helper too.
 	//   hqd       on each active KFD compute queue: TUNNEL_DISPATCH, the PS5 PERSISTENT_STATE bits and
 	//             the GDS resource state (OA and 48 GWS); written while it runs, and KFD's scheduler
 	//             may reload the queue from its MQD on any remap
 	//   golden    the helper's local golden table (/etc/kyty/ps5-golden.conf)
 	// "all" (or 1) is gfx_pipe,accum,kfd_gds. The game's VMIDs are this VM's gfx VMID (reserved at start;
-	// KYTY_NATIVE_GPU_FIXED_VMID=0 or a failed reservation: found by PASID and followed per flip) and, with KFD queues, 8-15. Unset, primary mode writes hqd,kfd_gds,shmem: the compute
-	// queues as the PS5 kernel sets them up (with the OA and GWS their GDS resource state asks for) and its
-	// aperture bases, which FLAT accesses with the PS5's aperture addresses in literals need (BC5 F249); 0
-	// writes nothing. The helper puts every register back when the connection closes (exit or crash).
-	static constexpr uint32_t kPs5GfxPipe = 1u, kPs5Accum = 2u, kPs5KfdGds = 4u, kPs5ShMem = 8u, kPs5Hqd = 16u, kPs5Golden = 32u, kPs5Align = 64u;
+	// KYTY_NATIVE_GPU_FIXED_VMID=0 or a failed reservation: found by PASID and followed per flip) and, with KFD queues, 8-15. Unset, primary mode writes kPs5RegsDefault
+	// (nativePs5Regs.h): the compute queues as the PS5 kernel sets them up (with the OA and GWS their GDS resource
+	// state asks for), its aperture bases, which FLAT accesses with the PS5's aperture addresses in literals need (BC5
+	// F249), and its alignment mode; 0 writes nothing. The helper puts every register back when the connection closes (exit or crash).
 	// Absolute dword offsets (GC segment 0 is 0x1260).
 	static constexpr uint32_t kPs5GfxPipeControl = 0x1260 + 0x100d, kPs5ShMemBases = 0x1260 + 0x10aa, kPs5ShMemConfig = 0x1260 + 0x10ad,
 	                          kPs5UserAccumVmid = 0x1260 + 0x11df, kPs5SpiConfigCntl1 = 0x1260 + 0x11ef,
@@ -7946,40 +7952,28 @@ private:
 
 	void InitPs5Regs() {
 #if KYTY_GEM_BACKING_SUPPORTED
-		const char* v = std::getenv("KYTY_NATIVE_GPU_PS5_REGS");
-		if ((v == nullptr || v[0] == '\0') && EnvOn("KYTY_NATIVE_GPU_PRIMARY")) {
-			v = "hqd,kfd_gds,shmem";
+		std::string    unknown;
+		const uint32_t regs = Ps5RegsWanted(&unknown);
+		if (!unknown.empty()) {
+			std::fprintf(stderr, "native shadow: KYTY_NATIVE_GPU_PS5_REGS: unknown setting '%s'\n", unknown.c_str());
 		}
-		if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
+		if (regs == 0) {
 			return;
 		}
-		uint32_t    regs = 0;
-		std::string list = v;
-		for (size_t pos = 0; pos <= list.size();) {
-			size_t end = list.find(',', pos);
-			end        = end == std::string::npos ? list.size() : end;
-			const std::string name = list.substr(pos, end - pos);
-			pos                    = end + 1;
-			static const std::pair<const char*, uint32_t> kNames[] = {
-			    {"all", kPs5GfxPipe | kPs5Accum | kPs5KfdGds}, {"1", kPs5GfxPipe | kPs5Accum | kPs5KfdGds},
-			    {"gfx_pipe", kPs5GfxPipe}, {"accum", kPs5Accum}, {"kfd_gds", kPs5KfdGds}, {"shmem", kPs5ShMem},
-			    {"hqd", kPs5Hqd}, {"golden", kPs5Golden}, {"align", kPs5Align}};
-			const auto* it = std::find_if(std::begin(kNames), std::end(kNames), [&](const auto& n) { return name == n.first; });
-			if (it != std::end(kNames)) {
-				regs |= it->second;
-			} else if (!name.empty()) {
-				std::fprintf(stderr, "native shadow: KYTY_NATIVE_GPU_PS5_REGS: unknown setting '%s'\n", name.c_str());
-			}
-		}
 		uint32_t probe = 0;
-		if (regs == 0 || !m_ps5_hw.Connect()) {
-			std::fprintf(stderr, "native shadow: KYTY_NATIVE_GPU_PS5_REGS set but %s; no PS5 registers written\n",
-			             regs == 0 ? "no known setting" : "the kyty-lodhw helper is not running");
+		if (!m_ps5_hw.Connect()) {
+			std::fprintf(stderr, "native shadow: the kyty-lodhw helper is not running; no PS5 registers written (KYTY_NATIVE_GPU_PS5_REGS)\n");
+			if ((regs & kPs5Align) != 0) {
+				AlignWithoutHelper("no kyty-lodhw helper");
+			}
 			return;
 		}
 		if (m_ps5_hw.ReadReg(kPs5SpiConfigCntl1, 0, &probe) != 0) {
 			std::fprintf(stderr, "native shadow: the kyty-lodhw helper has no banked register ops (rebuild it); no PS5 registers written\n");
 			m_ps5_hw.Disconnect();
+			if ((regs & kPs5Align) != 0) {
+				AlignWithoutHelper("an outdated kyty-lodhw helper");
+			}
 			return;
 		}
 		std::lock_guard<std::mutex> lock(m_ps5_mutex);
@@ -8013,6 +8007,33 @@ private:
 			});
 		}
 #endif
+	}
+
+	// "align" without a helper that can set it (`helper` says why): a kernel with 0041 keeps DWORD on the reserved gfx VMID and on
+	// the KFD process (KfdAlignDwordWanted) by itself. Otherwise the title runs in Linux's mode, where an unaligned buffer
+	// atomic halts the GPU, and the log says where.
+	void AlignWithoutHelper(const char* helper) {
+		const char* fixed = std::getenv("KYTY_NATIVE_GPU_FIXED_VMID");
+		const char* why   = nullptr;
+		int         err   = 0;
+		uint32_t    vmid  = 0;
+		if (!KernelKeepsAlignDword()) {
+			why = "this kernel cannot keep it itself";
+		} else if (fixed != nullptr && std::strcmp(fixed, "0") == 0) {
+			why = "KYTY_NATIVE_GPU_FIXED_VMID=0";
+		} else if ((err = m_submitter->ReserveGfxVmid()) != 0) {
+			why = "the gfx VMID could not be reserved";
+		} else if ((err = m_submitter->AlignReservedGfxVmid(&vmid)) != 0) {
+			why = "the kernel refused AMDGPU_VM_OP_BC250_ALIGN";
+		}
+		if (why == nullptr) {
+			std::fprintf(stderr, "native shadow: gfx VMID %u alignment mode DWORD, kept by the kernel (AMDGPU_VM_OP_BC250_ALIGN)\n", vmid);
+			return;
+		}
+		std::fprintf(stderr,
+		             "native shadow: WARNING: the PS5's DWORD alignment mode is not set for %s: %s, and %s%s%s. A title with unaligned "
+		             "buffer atomics stalls the GPU like this; install the helper (--install-helper)\n",
+		             KernelKeepsAlignDword() ? "graphics (the compute queues have it from the kernel)" : "graphics and the compute queues", helper, why, err != 0 ? ": " : "", err != 0 ? std::strerror(-err) : "");
 	}
 
 	// The gfx VMIDs (1-7) whose IH LUT entry is `pasid`, as a bit mask; 0 when a read fails.
