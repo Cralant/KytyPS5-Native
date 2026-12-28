@@ -344,6 +344,12 @@ static void PadForget(int id) {
 }
 
 static std::atomic<uint64_t> g_router_revision {0};
+static std::atomic<bool>     g_headset_last {false}; // HeadsetPadsUsedLast
+static void NoteLastPad(bool headset) {
+	if (g_headset_last.load(std::memory_order_relaxed) != headset && g_headset_last.exchange(headset) != headset) {
+		g_router_revision.fetch_add(1, std::memory_order_acq_rel);
+	}
+}
 
 // With PadsJoin only pad `switched_on` may get the place of a player that takes part and has no pad: one that was there all
 // along does not slip into the place of one that was switched off.
@@ -1659,6 +1665,7 @@ static bool AxisUsed(int id, Axis axis, int value) {
 }
 
 void PadUsed(int id) {
+	NoteLastPad(id == HEADSET_PAD_ID);
 	if (id == HEADSET_PAD_ID) {
 		return;
 	}
@@ -1684,6 +1691,9 @@ void SetButton(int id, uint32_t button, bool down) {
 void SetAxis(int id, Axis axis, int value) {
 	Common::LockGuard lock(g_router_mutex);
 	const bool used = (PadsJoin() || Config::VrEnabled()) && id != HOST_INPUT_CONTROLLER_ID && AxisUsed(id, axis, value);
+	if (used) {
+		NoteLastPad(false);
+	}
 	if (used && PadsJoin()) {
 		ClaimPlayerOneIfSilent(id);
 	}
@@ -2278,6 +2288,10 @@ bool HeadsetPadsInUse() {
 	       g_headset_used.load() >= g_own_pad_used.load();
 }
 
+bool HeadsetPadsUsedLast() {
+	return g_headset_last && Vr::OpenXrHeadsetState() != Vr::HeadsetState::Absent;
+}
+
 // Both controllers of the headset (left, right) as a title may see them: without what a menu holds back, and behind the settings of their
 // profile. Only for a reading of the title (MenuPresses).
 HeadsetHands HeadsetControllers() {
@@ -2291,6 +2305,7 @@ HeadsetHands HeadsetControllers() {
 			const uint32_t down = Vr::HandPressed(in);
 			if (down != 0 || std::abs(in.stick_x) > 0.4f || std::abs(in.stick_y) > 0.4f) {
 				g_headset_used = SDL_GetTicks();
+				NoteLastPad(true);
 			}
 			const uint32_t off   = held ? down : g_headset_waiting[i] & down;
 			g_headset_waiting[i] = off;

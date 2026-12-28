@@ -227,6 +227,9 @@ void HoldHeadsetPads(uint32_t who, bool on);
 // Whether player 1 plays with the headset's controllers now and not with a pad of this machine: vibration goes there only. Never for
 // controllers that cannot be made to shake from here (Vr::OpenXrVibrates).
 [[nodiscard]] bool HeadsetPadsInUse();
+// Whether the pad used last, by any player, was the headset's controllers: Kyty's menu and dialogs then name A, B, X and Y. The keyboard
+// and the mouse change nothing. PadRouterRevision goes up when it changes.
+[[nodiscard]] bool HeadsetPadsUsedLast();
 int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num);
 int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param);
 int KYTY_SYSV_ABI PadSetTriggerEffect(int handle, const PadTriggerEffectParam* param);

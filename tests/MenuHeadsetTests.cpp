@@ -23,6 +23,8 @@ void HoldHeadsetPads(uint32_t who, bool on) {
 	g_held_by = on ? g_held_by | who : g_held_by & ~who;
 	g_calls++;
 }
+static bool g_used_last = false;
+bool        HeadsetPadsUsedLast() { return g_used_last; }
 namespace PadProfiles {
 static std::string g_title;
 const std::string& Title() { return g_title; }
@@ -114,6 +116,33 @@ static void HeadsetControllersPage() {
 	Controller::PadProfiles::g_title = "PPSA00001";
 	CHECK((PadPageRows(Controller::HEADSET_PAD_ID) == R {PadRow::Scope, PadRow::StickZone, PadRow::TriggerStart, PadRow::TriggerEnd, PadRow::Back}));
 }
+
+// The headset's controllers have A, B, X and Y: the hints name those as soon as they were used last, and only then.
+static void ButtonNames() {
+	const auto named = [](const char* desc, const char* warn) {
+		V2Page p;
+		V2Row  r;
+		r.label = r.value = "Cross: x"; // (a row's own words are not a hint)
+		r.desc            = desc;
+		p.rows.push_back(r);
+		p.warn.emplace_back(warn);
+		p = V2Named(std::move(p));
+		CHECK(p.rows[0].label == "Cross: x" && p.rows[0].value == "Cross: x");
+		return p.rows[0].desc + "|" + p.warn[0];
+	};
+	const std::string square = std::string(kIconSquare) + " applies. ";
+	const std::string plain  = square + "Left / Right: the player. Cross: its settings. Cross: more.|Cross on Decky plugin tries again.";
+	const auto        text   = [&] { return named((square + "Left / Right: the player. Cross: its settings. Cross: more.").c_str(), "Cross on Decky plugin tries again."); };
+	CHECK(V2IconLetter(V2Icon::Cross) == nullptr && text() == plain);
+	Controller::g_used_last = true;
+	const auto letter       = [](V2Icon icon) { return std::string(V2IconLetter(icon)); };
+	CHECK(letter(V2Icon::Cross) == "A" && letter(V2Icon::Circle) == "B" && letter(V2Icon::Square) == "X" && letter(V2Icon::Triangle) == "Y");
+	CHECK(V2IconLetter(V2Icon::L1) == nullptr && V2IconLetter(V2Icon::R1) == nullptr);
+	CHECK(text() == "X applies. Left / Right: the player. A: its settings. A: more.|A on Decky plugin tries again.");
+	CHECK(named("Double Cross on it, Crossfade: on", "") == "Double A on it, Crossfade: on|");
+	Controller::g_used_last = false;
+	CHECK(text() == plain);
+}
 } // namespace Libs::Graphics
 
 int main() {
@@ -122,6 +151,7 @@ int main() {
 	Libs::Graphics::VrHeadsetRow();
 	Libs::Graphics::KytyLinkRow();
 	Libs::Graphics::HeadsetControllersPage();
+	Libs::Graphics::ButtonNames();
 	std::puts("menu headset tests passed");
 	std::fflush(stdout);
 	_exit(0);

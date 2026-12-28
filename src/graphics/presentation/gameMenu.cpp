@@ -2115,7 +2115,7 @@ struct V2Row {
 	std::function<void()>    reset;    // Triangle held 0.5 s: back to the default
 };
 // The PlayStation button icons as the PS5 shows them: the bare symbol, outlined, in the text colour; L1 / R1 in a
-// rounded outline. Drawn (V2DrawIcon), no icon font. Inside running text the matching DejaVu Sans shape is used.
+// rounded outline. For a headset's controllers the letter in a circle (V2IconLetter). Drawn (V2DrawIcon), no icon font. Inside running text the matching DejaVu Sans shape is used.
 enum class V2Icon : uint8_t { Cross, Circle, Square, Triangle, L1, R1 };
 constexpr const char* kIconSquare = "\xe2\x96\xa1"; // U+25A1 (running text)
 
@@ -2123,6 +2123,17 @@ struct V2Prompt {
 	V2Icon      icon;
 	std::string label;
 };
+// The letter in a symbol's place while the headset's controllers are used, which have A, B, X and Y; null: the symbol.
+const char* V2IconLetter(V2Icon icon) {
+	if (!Libs::Controller::HeadsetPadsUsedLast()) return nullptr;
+	switch (icon) {
+		case V2Icon::Cross: return "A";
+		case V2Icon::Circle: return "B";
+		case V2Icon::Square: return "X";
+		case V2Icon::Triangle: return "Y";
+		default: return nullptr;
+	}
+}
 struct V2Page {
 	std::string              title;   // "" none (a Settings tab: the tab bar names it)
 	std::string              clock;   // "" none; the time, right of the title (the main page)
@@ -4032,6 +4043,27 @@ std::string V2Fit(ImFont* font, float size, const std::string& text, float room)
 	return {};
 }
 
+// The same in the menu's own running text, which names Cross and shows the square.
+void V2NameButtons(std::string* text) {
+	const std::pair<std::string, const char*> names[] = {
+	    {"Cross: ", V2IconLetter(V2Icon::Cross)}, {"Cross on ", V2IconLetter(V2Icon::Cross)}, {std::string(kIconSquare) + " applies", V2IconLetter(V2Icon::Square)}};
+	for (const auto& [name, letter]: names) {
+		if (letter == nullptr) return;
+		const size_t length = name.find(' '); // the button; what follows it stays
+		const bool   colon  = name[length - 1] == ':';
+		for (size_t at = 0; (at = text->find(name, at)) != std::string::npos; at++) {
+			text->replace(at, length - (colon ? 1 : 0), letter);
+		}
+	}
+}
+V2Page V2Named(V2Page p) {
+	for (auto& r: p.rows) V2NameButtons(&r.desc);
+	for (auto* lines: {&p.header, &p.status, &p.warn}) {
+		for (auto& l: *lines) V2NameButtons(&l);
+	}
+	return p;
+}
+
 // One button icon on a text line of height `size` whose top is at `at`; returns its width.
 float V2DrawIcon(ImDrawList* draw, ImFont* font, V2Icon icon, ImVec2 at, float size, ImU32 col) {
 	const float  t = std::max(size * 0.085f, 1.5f); // stroke
@@ -4047,6 +4079,13 @@ float V2DrawIcon(ImDrawList* draw, ImFont* font, V2Icon icon, ImVec2 at, float s
 		return w + t;
 	}
 	const ImVec2 c(at.x + r + t, at.y + size * 0.52f);
+	if (const char* letter = V2IconLetter(icon); letter != nullptr) { // (as wide as the symbols)
+		const float  fs  = size * 0.55f;
+		const ImVec2 tsz = V2TextSize(font, fs, letter);
+		draw->AddCircle(c, r + t * 0.5f, col, 0, t);
+		draw->AddText(font, fs, {c.x - tsz.x * 0.5f, c.y - tsz.y * 0.5f}, col, letter);
+		return 2.0f * (r + t);
+	}
 	switch (icon) {
 		case V2Icon::Circle: draw->AddCircle(c, r, col, 0, t); break;
 		case V2Icon::Square: draw->AddRect({c.x - r * 0.86f, c.y - r * 0.86f}, {c.x + r * 0.86f, c.y + r * 0.86f}, col, 0.0f, 0, t); break;
@@ -4316,7 +4355,7 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	const ImU32  c_text = IM_COL32(236, 238, 244, 255), c_grey = IM_COL32(160, 166, 180, 255), c_dim = IM_COL32(110, 114, 126, 255);
 	const ImU32  c_value = IM_COL32(170, 205, 255, 255), c_amber = IM_COL32(255, 184, 72, 255), c_accent = IM_COL32(120, 170, 255, 255);
 
-	const V2Page p   = V2Build(state);
+	const V2Page p   = V2Named(V2Build(state));
 	const int    n   = static_cast<int>(p.rows.size());
 	const int    sel = V2FocusRow(p, state.selected);
 	if (state.page == Page::HdrAdjust) V2HdrPattern(display, sel);

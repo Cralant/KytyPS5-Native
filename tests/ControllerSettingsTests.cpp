@@ -1933,6 +1933,39 @@ static void HeadsetControllersUnderTheMenu() {
 	HoldHeadsetPads(2, false);
 	Check(HeadsetPadFor(PAD_HANDLE).buttons == PAD_BUTTON_CROSS, "the end of that dialog swallowed a press");
 	Vr::overlay_allowed = true;
+	// Which pad was used last, for the names of the buttons in Kyty's menu.
+	auto last = [revision = PadRouterRevision()](bool headset, bool changed) mutable {
+		const bool ok = HeadsetPadsUsedLast() == headset && (PadRouterRevision() != revision) == changed;
+		revision      = PadRouterRevision();
+		return ok;
+	};
+	right.buttons = 0;
+	left.stick_x  = 0.0f;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	PadUsed(1);
+	(void)last(false, true);
+	(void)HeadsetPadFor(PAD_HANDLE);
+	Check(last(false, false), "controllers that lie still count as used");
+	right.buttons = Vr::VR_BUTTON_A;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	Check(last(true, true), "a press in the title does not count");
+	SetAxis(1, Axis::LeftX, 130);
+	SetAxis(HOST_INPUT_CONTROLLER_ID, Axis::LeftX, 255);
+	SetButton(HOST_INPUT_CONTROLLER_ID, PAD_BUTTON_CROSS, true);
+	SetButton(HOST_INPUT_CONTROLLER_ID, PAD_BUTTON_CROSS, false);
+	SetAxis(HOST_INPUT_CONTROLLER_ID, Axis::LeftX, 128);
+	Check(last(true, false), "a pad at rest or the keyboard counts as a pad that was used");
+	right.buttons = 0;
+	SetAxis(1, Axis::LeftX, 255);
+	SetAxis(1, Axis::LeftX, 128);
+	Check(last(false, true), "a stick of the machine's own pad does not count");
+	PadUsed(HEADSET_PAD_ID);
+	Check(last(true, true), "a press in the menu does not count");
+	Vr::headset_state = Vr::HeadsetState::Absent;
+	Check(!HeadsetPadsUsedLast(), "a headset that is gone still names the buttons");
+	Vr::headset_state = Vr::HeadsetState::Worn;
+	PadUsed(2);
+	Check(last(false, true), "another player's pad does not count");
 	// View first, Menu a moment later: Kyty's menu, and the title gets neither, also when the menu closes with one still down.
 	const auto read = [](uint64_t after) {
 		now += after;
