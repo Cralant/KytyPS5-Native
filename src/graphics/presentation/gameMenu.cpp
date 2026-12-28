@@ -3028,7 +3028,8 @@ void V2DeckyAsk(int what) {
 void SetMenuPauseRow(bool on) {
 	if (MenuPause::On() == on) return;
 	MenuPause::Set(on); // (the window marks the pad samples on this same input event)
-	if (!MenuEveryGame::Set(MenuEveryGame::FileFor(std::getenv("KYTY_MENU_SETTINGS")), "KYTY_MENU_PAUSE", on)) {
+	if (!MenuEveryGame::Set(MenuEveryGame::FileFor(std::getenv("KYTY_MENU_SETTINGS")), "KYTY_MENU_PAUSE", on,
+	                        MenuPause::kDefault)) {
 		Common::Live::Stat("[menu] pause row: env-default could not be written; the choice holds for this run only");
 	}
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
@@ -3039,7 +3040,7 @@ void SetHeadphonesRow(bool on) {
 	Libs::Audio::Headphones::Set(on);
 	Common::Live::Stat(on ? "[audio-api] headphones row: main-output ports now answer output 0x40 (headphones)"
 	                      : "[audio-api] headphones row: main-output ports now answer output 1 again");
-	if (!MenuEveryGame::Set(MenuEveryGame::FileFor(std::getenv("KYTY_MENU_SETTINGS")), "KYTY_AUDIO_HEADPHONES", on)) {
+	if (!MenuEveryGame::Set(MenuEveryGame::FileFor(std::getenv("KYTY_MENU_SETTINGS")), "KYTY_AUDIO_HEADPHONES", on, false)) {
 		Common::Live::Stat("[menu] headphones row: env-default could not be written; the choice holds for this run only");
 	}
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
@@ -3223,7 +3224,7 @@ void V2ConsoleRows(V2Page& p) {
 	              "this pauses itself.";
 	r.step      = [on](int d) { SetMenuPauseRow(d > 0 ? true : d < 0 ? false : !on); };
 	r.activate  = [on] { SetMenuPauseRow(!on); };
-	r.reset     = [] { SetMenuPauseRow(false); };
+	r.reset     = [] { SetMenuPauseRow(MenuPause::kDefault); };
 	overridden(r, "KYTY_MENU_PAUSE");
 	p.rows.push_back(std::move(r));
 	{
