@@ -810,19 +810,28 @@ Link::Vibrate Shake() {
 	return g.shake.Now(theirs && g.worn && HeadsetTalksLocked(), strength, NowMs());
 }
 
-// Images large enough for what the title shows. Commands recorded before may still write the ones there.
-bool LinkImages(VulkanImage* const (&slots)[Link::Host::SLOTS]) {
-	uint64_t     last = 0;
-	vk::Extent2D size;
+// No commands are recorded into the link's images from here on (the caller sees to that), and those recorded before have been carried out. False when the
+// GPU does not get there. Under no lock.
+bool LinkImagesAtRest() {
+	uint64_t last = 0;
 	{
 		std::lock_guard lock(g.mutex);
-		size     = {std::max(g.wanted.width, slots[0]->image != nullptr ? slots[0]->extent.width : 0u), std::max(g.wanted.height, slots[0]->image != nullptr ? slots[0]->extent.height : 0u)};
-		g.latest = -1; // (nothing is recorded into them while `wanted` is set)
+		g.latest = -1;
 		for (const auto& slot: g.staging) {
 			last = std::max(last, slot.tick);
 		}
 	}
-	if ((last != 0 && !WaitForTick(last)) || !g.link->MakeImages(size.width, size.height, slots)) {
+	return last == 0 || WaitForTick(last);
+}
+
+// Images large enough for what the title shows.
+bool LinkImages(VulkanImage* const (&slots)[Link::Host::SLOTS]) {
+	vk::Extent2D size;
+	{
+		std::lock_guard lock(g.mutex); // (nothing is recorded into them while `wanted` is set)
+		size = {std::max(g.wanted.width, slots[0]->image != nullptr ? slots[0]->extent.width : 0u), std::max(g.wanted.height, slots[0]->image != nullptr ? slots[0]->extent.height : 0u)};
+	}
+	if (!LinkImagesAtRest() || !g.link->MakeImages(size.width, size.height, slots)) {
 		return false;
 	}
 	std::lock_guard lock(g.mutex);
@@ -1010,7 +1019,7 @@ void LinkMain() {
 				too_small = g.wanted.width != 0;
 			}
 			if (too_small && !LinkImages(slots)) {
-				Log::WriteToConsoleAndLog("headset link: no memory for the title's pictures; tried again in 5 s\n");
+				Log::WriteToConsoleAndLog("headset link: nothing to code the title's pictures with, or no memory for them; tried again in 5 s\n");
 				pause = true;
 				break;
 			}
@@ -1098,6 +1107,12 @@ void LinkMain() {
 			g.head    = {};
 			g.gaze    = {};
 			g.shake   = {}; // (an app that comes back must not shake with what the title set before)
+			g.wanted  = {};
+		}
+		// The codec and its images are only there for an app. (`running` is off: nothing is recorded into them.) When the GPU does not get through what was
+		// recorded they stay, for the next app or the end.
+		if (LinkImagesAtRest()) {
+			g.link->Close(slots);
 		}
 		g_link_revision++;
 		FeedMenu(); // (lets go of everything)

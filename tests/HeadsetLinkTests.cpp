@@ -480,6 +480,30 @@ void Pictures() {
 	b.host->Close(b.slots);
 }
 
+// PyroWave's device, its coder and the images are there from an app's first picture until it has gone, and again for the next one.
+void CodecOnlyForAnApp() {
+	Bench      b;
+	const auto there = [](int device, int encoder, int images) { return g_devices == device && g_encoders == encoder && g_shared == images && g_images == images && g_memories == images; };
+	CHECK(there(0, 0, 0));
+	const int made = g_made;
+	for (int app = 1; app <= 3; app++) {
+		const auto connection = b.Connect();
+		CHECK(there(0, 0, 0) && b.host->MakeImages(256, 256, b.slots) && there(1, 1, 3));
+		CHECK(b.host->MakeImages(256, 256, b.slots) && b.host->MakeImages(4800, 2040, b.slots) && there(1, 1, 3) && g_made == made + app); // (larger: the same device)
+		b.host->Hang();
+		b.host->Close(b.slots);
+		CHECK(there(0, 0, 0) && b.images[0].image == vk::Image {});
+		b.host->Close(b.slots); // (the emulator's end, after the app's)
+		CHECK(there(0, 0, 0));
+	}
+	// A GPU it cannot use: said when a picture is to be coded, and nothing is left behind.
+	g_gpu_fits = false;
+	CHECK(!b.host->MakeImages(256, 256, b.slots) && there(0, 0, 0));
+	g_gpu_fits = true;
+	CHECK(b.host->MakeImages(256, 256, b.slots) && there(1, 1, 3));
+	b.host->Close(b.slots);
+}
+
 // A second app while the first is there waits for its turn, and gets it.
 void OneAfterTheOther() {
 	Bench       b;
@@ -527,6 +551,7 @@ int main() {
 	States();
 	Endings();
 	Pictures();
+	CodecOnlyForAnApp();
 	OneAfterTheOther();
 	std::puts("headset link tests passed");
 	return 0;

@@ -162,12 +162,6 @@ public:
 	explicit HostImpl(Graphics::GraphicContext& graphics): m_graphics(graphics) {}
 	~HostImpl() override {
 		Hang();
-		if (m_encoder != nullptr) {
-			m_codec.encoder_destroy(m_encoder);
-		}
-		if (m_device != nullptr) {
-			m_codec.device_destroy(m_device);
-		}
 		if (m_listen >= 0) {
 			close(m_listen);
 		}
@@ -180,12 +174,6 @@ public:
 		if (!m_codec.Load(why)) {
 			return false;
 		}
-		if (const auto r = m_codec.create_default_device(&m_device); r != PYROWAVE_SUCCESS) {
-			m_device = nullptr;
-			why      = fmt::format("PyroWave cannot use this GPU ({})", static_cast<int>(r));
-			return false;
-		}
-		(void)m_codec.device_set_queue_type(m_device, VK_QUEUE_COMPUTE_BIT);
 		m_listen        = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
 		const int   on  = 1;
 		sockaddr_in at {};
@@ -249,7 +237,15 @@ public:
 		if (m_encoder != nullptr && m_width == width && m_height == height) {
 			return true;
 		}
-		Close(slots);
+		FreeImages(slots);
+		if (m_device == nullptr) {
+			if (const auto r = m_codec.create_default_device(&m_device); r != PYROWAVE_SUCCESS) {
+				m_device = nullptr;
+				std::fprintf(stderr, "headset link: PyroWave cannot use this GPU (%d)\n", static_cast<int>(r));
+				return false;
+			}
+			(void)m_codec.device_set_queue_type(m_device, VK_QUEUE_COMPUTE_BIT);
+		}
 		vk::ExternalMemoryImageCreateInfo external {};
 		external.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eOpaqueFd;
 		vk::ImageCreateInfo info {};
@@ -320,6 +316,15 @@ public:
 	}
 
 	void Close(Graphics::VulkanImage* const (&slots)[SLOTS]) override {
+		FreeImages(slots);
+		if (m_device != nullptr) {
+			m_codec.device_destroy(m_device);
+			m_device = nullptr;
+		}
+		m_bits = {};
+	}
+
+	void FreeImages(Graphics::VulkanImage* const (&slots)[SLOTS]) {
 		if (m_encoder != nullptr) {
 			m_codec.encoder_destroy(m_encoder);
 			m_encoder = nullptr;
@@ -467,7 +472,7 @@ public:
 private:
 	Graphics::GraphicContext& m_graphics;
 	Codec                     m_codec;
-	pyrowave_device           m_device  = nullptr;
+	pyrowave_device           m_device  = nullptr; // from the first picture for an app until Close
 	pyrowave_encoder          m_encoder = nullptr;
 	Slot                      m_slots[SLOTS];
 	uint32_t                  m_width = 0, m_height = 0;

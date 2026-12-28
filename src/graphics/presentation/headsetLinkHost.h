@@ -30,8 +30,8 @@ public:
 
 	// Waits for an app and its greeting while `run` holds.
 	virtual bool Accept(Hello& hello, const std::atomic_bool& run) = 0;
-	// Makes the images for pictures up to this size, which the codec shares, in `slots`. The caller has made sure that the
-	// ones there are not in use any more.
+	// Makes the images for pictures up to this size, which the codec shares, in `slots`, and the codec's device when there is none. The caller has
+	// made sure that the images there are not in use any more.
 	virtual bool MakeImages(uint32_t width, uint32_t height, Graphics::VulkanImage* const (&slots)[SLOTS]) = 0;
 	// Hands on every State the app sends, until the connection ends: poses are poses then, triggers and sticks within their range. On a thread
 	// of its own.
@@ -48,7 +48,8 @@ public:
 	virtual bool SendOverlay(const Overlay& overlay, std::span<const uint8_t> code) = 0;
 	// Ends the connection; Listen and Send return.
 	virtual void Hang() = 0;
-	// Frees the images. Before the device goes.
+	// Frees the images, the coder and its device, all of which only an app needs: when it has gone, and before the emulator's device goes. The
+	// next app gets new ones. The caller has made sure that the images are not in use any more.
 	virtual void Close(Graphics::VulkanImage* const (&slots)[SLOTS]) = 0;
 };
 
