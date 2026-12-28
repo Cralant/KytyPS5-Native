@@ -14,6 +14,10 @@ class CommandBuffer;
 class Presenter;
 } // namespace Libs::Graphics
 
+namespace Libs::Hmd2 {
+struct ReprojectionPicture;
+} // namespace Libs::Hmd2
+
 namespace Libs::VideoOut {
 
 struct VideoOutBufferAttribute2;
@@ -85,6 +89,8 @@ private:
 [[nodiscard]] VideoOutDriver& VideoOutInit(uint32_t width, uint32_t height,
                                            Graphics::Presenter& presenter);
 void                          VideoOutShutdown();
+// sceHmd2ReprojectionSetParamWithBuffer, on the title's thread: memory for the picture of a flip of headset buffer `index`.
+void ReserveHeadsetPicture(int index, const Hmd2::ReprojectionPicture& picture);
 // The labels the flip and wait packets name a port's buffers by, and the port's bus; nullptr for a
 // closed port.
 uint64_t* VideoOutGetBufferLabels(int handle, int* bus);

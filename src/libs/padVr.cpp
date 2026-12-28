@@ -4,6 +4,7 @@
 #include "kernel/pthread.h"
 #include "libs/controller.h"
 #include "libs/errno.h"
+#include "libs/headsetPad.h"
 #include "libs/libs.h"
 #include "libs/padData.h"
 
@@ -12,8 +13,9 @@
 #include <cstddef>
 #include <cstring>
 
-// Virtual headset only: the PS VR2 Sense controller ports. A headset runtime drives them when one
-// is running; otherwise each hand reads its half of the first player's keyboard or gamepad.
+// With --vr only: the PS VR2 Sense controller ports. The headset's controllers drive them; while the headset is there
+// and they are not, each hand reads its half of the first player's keyboard or gamepad. Without a headset they are not
+// connected, as on a PS5 (controller.cpp, SenseAbsent).
 namespace Libs::Controller {
 
 LIB_NAME("Pad", "Pad");
@@ -53,7 +55,12 @@ static_assert(offsetof(PadVrControllerData, orientation) == 44);
 static_assert(offsetof(PadVrControllerData, connected) == 64);
 static_assert(offsetof(PadVrControllerData, timestamp) == 72);
 
+static_assert(sizeof(PadVrControllerDeviceInformation) == 32);
+
 static std::atomic<bool> g_open[2];
+// What a title was told last, and how often a controller came: by the count a title sees that it did.
+static std::atomic<bool>    g_told_connected[2];
+static std::atomic<uint8_t> g_arrivals[2];
 
 int PadVrPortHand(int type) {
 	const bool vr =
@@ -73,6 +80,10 @@ int PadVrPort(int user_id, int hand, int index, bool open) {
 		return g_open[hand].load() ? handle : PAD_ERROR_NO_HANDLE;
 	}
 	return g_open[hand].exchange(true) ? PAD_ERROR_ALREADY_OPENED : handle;
+}
+
+bool PadVrPortsOpen() {
+	return g_open[0].load() || g_open[1].load();
 }
 
 int PadVrCheckHandle(int handle) {
@@ -114,12 +125,12 @@ int KYTY_SYSV_ABI PadVrControllerReadState(int handle, PadVrControllerData* data
 	std::memcpy(data->angular_velocity, &pad.angular_velocity_x, sizeof(data->angular_velocity));
 	std::memcpy(data->orientation, &pad.orientation_x, sizeof(data->orientation));
 	data->connected       = pad.connected;
-	data->connected_count = pad.connected_count;
 	data->timestamp       = pad.timestamp;
 
-	if (const auto xr = Vr::OpenXrGetController(hand); xr.connected) {
+	const auto hands = Vr::OpenXrHeadsetState() != Vr::HeadsetState::Absent ? HeadsetControllers() : HeadsetHands {};
+	if (const auto& xr = hands.hand[hand]; xr.connected) {
 		// Touch controllers have no button left for the right Options, so the left Menu stands in.
-		const bool options = hand == 1 && Vr::OpenXrGetController(0).menu;
+		const bool options = hand == 1 && hands.hand[0].menu;
 		// Each mapping names both hands; HAND_BUTTONS keeps this hand's half.
 		const uint32_t buttons = (xr.trigger > 0.5f ? PAD_BUTTON_L2 | PAD_BUTTON_R2 : 0u) |
 		                         (xr.squeeze > 0.5f ? PAD_BUTTON_L1 | PAD_BUTTON_R1 : 0u) |
@@ -134,11 +145,57 @@ int KYTY_SYSV_ABI PadVrControllerReadState(int handle, PadVrControllerData* data
 		if (xr.pose.valid) {
 			std::memcpy(data->orientation, xr.pose.orientation, sizeof(data->orientation));
 		}
-		data->connected       = true;
-		data->connected_count = std::max<uint8_t>(data->connected_count, 1);
-		data->timestamp       = LibKernel::KernelGetProcessTime();
+		data->connected = true;
+		data->timestamp = LibKernel::KernelGetProcessTime();
+	}
+	if (!g_told_connected[hand].exchange(data->connected) && data->connected) {
+		g_arrivals[hand]++;
+	}
+	data->connected_count = g_arrivals[hand];
+	return OK;
+}
+
+int KYTY_SYSV_ABI PadVrControllerGetDeviceInformation(int                               handle,
+                                                      PadVrControllerDeviceInformation* info) {
+	PRINT_NAME();
+
+	if (!PadInitialized()) {
+		return PAD_ERROR_NOT_INITIALIZED;
+	}
+	if (info == nullptr) {
+		return PAD_ERROR_INVALID_ARG;
+	}
+	PadVrControllerData data {};
+	if (const auto error = PadVrControllerReadState(handle, &data); error != OK) {
+		return error;
+	}
+	*info                 = {};
+	info->connected_count = data.connected_count;
+	if (data.connected) {
+		info->hand_type       = PadVrHand(handle) + 1;
+		info->stick_dead_zone = StickDeadZone();
+		info->connected       = true;
 	}
 	return OK;
+}
+
+int KYTY_SYSV_ABI PadVrControllerSetVibrationMode(int handle, int mode) {
+	PRINT_NAME();
+
+	if (!PadInitialized()) {
+		return PAD_ERROR_NOT_INITIALIZED;
+	}
+	// Modes 1 (advanced) to 5 (advanced and compatible2).
+	if (mode < 1 || mode > 5) {
+		return PAD_ERROR_INVALID_ARG;
+	}
+	return PadVrCheckHandle(handle);
+}
+
+// True when both handles are open and name the left and the right Sense controller, in order.
+static bool PadVrHandlePair(int left_handle, int right_handle) {
+	return left_handle == PAD_HANDLE_VR_LEFT && right_handle == PAD_HANDLE_VR_LEFT + 1 &&
+	       g_open[0].load() && g_open[1].load();
 }
 
 int KYTY_SYSV_ABI PadVrControllerSetTriggerEffects(int left_handle, int right_handle,
@@ -148,11 +205,27 @@ int KYTY_SYSV_ABI PadVrControllerSetTriggerEffects(int left_handle, int right_ha
 	     "\t right_handle = %d\n",
 	     left_handle, right_handle);
 
-	if (PadVrHand(left_handle) != 0 || PadVrCheckHandle(left_handle) != OK ||
-	    PadVrHand(right_handle) != 1 || PadVrCheckHandle(right_handle) != OK) {
+	if (!PadVrHandlePair(left_handle, right_handle)) {
 		return PAD_ERROR_INVALID_HANDLE;
 	}
 	return param != nullptr ? OK : PAD_ERROR_INVALID_ARG;
+}
+
+int KYTY_SYSV_ABI PadVrControllerGetTriggerEffectStates(int left_handle, int right_handle,
+                                                        PadTriggerEffectStateInformation* info) {
+	PRINT_NAME();
+
+	if (!PadInitialized()) {
+		return PAD_ERROR_NOT_INITIALIZED;
+	}
+	if (info == nullptr) {
+		return PAD_ERROR_INVALID_ARG;
+	}
+	if (!PadVrHandlePair(left_handle, right_handle)) {
+		return PAD_ERROR_INVALID_HANDLE;
+	}
+	*info = {}; // PadVrControllerSetTriggerEffects applies no effect, so both triggers are off.
+	return OK;
 }
 
 } // namespace Libs::Controller

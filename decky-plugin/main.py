@@ -214,8 +214,10 @@ ENV_DEFAULT = os.path.join(CONFIG_DIR, "env-default")
 # other games, comments) and writes only while no game runs.
 PAD_DIR = os.path.join(CONFIG_DIR, "controllers")
 PAD_KINDS = ("steam", "dualsense", "xbox")
-PAD_KIND = re.compile(r"steam|dualsense|xbox|usb-[0-9a-f]{4}-[0-9a-f]{4}")
-PAD_PERCENT = {"vibration": 100, "trigger_effects": 100, "speaker_volume": 200, "trackpad_click": 200}  # key: max
+PAD_KIND = re.compile(r"steam|dualsense|xbox|headset|usb-[0-9a-f]{4}-[0-9a-f]{4}")
+PAD_PERCENT = {"vibration": (0, 100), "trigger_effects": (0, 100), "speaker_volume": (0, 200), "trackpad_click": (0, 200),
+               "light_brightness": (10, 100), "stick_dead_zone": (0, 30), "trigger_start": (0, 50),
+               "trigger_end": (50, 100)}  # key: least, most
 PAD_SWITCHES = ("grip_speaker", "receiver_mono")
 # Mappings (padProfiles.cpp kSources / kTargets): "map.<source>=<target>" for every game, "<title id>.map.<source>="
 # for one game, over the every-game line and over the shipped title-defaults' "controllers" block.
@@ -228,16 +230,35 @@ PAD_TARGET = re.compile(r"Disabled|Cross|Circle|Square|Triangle|L1|R1|L3|R3|Opti
 
 
 def _pad_kinds():
-    """steam, dualsense, xbox, then the usb-vvvv-pppp files there are (at most 32)."""
+    """steam, dualsense, xbox, a headset's controllers with KytyLink on, then the other files there are (at most 32)."""
     try:
         found = sorted(n for n in os.listdir(PAD_DIR) if PAD_KIND.fullmatch(n) and n not in PAD_KINDS)
     except OSError:
         found = []
+    if _kytylink_on() and "headset" not in found:
+        found.insert(0, "headset")
     return list(PAD_KINDS) + found[:32]
 
 
 # Kyty that reads "<title id>.<key>=" strength and switch lines (pad session, branch pad-game-strengths) logs this.
 PAD_GAME_STRENGTHS = b"per-game strengths and switches for"
+# Kyty that knows the light brightness and the dead zones has their keys; an older one would ignore the lines.
+PAD_SHAPING = b"stick_dead_zone"
+PAD_SHAPING_KEYS = ("light_brightness", "stick_dead_zone", "trigger_start", "trigger_end")
+
+
+def _pad_value_refused(key, value):
+    """Why a strength or switch cannot be set to this value (None: no line); "" when it can."""
+    if key in PAD_PERCENT:
+        least, most = PAD_PERCENT[key]
+        ok = value is None or (isinstance(value, str) and value.isdecimal() and least <= int(value) <= most)
+    else:
+        ok = key in PAD_SWITCHES and value in (None, "0", "1")
+    if not ok:
+        return "not a value for that setting"
+    if key in PAD_SHAPING_KEYS and not _binary_has(_emulator(), PAD_SHAPING):
+        return "the Kyty in use does not have this setting"
+    return ""
 
 
 def _pad_game_values(path, tid):
@@ -296,6 +317,15 @@ AUDIO_DIR = os.path.join(CONFIG_DIR, "audio")
 # file, and the one for every game. Without either the wrapper takes Steam's language from the shortcut.
 LANGUAGE_DIR = os.path.join(CONFIG_DIR, "language")
 LANGUAGE_DEFAULT = os.path.join(CONFIG_DIR, "language-default")
+# Whether a game finds a VR headset when one comes (the wrapper's --vr and KYTY_VR_LINK), vr/<title id>: "automatic" or
+# "off"; no file is automatic for a game that supports VR, "on" is what automatic was called before. The Home menu's
+# "VR headset" row writes it too.
+VR_DIR = os.path.join(CONFIG_DIR, "vr")
+VR_MODES = ("off", "automatic")
+# KytyLink, for the whole system: "on", or no file for off. Until there is a service the wrapper opens the link with a game
+# whose VR headset row is not off.
+KYTYLINK = os.path.join(CONFIG_DIR, "kytylink")
+KYTYLINK_LIBRARY = "libpyrowave-shared.so.1"  # the codec of its pictures, not in every Kyty (docs/VR.md)
 # The in-game menu's choices, ~/.config/KytyPS5-Native/menu/<title id>: KYTY_UPSCALER, KYTY_FRAMEGEN and
 # KYTY_FLIP_RATE lines Kyty writes when they are switched on its Upscaling page; the launch wrapper reads
 # them at the next start, over the game's title-defaults and under its env file. The game page sets the
@@ -1957,41 +1987,103 @@ _LABEL = re.compile(rb"(?<![A-Z0-9])([A-Z0-9]{16})\x00")
 _LABEL_LINE = re.compile(r"^[A-Z0-9]{16}(=.+)?$")
 
 
-def _executable_labels(path):
-    """Every label-shaped string of the game's eboot.bin, read in pieces (it can be 200 MB)."""
-    zar = path.endswith(".zar")
+def _executable_pieces(path):
+    """The game's eboot.bin, read in pieces (it can be 200 MB). Raises OSError when it cannot be read to its end."""
+    if not path.endswith(".zar"):
+        with open(_overlaid(path, "eboot.bin"), "rb") as f:
+            while piece := f.read(8 << 20):
+                yield piece
+        return
+    pipe = subprocess.Popen([_emulator(), "--zar-cat", path, "eboot.bin"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
-        if zar:
-            pipe = subprocess.Popen([_emulator(), "--zar-cat", path, "eboot.bin"],
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            stream = pipe.stdout
-        else:
-            pipe = None
-            stream = open(_overlaid(path, "eboot.bin"), "rb")
-    except OSError as e:
-        decky.logger.error("add-ons of %s: %s", path, e)
-        return None
+        while piece := pipe.stdout.read(8 << 20):
+            yield piece
+        if pipe.wait() != 0:
+            raise OSError("Kyty could not read eboot.bin in the archive")
+    finally:
+        pipe.kill()  # (nothing when it has ended)
+        pipe.stdout.close()
+        pipe.wait()
+
+
+def _executable_labels(path):
+    """Every label-shaped string of the game's eboot.bin; None when unreadable."""
     found = set()
     tail = b""
-    with stream:
-        while True:
-            piece = stream.read(8 << 20)
-            if not piece:
-                break
+    try:
+        for piece in _executable_pieces(path):
             data = tail + piece
             found.update(m.group(1).decode() for m in _LABEL.finditer(data))
             tail = data[-17:]  # a label cut by the piece's end is whole in the next one
-    if pipe is not None and pipe.wait() != 0:
+    except OSError as e:
+        decky.logger.error("add-ons of %s: %s", path, e)
         return None
     return found
 
 
-def _addon_key(path):
+def _supports_vr(path):
+    """Whether the game supports VR, which Kyty says (loader/vrSupport.h); None when it cannot."""
     try:
-        st = os.stat(path if path.endswith(".zar") else os.path.join(path, "eboot.bin"))
+        p = subprocess.run([_emulator(), "--supports-vr", path], capture_output=True, text=True, errors="replace", timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        decky.logger.error("VR of %s: %s", path, e)
+        return None
+    word = p.stdout.split()[-1:] if p.returncode == 0 else []
+    if word not in (["yes"], ["no"]):
+        decky.logger.error("VR of %s: Kyty did not say (%s): %s", path, p.returncode, p.stderr.strip()[-300:])
+        return None
+    return word == ["yes"]
+
+
+def _vr_title(s, tid, path):
+    """Whether the game has the VR headset setting: it was set once (here or in the Home menu, which also sees what
+    the game's other modules need), or it supports VR. None: not looked at yet. With an older Kyty, which cannot say it,
+    the row is there as well, greyed: it asks for a newer one."""
+    if _vr_mode(tid):
+        return True
+    seen = s.get("headset")
+    seen = seen.get(tid) if isinstance(seen, dict) else None
+    key = _addon_key(path, tid)
+    # (an entry that is not one of _vr_look's counts as none: the game is looked at again)
+    if key and isinstance(seen, dict) and seen.get("key") == key:
+        return bool(seen.get("uses"))
+    return None if _wrapper_has("--vr-auto") else True
+
+
+def _vr_look(tid, path):
+    """Looks into the game's executable once, and again only when it changed (settings.json, "headset")."""
+    known = _vr_title(_load(), tid, path)
+    if known is not None:
+        return known
+    key, uses = _addon_key(path, tid), _supports_vr(path)
+    if key and uses is not None:
+        with _settings() as s:
+            if not isinstance(s.get("headset"), dict):
+                s["headset"] = {}
+            seen = s["headset"]
+            seen.pop(tid, None)
+            seen[tid] = {"key": key, "uses": uses}
+            while len(seen) > SHORTCUT_GAMES_MAX:
+                del seen[next(iter(seen))]
+    return uses
+
+
+def _addon_key(path, tid):
+    """Names the executable the game gets, by its place, size and time: what was read from another one no longer counts.
+    "" without one. The one in <title id>.overlay (_overlaid) comes before the folder's or the archive's."""
+    if path.endswith(".zar"):
+        own = path
+        over = os.path.join(os.path.dirname(os.path.abspath(path)), tid + ".overlay", "eboot.bin")
+        file = over if os.path.isfile(over) else own
+    else:
+        own = os.path.join(path, "eboot.bin")
+        file = _overlaid(path, "eboot.bin")
+    try:
+        st = os.stat(file)
     except OSError:
         return ""
-    return f"{path}|{st.st_size}|{int(st.st_mtime)}"
+    return f"{path if file == own else file}|{st.st_size}|{int(st.st_mtime)}"
 
 
 def _own_label(path):
@@ -2189,6 +2281,33 @@ def _word_read(path, words):
     except OSError:
         return None
     return word if word in words else None
+
+
+def _kytylink_on():
+    return _word_read(KYTYLINK, ("on",)) is not None
+
+
+def _kytylink_library():
+    """Whether Kyty finds the codec: beside its program, else where the system's loader looks."""
+    k = _kyty()
+    if any(os.path.isfile(os.path.join(d, KYTYLINK_LIBRARY)) for d in (os.path.dirname(os.path.realpath(k["emulator"])), k["dir"])):
+        return True
+    ldconfig = shutil.which("ldconfig", path="/usr/sbin:/sbin:/usr/bin:/bin")
+    if ldconfig is None:
+        return False
+    listed = subprocess.run([ldconfig, "-p"], capture_output=True, text=True, errors="replace").stdout
+    return any(line.split(" ", 1)[0] == KYTYLINK_LIBRARY for line in map(str.strip, listed.splitlines()))
+
+
+def _vr_link(tid):
+    """Whether the wrapper lets this game look for a headset: KytyLink, or a KYTY_VR_LINK of the env files, which wins over it."""
+    return _kytylink_on() or any(_keys_read(p).get("KYTY_VR_LINK") for p in (os.path.join(ENV_DIR, tid), ENV_DEFAULT))
+
+
+def _vr_mode(tid):
+    """The game's VR headset setting, None without one."""
+    word = _word_read(os.path.join(VR_DIR, tid), VR_MODES + ("on",))
+    return "automatic" if word == "on" else word
 
 
 def _keys_read(path):
@@ -2769,7 +2888,8 @@ def _addons_scan(games, again=""):
     found are on. Lines the user wrote into a game's file by hand stay, as the game's extra ones."""
     done = 0
     for g in games:
-        tid, key = g["title_id"], _addon_key(g["path"])
+        tid = g["title_id"]
+        key = _addon_key(g["path"], tid)
         entry = _load().get("addcont", {}).get(tid)
         if not key or (entry and entry.get("key") == key and tid != again):
             continue
@@ -3444,6 +3564,9 @@ class Plugin:
             "vblank": _vblank_read(VBLANK_DEFAULT) or "screen",
             "audio": _audio_read(AUDIO_DEFAULT) or "auto",
             "language": _word_read(LANGUAGE_DEFAULT, TROPHY_LOCALES) or "steam",
+            "kytylink": _kytylink_on(),
+            "kytylink_supported": _wrapper_has('"$CONFIG/kytylink"'),
+            "kytylink_library": await asyncio.to_thread(_kytylink_library),
             "ps5_apu": _ps5_apu(),
             "kernel": _kernel_status(),
             "game_running": _game_running(),
@@ -3884,11 +4007,16 @@ class Plugin:
             "patches_on": len(patches.get("on", [])),
             "addons": _addons(title_id, entry),
             # False while the game's executable is still being read for the first time.
-            "addons_known": bool(entry) and entry.get("key") == _addon_key(g["path"]),
+            "addons_known": bool(entry) and entry.get("key") == _addon_key(g["path"], title_id),
             "present_mode": _present_mode(title_id),
             "vblank": _vblank_read(os.path.join(VBLANK_DIR, title_id)) or "global",
             "audio": _audio_read(os.path.join(AUDIO_DIR, title_id)) or "global",
             "language": _word_read(os.path.join(LANGUAGE_DIR, title_id), TROPHY_LOCALES) or "global",
+            # The VR headset row: shown for a game that supports VR (None: find_headset looks), with a wrapper that reads it.
+            "vr": _vr_mode(title_id) or "automatic",
+            "vr_link": _vr_link(title_id),
+            "vr_title": _vr_title(s, title_id, g["path"]),
+            "vr_supported": _wrapper_has('--vr-auto'),
             **_launch_settings(title_id, param.get("contentVersion") or ""),
             "facts": _param_facts(param),
             "format": _dump_format(g["path"]),
@@ -4126,6 +4254,41 @@ class Plugin:
             return {"ok": False, "log": str(e)}
         return {"ok": True}
 
+    async def set_vr(self, title_id, mode):
+        """Whether this game finds a VR headset when one comes, "automatic" or "off"."""
+        if mode not in VR_MODES or not _title_ok(title_id):
+            return {"ok": False, "log": "not a VR headset setting of a game"}
+        try:
+            await asyncio.to_thread(_audio_write, os.path.join(VR_DIR, title_id), mode)
+        except OSError as e:
+            decky.logger.exception("vr file")
+            return {"ok": False, "log": str(e)}
+        return {"ok": True}
+
+    async def set_kytylink(self, on):
+        """KytyLink for the whole system. Off leaves no file."""
+        try:
+            await asyncio.to_thread(_audio_write, KYTYLINK, "on" if on is True else None)
+        except OSError as e:
+            decky.logger.exception("kytylink file")
+            return {"ok": False, "log": str(e)}
+        return {"ok": True}
+
+    async def find_headset(self, title_id):
+        """Whether this game supports VR: its page asks once per executable, which Kyty reads for it."""
+        g = next((g for g in await asyncio.to_thread(_games) if g["title_id"] == title_id), None)
+        if g is None:
+            return {"ok": False, "log": "no such game"}
+        if Plugin._addons_lock is None:
+            Plugin._addons_lock = asyncio.Lock()
+        async with Plugin._addons_lock:
+            try:
+                uses = await asyncio.to_thread(_vr_look, title_id, g["path"])
+            except OSError as e:
+                decky.logger.exception("vr of %s", title_id)
+                return {"ok": False, "log": str(e)}
+        return {"ok": uses is not None, "uses": bool(uses)}
+
     async def set_audio(self, title_id, mode):
         if mode not in AUDIO_MODES + ("global",) or not title_id or os.path.basename(title_id) != title_id or title_id in (".", ".."):
             return {"ok": False, "log": "not an audio setting of a game"}
@@ -4137,7 +4300,7 @@ class Plugin:
         return {"ok": True}
 
     async def get_controllers(self):
-        """Each kind's profile: the three kinds Kyty names, then any usb-vvvv-pppp file there is."""
+        """Each kind's profile, in _pad_kinds' order."""
         def work():
             out = []
             for kind in _pad_kinds():
@@ -4153,7 +4316,8 @@ class Plugin:
                 out.append({"kind": kind, "values": {k: keys[k] for k in (*PAD_PERCENT, *PAD_SWITCHES) if k in keys},
                             "mappings": maps})
             return out
-        return {"profiles": await asyncio.to_thread(work), "game_running": await asyncio.to_thread(_game_running)}
+        return {"profiles": await asyncio.to_thread(work), "game_running": await asyncio.to_thread(_game_running),
+                "shaping": await asyncio.to_thread(_binary_has, _emulator(), PAD_SHAPING)}
 
     async def get_game_controllers(self, title_id):
         """A game's mappings by kind of controller: this game's lines, the every-game lines and the shipped ones
@@ -4176,7 +4340,8 @@ class Plugin:
             return out
         # Strengths per game are offered only when the Kyty in use reads them; an older one would ignore the lines.
         return {"profiles": await asyncio.to_thread(work), "game_running": await asyncio.to_thread(_game_running),
-                "game_strengths": await asyncio.to_thread(_binary_has, _emulator(), PAD_GAME_STRENGTHS)}
+                "game_strengths": await asyncio.to_thread(_binary_has, _emulator(), PAD_GAME_STRENGTHS),
+                "shaping": await asyncio.to_thread(_binary_has, _emulator(), PAD_SHAPING)}
 
     async def set_game_strength(self, title_id, kind, key, value):
         """A strength or switch for one game ("<title id>.<key>=<value>", over the kind's line for every game); None
@@ -4185,12 +4350,9 @@ class Plugin:
         if not isinstance(title_id, str) or not TITLE_ID.fullmatch(title_id) or \
                 not isinstance(kind, str) or not PAD_KIND.fullmatch(kind):
             return {"ok": False, "log": "not a game or not a kind of controller"}
-        if key in PAD_PERCENT:
-            ok = value is None or (isinstance(value, str) and value.isdigit() and int(value) <= PAD_PERCENT[key])
-        else:
-            ok = key in PAD_SWITCHES and value in (None, "0", "1")
-        if not ok:
-            return {"ok": False, "log": "not a value for that setting"}
+        refused = await asyncio.to_thread(_pad_value_refused, key, value)
+        if refused:
+            return {"ok": False, "log": refused}
         if not await asyncio.to_thread(_binary_has, _emulator(), PAD_GAME_STRENGTHS):
             return {"ok": False, "log": "the Kyty in use keeps these for all games only"}
         if await asyncio.to_thread(_game_running):
@@ -4231,16 +4393,13 @@ class Plugin:
         return {"ok": True}
 
     async def set_controller(self, kind, key, value):
-        """One strength (a percent, 0 to its maximum) or switch (0 or 1) of a kind's profile; None: no line, the
+        """One strength (a percent in its bounds) or switch (0 or 1) of a kind's profile; None: no line, the
         global setting or Kyty's default. Refused while a game runs: its Home menu rewrites the file."""
         if not isinstance(kind, str) or not PAD_KIND.fullmatch(kind):
             return {"ok": False, "log": "not a kind of controller"}
-        if key in PAD_PERCENT:
-            ok = value is None or (isinstance(value, str) and value.isdigit() and int(value) <= PAD_PERCENT[key])
-        else:
-            ok = key in PAD_SWITCHES and value in (None, "0", "1")
-        if not ok:
-            return {"ok": False, "log": "not a value for that setting"}
+        refused = await asyncio.to_thread(_pad_value_refused, key, value)
+        if refused:
+            return {"ok": False, "log": refused}
         if await asyncio.to_thread(_game_running):
             return {"ok": False, "log": "a game is running: change it in the game's Home menu, or after the game"}
         try:

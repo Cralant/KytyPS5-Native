@@ -147,6 +147,20 @@ int ShadowDisplayPlainCarried(uint64_t label, uint32_t ctx, uint64_t* plain);
 // plain buffer to present. The flip's command buffer carried the copy pass, or (a flip submitted from the CPU has no
 // packet to put it in front of) the pass runs now as a job of its own and is waited for.
 bool ShadowDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* plain);
+// A headset picture. The PS5 shows a headset's textures by a shader of its own (the reprojection), which reads them as
+// the title describes them: layer, DCC and all. So does this pass: it reads each texture through that descriptor and
+// writes the plain texels side by side into `plain`.
+struct NativeEyePicture {
+	std::span<const std::array<uint32_t, 8>> eyes; // one or two texture descriptors, the left eye first
+	uint32_t                                 width = 0; // of one eye in `plain`
+	// For foveated textures: where each pixel of the picture lies in the texture, as normalized coordinates, `width` columns
+	// then `plain.height` rows, an eye after the other. Empty: pixel for pixel. `map_at`: guest memory for them.
+	std::span<const float>                   map;
+	uint64_t                                 map_at = 0;
+	NativeDisplaySurface                     plain;     // `plain`, `size`, `width` (of all textures), `height`, `format`, `tile_mode`
+};
+// Runs the pass and waits for it (up to 1 s). Null when the picture is there, else why it is not.
+const char* ShadowCopyEyes(const NativeEyePicture& picture);
 // KYTY_PRESENT_DCC_COMPARE (swapchain.cpp, test): for a plain copy's address, the buffer it is copied from and how the
 // title draws that buffer with DCC: `dcc` is the metadata address its draws use (0: not learned yet), `dcc6`/`dcc7`
 // dwords 6 and 7 of the title's descriptor, `registered_dcc` the metadata it was registered with.

@@ -17,6 +17,8 @@ struct Lifecycle {
 };
 
 constexpr int HOST_INPUT_CONTROLLER_ID = -1000;
+// The headset's controllers in Kyty's menu and dialogs (openxrHeadset.cpp): player 1's, no pad of this machine.
+constexpr int HEADSET_PAD_ID = -1001;
 
 constexpr int PAD_ERROR_INVALID_ARG          = -2137915391; /* 0x80920001 */
 constexpr int PAD_ERROR_INVALID_HANDLE       = -2137915389; /* 0x80920003 */
@@ -63,7 +65,9 @@ struct PadData;
 struct PadVibrationParam;
 struct PadLightBarParam;
 struct PadTriggerEffectParam;
-struct PadTriggerEffectStateInformation;
+struct PadTriggerEffectStateInformation {
+	int32_t state[2];
+};
 
 // A host trigger's travel (0..32767) as the pad's own byte: the top 8 of its 15 bits, so a value a pad reported as a
 // byte comes back as that byte, and a pad whose full pull stops one short of 32767 still reaches 255.
@@ -81,6 +85,9 @@ inline int controller_get_axis(int min, int max, int value) {
 	}
 	return v;
 }
+
+// The stick dead zone around the 0x80 center that controller information reports (KYTY_PAD_DEAD_ZONE).
+uint8_t StickDeadZone();
 
 void Connect(int id);
 void Disconnect(int id);
@@ -151,6 +158,10 @@ float GetSettingScale(Setting setting);
 // setting above.
 float GetPadSettingScale(Setting setting, int pad_id);
 
+// A controller profile's light brightness changed (the menu): the pads of players show it at once. Dead zones need no
+// call, they are asked for with every event.
+void PadLightChanged();
+
 // A trackpad of pad `pad_id` was clicked (down) or let go: on a Steam Controller (2026) a haptic tick on that side,
 // as strong as the pad's profile says (trackpad_click, default 100 %, 0 off); a release ticks 6 dB softer.
 void TrackpadClickFeedback(int pad_id, bool right, bool down);
@@ -177,10 +188,23 @@ int PadVrCheckHandle(int handle);
 int PadVrClose(int handle);
 
 struct PadVrControllerData;
+struct PadVrControllerDeviceInformation {
+	uint32_t hand_type; // 0 while disconnected, 1 for the left and 2 for the right hand.
+	uint8_t  stick_dead_zone;
+	uint8_t  connection_type;
+	uint8_t  connected_count;
+	bool     connected;
+	uint8_t  reserve[24];
+};
 
 int KYTY_SYSV_ABI PadVrControllerReadState(int handle, PadVrControllerData* data);
+int KYTY_SYSV_ABI PadVrControllerGetDeviceInformation(int                               handle,
+                                                      PadVrControllerDeviceInformation* info);
+int KYTY_SYSV_ABI PadVrControllerSetVibrationMode(int handle, int mode);
 int KYTY_SYSV_ABI PadVrControllerSetTriggerEffects(int left_handle, int right_handle,
                                                    const PadTriggerEffectParam* param);
+int KYTY_SYSV_ABI PadVrControllerGetTriggerEffectStates(int left_handle, int right_handle,
+                                                        PadTriggerEffectStateInformation* info);
 
 int KYTY_SYSV_ABI PadInit();
 int KYTY_SYSV_ABI PadOpen(int user_id, int type, int index, const void* param);
@@ -193,6 +217,19 @@ int KYTY_SYSV_ABI PadResetOrientation(int handle);
 int KYTY_SYSV_ABI PadGetControllerInformation(int handle, PadControllerInformation* info);
 int KYTY_SYSV_ABI PadIsRemoteController(int handle, bool* is_remote);
 int KYTY_SYSV_ABI PadReadState(int handle, PadData* data);
+// Whether the title opened a Sense controller's port (padVr.cpp): then it gets the headset's controllers there and not as a pad.
+[[nodiscard]] bool PadVrPortsOpen();
+// Kyty's menu or a dialog of the system has the pads (`who`: a bit for each). The headset's controllers do not come as events that
+// can be kept from the title: they are read at rest then, and what is still pressed when the last one lets go counts once it has
+// been let go. Not with KYTY_VR_OVERLAY=0: they could not answer. Any thread.
+void HoldHeadsetPads(uint32_t who, bool on);
+[[nodiscard]] bool HeadsetPadsHeld();
+// Whether player 1 plays with the headset's controllers now and not with a pad of this machine: vibration goes there only. Never for
+// controllers that cannot be made to shake from here (Vr::OpenXrVibrates).
+[[nodiscard]] bool HeadsetPadsInUse();
+// Whether the pad used last, by any player, was the headset's controllers: Kyty's menu and dialogs then name A, B, X and Y. The keyboard
+// and the mouse change nothing. PadRouterRevision goes up when it changes.
+[[nodiscard]] bool HeadsetPadsUsedLast();
 int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num);
 int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param);
 int KYTY_SYSV_ABI PadSetTriggerEffect(int handle, const PadTriggerEffectParam* param);

@@ -42,6 +42,8 @@ bool Near(double a, double b) {
 
 void TestTitleVblankHz() {
 	// A 120 Hz output: 120 vblanks a second only for a title that asked for a high-rate mode.
+	Check(Vrr::TicksPerVblank(120, 60) == 2 && Vrr::TicksPerVblank(119, 60) == 2, "the TV's port has every second vblank of a headset's");
+	Check(Vrr::TicksPerVblank(120, 120) == 1 && Vrr::TicksPerVblank(60, 60) == 1 && Vrr::TicksPerVblank(60, 120) == 1, "ports of one rate have them all");
 	Check(Vrr::TitleVblankHz(120, false, false) == 60, "120 Hz output, title did not ask: 60");
 	Check(Vrr::TitleVblankHz(120, true, false) == 120, "120 Hz output, title asked: 120");
 	Check(Vrr::TitleVblankHz(119, false, false) == 60, "119 counts as a high rate");

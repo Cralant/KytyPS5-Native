@@ -29,6 +29,7 @@
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/vblankStamp.h"
+#include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/vrr.h"
 #include "graphics/presentation/window/frameGenSetting.h"
 #include "graphics/presentation/window/directPresent.h"
@@ -37,6 +38,7 @@
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/hmd2.h"
+#include "libs/hmd2Picture.h"
 #include "libs/libs.h"
 #include "loader/graphicsSettings.h"
 #include "loader/renderModeTable.h"
@@ -279,6 +281,8 @@ struct VideoOutConfig {
 	GuestTimes                          vblank_given, flip_given;         // ... and the times themselves
 	double                              waited_from  = 0;                 // when the last sceVideoOutWaitVblank began
 	uint64_t                            pre_vblanks = 0;
+	uint64_t                            ticks       = 0;    // of the vblank thread, which runs at the fastest port's rate
+	bool                                on_vblank   = true; // whether the tick now is a vblank of this port
 	uint64_t                            flip_vblank = 0; // vblank_status.count at the last flip.
 	double                              vrr_flip_time = 0; // VRR: monotonic seconds of the last flip shown
 	VideoOutFlipStatus                  flip_status;
@@ -290,6 +294,7 @@ struct VideoOutConfig {
 	VideoOutVblankStatus                vblank_status;
 	std::array<VideoOutBuffer, VIDEO_OUT_BUFFER_NUM_MAX>                 buffers;
 	std::array<BufferAttributeGroup, VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX> groups;
+	std::array<Hmd2::ReprojectionPicture, VIDEO_OUT_BUFFER_NUM_MAX>      headset_pictures; // the headset port's buffers as registered
 	// sceVideoOutGetBufferLabelAddress: one 64-bit label per display buffer. The GPU's flip release
 	// (AgcDcbSetFlip) writes 1, and FlipQueue::Flip writes 0 once another buffer is on screen; a
 	// WaitUntilSafeForRendering waits for 0. Plain host memory the guest shares, zeroed at Open. It
@@ -332,6 +337,8 @@ public:
 	bool WaitForSubmitSlot(VideoOutConfig& cfg, bool on_gpu_thread,
 	                       size_t capacity = VIDEO_OUT_FLIP_QUEUE_CAPACITY, uint32_t timeout_us = 0);
 	// `vrr`: the vblank at monotonic second `now` is a VRR one (Vrr::Active), whose flips are due by time.
+	// While the headset shows a picture, every port flips at the vblank, as on the console, where each has a display of its
+	// own; else one flip (or one group of master and slaves) of all ports.
 	bool Flip(bool vrr = false, double now = 0);
 	// One refresh of the display before the next vblank, at a fixed rate: the frame of the flip that is due then is shown now if EarlyFrame wants it. The
 	// flip stays pending and is done at that vblank, by Flip, as if nothing had happened.
@@ -446,7 +453,10 @@ private:
 		}
 	}
 	// The first group Flip can show (0: none); see Flip.
-	uint64_t ShowableGroupLocked() const;
+	// (`except`: a port whose flips are passed over)
+	uint64_t ShowableGroupLocked(const VideoOutConfig* except = nullptr) const;
+	// Flip's work for the first showable group that is not of port `except`; `port` gets the port of the group it took.
+	bool FlipGroup(bool vrr, double now, const VideoOutConfig* except, const VideoOutConfig** port);
 	// Whether a pending request of the buffer holds it (IsSafeForRendering).
 	static bool HoldsBuffer(const Request& r, uint64_t before, uint64_t eop_mark);
 	// Whether a request of r's port older than r and outside r's group is still pending.
@@ -793,9 +803,10 @@ static std::atomic<int> g_flip_rate_override {[] {
 
 // The flip rate that holds for a port, whether its title ever asks for one or not: the override, else the title's, else every vblank.
 static uint32_t TitleVblankHzNow();
+static uint32_t PortVblankHz(const VideoOutConfig& cfg);
 static int      FlipRateOf(const VideoOutConfig& cfg) {
 	const int forced = VideoOutFlipRateOverride();
-	if (forced == Vrr::CAP_40) return Vrr::FlipRateOfCap(forced, TitleVblankHzNow(), Vrr::Takes40(Vrr::Active(), Vrr::DisplayHz()));
+	if (forced == Vrr::CAP_40) return Vrr::FlipRateOfCap(forced, PortVblankHz(cfg), Vrr::Takes40(Vrr::Active(), Vrr::DisplayHz()));
 	return forced >= 0 ? forced : std::max(cfg.title_flip_rate, 0);
 }
 
@@ -803,6 +814,9 @@ static int      FlipRateOf(const VideoOutConfig& cfg) {
 // at the next vblank.
 static bool IsFlipDueLocked(const VideoOutConfig& cfg) {
 	const auto interval = static_cast<uint64_t>(FlipRateOf(cfg)) + 1;
+	if (!cfg.on_vblank) {
+		return false;
+	}
 
 	return interval <= 1 || cfg.vblank_status.count - cfg.flip_vblank >= interval;
 }
@@ -820,6 +834,10 @@ static void SetOutputModeLocked(VideoOutConfig& cfg, uint64_t mode) {
 	cfg.output_mode = mode;
 	if (was != is) {
 		g_high_rate_ports.fetch_add(is ? 1 : -1, std::memory_order_relaxed);
+		if (cfg.bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN && Config::VrEnabled()) { // (else nobody has a headset, and the TV keeps its VRR)
+			Vrr::SetHeadset(is);
+		}
+		std::fprintf(stderr, "video out: the port of bus %d %s the high-rate output mode\n", cfg.bus, is ? "takes" : "leaves");
 	}
 }
 
@@ -842,6 +860,14 @@ static uint32_t OutputHzNow() {
 
 static uint32_t TitleVblankHzNow() {
 	return Vrr::TitleVblankHz(OutputHzNow(), g_high_rate_ports.load(std::memory_order_relaxed) > 0,
+	                          Vrr::HighRateAlwaysApplies(HighRateAlways(), Config::VblankFrequencyAuto()));
+}
+
+// The vblank rate of one port. A title with a headset has its port at 120 a second and the TV's at 60, and counts time
+// in the TV's: PPSA01317 ran at twice its speed when both had 120. For every title, with a headset or not, and without a
+// switch: a second port in the default mode beside a main port at 120 gets 60.
+static uint32_t PortVblankHz(const VideoOutConfig& cfg) {
+	return Vrr::TitleVblankHz(OutputHzNow(), cfg.output_mode != VIDEO_OUT_OUTPUT_MODE_DEFAULT,
 	                          Vrr::HighRateAlwaysApplies(HighRateAlways(), Config::VblankFrequencyAuto()));
 }
 
@@ -868,10 +894,15 @@ static Vrr::Timing VrrTimingNow() {
 }
 
 // With VRR the flip rate counts time, not vblanks, which then come with the frames
-// (Vrr::FlipDue). A tenth of a millisecond of slack covers the clock reads between the vblank thread's
-// wait and this check.
+// (Vrr::FlipDue): in vblanks of the port's own rate, where `timing` has the fastest port's.
+static double VrrFlipDue(const VideoOutConfig& cfg, Vrr::Timing timing) {
+	timing.period = 1.0 / static_cast<double>(PortVblankHz(cfg));
+	return Vrr::FlipDue(cfg.vrr_flip_time, FlipRateOf(cfg), timing);
+}
+
+// A tenth of a millisecond of slack covers the clock reads between the vblank thread's wait and this check.
 static bool IsFlipDueLocked(const VideoOutConfig& cfg, double now, const Vrr::Timing& timing) {
-	return now + 1e-4 >= Vrr::FlipDue(cfg.vrr_flip_time, FlipRateOf(cfg), timing);
+	return now + 1e-4 >= VrrFlipDue(cfg, timing);
 }
 
 static bool IsValidBufferIndex(int index) {
@@ -901,6 +932,10 @@ static uint32_t EopFlipContext(uint64_t request_id) {
 // Set once the headset port shows eye images. The window then shows them instead of the main port,
 // so the picture is visible without a headset.
 static std::atomic<bool> g_headset_mirror {false};
+// The TV shows the headset's picture and the main port's flips are hidden. Only in VR mode: a title may leave it and keep the port.
+static bool HeadsetOnTv() {
+	return g_headset_mirror.load(std::memory_order_relaxed) && Hmd2::InVrMode();
+}
 
 // Display buffers that stop being shown directly: their pixmaps go, and their carves stop being
 // registered display buffers (the VRAM BO and the guest mapping stay; GemBacking reuses a carve when
@@ -1051,6 +1086,160 @@ static void AddNativeDisplayCopy(const BufferAttributeGroup& group, const VideoO
 	s.plain_release = whole ? plain.release : 0;
 	s.plain_size    = whole ? plain.blocks : 0;
 	(void)Graphics::NativeGpu::ShadowAddDisplayCopy(s);
+}
+
+// The size of one texture's part in a headset picture's plain copy. Foveated eyes are spread out, at the size the headset
+// asks for; without a headset, and for all others, it is the texture's.
+static vk::Extent2D HeadsetEyeSize(const Hmd2::ReprojectionPicture& picture) {
+	if (picture.spread != nullptr) {
+		if (const auto wanted = Vr::OpenXrEyeSize(); wanted.width != 0 && wanted.height != 0) {
+			return wanted;
+		}
+	}
+	return {picture.width, picture.height};
+}
+
+// The attributes of a headset picture's plain copy: its textures side by side.
+static VideoOutBufferAttribute2 HeadsetAttribute(const Hmd2::ReprojectionPicture& picture) {
+	const auto               eye = HeadsetEyeSize(picture);
+	VideoOutBufferAttribute2 attribute {};
+	attribute.pixel_format = picture.pixel_format;
+	attribute.width        = eye.width * picture.count;
+	attribute.height       = eye.height;
+	return attribute;
+}
+
+// The plain copies of headset pictures (ComposeHeadsetPicture), one per buffer index and kept: the presenter may still
+// read the copy of the flip before.
+struct HeadsetPlain {
+	uint64_t address = 0;
+	uint64_t size    = 0;
+};
+static std::mutex                                         g_headset_plain_mutex;
+static std::array<HeadsetPlain, VIDEO_OUT_BUFFER_NUM_MAX> g_headset_plains;
+
+// Behind the pixels: where each column and row of the eyes comes from in their textures (NativeEyePicture::map), and the room for that.
+static uint64_t HeadsetMapRoom(const Hmd2::ReprojectionPicture& picture) {
+	const auto eye = HeadsetEyeSize(picture);
+	return sizeof(float) * (eye.width + eye.height) * picture.count;
+}
+static uint64_t HeadsetMapSize(const Hmd2::ReprojectionPicture& picture) {
+	return picture.spread != nullptr ? HeadsetMapRoom(picture) : 0;
+}
+
+// The bytes a picture's plain copy takes, without its map; 0 for a picture that cannot be shown.
+static uint64_t HeadsetPixelsSize(const Hmd2::ReprojectionPicture& picture) {
+	Graphics::VideoOutPixelFormatInfo format {};
+	if (picture.count == 0 || !Graphics::DecodeVideoOutPixelFormat(picture.pixel_format, format)) {
+		return 0;
+	}
+	Graphics::TileSizeAlign size {};
+	const auto eye = HeadsetEyeSize(picture);
+	Graphics::TileGetTextureTotalSize(format.guest_format, eye.width * picture.count, eye.height, 1, 1,
+	                                  Graphics::Prospero::TileMode::kRenderTarget, false, size);
+	return size.size;
+}
+
+// Makes room for a picture of buffer `index`. On the title's thread, at registration and when it describes a flip: an
+// allocation waits for the title's other memory calls, and one of those (an unmap) can wait for the GPU thread, which
+// makes the copies. Not under g_headset_plain_mutex for the same reason. A copy only grows, and what it had is not given
+// back (the GPU may still use it, and nobody counts by whom). A title's first registration is as large as its eyes, so with
+// the room for the map from the start that is not expected; if it happens, by half at least, so that all a buffer has
+// outgrown stays below twice what it has.
+static void ReserveHeadsetPlain(int index, const Hmd2::ReprojectionPicture& picture) {
+	constexpr uint64_t align = 65536;
+	uint64_t           size  = HeadsetPixelsSize(picture) + HeadsetMapRoom(picture);
+	if (picture.spread_from && picture.spread == nullptr) {
+		// Whether its tables can be used is only known at the flip: room for both sizes.
+		static const auto any    = std::make_shared<const Hmd2::SpreadTables>();
+		auto              spread = picture;
+		spread.spread            = any;
+		size                     = std::max(size, HeadsetPixelsSize(spread) + HeadsetMapRoom(spread));
+	}
+	auto& plain = g_headset_plains[static_cast<size_t>(index)];
+	{
+		std::lock_guard<std::mutex> lock(g_headset_plain_mutex);
+		if (plain.size >= size) {
+			return;
+		}
+		if (plain.size != 0) {
+			std::fprintf(stderr, "video out: headset picture: the plain copy of buffer %d grows, %llu MiB stay unused\n", index, static_cast<unsigned long long>(plain.size >> 20u));
+			size = std::max(size, plain.size + plain.size / 2);
+		}
+	}
+	const uint64_t base = LibKernel::Memory::AllocateRuntimeMemory(0, size + align, Common::VirtualMemory::Mode::ReadWrite, "headset_plain");
+	std::lock_guard<std::mutex> lock(g_headset_plain_mutex);
+	if (base != 0 && plain.size < size) {
+		plain = {(base + align - 1u) & ~(align - 1u), size};
+	}
+}
+
+void ReserveHeadsetPicture(int index, const Hmd2::ReprojectionPicture& picture) {
+	if (g_video_out_driver != nullptr && index >= 0 && index < VIDEO_OUT_BUFFER_NUM_MAX) {
+		ReserveHeadsetPlain(index, picture);
+	}
+}
+
+// The picture of a headset flip as plain pixels, both eyes in one image: `info` describes it. The title's textures stay as
+// they are, with their DCC, and are read as it describes them (NativeGpu::ShadowCopyEyes), as the console's reprojection
+// reads them. False when the picture cannot be made, with the reason in the log.
+static bool ComposeHeadsetPicture(int index, const Hmd2::ReprojectionPicture& picture, Graphics::ImageInfo& info) {
+	const char*                 why = nullptr;
+	std::lock_guard<std::mutex> lock(g_headset_plain_mutex);
+	const auto&                 plain = g_headset_plains[static_cast<size_t>(index)];
+	const uint64_t              pixels = HeadsetPixelsSize(picture);
+	if (pixels == 0) {
+		why = "the title described none that can be shown";
+	} else if (plain.size < pixels + HeadsetMapSize(picture)) {
+		why = "no memory for its plain copy";
+	}
+	if (why == nullptr) {
+		const BufferAttributeGroup group {.attribute = HeadsetAttribute(picture), .occupied = true};
+		info = group.ImageInfo({.group_index = 0, .data_address = plain.address});
+		// The channels as they lie in memory: sRGB is read and written as UNORM.
+		const uint32_t format = static_cast<uint32_t>(info.guest_format == Graphics::Prospero::BufferFormat::k8_8_8_8Srgb
+		                                                  ? Graphics::Prospero::BufferFormat::k8_8_8_8UNorm
+		                                                  : info.guest_format);
+		auto textures = picture.textures;
+		for (auto& t: textures) {
+			t[1] = (t[1] & ~(0x1ffu << 20u)) | (format << 20u);
+		}
+		Graphics::NativeGpu::NativeEyePicture eyes {};
+		eyes.eyes            = std::span(textures).first(picture.count);
+		eyes.width           = info.extent.width / picture.count;
+		std::vector<float> map;
+		if (picture.spread != nullptr) {
+			const size_t w = eyes.width, h = info.extent.height;
+			map.resize((w + h) * picture.count);
+			for (size_t eye = 0; eye < picture.count; eye++) {
+				const auto part = std::span(map).subspan((w + h) * eye, w + h);
+				Hmd2::ResampleSpreadTable(picture.spread->columns[eye], part.first(w));
+				Hmd2::ResampleSpreadTable(picture.spread->rows[eye], part.subspan(w));
+			}
+			eyes.map    = map;
+			eyes.map_at = plain.address + pixels;
+		}
+		eyes.plain.plain     = plain.address;
+		eyes.plain.size      = plain.size; // (all of it is made resident at the first flip, whatever that shows)
+		eyes.plain.width     = info.extent.width;
+		eyes.plain.height    = info.extent.height;
+		eyes.plain.format    = format;
+		eyes.plain.tile_mode = static_cast<uint32_t>(info.tile_mode);
+		why                  = Graphics::NativeGpu::ShadowCopyEyes(eyes);
+	}
+	// Said at each change of what is shown, at most 64 times a run.
+	static std::string told;
+	static int         tells = 0;
+	const std::string  now   = why != nullptr ? fmt::format("black: {}", why)
+	                                          : fmt::format("{} texture(s) of {}x{}, {}, format 0x{:016x}{}", picture.count, picture.width, picture.height,
+	                                                        picture.stereo ? "both eyes" : "flat", picture.pixel_format,
+	                                                        picture.spread != nullptr ? fmt::format(", spread out to {}x{} an eye", info.extent.width / picture.count, info.extent.height) : "");
+	if (now != told && tells < 64) {
+		told = now;
+		tells++;
+		std::fprintf(stderr, "video out: headset picture: %s\n", now.c_str());
+	}
+	return why == nullptr;
 }
 
 Graphics::ImageInfo BufferAttributeGroup::ImageInfo(const VideoOutBuffer& buffer) const {
@@ -1267,6 +1456,7 @@ bool VideoOutDriver::Impl::Close(int handle) {
 		m_flip_queue.Cancel(config);
 		if (config.bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN) {
 			g_headset_mirror = false;
+			Hmd2::DropFlipPictures();
 		}
 		m_presenter.ClearLayer(config.bus);
 		DeleteVideoOutEvents(flip_events, VideoOutEventKind::Flip);
@@ -1381,8 +1571,11 @@ void VideoOutDriver::Impl::VblankBegin() {
 		auto& ctx = m_video_out_ctx[i];
 		if (ctx.opened) {
 			ctx.mutex.Lock();
-			TriggerVideoOutEvents(ctx, VideoOutEventKind::PreVblankStart,
-			                      reinterpret_cast<void*>(++ctx.pre_vblanks));
+			ctx.on_vblank = ctx.ticks++ % Vrr::TicksPerVblank(TitleVblankHzNow(), PortVblankHz(ctx)) == 0;
+			if (ctx.on_vblank) {
+				TriggerVideoOutEvents(ctx, VideoOutEventKind::PreVblankStart,
+				                      reinterpret_cast<void*>(++ctx.pre_vblanks));
+			}
 			ctx.mutex.Unlock();
 		}
 	}
@@ -1408,7 +1601,7 @@ void VideoOutDriver::Impl::TellVrrChange() {
 
 // The shortest time a frame of the title stays on the screen, in seconds; 0: its own rate holds, and it has not said which.
 static double ShortestFrame(const VideoOutConfig& cfg) {
-	const uint32_t hz = TitleVblankHzNow();
+	const uint32_t hz = PortVblankHz(cfg);
 	if (hz == 0 || (VideoOutFlipRateOverride() < 0 && cfg.title_flip_rate < 0)) return 0.0;
 	const double vblanks = static_cast<double>(FlipRateOf(cfg) + 1) / static_cast<double>(hz);
 	return VideoOutFlipRateOverride() == Vrr::CAP_40 ? std::max(vblanks, Vrr::CAP_40_FRAME) : vblanks;
@@ -1424,6 +1617,10 @@ void VideoOutDriver::Impl::VblankEnd(double due, double period) {
 		auto& ctx = m_video_out_ctx[i];
 		if (ctx.opened) {
 			ctx.mutex.Lock();
+			if (!ctx.on_vblank) {
+				ctx.mutex.Unlock();
+				continue;
+			}
 			ctx.vblank_status.count++;
 			ctx.vblank_stamp                     = std::max({Stamp::Vblank(due, now, period), ctx.vblank_stamp, ctx.waited_from});
 			const auto times                     = TimesAt(ctx.vblank_stamp, ctx.vblank_given);
@@ -1763,7 +1960,7 @@ bool VideoOutDriver::Impl::OverlayFrameReady() {
 		auto&      presenter = m_presenter;
 		const bool queued    = m_renderer.GetGpu().SubmitHostTask(
 		    [&presenter, info, video_out_format](Graphics::CommandBuffer& command) -> void* {
-			    return &presenter.PrepareFrame(command, info, video_out_format, false);
+			    return &presenter.PrepareFrame(command, info, video_out_format, Graphics::HeadsetPicture::None);
 		    },
 		    [&presenter, slot = m_overlay_copy, serial](void* frame) {
 			    Common::LockGuard lock(slot->mutex);
@@ -1928,6 +2125,7 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	int                         index        = 0;
 	Graphics::Presenter::Frame* ahead        = nullptr; // copied by PrepareAhead
 	uint64_t                    ahead_source = 0;
+	int64_t                     flip_arg     = 0;
 	{
 		Common::LockGuard lock(m_mutex);
 		// A GPU request is already in m_requests: reserved just before by SubmitFlipFromGpu, or by
@@ -1961,6 +2159,7 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		index          = request->index;
 		ahead          = request->frame;
 		ahead_source   = request->ahead_source;
+		flip_arg       = request->flip_arg;
 	}
 
 	bool                special = IsSpecialBufferIndex(index);
@@ -1970,6 +2169,7 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	uint64_t            video_out_format    = 0;
 	bool                headset             = false;
 	bool                main                = false;
+	Hmd2::ReprojectionPicture registered_picture;
 	{
 		Common::LockGuard lock(cfg->mutex);
 		current = cfg->generation == generation;
@@ -1988,6 +2188,7 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 			video_out_format    = group.attribute.pixel_format;
 			premultiplied_alpha = (group.attribute.option &
 			                       VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_ALPHA_PREMULTIPLIED) != 0;
+			registered_picture = headset ? cfg->headset_pictures[index] : Hmd2::ReprojectionPicture {};
 		}
 	}
 	const uint64_t registered = source_info.data.address; // (below it may become the plain copy's)
@@ -2001,8 +2202,30 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		}
 		return true;
 	}
-	Graphics::Presenter::Frame* frame = ahead;
-	if (special) {
+	Graphics::Presenter::Frame* frame   = ahead;
+	auto                        picture = Graphics::HeadsetPicture::None;
+	bool                        black   = false;
+	if (headset && !special) {
+		// What this flip shows, not what the buffer was registered as: the title describes it anew for each flip.
+		Hmd2::ReprojectionPicture eyes;
+		if (!Hmd2::TakeFlipPicture(index, flip_arg, eyes)) {
+			eyes = registered_picture;
+		}
+		std::shared_ptr<const Hmd2::SpreadTables> tables; // for the headset's end, which then gets the eyes as they are
+		if (Vr::OpenXrSpreadsOut()) {
+			tables.swap(eyes.spread);
+		}
+		black            = !ComposeHeadsetPicture(index, eyes, source_info); // (waits for the GPU: not under the port's lock)
+		picture          = eyes.stereo ? Graphics::HeadsetPicture::SideBySide : Graphics::HeadsetPicture::Flat;
+		Vr::OpenXrPictureHead(eyes.head, eyes.drawn, std::move(tables));
+		video_out_format = eyes.pixel_format;
+	}
+	if (headset && (special || black)) {
+		Vr::OpenXrQueueBlack(buffer); // (without this the headset keeps the last picture)
+	}
+	if (black) {
+		frame = &m_presenter.PrepareBlankFrame(m_width, m_height, true, &buffer);
+	} else if (special) {
 		frame = &m_presenter.PrepareBlankFrame(m_width, m_height,
 		                                       index == VIDEO_OUT_BUFFER_INDEX_BLACK, &buffer);
 	} else {
@@ -2024,7 +2247,7 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		Graphics::NativeGpu::ShadowYieldGfxRing();
 		const auto prepare_t0 = std::chrono::steady_clock::now();
 		if (ahead == nullptr) {
-			frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
+			frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, picture);
 		}
 		// Frame generation: the guides of this flip's frame, copied now or ahead (PrepareAhead). The tag
 		// FgFlipGuides reads was set at the flip's interrupt (TakeEopFlip), which comes before this either way.
@@ -2044,15 +2267,16 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		m_presenter.SetFrameGuides(*frame, Picture::LedgerGuides(ledger, today));
 		Graphics::NativeGpu::ShadowFlipStats(
 		    std::chrono::duration<double>(std::chrono::steady_clock::now() - prepare_t0).count());
-		if (headset) {
-			g_headset_mirror = true;
-		}
 	}
 
 	Common::LockGuard lock(m_mutex);
 	auto prepared = std::find_if(m_requests.begin(), m_requests.end(),
 	                             [request_id](const auto& r) { return r.id == request_id; });
-	if (prepared == m_requests.end()) {
+	if (prepared != m_requests.end()) {
+		if (headset && !special && !black) {
+			g_headset_mirror = true; // (not for a flip Cancel has taken out: the port is closing and clears this after Cancel)
+		}
+	} else {
 		prepared = std::find_if(m_cancelled_requests.begin(), m_cancelled_requests.end(),
 		                        [request_id](const auto& r) { return r.id == request_id; });
 	}
@@ -2108,7 +2332,7 @@ bool FlipQueue::PrepareAhead(uint32_t ctx, Graphics::CommandBuffer& buffer) {
 		video_out_format    = group.attribute.pixel_format;
 		premultiplied_alpha = (group.attribute.option & VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_ALPHA_PREMULTIPLIED) != 0;
 		alone = alone && cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN && cfg->master == nullptr && cfg->slave_count == 0 &&
-		        !g_headset_mirror.load(std::memory_order_relaxed);
+		        !HeadsetOnTv();
 	}
 	// The copy is only right ahead of the frame when the GPU makes it: the plain copy's pass in the same command
 	// buffer, and the surface read in place.
@@ -2128,7 +2352,7 @@ bool FlipQueue::PrepareAhead(uint32_t ctx, Graphics::CommandBuffer& buffer) {
 		(void)Graphics::NativeGpu::ShadowDisplayPlain(label, EopFlipContext(request_id), &plain); // as Prepare takes it
 	}
 	Graphics::NativeGpu::ShadowYieldGfxRing();
-	auto* frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, false);
+	auto* frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, Graphics::HeadsetPicture::None);
 	if (Picture::LedgerStampOn() && cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN) {
 		m_presenter.ReadStamp(buffer, *frame, request_id, Picture::FrameStamp().Ways());
 	}
@@ -2384,9 +2608,9 @@ bool FlipQueue::OlderPendingOnPort(const Request& r) const {
 // do not wait for it.
 // A direct request is not Kyty's to present (TryDirect sent it or will), but it still holds back the
 // newer flips of its port until the display completed it (OlderPendingOnPort).
-uint64_t FlipQueue::ShowableGroupLocked() const {
+uint64_t FlipQueue::ShowableGroupLocked(const VideoOutConfig* except) const {
 	for (const auto& owner: m_requests) {
-		if (owner.group != owner.id || owner.direct) {
+		if (owner.group != owner.id || owner.direct || (except != nullptr && owner.cfg == except)) {
 			continue;
 		}
 		const uint64_t candidate = owner.id;
@@ -2425,7 +2649,7 @@ double FlipQueue::VrrShowableAt(const Vrr::Timing& timing, uint64_t& serial, boo
 	for (auto* cfg: cfgs) {
 		if (cfg != nullptr) {
 			Common::LockGuard lock(cfg->mutex);
-			due = std::min(due, Vrr::FlipDue(cfg->vrr_flip_time, FlipRateOf(*cfg), timing));
+			due = std::min(due, VrrFlipDue(*cfg, timing));
 		}
 	}
 	return due;
@@ -2457,14 +2681,27 @@ void FlipQueue::LogStamps(double vblank_late) {
 }
 
 bool FlipQueue::Flip(bool vrr, double now) {
+	const VideoOutConfig* first     = nullptr;
+	bool                  presented = FlipGroup(vrr, now, nullptr, &first);
+	// A title with a headset flips the main port and the headset's for every frame. One of them a vblank made that two
+	// vblanks a frame.
+	if (first != nullptr && HeadsetOnTv()) {
+		const VideoOutConfig* second = nullptr;
+		presented                    = FlipGroup(vrr, now, first, &second) || presented;
+	}
+	return presented;
+}
+
+bool FlipQueue::FlipGroup(bool vrr, double now, const VideoOutConfig* except, const VideoOutConfig** port) {
 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
 
 	m_mutex.Lock();
-	const uint64_t group = ShowableGroupLocked();
+	const uint64_t group = ShowableGroupLocked(except);
 	if (group == 0) {
 		m_mutex.Unlock();
 		return false;
 	}
+	*port = std::find_if(m_requests.begin(), m_requests.end(), [group](const auto& r) { return r.id == group; })->cfg;
 	std::array<Request, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> requests {};
 	size_t count = 0;
 	for (auto& request: m_requests) {
@@ -2485,7 +2722,8 @@ bool FlipQueue::Flip(bool vrr, double now) {
 	const auto timing = vrr ? VrrTimingNow() : Vrr::Timing {};
 	std::array<Graphics::Presenter::Layer, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> layers {};
 	size_t                      layer_count = 0;
-	Graphics::Presenter::Frame* hidden      = nullptr; // The main port behind the headset image.
+	Graphics::Presenter::Frame* hidden      = nullptr; // The main port behind the headset image, or a headset port that shows none.
+	const bool                  on_tv       = HeadsetOnTv();
 	for (size_t i = 0; i < count; i++) {
 		auto&             r = requests[i];
 		Common::LockGuard lock(r.cfg->mutex);
@@ -2493,8 +2731,7 @@ bool FlipQueue::Flip(bool vrr, double now) {
 		if (r.id == group) {
 			due &= vrr ? IsFlipDueLocked(*r.cfg, now, timing) : IsFlipDueLocked(*r.cfg);
 		}
-		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
-		    g_headset_mirror.load(std::memory_order_relaxed)) {
+		if ((r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN && on_tv) || (r.cfg->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN && !on_tv)) {
 			hidden = r.frame;
 		} else if (!r.shown) {
 			const bool headset    = r.cfg->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
@@ -2605,7 +2842,7 @@ void FlipQueue::ShowEarly() {
 			if (only == nullptr) break;
 		}
 	}
-	if (only == nullptr || g_headset_mirror.load(std::memory_order_relaxed)) {
+	if (only == nullptr || HeadsetOnTv()) {
 		m_mutex.Unlock();
 		return;
 	}
@@ -2709,7 +2946,7 @@ bool FlipQueue::TryDirect(uint64_t request_id, bool complete_follows) {
 	// port, no flip master or slave, no headset image or other port composed over it, no colour change.
 	if (slot.pixmap == 0 || !cfg->buffers[r.index].Occupied() || cfg->buffers[r.index].data_address != slot.address ||
 	    cfg->bus != VIDEO_OUT_BUS_TYPE_MAIN || cfg->master != nullptr || cfg->slave_count != 0 || r.group != r.id ||
-	    g_headset_mirror.load(std::memory_order_relaxed) || !m_side_shown.empty() || cfg->gamma != 1.0f || Graphics::PostFx::Active() ||
+	    HeadsetOnTv() || !m_side_shown.empty() || cfg->gamma != 1.0f || Graphics::PostFx::Active() ||
 	    (cfg->output_mode != VIDEO_OUT_OUTPUT_MODE_DEFAULT && cfg->output_mode != VIDEO_OUT_OUTPUT_MODE_119_88HZ) ||
 	    !m_direct->WindowIs(slot.width, slot.height)) {
 		return false;
@@ -3399,29 +3636,32 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 	if (option != nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_OPTION;
 	}
-	// The headset port takes reprojection buffers with a zeroed attribute. Each names its eye
-	// texture, which is registered and flipped like a regular surface.
+	// The headset port takes reprojection buffers with a zeroed attribute. Each names its eye textures; the slot holds
+	// the first one's address, and a flip shows them, or what the title gives for it, through a plain copy
+	// (ComposeHeadsetPicture).
 	const bool headset = ctx->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
 	if (headset != (category == VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_HMD2)) {
 		return VIDEO_OUT_ERROR_INVALID_CATEGORY;
 	}
 	VideoOutBufferAttribute2                              headset_attribute {};
 	std::array<VideoOutBuffers, VIDEO_OUT_BUFFER_NUM_MAX> headset_buffers {};
+	std::array<Hmd2::ReprojectionPicture, VIDEO_OUT_BUFFER_NUM_MAX> headset_pictures {};
 	if (headset) {
 		for (int i = 0; i < buffer_num; i++) {
-			Hmd2::ReprojectionSurface surface {};
-			if (buffers[i].metadata != nullptr ||
-			    !Hmd2::GetReprojectionSurface(buffers[i].data, surface) ||
-			    (i != 0 && (surface.width != headset_attribute.width ||
-			                surface.height != headset_attribute.height ||
-			                surface.pixel_format != headset_attribute.pixel_format))) {
+			auto&       picture = headset_pictures[static_cast<size_t>(i)];
+			const auto& first   = headset_pictures[0];
+			if (buffers[i].metadata != nullptr || !Hmd2::GetRegisteredPicture(buffers[i].data, picture) ||
+			    picture.width != first.width || picture.height != first.height || picture.pixel_format != first.pixel_format) {
 				return VIDEO_OUT_ERROR_INVALID_VALUE;
 			}
-			headset_attribute.pixel_format = surface.pixel_format;
-			headset_attribute.width        = surface.width;
-			headset_attribute.height       = surface.height;
-			headset_buffers[i].data        = reinterpret_cast<const void*>(surface.address);
+			Graphics::ShaderTextureResource texture;
+			std::memcpy(texture.fields, picture.textures[0].data(), sizeof(texture.fields));
+			headset_buffers[i].data = reinterpret_cast<const void*>(texture.Base40());
+			ReserveHeadsetPlain(buffer_index_start + i, picture);
 		}
+		headset_attribute.pixel_format = headset_pictures[0].pixel_format;
+		headset_attribute.width        = headset_pictures[0].width;
+		headset_attribute.height       = headset_pictures[0].height;
 		attribute = &headset_attribute;
 		buffers   = headset_buffers.data();
 		category  = VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED;
@@ -3542,6 +3782,7 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 		ctx->groups[set_index] = group;
 		for (int i = 0; i < buffer_num; i++) {
 			ctx->buffers[buffer_index_start + i] = registrations[static_cast<size_t>(i)];
+			ctx->headset_pictures[static_cast<size_t>(buffer_index_start + i)] = headset_pictures[static_cast<size_t>(i)];
 			stale_slots[static_cast<size_t>(i)]  = ctx->direct[buffer_index_start + i];
 			ctx->direct[buffer_index_start + i]  = direct_slots[static_cast<size_t>(i)];
 			const auto& buffer                   = registrations[static_cast<size_t>(i)];
@@ -4166,7 +4407,7 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	status->dynamicRange = (attribute & 0x20000000) != 0 && driver.IsHdrSupported() ? 2u : 1u;
 	NativeUpscaler::NoteTitleHdr(status->dynamicRange == 2u);
 	status->refreshRate =
-	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || TitleVblankHzNow() >= Vrr::HIGH_RATE_HZ
+	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || PortVblankHz(*ctx) >= Vrr::HIGH_RATE_HZ
 	         ? VIDEO_OUT_REFRESH_RATE_119_88HZ
 	         : VIDEO_OUT_REFRESH_RATE_59_94HZ);
 	status->flags       = Vrr::TitleSees() ? Vrr::OUTPUT_FLAG_VRR : 0;

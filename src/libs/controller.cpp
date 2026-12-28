@@ -1,4 +1,6 @@
 #include "libs/controller.h"
+#include "graphics/presentation/headsetPresses.h"
+#include "libs/headsetPad.h"
 
 #include <SDL3/SDL.h>
 #include <chrono>
@@ -21,6 +23,7 @@
 #include "libs/padData.h"
 #include "libs/padProfiles.h"
 #include "libs/padPorts.h"
+#include "libs/padShaping.h"
 #include "libs/steamPadOrder.h"
 #include "loader/padGlyphs.h"
 
@@ -29,6 +32,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -37,6 +41,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Libs::Controller {
@@ -94,10 +99,6 @@ struct PadTriggerEffectParam {
 	PadTriggerEffectCommand command[2];
 };
 
-struct PadTriggerEffectStateInformation {
-	int32_t state[2];
-};
-
 static_assert(sizeof(PadTriggerEffectCommand) == 56);
 static_assert(sizeof(PadTriggerEffectParam) == 120);
 static_assert(sizeof(PadTriggerEffectStateInformation) == 8);
@@ -107,9 +108,16 @@ struct DualSenseEffects {
 	uint8_t reserve[9];
 	uint8_t right_trigger[11];
 	uint8_t left_trigger[11];
+	uint8_t reserve2[6];
+	uint8_t enable_bits3; // 0x01: light_level counts
+	uint8_t reserve3[3];
+	uint8_t light_level; // of the player lights: 0 bright, 1 medium, 2 dim
 };
 
-static_assert(sizeof(DualSenseEffects) == 32);
+static_assert(sizeof(DualSenseEffects) == 43);
+// The triggers alone.
+constexpr int DUALSENSE_TRIGGERS_SIZE = offsetof(DualSenseEffects, reserve2);
+static_assert(DUALSENSE_TRIGGERS_SIZE == 32);
 
 struct ControllerState {
 	struct Touch {
@@ -169,6 +177,8 @@ public:
 	void SetLightBar(uint8_t r, uint8_t g, uint8_t b);
 	// Back to the player's own colour.
 	void ResetLightBar();
+	// Shows the light again when the brightness in the pad's profile is not the one it was sent with.
+	void RefreshLight();
 	bool SetTriggerEffect(const PadTriggerEffectParam& param);
 	void  GetTriggerEffectState(PadTriggerEffectStateInformation* info);
 	void  CycleSetting(Setting setting);
@@ -192,6 +202,9 @@ private:
 	// Apply cached output without changing its game-requested lifetime; caller holds m_mutex.
 	void ApplyVibration();
 	void ApplyLightBar(std::array<uint8_t, 3> rgb, const char* record);
+	void UpdateLight();
+	// The left (0) or right (1) stick as pad `id` holds it, behind the dead zone of its profile.
+	std::array<int, 2> StickOfPad(int id, int stick) const;
 	bool SendTriggerEffect(const PadTriggerEffectParam& param);
 	void UpdateTriggerEffectState();
 
@@ -205,6 +218,10 @@ private:
 	bool             m_gyro_emulation  = false;
 	uint64_t         m_emulated_time   = 0;
 	std::array<int, 2> m_emulated_stick {128, 128};
+	bool               m_emulated_by_pad = false; // the tilt's stick is the pad's, not the mouse's
+	// The pad's own sticks, apart from what the keyboard and the mouse give: as it holds them, and as they went to the title last.
+	std::array<int, 4> m_stick_in {128, 128, 128, 128};
+	std::array<int, 4> m_stick_out {128, 128, 128, 128};
 	// Accelerometer gravity direction in the reset frame.
 	std::array<float, 3> m_up_reference {0.0f, 1.0f, 0.0f};
 	bool                 m_up_reference_valid = false;
@@ -221,6 +238,8 @@ private:
 	bool                   m_motors_on         = false; // the last SDL rumble sent to the pad was not zero
 	std::array<uint8_t, 3> m_last_lightbar {};
 	bool                   m_lightbar_valid    = false;
+	int                    m_light_percent     = PadShaping::kLightBright; // the brightness the pad's light was sent with
+	bool                   m_light_level_sent  = false; // a DualSense has been given a level of its own
 	PadTriggerEffectParam  m_trigger_effect {};
 	PadTriggerEffectStateInformation m_trigger_state {};
 	// Setting changes share the output lock; audio only needs an atomic scale snapshot.
@@ -228,14 +247,18 @@ private:
 };
 
 static std::array<std::unique_ptr<GameController>, Config::MAX_PLAYERS> g_players;
+// When player 1 last pressed something on the headset's controllers and on the machine's own pad (SDL_GetTicks; 0: never).
+static std::atomic<uint64_t> g_headset_used {0};
+static std::atomic<uint64_t> g_own_pad_used {0};
 // Each player's special port (wheels, guitars, ...); no host device feeds it.
 static std::array<std::unique_ptr<GameController>, Config::MAX_PLAYERS> g_special_ports;
 
 // KYTY_PAD_RECORD=<file>: every input event a player takes (buttons, axes, the right stick, the touch pad; not motion)
-// goes to the file as a line "<process time, us> <player> B <button> <down> | A <axis> <value> | R <x> <y> |
-// T <finger> <down> <x> <y>", and what the title sends back: "V <large> <small>" for a vibration request, "E <trigger,
+// goes to the file as the title reads it (behind the profile's dead zones), a line "<process time, us> <player>
+// B <button> <down> | A <axis> <value> | R <x> <y> | T <finger> <down> <x> <y>", and what the title sends back: "V <large> <small>" for a vibration request, "E <trigger,
 // 0 left> <mode> <data 0..9>" for a trigger effect request as the game sent it (positions and strengths in its 0-9
-// zones), "L <r> <g> <b>" and "L reset <r> <g> <b>" when it changes the light bar (the color shown) and
+// zones), "L <r> <g> <b>" and "L reset <r> <g> <b>" when it changes the light bar (the color,
+// before the profile's brightness) and
 // "S <left> <right>" when a trigger effect state changes (replay skips these). KYTY_PAD_REPLAY=<file> feeds
 // such a file back from PadInit on, each event at its
 // process time plus KYTY_PAD_REPLAY_SHIFT_MS, as host input next to the real pads: a run driven as it was recorded.
@@ -322,6 +345,12 @@ static void PadForget(int id) {
 }
 
 static std::atomic<uint64_t> g_router_revision {0};
+static std::atomic<bool>     g_headset_last {false}; // HeadsetPadsUsedLast
+static void NoteLastPad(bool headset) {
+	if (g_headset_last.load(std::memory_order_relaxed) != headset && g_headset_last.exchange(headset) != headset) {
+		g_router_revision.fetch_add(1, std::memory_order_acq_rel);
+	}
+}
 
 // With PadsJoin only pad `switched_on` may get the place of a player that takes part and has no pad: one that was there all
 // along does not slip into the place of one that was switched off.
@@ -331,13 +360,21 @@ static void RefreshPlayers(bool carry_output = false, int switched_on = NO_PAD);
 static std::pair<int, int> g_pushed_out {NO_PAD, 0};
 // Caller holds g_router_mutex.
 static void PublishPadPorts();
-static void StopHostPad(SDL_Gamepad* pad);
+static void StopHostPad(SDL_Gamepad* pad, int id);
 
-// A mono LED cannot show the colour, and on Switch pads each write waits for the pad's reply.
-static void SetHostPadLED(SDL_Gamepad* pad, uint8_t r, uint8_t g, uint8_t b) {
+// The light brightness in the pad's profile, in percent.
+static int PadLightPercent(int id) {
+	const int percent = PadProfiles::StrengthPercent(id, PadProfiles::Strength::LightBrightness);
+	return percent < 0 ? PadShaping::kLightBright : percent;
+}
+
+// The one place where a colour goes to a pad, `percent` bright. A mono LED cannot show the colour, and on Switch pads
+// each write waits for the pad's reply.
+static void SetHostPadLED(SDL_Gamepad* pad, const std::array<uint8_t, 3>& rgb, int percent) {
 	if (!SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad),
 	                            SDL_PROP_GAMEPAD_CAP_MONO_LED_BOOLEAN, false)) {
-		(void)SDL_SetGamepadLED(pad, r, g, b);
+		(void)SDL_SetGamepadLED(pad, PadShaping::Light(rgb[0], percent), PadShaping::Light(rgb[1], percent),
+		                        PadShaping::Light(rgb[2], percent));
 	}
 }
 
@@ -482,6 +519,15 @@ float GetPadSettingScale(Setting setting, int pad_id) {
 		}
 	}
 	return GetSettingScale(setting);
+}
+
+void PadLightChanged() {
+	Common::LockGuard lock(g_router_mutex);
+	for (const auto& player: g_players) {
+		if (player != nullptr) {
+			player->RefreshLight();
+		}
+	}
 }
 
 void TrackpadClickFeedback(int pad_id, bool right, bool down) {
@@ -680,6 +726,9 @@ void Initialize() {
 	}
 	g_keyboard_player = Config::GetKeyboardPlayer();
 	g_steam_order     = PadsJoin() ? SteamPadOrder::Read() : SteamPadOrder();
+	if (Config::VrEnabled()) {
+		PadProfiles::NoteHeadset(HEADSET_PAD_ID);
+	}
 	RefreshPlayers();
 }
 
@@ -695,7 +744,7 @@ void EmergencyShutdown() {
 	std::vector<SDL_Gamepad*> pads;
 	for (const auto& [id, player]: g_pad_players) {
 		if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id))) {
-			StopHostPad(pad);
+			StopHostPad(pad, id);
 			pads.push_back(pad);
 		}
 	}
@@ -735,9 +784,6 @@ void GameController::SetDevices(int active_id, bool carry_output) {
 	if (active_id != HOST_INPUT_CONTROLLER_ID && active_id != -1) {
 		if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(active_id));
 		    pad != nullptr) {
-			if (const auto& color = Config::GetControllerColor()) {
-				SetHostPadLED(pad, (*color)[0], (*color)[1], (*color)[2]);
-			}
 			for (auto sensor: {SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO}) {
 				if (SDL_GamepadHasSensor(pad, sensor) &&
 				    !SDL_SetGamepadSensorEnabled(pad, sensor, true)) {
@@ -758,6 +804,9 @@ void GameController::SetDevices(int active_id, bool carry_output) {
 	m_gyro_emulation = false;
 	m_emulated_time  = 0;
 	m_emulated_stick = {128, 128};
+	m_emulated_by_pad = false;
+	m_stick_in        = {128, 128, 128, 128};
+	m_stick_out       = {128, 128, 128, 128};
 	m_up_reference_valid = false;
 	m_states_num    = 0;
 	m_first_state   = 0;
@@ -767,26 +816,34 @@ void GameController::SetDevices(int active_id, bool carry_output) {
 	m_vibration_nonzero  = false;
 	m_motors_on          = false;
 	m_lightbar_valid     = false;
+	m_light_percent      = PadShaping::kLightBright; // as SDL opens a pad
+	m_light_level_sent   = false;
 	m_trigger_effect     = {};
 	m_trigger_state      = {};
 
 	// The game set these for its player, not for a pad, and may never set them again.
 	if (carry_output) {
-		auto* pad = active_id != -1 && active_id != HOST_INPUT_CONTROLLER_ID
-		                ? SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(active_id))
-		                : nullptr;
 		m_last_lightbar  = lightbar;
 		m_lightbar_valid = lightbar_valid;
 		m_trigger_effect = trigger_effect;
-		if (pad == nullptr) {
-			return;
-		}
-		if (lightbar_valid) {
-			SetHostPadLED(pad, lightbar[0], lightbar[1], lightbar[2]);
+	}
+	auto* pad = active_id != -1 && active_id != HOST_INPUT_CONTROLLER_ID
+	                ? SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(active_id))
+	                : nullptr;
+	if (pad == nullptr) {
+		return;
+	}
+	if (PadLightPercent(active_id) != m_light_percent) {
+		UpdateLight(); // the color and the trigger effects in one go
+	} else {
+		if (const auto& color = Config::GetControllerColor(); m_lightbar_valid || color) {
+			SetHostPadLED(pad, m_lightbar_valid ? m_last_lightbar : *color, m_light_percent);
 		}
 		if (m_trigger_effect.trigger_mask != 0) {
 			(void)SendTriggerEffect(m_trigger_effect);
 		}
+	}
+	if (carry_output) { // (last: a DualSense report without motor bits can end a rumble)
 		m_vibration         = vibration;
 		m_vibration_until   = vibration_until;
 		m_vibration_nonzero = vibration_on;
@@ -859,10 +916,29 @@ void GameController::Axis(int id, Controller::Axis axis, int value) {
 		int axis_id = static_cast<int>(axis);
 
 		EXIT_IF(axis_id < 0 || axis_id >= static_cast<int>(Controller::Axis::AxisMax));
+		if (id != HOST_INPUT_CONTROLLER_ID && axis_id < static_cast<int>(m_stick_in.size())) {
+			m_stick_in[axis_id] = value;
+			if (!(m_gyro_emulation && axis_id >= 2)) {
+				// The dead zone is round: one axis moves what the other gives. A pad that gives what it gave before, one at rest
+				// above all, leaves the stick to the mouse.
+				const int  first = axis_id & ~1;
+				const auto stick = StickOfPad(id, first / 2);
+				for (int i = 0; i < 2; i++) {
+					if (stick[i] != m_stick_out[first + i]) {
+						PadRecord(m_player, "A %d %d", first + i, stick[i]);
+						m_stick_out[first + i]  = stick[i];
+						m_state.axes[first + i] = stick[i];
+					}
+				}
+				AddState();
+				return;
+			}
+		}
 		PadRecord(m_player, "A %d %d", axis_id, value);
 
 		if (m_gyro_emulation && (axis == Controller::Axis::RightX || axis == Controller::Axis::RightY)) {
 			m_emulated_stick[axis == Controller::Axis::RightY ? 1 : 0] = value;
+			m_emulated_by_pad = id != HOST_INPUT_CONTROLLER_ID;
 			UpdateEmulatedTilt();
 			return;
 		}
@@ -884,6 +960,11 @@ void GameController::Axis(int id, Controller::Axis axis, int value) {
 	}
 }
 
+std::array<int, 2> GameController::StickOfPad(int id, int stick) const {
+	const auto x = static_cast<size_t>(stick) * 2;
+	return PadShaping::Stick({m_stick_in[x], m_stick_in[x + 1]}, PadProfiles::StrengthPercent(id, PadProfiles::Strength::StickDeadZone));
+}
+
 void GameController::RightStick(int id, int x, int y) {
 	if (id != HOST_INPUT_CONTROLLER_ID && g_pad_replay_live) {
 		return;
@@ -894,7 +975,8 @@ void GameController::RightStick(int id, int x, int y) {
 		m_state.time = LibKernel::KernelGetProcessTime();
 		PadRecord(m_player, "R %d %d", x, y);
 		if (m_gyro_emulation) {
-			m_emulated_stick = {x, y};
+			m_emulated_stick  = {x, y};
+			m_emulated_by_pad = id != HOST_INPUT_CONTROLLER_ID;
 			UpdateEmulatedTilt();
 			return;
 		}
@@ -1093,8 +1175,12 @@ void GameController::ToggleGyroEmulation(int id) {
 	m_emulated_time  = 0;
 	m_state.time     = LibKernel::KernelGetProcessTime();
 	if (m_gyro_emulation) {
-		m_emulated_stick = {m_state.axes[static_cast<int>(Axis::RightX)],
-		                    m_state.axes[static_cast<int>(Axis::RightY)]};
+		const std::array<int, 2> now {m_state.axes[static_cast<int>(Axis::RightX)], m_state.axes[static_cast<int>(Axis::RightY)]};
+		m_emulated_by_pad = now[0] == m_stick_out[static_cast<int>(Axis::RightX)] && now[1] == m_stick_out[static_cast<int>(Axis::RightY)];
+		m_emulated_stick  = now;
+		if (m_emulated_by_pad) { // (the tilt has no dead zone)
+			m_emulated_stick = {m_stick_in[static_cast<int>(Axis::RightX)], m_stick_in[static_cast<int>(Axis::RightY)]};
+		}
 		m_state.axes[static_cast<int>(Axis::RightX)] = 128;
 		m_state.axes[static_cast<int>(Axis::RightY)] = 128;
 		UpdateEmulatedTilt();
@@ -1102,8 +1188,16 @@ void GameController::ToggleGyroEmulation(int id) {
 		m_state.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
 		m_state.accel       = {0.0f, 1.0f, 0.0f};
 		m_state.gyro        = {};
-		m_state.axes[static_cast<int>(Axis::RightX)] = m_emulated_stick[0];
-		m_state.axes[static_cast<int>(Axis::RightY)] = m_emulated_stick[1];
+		if (m_emulated_by_pad) {
+			m_stick_in[static_cast<int>(Axis::RightX)] = m_emulated_stick[0];
+			m_stick_in[static_cast<int>(Axis::RightY)] = m_emulated_stick[1];
+		}
+		const auto pads  = StickOfPad(m_active_id, 1);
+		const auto stick = m_emulated_by_pad ? pads : m_emulated_stick; // (the mouse has no dead zone)
+		m_stick_out[static_cast<int>(Axis::RightX)]  = pads[0];
+		m_stick_out[static_cast<int>(Axis::RightY)]  = pads[1];
+		m_state.axes[static_cast<int>(Axis::RightX)] = stick[0];
+		m_state.axes[static_cast<int>(Axis::RightY)] = stick[1];
 		AddState();
 	}
 	LOGF("Emulated gyro tilt: %s\n", m_gyro_emulation ? "enabled" : "disabled");
@@ -1122,6 +1216,8 @@ void GameController::ResetInputState() {
 	Common::LockGuard lock(m_mutex);
 	m_state.buttons = 0;
 	std::fill_n(m_state.axes, 4, 128);
+	m_stick_in.fill(128);
+	m_stick_out.fill(128);
 	std::fill_n(m_state.axes + 4, 2, 0);
 	UpdateTriggerEffectState();
 	for (auto& touch: m_state.touch) {
@@ -1134,16 +1230,18 @@ void GameController::ResetInputState() {
 	AddState();
 }
 
-static void StopHostPad(SDL_Gamepad* pad) {
+static void StopHostPad(SDL_Gamepad* pad, int id) {
 	if (SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5) {
 		DualSenseEffects effect {};
 		effect.enable_bits     = 0x0c;
 		effect.right_trigger[0] = DUALSENSE_TRIGGER_OFF;
 		effect.left_trigger[0]  = DUALSENSE_TRIGGER_OFF;
-		(void)SDL_SendGamepadEffect(pad, &effect, sizeof(effect));
+		const bool dimmed       = PadShaping::DualSenseLightLevel(PadLightPercent(id)) != 0;
+		effect.enable_bits3     = dimmed ? 0x01 : 0x00; // whoever has the pad next gets it bright, as it was
+		(void)SDL_SendGamepadEffect(pad, &effect, dimmed ? static_cast<int>(sizeof(effect)) : DUALSENSE_TRIGGERS_SIZE);
 	}
 	(void)SDL_RumbleGamepad(pad, 0, 0, 0);
-	SetHostPadLED(pad, 0, 0, 0);
+	SetHostPadLED(pad, {0, 0, 0}, PadShaping::kLightBright);
 }
 
 void GameController::SetVibration(uint8_t large_motor, uint8_t small_motor) {
@@ -1220,6 +1318,33 @@ void GameController::ResetLightBar() {
 	ApplyLightBar(PLAYER_LIGHT_BARS[static_cast<size_t>(m_player)], "L reset");
 }
 
+// Caller holds m_mutex. The light with the brightness in the pad's profile, when that is another one than it was sent
+// with. A pad no color has been set on shows its player's.
+void GameController::UpdateLight() {
+	const int percent = PadLightPercent(m_active_id);
+	if (percent == m_light_percent) {
+		return;
+	}
+	m_light_percent = percent;
+	auto* pad       = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(m_active_id));
+	if (pad == nullptr) {
+		return;
+	}
+	const auto& fixed = Config::GetControllerColor();
+	SetHostPadLED(pad, m_lightbar_valid ? m_last_lightbar : fixed ? *fixed : PLAYER_LIGHT_BARS[static_cast<size_t>(m_player)],
+	              percent);
+	if (SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5) {
+		auto effect         = m_trigger_effect;
+		effect.trigger_mask = 0x03;
+		(void)SendTriggerEffect(effect); // carries the player lights' level
+	}
+}
+
+void GameController::RefreshLight() {
+	Common::LockGuard lock(m_mutex);
+	UpdateLight();
+}
+
 // Caller holds m_mutex. A color set in the settings wins over the title's. The state is the player's: kept without a pad,
 // for the one it gets, while the player takes part (PadsJoin); with KYTY_PAD_PLAYERS=all a change of pad drops it
 // (SetDevices without carry_output).
@@ -1227,6 +1352,7 @@ void GameController::ApplyLightBar(std::array<uint8_t, 3> rgb, const char* recor
 	if (const auto& color = Config::GetControllerColor()) {
 		rgb = *color;
 	}
+	UpdateLight(); // (the same color again after a change of the brightness)
 	if (m_lightbar_valid && m_last_lightbar == rgb) {
 		return;
 	}
@@ -1235,7 +1361,7 @@ void GameController::ApplyLightBar(std::array<uint8_t, 3> rgb, const char* recor
 	m_lightbar_valid = true;
 	if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(m_active_id));
 	    pad != nullptr) {
-		SetHostPadLED(pad, rgb[0], rgb[1], rgb[2]);
+		SetHostPadLED(pad, rgb, m_light_percent);
 	}
 }
 
@@ -1268,7 +1394,8 @@ void GameController::GetTriggerEffectState(PadTriggerEffectStateInformation* inf
 
 void GameController::UpdateTriggerEffectState() {
 	// Track every input event so a weapon remains fired even when the game polls after release
-	// starts.
+	// starts. The pull is the one the title reads (behind the profile's start and end, and the mapping's L2@128), so
+	// the state fits it; the resistance itself is where the pad has it.
 	const auto before = m_trigger_state;
 	for (int i = 0; i < 2; i++) {
 		m_trigger_state.state[i] = TriggerEffectState(
@@ -1305,7 +1432,12 @@ bool GameController::SendTriggerEffect(const PadTriggerEffectParam& param) {
 
 	auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(m_active_id));
 	if (pad != nullptr && SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5) {
-		(void)SDL_SendGamepadEffect(pad, &effect, sizeof(effect));
+		// The player lights' level goes with the triggers', in every report once it has been in one: SDL lets a waiting
+		// report be replaced by the next with the same enable bits, and its byte is not among those compared.
+		effect.light_level = PadShaping::DualSenseLightLevel(PadLightPercent(m_active_id));
+		m_light_level_sent = m_light_level_sent || effect.light_level != 0;
+		effect.enable_bits3 = m_light_level_sent ? 0x01 : 0x00;
+		(void)SDL_SendGamepadEffect(pad, &effect, m_light_level_sent ? static_cast<int>(sizeof(effect)) : DUALSENSE_TRIGGERS_SIZE);
 	}
 	return true;
 }
@@ -1414,7 +1546,7 @@ static void RefreshPlayers(bool carry_output, int switched_on) {
 				(void)DualSenseHaptics::SetVibration(previous, 0, 0, 0);
 			}
 			if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(previous))) {
-				StopHostPad(pad);
+				StopHostPad(pad, previous);
 			}
 		}
 	}
@@ -1534,6 +1666,11 @@ static bool AxisUsed(int id, Axis axis, int value) {
 }
 
 void PadUsed(int id) {
+	NoteLastPad(id == HEADSET_PAD_ID);
+	if (id == HEADSET_PAD_ID) {
+		g_headset_used = SDL_GetTicks();
+		return;
+	}
 	Common::LockGuard lock(g_router_mutex);
 	if (PadsJoin()) {
 		ClaimPlayerOneIfSilent(id);
@@ -1546,16 +1683,26 @@ void SetButton(int id, uint32_t button, bool down) {
 		ClaimPlayerOneIfSilent(id);
 	}
 	if (auto* player = PlayerForDevice(id)) {
+		if (down && player == g_players[0].get()) {
+			g_own_pad_used = SDL_GetTicks();
+		}
 		player->Button(id, button, down);
 	}
 }
 
 void SetAxis(int id, Axis axis, int value) {
 	Common::LockGuard lock(g_router_mutex);
-	if (PadsJoin() && id != HOST_INPUT_CONTROLLER_ID && AxisUsed(id, axis, value)) {
+	const bool used = (PadsJoin() || Config::VrEnabled()) && id != HOST_INPUT_CONTROLLER_ID && AxisUsed(id, axis, value);
+	if (used) {
+		NoteLastPad(false);
+	}
+	if (used && PadsJoin()) {
 		ClaimPlayerOneIfSilent(id);
 	}
 	if (auto* player = PlayerForDevice(id)) {
+		if (used && player == g_players[0].get()) { // (asked for only with a headset: HeadsetPadsInUse)
+			g_own_pad_used = SDL_GetTicks();
+		}
 		player->Axis(id, axis, value);
 	}
 }
@@ -1722,6 +1869,9 @@ bool HasPlayerJoined(int player) {
 }
 
 int PadPlayer(int id) {
+	if (id == HEADSET_PAD_ID) {
+		return 0;
+	}
 	Common::LockGuard lock(g_router_mutex);
 	const auto self = std::find_if(g_pad_players.begin(), g_pad_players.end(), [id](const auto& p) { return p.first == id; });
 	return self != g_pad_players.end() ? self->second : -1;
@@ -2099,12 +2249,112 @@ int KYTY_SYSV_ABI PadResetOrientation(int handle) {
 
 // How far from the centre, of 128, a title should take a stick to be at rest. 13 is second-hand: a PS5 (13.40) was seen to give it, in
 // AnyPS5's notes, read in Project Ariel's. KYTY_PAD_DEAD_ZONE=30 is what Kyty gave before, a value without a source.
-static uint8_t StickDeadZone() {
+uint8_t StickDeadZone() {
 	static const uint8_t zone = [] {
 		const char* v = std::getenv("KYTY_PAD_DEAD_ZONE");
 		return static_cast<uint8_t>(v == nullptr || v[0] == '\0' ? 13 : std::clamp(std::atoi(v), 0, 127));
 	}();
 	return zone;
+}
+
+static std::atomic<uint32_t> g_headset_held {0}; // HoldHeadsetPads
+static std::mutex            g_headset_mutex;    // changes of g_headset_held, _down, _waiting, _menu; nothing is waited for under it
+static uint32_t              g_headset_down[2] {};    // what was down at the last reading, HEADSET_STICK too
+static uint32_t              g_headset_waiting[2] {}; // what was pressed under the menu and was not let go since
+static Vr::MenuPresses       g_headset_menu;
+
+void HoldHeadsetPads(uint32_t who, bool on) {
+	if (on && !Vr::OpenXrOverlayAllowed()) {
+		return; // the menu is for the pads of this machine: a dialog that opens by itself would leave the player in the headset without any
+	}
+	std::lock_guard lock(g_headset_mutex);
+	const uint32_t  before = g_headset_held;
+	const uint32_t  now    = on ? before | who : before & ~who;
+	if (before != 0 && now == 0) {
+		// The press that closed the menu is still down, and the title may not have read the controllers since: what is down now is not for it.
+		for (int hand = 0; hand < 2; hand++) {
+			g_headset_waiting[hand] = Vr::HandPressed(Vr::OpenXrGetController(hand));
+		}
+		g_headset_menu = {}; // (nor is the one that opened it)
+	}
+	g_headset_held = now;
+}
+
+bool HeadsetPadsHeld() {
+	return g_headset_held != 0;
+}
+
+// What shakes: the controllers in the player's hands, not those lying on the table. The headset's as soon as it is worn, the machine's pad once it
+// was used after them.
+bool HeadsetPadsInUse() {
+	return Vr::OpenXrVibrates() && Vr::OpenXrHeadsetState() == Vr::HeadsetState::Worn && (Vr::OpenXrGetController(0).connected || Vr::OpenXrGetController(1).connected) &&
+	       g_headset_used.load() >= g_own_pad_used.load();
+}
+
+bool HeadsetPadsUsedLast() {
+	return g_headset_last && Vr::OpenXrHeadsetState() != Vr::HeadsetState::Absent;
+}
+
+// Both controllers of the headset (left, right) as a title may see them: without what a menu holds back, and behind the settings of their
+// profile. Only for a reading of the title (MenuPresses).
+HeadsetHands HeadsetControllers() {
+	constexpr uint32_t HEADSET_STICK = 1u << 31u; // pushed: beside HandPressed
+	HeadsetHands       hands;
+	{
+		std::lock_guard lock(g_headset_mutex); // (also around the reading: one from before the menu closed must not count after it)
+		const bool      held = g_headset_held != 0;
+		for (int i = 0; i < 2; i++) {
+			auto&          in   = hands.hand[i];
+			in                  = Vr::OpenXrGetController(i);
+			const uint32_t down = Vr::HandPressed(in);
+			const uint32_t all  = down | (std::abs(in.stick_x) > 0.4f || std::abs(in.stick_y) > 0.4f ? HEADSET_STICK : 0u);
+			const uint32_t was  = std::exchange(g_headset_down[i], all);
+			// Only what is new: one that lies on its trigger is not used. Under a menu its events say it (PadUsed), in their order.
+			if ((all & ~was) != 0 && !held) {
+				g_headset_used = SDL_GetTicks();
+				NoteLastPad(true);
+			}
+			const uint32_t off   = held ? down : g_headset_waiting[i] & down;
+			g_headset_waiting[i] = off;
+			Vr::HandWithout(in, off);
+			if (held) {
+				in.stick_x = in.stick_y = in.trigger = in.squeeze = 0.0f;
+			}
+		}
+		if (!held && Vr::OpenXrOverlayAllowed()) { // (else the two open nothing)
+			g_headset_menu.Step(SDL_GetTicks(), hands.hand);
+		}
+	}
+	using PadProfiles::Strength;
+	const auto percent = [](Strength what) { return PadProfiles::StrengthPercent(HEADSET_PAD_ID, what); };
+	for (auto& in: hands.hand) {
+		if (in.connected) {
+			ShapeHand(in, percent(Strength::StickDeadZone), percent(Strength::TriggerStart), percent(Strength::TriggerEnd));
+		}
+	}
+	return hands;
+}
+
+// A Sense controller while there is no headset: it is not connected, and player 1's pad does not stand in for it.
+static bool SenseAbsent(int handle) {
+	return PadVrHand(handle) >= 0 && Vr::OpenXrHeadsetState() == Vr::HeadsetState::Absent;
+}
+
+// Whether the port is player 1's own and gets the headset's controllers: not for a title that takes them as Sense controllers, and not while
+// the title sees no headset: the player's switch unplugs them with it.
+static bool HeadsetPadOn(int handle) {
+	return handle == PAD_HANDLE && Vr::OpenXrHeadsetState() != Vr::HeadsetState::Absent && !PadVrPortsOpen();
+}
+
+// The headset's controllers for a reading of the port; not connected where it does not get them.
+static HeadsetPad HeadsetPadFor(int handle) {
+	if (!HeadsetPadOn(handle)) {
+		return {};
+	}
+	const auto hands = HeadsetControllers();
+	auto       pad   = HeadsetAsPad(hands.hand[0], hands.hand[1]);
+	pad.time = LibKernel::KernelGetProcessTime();
+	return pad;
 }
 
 int KYTY_SYSV_ABI PadGetControllerInformation(int handle, PadControllerInformation* info) {
@@ -2120,6 +2370,13 @@ int KYTY_SYSV_ABI PadGetControllerInformation(int handle, PadControllerInformati
 	int  connected_count = 0;
 	bool connected       = false;
 	PlayerForHandle(handle)->GetConnectionInfo(&connected, &connected_count);
+	if (SenseAbsent(handle)) {
+		connected = false;
+	}
+	if (HeadsetPadOn(handle) && (Vr::OpenXrGetController(0).connected || Vr::OpenXrGetController(1).connected)) {
+		connected       = true;
+		connected_count = std::max(connected_count, 1);
+	}
 
 	std::memset(info, 0, sizeof(*info));
 
@@ -2166,8 +2423,14 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	ControllerState state;
 
 	PlayerForHandle(handle)->ReadState(&state, &connected, &connected_count);
+	if (SenseAbsent(handle)) {
+		state      = {};
+		state.time = LibKernel::KernelGetProcessTime();
+		connected  = false;
+	}
 
 	pad_fill_data(data, state, connected, connected_count);
+	AddHeadsetPad(*data, HeadsetPadFor(handle));
 
 	return OK;
 }
@@ -2189,6 +2452,11 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 	bool            connected       = false;
 	ControllerState states[64]      = {};
 
+	if (SenseAbsent(handle)) {
+		const int error = PadReadState(handle, data);
+		return error == OK ? 1 : error;
+	}
+	const auto headset = HeadsetPadFor(handle);
 	auto* player  = PlayerForHandle(handle);
 	int   ret_num = player->ReadStates(states, num, &connected, &connected_count);
 
@@ -2201,6 +2469,10 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 
 	for (int i = 0; i < ret_num; i++) {
 		pad_fill_data(&data[i], states[i], connected, connected_count);
+		AddHeadsetPad(data[i], headset);
+		if (i + 1 < ret_num) {
+			data[i].timestamp = states[i].time; // (the older samples keep theirs)
+		}
 	}
 
 	return ret_num;
@@ -2222,7 +2494,22 @@ int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 	     "\t small_motor = %d\n",
 	     static_cast<int>(param->large_motor), static_cast<int>(param->small_motor));
 
-	PlayerForHandle(handle)->SetVibration(param->large_motor, param->small_motor);
+	if (SenseAbsent(handle)) {
+		return OK;
+	}
+	// A Sense controller of the headset shakes itself; without one player 1's pad stands in for the pair (padVr.cpp).
+	if (const int hand = PadVrHand(handle); hand >= 0 && Vr::OpenXrVibrates() && Vr::OpenXrGetController(hand).connected) {
+		Vr::OpenXrVibrateHand(hand, static_cast<float>(std::max(param->large_motor, param->small_motor)) / 255.0f);
+		return OK;
+	}
+	// The headset's two controllers are player 1's pad too: the one of them that is in use shakes, the other is stopped.
+	const bool pair    = handle == PAD_HANDLE && Vr::OpenXrVibrates() && !PadVrPortsOpen();
+	const bool headset = pair && HeadsetPadsInUse();
+	PlayerForHandle(handle)->SetVibration(headset ? 0 : param->large_motor, headset ? 0 : param->small_motor);
+	if (pair) {
+		Vr::OpenXrVibrateHand(0, headset ? static_cast<float>(param->large_motor) / 255.0f : 0.0f);
+		Vr::OpenXrVibrateHand(1, headset ? static_cast<float>(param->small_motor) / 255.0f : 0.0f);
+	}
 
 	return OK;
 }
@@ -2254,6 +2541,9 @@ int KYTY_SYSV_ABI PadSetLightBar(int handle, const PadLightBarParam* param) {
 		return PAD_ERROR_INVALID_ARG;
 	}
 
+	if (PadVrHand(handle) >= 0) {
+		return OK; // (as PadResetLightBar)
+	}
 	PlayerForHandle(handle)->SetLightBar(param->r, param->g, param->b);
 
 	return OK;
@@ -2270,6 +2560,9 @@ int KYTY_SYSV_ABI PadSetTriggerEffect(int handle, const PadTriggerEffectParam* p
 		return PAD_ERROR_INVALID_ARG;
 	}
 
+	if (SenseAbsent(handle)) {
+		return OK;
+	}
 	return PlayerForHandle(handle)->SetTriggerEffect(*param) ? OK : PAD_ERROR_INVALID_ARG;
 }
 
@@ -2285,6 +2578,10 @@ int KYTY_SYSV_ABI PadGetTriggerEffectState(int handle, PadTriggerEffectStateInfo
 		return PAD_ERROR_INVALID_ARG;
 	}
 
+	if (SenseAbsent(handle)) {
+		*info = {};
+		return OK;
+	}
 	PlayerForHandle(handle)->GetTriggerEffectState(info);
 
 	return OK;

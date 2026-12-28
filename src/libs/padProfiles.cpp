@@ -57,9 +57,12 @@ const int kTargetCount = static_cast<int>(std::size(kTargets));
 namespace {
 
 constexpr std::array<const char*, static_cast<size_t>(Strength::Count)> kStrengthKeys = {
-    "vibration", "trigger_effects", "speaker_volume", "trackpad_click"};
-constexpr std::array<int, static_cast<size_t>(Strength::Count)> kStrengthMax = {100, 100, 200, 200};
+    "vibration",        "trigger_effects", "speaker_volume", "trackpad_click",
+    "light_brightness", "stick_dead_zone", "trigger_start",  "trigger_end"};
+constexpr std::array<int, static_cast<size_t>(Strength::Count)> kStrengthMin = {0, 0, 0, 0, 10, 0, 0, 50};
+constexpr std::array<int, static_cast<size_t>(Strength::Count)> kStrengthMax = {100, 100, 200, 200, 100, 30, 50, 100};
 constexpr std::array<const char*, static_cast<size_t>(Option::Count)> kOptionKeys = {"grip_speaker", "receiver_mono"};
+constexpr const char* kHeadsetKind = "headset";
 // Bounds: profiles kept (kinds seen in this run), mapping lines per layer, lines of other games kept per file.
 constexpr size_t kMaxProfiles   = 16;
 constexpr size_t kMaxMapLines   = 64;
@@ -194,10 +197,11 @@ Profile Load(const std::string& kind) {
 			if (setting == kStrengthKeys[i]) {
 				char*      end = nullptr;
 				const long v   = std::strtol(value.c_str(), &end, 10);
-				if (end != value.c_str() && *end == '\0' && v >= 0 && v <= kStrengthMax[i]) {
+				if (end != value.c_str() && *end == '\0' && v >= kStrengthMin[i] && v <= kStrengthMax[i]) {
 					strength[i] = static_cast<int>(v);
 				} else {
-					std::fprintf(stderr, "pad: %s: '%s' ignored (0-%d)\n", kind.c_str(), line.c_str(), kStrengthMax[i]);
+					std::fprintf(stderr, "pad: %s: '%s' ignored (%d-%d)\n", kind.c_str(), line.c_str(), kStrengthMin[i],
+					             kStrengthMax[i]);
 				}
 				used = true;
 			}
@@ -318,7 +322,7 @@ void SetStrengthLocked(int id, Profile& p, size_t i, bool title, int percent) {
 	if (title && TitleStore().empty()) {
 		return;
 	}
-	(title ? p.title_strength : p.strength)[i] = percent < 0 ? -1 : std::min(percent, kStrengthMax[i]);
+	(title ? p.title_strength : p.strength)[i] = percent < 0 ? -1 : std::clamp(percent, kStrengthMin[i], kStrengthMax[i]);
 	Changed(id, p);
 }
 
@@ -357,11 +361,13 @@ std::string KindLabel(std::string_view kind) {
 	if (kind == "xbox") {
 		return "Xbox controllers";
 	}
+	if (kind == kHeadsetKind) {
+		return "VR controllers";
+	}
 	return "controllers with USB id " + std::string(kind.size() > 4 ? kind.substr(4) : kind);
 }
 
-void NotePad(int id, uint16_t vendor, uint16_t product, SDL_GamepadType type) {
-	auto             kind = KindFor(vendor, product, type);
+static void NoteKind(int id, std::string kind) {
 	std::scoped_lock lock(g_mutex);
 	if (g_profiles.find(kind) == g_profiles.end()) {
 		if (g_profiles.size() >= kMaxProfiles) {
@@ -380,6 +386,14 @@ void NotePad(int id, uint16_t vendor, uint16_t product, SDL_GamepadType type) {
 	}
 	// No revision change: noting a pad changes no other pad's mapping.
 	g_pad_kinds[id] = std::move(kind);
+}
+
+void NotePad(int id, uint16_t vendor, uint16_t product, SDL_GamepadType type) {
+	NoteKind(id, KindFor(vendor, product, type));
+}
+
+void NoteHeadset(int id) {
+	NoteKind(id, kHeadsetKind);
 }
 
 void ForgetPad(int id) {

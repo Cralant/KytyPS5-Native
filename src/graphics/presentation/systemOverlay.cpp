@@ -11,11 +11,14 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
 #include "graphics/presentation/gameMenu.h"
+#include "graphics/presentation/headsetOverlay.h"
 #include "graphics/presentation/performanceOverlay.h"
+#include "graphics/presentation/tvOnly.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include "imgui_internal.h"
+#include "libs/audioTap.h"
 #include "libs/controller.h"
 #include "libs/dialog.h"
 #include "libs/ime.h"
@@ -46,6 +49,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -425,6 +429,7 @@ void RefreshVisibility() {
 		multiline          = (snapshot.ime.option & Ime::OPTION_MULTILINE) != 0;
 	}
 	const bool was_controller = std::exchange(g_controller_captured, capture_controller);
+	Controller::HoldHeadsetPads(2u, capture_controller);
 	if (capture_controller || was_controller) {
 		Controller::ResetInputState();
 	}
@@ -731,6 +736,7 @@ void ShutdownSystemOverlayInput() {
 		std::scoped_lock lock(g_visibility_mutex);
 		g_input_lifecycle_active = false;
 		g_session                = {};
+		Controller::HoldHeadsetPads(2u, false);
 		if (std::exchange(g_controller_captured, false)) {
 			Controller::ResetInputState();
 		}
@@ -940,6 +946,9 @@ struct SystemOverlay::Impl {
 	explicit Impl(GraphicContext& context): graphics(context) {}
 
 	~Impl() {
+		if (trophy_sound_stream != nullptr) {
+			Audio::Tap::Closing(trophy_sound_stream);
+		}
 		SDL_DestroyAudioStream(trophy_sound_stream);
 		SDL_free(trophy_sound_data);
 		if (trophy_sound_initialized) {
@@ -1019,6 +1028,7 @@ struct SystemOverlay::Impl {
 				LOGF("[Trophy] could not open audio stream: %s\n", SDL_GetError());
 				return;
 			}
+			Audio::Tap::Opened(trophy_sound_stream);
 		}
 		if (trophy_sound_stream != nullptr &&
 		    (!SDL_PutAudioStreamData(trophy_sound_stream, trophy_sound_data,
@@ -1499,8 +1509,7 @@ struct SystemOverlay::Impl {
 		}
 		const ImVec2 display(static_cast<float>(extent.width), static_cast<float>(extent.height));
 		const float  scale = std::max(std::min(display.x / 1280.0f, display.y / 720.0f), 0.5f);
-		ImGui::GetBackgroundDrawList()->AddRectFilled({0.0f, 0.0f}, display,
-		                                              IM_COL32(0, 0, 0, 160));
+		DimBehind(ImGui::GetBackgroundDrawList(), display, 160);
 		ImGui::SetNextWindowPos({display.x * 0.5f, display.y * 0.5f}, ImGuiCond_Always,
 		                        {0.5f, 0.5f});
 		ImGui::SetNextWindowSize(
@@ -1959,6 +1968,7 @@ struct SystemOverlay::Impl {
 		last_frame     = now;
 		ImGui_ImplVulkan_NewFrame();
 		ImGui::NewFrame();
+		TvOnly::NewFrame();
 		DrawSplash(frame_extent);
 		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
 		GetOverlaySnapshot(&snapshot);
@@ -2004,9 +2014,135 @@ struct SystemOverlay::Impl {
 		command.endRendering();
 	}
 
+	// A backend of its own for the headset's picture: its pipeline is for that picture's format and never for HDR, and its
+	// vertex buffers do not take the turns of the TV's. The textures stay the TV's; sets of either fit both.
+	void EnsureHeadsetBackend() {
+		if (headset_context != nullptr) {
+			ImGui::SetCurrentContext(headset_context);
+			return;
+		}
+		headset_context = ImGui::CreateContext();
+		ImGui::SetCurrentContext(headset_context);
+		auto& io       = ImGui::GetIO();
+		io.IniFilename = nullptr;
+		io.LogFilename = nullptr;
+		constexpr VkFormat        format = VK_FORMAT_R8G8B8A8_UNORM;
+		ImGui_ImplVulkan_InitInfo info {};
+		info.ApiVersion                   = VK_API_VERSION_1_3;
+		info.Instance                     = static_cast<VkInstance>(graphics.instance);
+		info.PhysicalDevice               = static_cast<VkPhysicalDevice>(graphics.physical_device);
+		info.Device                       = static_cast<VkDevice>(graphics.device);
+		info.QueueFamily                  = graphics.queue_family;
+		info.Queue                        = static_cast<VkQueue>(graphics.queue);
+		info.DescriptorPoolSize           = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
+		info.MinImageCount                = 2; // (the GPU is done with one picture before the next is drawn)
+		info.ImageCount                   = 2;
+		info.UseDynamicRendering          = true;
+		info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+		info.PipelineInfoMain.PipelineRenderingCreateInfo.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+		info.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount    = 1;
+		info.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &format;
+		info.CheckVkResultFn = CheckVulkanResult;
+		EXIT_IF(!ImGui_ImplVulkan_Init(&info));
+	}
+
+	// What the frame draws, as one number: a menu that stands still is not drawn, read back and compared again.
+	static uint64_t DrawKey(const ImDrawData& data) {
+		uint64_t   key = XXH3_64bits(&data.DisplaySize, sizeof(data.DisplaySize));
+		const auto add = [&key](const auto& items) { key = XXH3_64bits_withSeed(items.Data, static_cast<size_t>(items.size_in_bytes()), key); };
+		for (const ImDrawList* list: data.CmdLists) {
+			add(list->CmdBuffer);
+			add(list->IdxBuffer);
+			add(list->VtxBuffer);
+		}
+		return key;
+	}
+
+	bool RecordForHeadset(vk::CommandBuffer command, Vr::HeadsetOverlay& headset) {
+		auto* data = ImGui::GetDrawData();
+		if (data == nullptr || data->TotalVtxCount == 0) {
+			headset.Nothing();
+			return false;
+		}
+		const auto target = headset.Begin(Vr::OverlaySizeFor(extent.width, extent.height));
+		if (!target) {
+			return false;
+		}
+		if (auto* background = static_cast<const ImGuiViewportP*>(ImGui::GetMainViewport())->BgFgDrawLists[0]; background != nullptr) {
+			TvOnly::TakeOut(*background); // (the TV's frame is recorded; nobody reads this draw data after us)
+		}
+		if (!headset.Fresh(DrawKey(*data), Libs::Controller::HeadsetPadsHeld())) {
+			return false;
+		}
+		const auto barrier = [&](vk::ImageLayout from, vk::ImageLayout to, vk::PipelineStageFlags2 stage, vk::AccessFlags2 access, vk::PipelineStageFlags2 next, vk::AccessFlags2 next_access) {
+			vk::ImageMemoryBarrier2 b {};
+			b.srcStageMask        = stage;
+			b.srcAccessMask       = access;
+			b.dstStageMask        = next;
+			b.dstAccessMask       = next_access;
+			b.oldLayout           = from;
+			b.newLayout           = to;
+			b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.image               = target->image;
+			b.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+			vk::DependencyInfo dependency {};
+			dependency.imageMemoryBarrierCount = 1;
+			dependency.pImageMemoryBarriers    = &b;
+			command.pipelineBarrier2(dependency);
+		};
+		using Stage  = vk::PipelineStageFlagBits2;
+		using Access = vk::AccessFlagBits2;
+		barrier(vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal, Stage::eColorAttachmentOutput, {}, Stage::eColorAttachmentOutput,
+		        Access::eColorAttachmentRead | Access::eColorAttachmentWrite);
+		const auto [width, height] = target->size;
+		vk::RenderingAttachmentInfo color {};
+		color.imageView   = target->view;
+		color.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+		color.loadOp      = vk::AttachmentLoadOp::eClear; // to nothing, seen through
+		color.storeOp     = vk::AttachmentStoreOp::eStore;
+		vk::RenderingInfo rendering {};
+		rendering.renderArea.extent    = vk::Extent2D {width, height};
+		rendering.layerCount           = 1;
+		rendering.colorAttachmentCount = 1;
+		rendering.pColorAttachments    = &color;
+		command.beginRendering(rendering);
+		EnsureHeadsetBackend();
+		auto* const  textures  = std::exchange(data->Textures, nullptr); // (up to date since Record, and the other backend's)
+		const ImVec2 scale     = data->FramebufferScale;
+		data->FramebufferScale = {(static_cast<float>(width) + 0.01f) / data->DisplaySize.x, (static_cast<float>(height) + 0.01f) / data->DisplaySize.y}; // (the backend cuts the product to whole pixels)
+		ImGui_ImplVulkan_RenderDrawData(data, static_cast<VkCommandBuffer>(command));
+		data->FramebufferScale = scale;
+		data->Textures         = textures;
+		ImGui::SetCurrentContext(imgui_context);
+		command.endRendering();
+		barrier(vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eTransferSrcOptimal, Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite, Stage::eTransfer,
+		        Access::eTransferRead);
+		vk::BufferImageCopy copy {};
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		copy.imageExtent      = vk::Extent3D {width, height, 1};
+		command.copyImageToBuffer(target->image, vk::ImageLayout::eTransferSrcOptimal, target->buffer, 1, &copy);
+		vk::MemoryBarrier2 host {};
+		host.srcStageMask  = Stage::eTransfer;
+		host.srcAccessMask = Access::eTransferWrite;
+		host.dstStageMask  = Stage::eHost;
+		host.dstAccessMask = Access::eHostRead;
+		vk::DependencyInfo to_host {};
+		to_host.memoryBarrierCount = 1;
+		to_host.pMemoryBarriers    = &host;
+		command.pipelineBarrier2(to_host);
+		return true;
+	}
+
 	void ReleaseVulkan() {
 		if (!vulkan_initialized) {
 			return;
+		}
+		if (headset_context != nullptr) {
+			ImGui::SetCurrentContext(headset_context);
+			ImGui_ImplVulkan_Shutdown();
+			ImGui::DestroyContext(headset_context);
+			headset_context = nullptr;
 		}
 		ImGui::SetCurrentContext(imgui_context);
 		splash_dds = {};
@@ -2016,6 +2152,7 @@ struct SystemOverlay::Impl {
 
 	GraphicContext&                       graphics;
 	ImGuiContext*                         imgui_context      = nullptr;
+	ImGuiContext*                         headset_context    = nullptr; // EnsureHeadsetBackend
 	bool                                  vulkan_initialized = false;
 	bool                                  shift              = false;
 	bool                                  symbol_mode        = false;
@@ -2065,6 +2202,10 @@ bool SystemOverlay::PrepareFrame(vk::Extent2D extent, vk::Format format, uint32_
 
 void SystemOverlay::Record(vk::CommandBuffer command, vk::ImageView target) {
 	m_impl->Record(command, target);
+}
+
+bool SystemOverlay::RecordForHeadset(vk::CommandBuffer command, Vr::HeadsetOverlay& headset) {
+	return m_impl->RecordForHeadset(command, headset);
 }
 
 void SystemOverlay::ReleaseVulkan() {

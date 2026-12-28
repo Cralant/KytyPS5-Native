@@ -7,24 +7,47 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/presentation/headsetLayout.h"
+#include "graphics/presentation/headsetLenses.h"
+#include "graphics/presentation/headsetLinkHost.h"
+#include "graphics/presentation/headsetMenuPad.h"
+#include "graphics/presentation/headsetOverlay.h"
+#include "graphics/presentation/headsetPresses.h"
+#include "graphics/presentation/headsetShake.h"
+#include "graphics/presentation/linkStatus.h"
 #include "graphics/presentation/vrInput.h"
+#include "libs/audioHeadphones.h"
+#include "libs/controller.h"
+#include "libs/audioTap.h"
 #include "libs/hmd2.h"
+#include "libs/hmd2Picture.h"
+#include "libs/padPorts.h"
 
 #define XR_USE_GRAPHICS_API_VULKAN
+#include <SDL3/SDL.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fmt/format.h>
+#include <memory>
 #include <mutex>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace Libs::Vr {
+
+void KeepLenses(); // writes them down when they changed
 
 namespace {
 
@@ -58,6 +81,12 @@ struct Staging {
 	VulkanImage image;
 	uint64_t    tick = 0;
 	VrPose head; // The head pose the game last read, so the picture can be placed in the world.
+	VrOptics optics; // The optics it last read: the field of view it drew the picture for.
+	uint64_t state = 0; // The link's State::sequence of that head pose.
+	// The link: what of the image is shown, whether that is one flat picture, and the tables of squeezed eyes.
+	uint32_t                                  width = 0, height = 0;
+	bool                                      flat  = false;
+	std::shared_ptr<const Hmd2::SpreadTables> tables;
 };
 
 struct State {
@@ -66,6 +95,7 @@ struct State {
 	XrSession   session     = XR_NULL_HANDLE;
 	XrSpace     view_space  = XR_NULL_HANDLE;
 	XrSpace     local_space = XR_NULL_HANDLE;
+	XrSpace     stage_space = XR_NULL_HANDLE; // Null when the runtime has no stage.
 	XrSwapchain swapchain   = XR_NULL_HANDLE; // Two array layers, one per eye.
 	std::vector<XrSwapchainImageVulkanKHR> swapchain_images;
 	vk::Extent2D                           eye {};
@@ -81,6 +111,7 @@ struct State {
 	bool              session_running = false;
 	uint64_t          shown_tick      = 0;
 	VrPose            shown_head;
+	VrOptics          shown_optics;
 	vk::CommandPool   pool;
 	vk::CommandBuffer command;
 	vk::Fence         fence;
@@ -95,14 +126,57 @@ struct State {
 	XrAction    actions[ACTION_COUNT] {};
 	XrPath      hand_path[2] {};
 	XrSpace     grip_space[2] {};
+	bool        gaze_extension = false; // XR_EXT_eye_gaze_interaction
+	XrAction    gaze_action    = XR_NULL_HANDLE;
+	XrSpace     gaze_space     = XR_NULL_HANDLE;
 
 	std::mutex        input_mutex;
 	VrControllerInput input[2];
 	VrPose            head;
-	VrPose            last_head_read;
+	HeadReading       last_read;
+	VrGaze            gaze;
+	VrOptics          optics;
+	VrPose            origin_in_stage;
+	uint64_t          state = 0; // The link's State::sequence of `head`.
+	uint64_t          state_ms = 0; // When the link's last State came (NowMs).
+	bool              worn  = false; // The link: as the app says.
+	HandsComeBack     come_back;     // The link: new when the app goes.
+	HeadsetClock      clock;
+	std::string       link_app;      // The name the connected app gave.
+	std::string       link_why;      // Why the link that was asked for is not open.
+	HeadsetShake      shake;
+	// GPU thread: the reading and the field of view the next picture was drawn for (OpenXrPictureHead).
+	std::optional<HeadReading>                picture_head;
+	std::optional<FieldOfView>                picture_drawn;
+	std::shared_ptr<const Hmd2::SpreadTables> picture_tables;
+
+	// With KYTY_VR_LINK the headset is on another machine and `thread` is LinkMain; `running` holds while an app is there.
+	std::unique_ptr<Link::Host> link;
+	std::atomic_bool            shaken {false}; // a new piece of haptic sound
+	std::atomic_bool            link_open {false};
+	std::condition_variable     queued; // a new `latest` or `wanted`, under `mutex`
+	bool                        blank = false; // tell the app to show nothing, under `mutex`
+	vk::Extent2D                wanted; // the size the title's pictures need, when the images are too small
+
+	// Kyty's menu in that headset.
+	std::atomic_bool                overlay_open {false}; // there is an `overlay`
+	std::mutex                      overlay_mutex;
+	std::shared_ptr<HeadsetOverlay> overlay; // while an app is there
+	std::mutex                      menu_mutex;
+	HeadsetMenuPad                  menu_pad;
 };
 
 State g;
+
+uint64_t NowMs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// Under input_mutex. An app whose headset has stopped still takes pictures: without a State for a second the headset
+// counts as taken off and its controllers as put down.
+bool HeadsetTalksLocked() {
+	return g.link == nullptr || NowMs() - g.state_ms < 1000;
+}
 
 bool Ok(XrResult result, const char* what) {
 	if (XR_SUCCEEDED(result)) {
@@ -161,29 +235,25 @@ void Barrier(vk::CommandBuffer command, vk::Image image, vk::ImageLayout from, v
 	command.pipelineBarrier2(dependency);
 }
 
-XrQuaternionf Multiply(const XrQuaternionf& a, const XrQuaternionf& b) {
-	return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-	        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-	        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-	        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+VrPose FromXr(const XrPosef& pose) {
+	const auto& [q, p] = pose;
+	return {true, {q.x, q.y, q.z, q.w}, {p.x, p.y, p.z}};
 }
 
-XrVector3f Rotate(const XrQuaternionf& q, const XrVector3f& v) {
-	const XrVector3f t {2.0f * (q.y * v.z - q.z * v.y), 2.0f * (q.z * v.x - q.x * v.z),
-	                    2.0f * (q.x * v.y - q.y * v.x)};
-	return {v.x + q.w * t.x + (q.y * t.z - q.z * t.y), v.y + q.w * t.y + (q.z * t.x - q.x * t.z),
-	        v.z + q.w * t.z + (q.x * t.y - q.y * t.x)};
+XrPosef ToXr(const VrPose& pose) {
+	const auto [x, y, z, w] = pose.orientation;
+	const auto [px, py, pz] = pose.position;
+	return {{x, y, z, w}, {px, py, pz}};
 }
 
-VrPose Locate(XrSpace space, XrTime time) {
-	VrPose          pose;
+VrPose Locate(XrSpace space, XrTime time, XrSpace base = g.local_space,
+              XrSpaceLocationFlags required = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) {
 	XrSpaceLocation location {XR_TYPE_SPACE_LOCATION};
-	if (XR_SUCCEEDED(xrLocateSpace(space, g.local_space, time, &location)) &&
-	    (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
-		const auto& [q, p] = location.pose;
-		pose               = {true, {q.x, q.y, q.z, q.w}, {p.x, p.y, p.z}};
+	if (base != XR_NULL_HANDLE && XR_SUCCEEDED(xrLocateSpace(space, base, time, &location)) &&
+	    (location.locationFlags & required) == required) {
+		return FromXr(location.pose);
 	}
-	return pose;
+	return {};
 }
 
 // The swapchain stores the eyes in a gamma-encoded format, so a raw copy of the display-encoded
@@ -245,6 +315,78 @@ bool CreateSwapchain() {
 	return true;
 }
 
+// The eye tracker, before the action sets are attached. Without one the title is told so.
+void CreateGaze() {
+	XrSystemEyeGazeInteractionPropertiesEXT gaze {XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
+	XrSystemProperties                      properties {XR_TYPE_SYSTEM_PROPERTIES, &gaze};
+	if (!g.gaze_extension || XR_FAILED(xrGetSystemProperties(g.instance, g.system, &properties)) ||
+	    gaze.supportsEyeGazeInteraction != XR_TRUE) {
+		Log::WriteToConsoleAndLog("OpenXR: no eye tracking; a title's foveation stays in the middle\n");
+		return;
+	}
+	XrActionCreateInfo info {XR_TYPE_ACTION_CREATE_INFO};
+	info.actionType = XR_ACTION_TYPE_POSE_INPUT;
+	std::strcpy(info.actionName, "gaze");
+	std::strcpy(info.localizedActionName, "Gaze");
+	XrPath path = XR_NULL_PATH;
+	xrStringToPath(g.instance, "/user/eyes_ext/input/gaze_ext/pose", &path);
+	XrInteractionProfileSuggestedBinding suggested {XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+	xrStringToPath(g.instance, "/interaction_profiles/ext/eye_gaze_interaction", &suggested.interactionProfile);
+	if (!Ok(xrCreateAction(g.action_set, &info, &g.gaze_action), "gaze action")) {
+		g.gaze_action = XR_NULL_HANDLE;
+		return;
+	}
+	const XrActionSuggestedBinding binding {g.gaze_action, path};
+	suggested.countSuggestedBindings = 1;
+	suggested.suggestedBindings      = &binding;
+	XrActionSpaceCreateInfo space {XR_TYPE_ACTION_SPACE_CREATE_INFO};
+	space.action            = g.gaze_action;
+	space.poseInActionSpace = {{0, 0, 0, 1}, {0, 0, 0}};
+	if (!Ok(xrSuggestInteractionProfileBindings(g.instance, &suggested), "suggest gaze binding") ||
+	    !Ok(xrCreateActionSpace(g.session, &space, &g.gaze_space), "gaze space")) {
+		g.gaze_space = XR_NULL_HANDLE;
+		return;
+	}
+	Log::WriteToConsoleAndLog("OpenXR: eye tracking drives a title's foveation\n");
+}
+
+// The headset's field of view and eye distance. They can change while it is worn.
+void MeasureOptics(XrTime time) {
+	XrViewLocateInfo locate {XR_TYPE_VIEW_LOCATE_INFO};
+	locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+	locate.displayTime           = time;
+	locate.space                 = g.view_space;
+	XrViewState state {XR_TYPE_VIEW_STATE};
+	XrView      eyes[2] {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+	uint32_t    count = 0;
+	if (XR_FAILED(xrLocateViews(g.session, &locate, &state, 2, &count, eyes)) || count != 2 ||
+	    (state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) == 0) {
+		return;
+	}
+	const auto tangents = [](const XrFovf& f, float (&t)[4]) {
+		t[0] = std::tan(-f.angleLeft);
+		t[1] = std::tan(f.angleRight);
+		t[2] = std::tan(f.angleUp);
+		t[3] = std::tan(-f.angleDown);
+	};
+	float left[4], right[4];
+	tangents(eyes[0].fov, left);
+	tangents(eyes[1].fov, right);
+	const auto &a = eyes[0].pose.position, &b = eyes[1].pose.position;
+	const float distance = std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+	std::lock_guard lock(g.input_mutex);
+	const VrOptics  before = g.optics;
+	const bool      ok     = CombineEyes(left, right, distance, g.optics);
+	static bool     told   = false;
+	if (!told) {
+		told = true;
+		Log::WriteToConsoleAndLog(fmt::format("OpenXR: field of view (tangents) out {:.3f} in {:.3f} top {:.3f} bottom {:.3f}, eyes {:.1f} mm apart{}\n",
+		                                      std::max(left[0], right[1]), std::max(left[1], right[0]), std::max(left[2], right[2]),
+		                                      std::max(left[3], right[3]), distance * 1000.0f,
+		                                      ok ? "" : fmt::format(": not used, the title gets out {:.3f} in {:.3f}", before.out, before.in)));
+	}
+}
+
 bool CreateInput() {
 	XrActionSetCreateInfo set {XR_TYPE_ACTION_SET_CREATE_INFO};
 	std::strcpy(set.actionSetName, "gameplay");
@@ -284,6 +426,7 @@ bool CreateInput() {
 	               &suggested.interactionProfile);
 	suggested.countSuggestedBindings = static_cast<uint32_t>(bindings.size());
 	suggested.suggestedBindings      = bindings.data();
+	CreateGaze();
 	XrSessionActionSetsAttachInfo attach {XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
 	attach.countActionSets = 1;
 	attach.actionSets      = &g.action_set;
@@ -305,7 +448,13 @@ bool CreateInput() {
 
 // The head is tracked while the frame loop runs; the controllers only while the session has focus.
 void PollInput(XrTime time) {
-	const auto        head = Locate(g.view_space, time);
+	const auto head = Locate(g.view_space, time);
+	// The local floor and stage systems also use the position.
+	const auto origin_in_stage =
+	    Locate(g.local_space, time, g.stage_space,
+	           XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT);
+	MeasureOptics(time);
+	VrGaze            gaze;
 	VrControllerInput input[2];
 	XrActiveActionSet active {g.action_set, XR_NULL_PATH};
 	XrActionsSyncInfo sync {XR_TYPE_ACTIONS_SYNC_INFO};
@@ -313,6 +462,15 @@ void PollInput(XrTime time) {
 	sync.activeActionSets      = &active;
 	if (g.action_set != XR_NULL_HANDLE && g.session_state == XR_SESSION_STATE_FOCUSED &&
 	    XR_SUCCEEDED(xrSyncActions(g.session, &sync))) {
+		if (g.gaze_space != XR_NULL_HANDLE) {
+			XrActionStateGetInfo info {XR_TYPE_ACTION_STATE_GET_INFO};
+			info.action = g.gaze_action;
+			XrActionStatePose pose {XR_TYPE_ACTION_STATE_POSE};
+			if (XR_SUCCEEDED(xrGetActionStatePose(g.session, &info, &pose)) && pose.isActive == XR_TRUE) {
+				gaze = GazeOf(Locate(g.gaze_space, time, g.view_space,
+				                     XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT));
+			}
+		}
 		for (int hand = 0; hand < 2; hand++) {
 			const auto get = [&](Action action, auto read, auto state) {
 				XrActionStateGetInfo info {XR_TYPE_ACTION_STATE_GET_INFO};
@@ -346,12 +504,21 @@ void PollInput(XrTime time) {
 			out.connected =
 			    get(GRIP, xrGetActionStatePose, XrActionStatePose {XR_TYPE_ACTION_STATE_POSE})
 			        .isActive == XR_TRUE;
+			const auto put = [&](bool down, uint32_t button) { out.buttons |= down ? button : 0u; };
+			put(out.primary, hand == 0 ? VR_BUTTON_X : VR_BUTTON_A);
+			put(out.secondary, hand == 0 ? VR_BUTTON_Y : VR_BUTTON_B);
+			put(out.menu, VR_BUTTON_MENU);
+			put(out.squeeze > 0.5f, VR_BUTTON_BUMPER);
+			put(out.stick_click, VR_BUTTON_STICK);
 		}
 	}
 	std::lock_guard lock(g.input_mutex);
-	g.head     = head;
-	g.input[0] = input[0];
-	g.input[1] = input[1];
+	g.head            = head;
+	g.origin_in_stage = origin_in_stage;
+	g.gaze            = gaze;
+	g.input[0]        = input[0];
+	g.input[1]        = input[1];
+	g.input[0].at_ms = g.input[1].at_ms = g.clock.Step(NowMs());
 }
 
 void HandleEvents() {
@@ -378,6 +545,7 @@ void HandleEvents() {
 				g.session_running = false;
 				std::lock_guard lock(g.input_mutex);
 				g.head     = {};
+				g.gaze     = {};
 				g.input[0] = {};
 				g.input[1] = {};
 				break;
@@ -459,6 +627,7 @@ bool UpdateSwapchain() {
 			if (CopyToSwapchain(slot.image)) {
 				g.shown_tick = slot.tick;
 				g.shown_head = slot.head;
+				g.shown_optics = slot.optics;
 			}
 			std::lock_guard lock(g.mutex);
 			g.held = -1;
@@ -481,23 +650,19 @@ void PlaceViews(XrTime time, XrCompositionLayerProjection& layer,
 	const bool  valid =
 	    XR_SUCCEEDED(xrLocateViews(g.session, &locate, &state, 2, &count, located)) &&
 	    (state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0;
-	const auto&         head = g.shown_head;
-	const XrQuaternionf head_q {head.orientation[0], head.orientation[1], head.orientation[2],
-	                            head.orientation[3]};
-	const XrVector3f    head_p {head.position[0], head.position[1], head.position[2]};
+	const auto& head = g.shown_head;
 	// The outer side of each eye is its temporal side: left for the left eye.
-	const float out    = std::atan(Hmd2::FOV_TAN_OUT);
-	const float in     = std::atan(Hmd2::FOV_TAN_IN);
-	const float top    = std::atan(Hmd2::FOV_TAN_TOP);
-	const float bottom = std::atan(Hmd2::FOV_TAN_BOTTOM);
+	const auto& optics = g.shown_optics;
+	const float out    = std::atan(optics.out);
+	const float in     = std::atan(optics.in);
+	const float top    = std::atan(optics.top);
+	const float bottom = std::atan(optics.bottom);
 	for (int eye = 0; eye < 2; eye++) {
-		const float side = eye == 0 ? -Hmd2::EYE_OFFSET_M : Hmd2::EYE_OFFSET_M;
+		const float side = eye == 0 ? -optics.eye_offset_m : optics.eye_offset_m;
 		auto&       view = views[eye];
 		view.pose        = valid ? located[eye].pose : XrPosef {{0, 0, 0, 1}, {side, 0, 0}};
 		if (head.valid) {
-			const auto offset     = Rotate(head_q, view.pose.position);
-			view.pose.position    = {head_p.x + offset.x, head_p.y + offset.y, head_p.z + offset.z};
-			view.pose.orientation = Multiply(head_q, view.pose.orientation);
+			view.pose = ToXr(Compose(head, FromXr(view.pose)));
 		}
 		view.fov                = {eye == 0 ? -out : -in, eye == 0 ? in : out, top, -bottom};
 		view.subImage.swapchain = g.swapchain;
@@ -544,22 +709,488 @@ void ThreadMain() {
 	}
 }
 
+// Holds the newest picture that was not sent yet; -1 when none came within a while.
+int HoldLatest(uint64_t sent) {
+	std::unique_lock lock(g.mutex);
+	const auto       fresh = [&] { return g.latest >= 0 && g.staging[g.latest].tick != sent; };
+	if (!g.queued.wait_for(lock, std::chrono::milliseconds(100), [&] { return !g.running || g.wanted.width != 0 || fresh(); }) || !g.running || !fresh()) {
+		return -1;
+	}
+	g.held = g.latest;
+	return g.held;
+}
+
+// Waits until the GPU has done everything up to `tick`. False when it does not get there: the title may be ending.
+bool WaitForTick(uint64_t tick) {
+	auto* semaphore = [] {
+		std::lock_guard lock(g.mutex);
+		return g.semaphore;
+	}();
+	for (int i = 0; i < 20000 && g.link_open; i++) {
+		semaphore->Refresh();
+		if (semaphore->IsFree(tick)) {
+			return true;
+		}
+		std::this_thread::sleep_for(std::chrono::microseconds(100));
+	}
+	return false;
+}
+
+// The link's buttons are taken as they are (GotState).
+static_assert(std::array<uint32_t, 12> {VR_BUTTON_A, VR_BUTTON_B, VR_BUTTON_X, VR_BUTTON_Y, VR_BUTTON_UP, VR_BUTTON_DOWN, VR_BUTTON_LEFT, VR_BUTTON_RIGHT, VR_BUTTON_BUMPER, VR_BUTTON_MENU,
+                                        VR_BUTTON_VIEW, VR_BUTTON_STICK} ==
+              std::array<uint32_t, 12> {Link::HAND_A, Link::HAND_B, Link::HAND_X, Link::HAND_Y, Link::HAND_UP, Link::HAND_DOWN, Link::HAND_LEFT, Link::HAND_RIGHT, Link::HAND_BUMPER, Link::HAND_MENU,
+                                        Link::HAND_VIEW, Link::HAND_STICK});
+
+void GotState(const Link::State& s) {
+	const auto pose = [](const Link::Pose& p) {
+		return VrPose {p.valid != 0, {p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]}, {p.position[0], p.position[1], p.position[2]}};
+	};
+	const auto&     o        = s.optics;
+	const float     left[4]  = {o.out, o.in, o.top, o.bottom};
+	const float     right[4] = {o.in, o.out, o.top, o.bottom};
+	std::lock_guard lock(g.input_mutex);
+	g.state_ms        = NowMs();
+	g.head            = pose(s.head);
+	g.origin_in_stage = pose(s.origin_in_stage);
+	g.gaze            = {s.gaze_valid != 0, {s.gaze[0], s.gaze[1], s.gaze[2]}};
+	g.state           = s.sequence;
+	g.worn            = s.worn != 0;
+	for (int i = 0; i < 2; i++) {
+		const auto& h = s.hands[i];
+		auto&       c = g.input[i];
+		c             = {};
+		c.connected   = h.connected != 0;
+		c.pose        = pose(h.pose);
+		c.trigger     = h.trigger;
+		c.squeeze     = (h.buttons & Link::HAND_BUMPER) != 0 ? 1.0f : h.squeeze;
+		c.stick_x     = h.stick_x;
+		c.stick_y     = h.stick_y;
+		c.stick_click = (h.buttons & Link::HAND_STICK) != 0;
+		c.buttons     = h.buttons;
+		c.has         = h.has;
+	}
+	g.come_back.Step(g.input); // (it is not new after a gap in the link: a throttle held through it is still held)
+	SenseButtons(g.input);
+	g.input[0].at_ms = g.input[1].at_ms = g.clock.Step(g.state_ms);
+	Controller::g_headset_vibration_port.store(g.input[0].connected || g.input[1].connected, std::memory_order_relaxed);
+	(void)CombineEyes(left, right, o.eye_offset_m * 2.0f, g.optics);
+}
+
+// The headset's controllers in Kyty's menu and dialogs: as the events of a pad of their own (window.cpp keeps them from the
+// title, which reads the controllers itself). At each State, and while none comes, so that nothing stays pressed.
+void FeedMenu() {
+	if (!OpenXrOverlayAllowed()) {
+		return;
+	}
+	const auto which = static_cast<SDL_JoystickID>(Controller::HEADSET_PAD_ID);
+	const auto press = [which](HeadsetMenuPad::Button button, bool down) {
+		static constexpr SDL_GamepadButton BUTTONS[HeadsetMenuPad::BUTTON_COUNT] = {
+		    SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH,
+		    SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
+		    SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT};
+		SDL_Event event {};
+		event.type           = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+		event.gbutton.which  = which;
+		event.gbutton.button = static_cast<Uint8>(BUTTONS[button]);
+		event.gbutton.down   = down;
+		SDL_PushEvent(&event);
+	};
+	const auto stick = [which](float x, float y) {
+		for (const auto& [axis, value]: {std::pair {SDL_GAMEPAD_AXIS_RIGHTX, x}, std::pair {SDL_GAMEPAD_AXIS_RIGHTY, -y}}) { // (a pad's counts downwards)
+			SDL_Event event {};
+			event.type        = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+			event.gaxis.which = which;
+			event.gaxis.axis  = static_cast<Uint8>(axis);
+			event.gaxis.value = static_cast<Sint16>(std::clamp(value, -1.0f, 1.0f) * 32767.0f);
+			SDL_PushEvent(&event);
+		}
+	};
+	std::lock_guard lock(g.menu_mutex); // (also around the reading: two threads come here, and the later one has to be the newer)
+	const bool      on = OpenXrSwitchedOn();
+	g.menu_pad.Step(on ? OpenXrGetController(0) : VrControllerInput {}, on ? OpenXrGetController(1) : VrControllerInput {}, Controller::HeadsetPadsHeld(), press, stick);
+}
+
+// How the controllers shake now.
+Link::Vibrate Shake() {
+	const float strength = Controller::GetSettingScale(Controller::Setting::VibrationIntensity);
+	// (a title that opened Sense controllers has no pad of this machine in their place)
+	const bool      theirs = Controller::PadVrPortsOpen() || Controller::HeadsetPadsInUse();
+	std::lock_guard lock(g.input_mutex);
+	return g.shake.Now(theirs && g.worn && HeadsetTalksLocked(), strength, NowMs());
+}
+
+// No commands are recorded into the link's images from here on (the caller sees to that), and those recorded before have been carried out. False when the
+// GPU does not get there. Under no lock.
+bool LinkImagesAtRest() {
+	uint64_t last = 0;
+	{
+		std::lock_guard lock(g.mutex);
+		g.latest = -1;
+		for (const auto& slot: g.staging) {
+			last = std::max(last, slot.tick);
+		}
+	}
+	return last == 0 || WaitForTick(last);
+}
+
+// Images large enough for what the title shows.
+bool LinkImages(VulkanImage* const (&slots)[Link::Host::SLOTS]) {
+	vk::Extent2D size;
+	{
+		std::lock_guard lock(g.mutex); // (nothing is recorded into them while `wanted` is set)
+		size = {std::max(g.wanted.width, slots[0]->image != nullptr ? slots[0]->extent.width : 0u), std::max(g.wanted.height, slots[0]->image != nullptr ? slots[0]->extent.height : 0u)};
+	}
+	if (!LinkImagesAtRest() || !g.link->MakeImages(size.width, size.height, slots)) {
+		return false;
+	}
+	std::lock_guard lock(g.mutex);
+	g.wanted = {};
+	return true;
+}
+
+// The tables of both eyes as the link carries them.
+std::vector<uint16_t> LinkTables(const Hmd2::SpreadTables& t) {
+	std::vector<uint16_t> out;
+	out.reserve(2 * (t.columns[0].size() + t.rows[0].size()));
+	for (size_t eye = 0; eye < 2; eye++) {
+		for (const auto* table: {&t.columns[eye], &t.rows[eye]}) {
+			for (const float v: *table) {
+				out.push_back(static_cast<uint16_t>(v * 65535.0f + 0.5f));
+			}
+		}
+	}
+	return out;
+}
+
+// The machine's sound on its way to the app: the audio thread leaves it here and must not wait for the network.
+class SoundSender {
+public:
+	SoundSender() {
+		m_thread = std::thread([this] { Main(); });
+		Audio::Tap::Listen([this](std::span<const float> stereo, int rate) { return Take(stereo, rate); });
+	}
+	~SoundSender() {
+		Audio::Tap::Stop();
+		Audio::Headphones::SetHeadset(false);
+		{
+			std::lock_guard lock(m_mutex);
+			m_run = false;
+		}
+		m_more.notify_all();
+		m_thread.join();
+		LOGF("headset link: %llu ms of sound sent, %llu pieces left out\n", static_cast<unsigned long long>(m_sent_ms), static_cast<unsigned long long>(m_left_out));
+	}
+	SoundSender(const SoundSender&)            = delete;
+	SoundSender& operator=(const SoundSender&) = delete;
+
+private:
+	struct Piece {
+		uint32_t             rate = 0;
+		std::vector<int16_t> stereo;
+	};
+	// Audio thread. The headset gets the sound while the title is in it.
+	bool Take(std::span<const float> stereo, int rate) {
+		if (OpenXrHeadsetState() != HeadsetState::Worn || stereo.size() / 2 > Link::MAX_SOUND_FRAMES) {
+			return false;
+		}
+		Piece piece;
+		piece.rate = static_cast<uint32_t>(rate);
+		piece.stereo.resize(stereo.size());
+		std::transform(stereo.begin(), stereo.end(), piece.stereo.begin(), [](float v) { return static_cast<int16_t>(std::lround(v * 32767.0f)); });
+		{
+			std::lock_guard lock(m_mutex);
+			if (m_pieces.size() >= MOST) {
+				m_pieces.pop_front(); // the network is behind: old sound is worth nothing
+				m_left_out++;
+			}
+			m_pieces.push_back(std::move(piece));
+		}
+		m_more.notify_one();
+		return true;
+	}
+	void Main() {
+		std::unique_lock lock(m_mutex);
+		while (true) {
+			m_more.wait(lock, [this] { return !m_run || !m_pieces.empty(); });
+			if (!m_run) {
+				return;
+			}
+			const Piece piece = std::move(m_pieces.front());
+			m_pieces.pop_front();
+			lock.unlock();
+			const bool ok = g.link->SendSound(piece.rate, piece.stereo); // (a lost connection is noticed by the pictures' side)
+			lock.lock();
+			m_sent_ms += ok ? piece.stereo.size() * 500 / piece.rate : 0;
+		}
+	}
+	static constexpr size_t MOST = 16; // pieces: a tenth to a third of a second
+	std::thread             m_thread;
+	std::mutex              m_mutex;
+	std::condition_variable m_more;
+	std::deque<Piece>       m_pieces;
+	bool                    m_run      = true;
+	uint64_t                m_sent_ms  = 0;
+	uint64_t                m_left_out = 0;
+};
+
+// Sends how the controllers shake: at each piece of the title's haptic sound (about 190 a second), when its motors change, and twice a second as a
+// sign of life, by which the app sees that the emulator is there.
+class ShakeSender {
+public:
+	ShakeSender(): m_thread([this] { Main(); }) {}
+	~ShakeSender() {
+		m_run    = false;
+		g.shaken = true;
+		g.shaken.notify_all();
+		m_thread.join();
+	}
+	ShakeSender(const ShakeSender&)            = delete;
+	ShakeSender& operator=(const ShakeSender&) = delete;
+	// A look at the motors, which come without a sign of their own.
+	static void Look() {
+		g.shaken = true;
+		g.shaken.notify_one();
+	}
+
+private:
+	void Main() {
+		Link::Vibrate last;
+		uint64_t      last_ms = 0;
+		while (true) {
+			g.shaken.wait(false);
+			g.shaken = false;
+			if (!m_run) {
+				return;
+			}
+			const auto now = Shake();
+			if (std::memcmp(&now, &last, sizeof(now)) != 0 || NowMs() - last_ms > 500) {
+				last    = now;
+				last_ms = NowMs();
+				(void)g.link->SendVibrate(now); // (a lost connection is noticed by the pictures' side)
+			}
+		}
+	}
+	std::atomic_bool m_run {true};
+	std::thread      m_thread; // last: it uses what stands above
+};
+
+// The headset of an app on another machine: its state comes in on a thread of its own, the pictures go out here, always
+// the newest. Between two apps the title sees no headset tracking, as without a runtime.
+void LinkMain() {
+	VulkanImage* const slots[Link::Host::SLOTS] = {&g.staging[0].image, &g.staging[1].image, &g.staging[2].image};
+	static_assert(Link::Host::SLOTS == STAGING_COUNT);
+	while (g.link_open) {
+		Link::Hello hello;
+		if (!g.link->Accept(hello, g.link_open)) {
+			break;
+		}
+		{
+			std::lock_guard lock(g.mutex);
+			g.latest  = -1;
+			g.held    = -1;
+			g.blank   = false;
+			g.running = true;
+		}
+		const std::string name = LinkAppName(hello.name); // (it goes into the log and the menu)
+		{
+			std::lock_guard lock(g.input_mutex);
+			g.link_app = name;
+		}
+		g_link_revision++;
+		Log::WriteToConsoleAndLog(fmt::format("headset link: '{}' connected, shows {}x{} an eye, {:.2f} bits a pixel and at most {} bytes a picture\n", name, hello.eye_width,
+		                                      hello.eye_height, hello.bits_per_pixel, hello.picture_bytes));
+		std::atomic_bool there {true};
+		bool             pause = false;
+		std::thread      listener([&] {
+            g.link->Listen([](const Link::State& s) {
+                GotState(s);
+                FeedMenu();
+            });
+            there = false;
+        });
+		std::optional<SoundSender> sound;
+		if (hello.sound != 0) {
+			sound.emplace();
+		}
+		uint64_t      sent = 0, number = 0;
+		std::optional<ShakeSender> shake;
+		shake.emplace();
+		if (OpenXrOverlayAllowed()) {
+			std::lock_guard lock(g.overlay_mutex);
+			g.overlay      = std::make_shared<HeadsetOverlay>(*g.graphics, *g.link);
+			g.overlay_open = true;
+		}
+		float    sum = 0.0f, most = 0.0f;
+		while (there && g.link_open) {
+			bool too_small = false;
+			{
+				std::lock_guard lock(g.mutex);
+				too_small = g.wanted.width != 0;
+			}
+			if (too_small) {
+				const bool  made = LinkImages(slots);
+				std::string was;
+				{
+					std::lock_guard lock(g.input_mutex);
+					was = std::exchange(g.link_why, made ? "" : "No GPU or memory");
+				}
+				if (made != was.empty()) { // not as before
+					g_link_revision++;
+				}
+				if (!made) {
+					if (was.empty()) { // (once: the app comes again and again)
+						Log::WriteToConsoleAndLog("headset link: nothing to code the title's pictures with, or no memory for them; tried again every 5 s\n");
+					}
+					pause = true;
+					break;
+				}
+			}
+			if (sound) { // (a title that asks is told headphones)
+				const bool worn = OpenXrHeadsetState() == HeadsetState::Worn;
+				if (worn != Audio::Headphones::g_headset) {
+					Audio::Headphones::SetHeadset(worn);
+				}
+			}
+			if (std::strcmp(hello.name, "test") != 0) { // (a made-up headset's are not kept)
+				KeepLenses();
+			}
+			ShakeSender::Look();
+			FeedMenu();
+			const bool ready = g.link->WaitReceived(number);
+			bool       blank = false;
+			if (ready) {
+				std::lock_guard lock(g.mutex);
+				blank = std::exchange(g.blank, false);
+			}
+			if (blank) {
+				Link::Picture nothing;
+				nothing.number = ++number;
+				if (!g.link->Send(0, nothing, {}, 0)) {
+					break;
+				}
+				continue;
+			}
+			const int index = ready ? HoldLatest(sent) : -1;
+			if (index < 0) {
+				continue;
+			}
+			const auto&   slot = g.staging[index];
+			const auto&   h    = slot.head;
+			const auto&   o    = slot.optics;
+			Link::Picture picture;
+			picture.number = ++number;
+			picture.state  = slot.state;
+			picture.head   = {h.valid ? 1u : 0u, {h.orientation[0], h.orientation[1], h.orientation[2], h.orientation[3]}, {h.position[0], h.position[1], h.position[2]}};
+			picture.optics = {o.out, o.in, o.top, o.bottom, o.eye_offset_m};
+			(slot.flat ? picture.flat_width : picture.eye_width)   = slot.flat ? slot.width : slot.width / 2;
+			(slot.flat ? picture.flat_height : picture.eye_height) = slot.height;
+			std::vector<uint16_t> tables;
+			if (slot.tables != nullptr && !slot.flat) {
+				tables          = LinkTables(*slot.tables);
+				picture.columns = static_cast<uint32_t>(slot.tables->columns[0].size());
+				picture.rows    = static_cast<uint32_t>(slot.tables->rows[0].size());
+			}
+			const auto bytes = static_cast<uint32_t>(std::min<double>(hello.picture_bytes, static_cast<double>(slot.width) * slot.height * hello.bits_per_pixel / 8.0)) & ~3u;
+			const bool ok  = WaitForTick(slot.tick) && g.link->Send(index, picture, tables, slot.width != 0 ? std::max(bytes, 16384u) : 0u);
+			sent           = slot.tick;
+			sum += picture.encode_ms;
+			most = std::max(most, picture.encode_ms);
+			if (number % 3600 == 0) {
+				LOGF("headset link: %llu pictures sent, coding takes %.2f ms on average, %.2f at most\n", static_cast<unsigned long long>(number),
+				     static_cast<double>(sum / 3600.0f), static_cast<double>(most));
+				sum = most = 0.0f;
+			}
+			std::lock_guard lock(g.mutex);
+			g.held = -1;
+			if (!ok) {
+				break;
+			}
+		}
+		g.link->Hang();
+		if (const auto overlay = [] {
+			    std::lock_guard lock(g.overlay_mutex);
+			    g.overlay_open = false;
+			    return std::exchange(g.overlay, nullptr);
+		    }();
+		    overlay != nullptr) {
+			overlay->Stop();
+		}
+		sound.reset();
+		shake.reset();
+		listener.join();
+		{
+			std::scoped_lock lock(g.mutex, g.input_mutex);
+			g.running = false;
+			g.worn    = false;
+			g.come_back = {};
+			g.input[0] = {};
+			g.input[1] = {};
+			Controller::g_headset_vibration_port.store(false, std::memory_order_relaxed);
+			g.head    = {};
+			g.gaze    = {};
+			g.shake   = {}; // (an app that comes back must not shake with what the title set before)
+			g.wanted  = {};
+		}
+		g_link_revision++;
+		FeedMenu(); // (lets go of everything)
+		Log::WriteToConsoleAndLog(fmt::format("headset link: the app is gone after {} pictures\n", number));
+		// The codec and its images are only there for an app. (`running` is off: nothing is recorded into them.) When the GPU does not get through what was
+		// recorded they stay, for the next app or the end.
+		if (LinkImagesAtRest()) {
+			g.link->Close(slots);
+		}
+		for (int i = 0; i < 50 && pause && g.link_open; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
+	}
+}
+
+LinkPort AskedLink() {
+	return LinkPortFrom(std::getenv("KYTY_VR_LINK"));
+}
+
+// KYTY_VR_VIRTUAL=1 (test): --vr alone is a worn headset that nobody has, with player 1's pad as its controllers and the eyes in the window.
+bool VirtualHeadset() {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_VR_VIRTUAL");
+		return e != nullptr && std::strcmp(e, "1") == 0;
+	}();
+	return on;
+}
+
 } // namespace
 
+// KYTY_VR_OVERLAY=0: Kyty's menu stays on the TV, and with the pads of this machine.
+bool OpenXrOverlayAllowed() {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_VR_OVERLAY");
+		return e == nullptr || std::strcmp(e, "0") != 0;
+	}();
+	return on;
+}
+
 void OpenXrInit() {
-	if (!Config::VrEnabled()) {
+	if (!Config::VrEnabled() || AskedLink().asked) {
 		return;
 	}
 	if (const char* env = std::getenv("KYTY_OPENXR");
 	    env != nullptr && std::strcmp(env, "0") == 0) {
 		return;
 	}
-	const char*          extensions[] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
+	uint32_t known = 0;
+	xrEnumerateInstanceExtensionProperties(nullptr, 0, &known, nullptr);
+	std::vector<XrExtensionProperties> offered(known, {XR_TYPE_EXTENSION_PROPERTIES});
+	xrEnumerateInstanceExtensionProperties(nullptr, known, &known, offered.data());
+	g.gaze_extension = std::any_of(offered.begin(), offered.end(), [](const auto& e) {
+		return std::strcmp(e.extensionName, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0;
+	});
+	const char*          extensions[] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME};
 	XrInstanceCreateInfo info {XR_TYPE_INSTANCE_CREATE_INFO};
 	std::strcpy(info.applicationInfo.applicationName, "KytyPS5");
 	std::strcpy(info.applicationInfo.engineName, "Kyty");
 	info.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-	info.enabledExtensionCount      = 1;
+	info.enabledExtensionCount      = g.gaze_extension ? 2 : 1;
 	info.enabledExtensionNames      = extensions;
 	if (XR_FAILED(xrCreateInstance(&info, &g.instance))) {
 		DestroyInstance("no runtime available");
@@ -634,6 +1265,24 @@ bool OpenXrPhysicalDevice(vk::Instance instance, vk::PhysicalDevice& out) {
 }
 
 void OpenXrStartSession(GraphicContext& graphics) {
+	if (const auto [asked, port] = AskedLink(); Config::VrEnabled() && asked) {
+		std::string why = fmt::format("KYTY_VR_LINK={} is no port", std::getenv("KYTY_VR_LINK"));
+		if (port != 0) {
+			g.link = Link::Host::Open(graphics, port, why);
+		}
+		g_link_revision++;
+		if (g.link == nullptr) {
+			Log::WriteToConsoleAndLog(fmt::format("headset link: off: {}\n", why));
+			std::lock_guard lock(g.input_mutex);
+			g.link_why = why;
+			return;
+		}
+		Log::WriteToConsoleAndLog(fmt::format("headset link: waiting for a headset app on 127.0.0.1:{}\n", port));
+		g.graphics  = &graphics;
+		g.link_open = true;
+		g.thread    = std::thread(LinkMain);
+		return;
+	}
 	if (g.instance == XR_NULL_HANDLE) {
 		return;
 	}
@@ -666,6 +1315,9 @@ void OpenXrStartSession(GraphicContext& graphics) {
 		DestroyInstance("the headset session could not be created");
 		return;
 	}
+	if (!reference(XR_REFERENCE_SPACE_TYPE_STAGE, g.stage_space)) {
+		g.stage_space = XR_NULL_HANDLE;
+	}
 	if (!CreateInput()) {
 		g.action_set = XR_NULL_HANDLE;
 	}
@@ -686,6 +1338,21 @@ void OpenXrStartSession(GraphicContext& graphics) {
 }
 
 void OpenXrShutdown() {
+	if (g.link != nullptr) {
+		g.link_open = false;
+		g.running   = false;
+		g.link->Hang();
+		g.queued.notify_all();
+		g.thread.join();
+		{
+			Common::LockGuard queue_lock(g.graphics->queue_mutex);
+			(void)g.graphics->device.waitIdle();
+		}
+		g.link->Close({&g.staging[0].image, &g.staging[1].image, &g.staging[2].image});
+		g.link.reset();
+		g.graphics = nullptr;
+		return;
+	}
 	g.running = false;
 	if (g.thread.joinable()) {
 		g.thread.join();
@@ -708,15 +1375,173 @@ void OpenXrShutdown() {
 	g.graphics = nullptr;
 }
 
-VrPose OpenXrGetHeadPose() {
+HeadReading OpenXrReadHead() {
+	std::lock_guard   lock(g.input_mutex);
+	const HeadReading reading {g.running ? g.head : VrPose {}, g.optics, g.state};
+	if (reading.pose.valid) {
+		g.last_read = reading;
+	}
+	return reading;
+}
+
+void OpenXrPictureHead(const std::optional<HeadReading>& head, const std::optional<FieldOfView>& drawn, std::shared_ptr<const Hmd2::SpreadTables> tables) {
+	g.picture_head   = head;
+	g.picture_drawn  = drawn;
+	g.picture_tables = std::move(tables);
+}
+
+bool OpenXrVibrates() {
+	return g.link != nullptr;
+}
+
+void OpenXrVibrateHand(int hand, float strength) {
+	std::lock_guard lock(g.input_mutex);
+	g.shake.Motor(hand, strength, NowMs());
+}
+
+void OpenXrVibrateSound(const HandTouch& left, const HandTouch& right) {
+	{
+		std::lock_guard lock(g.input_mutex);
+		g.shake.Sound(left, right, NowMs());
+	}
+	g.shaken = true;
+	g.shaken.notify_one();
+}
+
+static std::atomic_bool g_switched_on {true};
+
+void OpenXrSwitch(bool on) {
+	if (g_switched_on.exchange(on) != on) {
+		Log::WriteToConsoleAndLog(fmt::format("headset: switched {}\n", on ? "on" : "off"));
+		if (!on) {
+			OpenXrShowNothing();
+		}
+	}
+}
+
+bool OpenXrSwitchedOn() {
+	return g_switched_on;
+}
+
+std::shared_ptr<HeadsetOverlay> OpenXrOverlay() {
+	if (!g.overlay_open || !g_switched_on) {
+		return nullptr;
+	}
+	std::lock_guard lock(g.overlay_mutex);
+	return g.overlay;
+}
+
+bool OpenXrConnected() {
+	return g.running;
+}
+
+HeadsetState OpenXrHeadsetState() {
+	if (!Config::VrEnabled() || !g_switched_on) {
+		return HeadsetState::Absent;
+	}
+	if (g.link == nullptr) {
+		// A runtime here, which does not say whether its headset is worn. Without one, and with a link that could not start, nobody has a headset.
+		return g.running || (!AskedLink().asked && VirtualHeadset()) ? HeadsetState::Worn : HeadsetState::Absent;
+	}
+	if (!g.running) {
+		return HeadsetState::Absent;
+	}
+	std::lock_guard lock(g.input_mutex);
+	return g.worn && HeadsetTalksLocked() ? HeadsetState::Worn : HeadsetState::NotWorn;
+}
+
+LinkStatus OpenXrLinkStatus() {
+	if (!Config::VrEnabled() || !AskedLink().asked) {
+		return {};
+	}
+	std::lock_guard lock(g.input_mutex);
+	if (g.link == nullptr || !g.link_why.empty()) {
+		return {LinkStatus::Kind::NotRunning, g.link_why};
+	}
+	return g.running ? LinkStatus {LinkStatus::Kind::Connected, g.link_app} : LinkStatus {LinkStatus::Kind::Ready, {}};
+}
+
+bool OpenXrSpreadsOut() {
+	return g.link != nullptr;
+}
+
+// KYTY_VR_TEST_GAZE
+static VrGaze TestGaze() {
+	static const std::string value = [] {
+		const char* e = std::getenv("KYTY_VR_TEST_GAZE");
+		return std::string(e != nullptr ? e : "");
+	}();
+	float x = 0.0f, y = 0.0f;
+	if (value == "sweep") {
+		const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		x              = 0.6f * static_cast<float>(std::cos(t * 6.2831853 / 12.0));
+		y              = 0.6f * static_cast<float>(std::sin(t * 6.2831853 / 12.0));
+	} else if (value.empty() || std::sscanf(value.c_str(), "%f,%f", &x, &y) != 2) {
+		return {};
+	}
+	const float length = std::sqrt(x * x + y * y + 1.0f);
+	return {true, {x / length, y / length, -1.0f / length}};
+}
+
+vk::Extent2D OpenXrEyeSize() {
+	return g.running && g.link == nullptr ? g.eye : vk::Extent2D {};
+}
+
+VrGaze OpenXrGetGaze() {
+	if (const auto test = TestGaze(); test.valid) {
+		return test;
+	}
 	if (!g.running) {
 		return {};
 	}
 	std::lock_guard lock(g.input_mutex);
-	if (g.head.valid) {
-		g.last_head_read = g.head;
+	return g.gaze;
+}
+
+static std::string LensesPath() {
+	const char* config = std::getenv("XDG_CONFIG_HOME");
+	const char* home   = std::getenv("HOME");
+	return (config != nullptr && config[0] != '\0' ? std::string(config) : std::string(home != nullptr ? home : ".") + "/.config") + "/KytyPS5-Native/headset-lenses";
+}
+
+static void LoadLenses() {
+	const auto lenses = LensFile(LensesPath()).Load();
+	if (!lenses) {
+		return;
 	}
-	return g.head;
+	const auto&     o = *lenses;
+	std::lock_guard lock(g.input_mutex);
+	if (g.state_ms == 0) { // (else the headset itself has said them)
+		g.optics = o;
+		std::fprintf(stderr, "headset link: the lenses of the last headset: %.3f out, %.3f in, %.3f up, %.3f down, %.1f mm apart\n", o.out, o.in, o.top, o.bottom, o.eye_offset_m * 2000.0f);
+	}
+}
+
+void KeepLenses() {
+	VrOptics now;
+	{
+		std::lock_guard lock(g.input_mutex);
+		now = g.optics;
+	}
+	static LensFile file(LensesPath()); // (the link's thread only)
+	file.Keep(now, NowMs());
+}
+
+VrOptics OpenXrGetOptics() {
+	if (Config::VrEnabled() && AskedLink().asked) {
+		static std::once_flag once;
+		std::call_once(once, LoadLenses);
+	}
+	std::lock_guard lock(g.input_mutex);
+	return g.optics;
+}
+
+VrPose OpenXrGetOriginInStage() {
+	if (!g.running) {
+		return {};
+	}
+	std::lock_guard lock(g.input_mutex);
+	return g.origin_in_stage;
 }
 
 VrControllerInput OpenXrGetController(int hand) {
@@ -724,39 +1549,130 @@ VrControllerInput OpenXrGetController(int hand) {
 		return {};
 	}
 	std::lock_guard lock(g.input_mutex);
-	return g.input[hand];
+	return HeadsetTalksLocked() ? g.input[hand] : VrControllerInput {};
 }
 
-void OpenXrQueueEyeSource(CommandBuffer& command, const VulkanImage& source) {
+// The next picture for the headset thread; without a source it is black.
+static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool flat) {
 	if (!g.running) {
 		return;
 	}
 	std::lock_guard lock(g.mutex);
-	int             index = 0;
+	if (!g.running) { // (the link's app may have gone in between)
+		return;
+	}
+	const auto tables = std::exchange(g.picture_tables, nullptr);
+	if (g.link != nullptr) {
+		// The image has to hold the title's picture as it is.
+		const vk::Extent2D need  = source != nullptr ? vk::Extent2D {(source->extent.width + 3u) & ~3u, (source->extent.height + 1u) & ~1u} : vk::Extent2D {256, 256};
+		const auto&        first = g.staging[0].image;
+		if (need.width > 2 * Link::MAX_EYE_SIZE || need.height > Link::MAX_EYE_SIZE) {
+			return;
+		}
+		if (g.wanted.width != 0 || first.image == nullptr || first.extent.width < need.width || first.extent.height < need.height) {
+			g.wanted = {std::max(g.wanted.width, need.width), std::max(g.wanted.height, need.height)};
+			g.picture_head.reset();
+			g.picture_drawn.reset();
+			g.queued.notify_all();
+			return; // (this picture is not sent; the next ones are, once there are images)
+		}
+	}
+	int index = 0;
 	while (index == g.held || index == g.latest) {
 		index++;
 	}
 	auto&      slot       = g.staging[index];
 	const auto vk_command = command.Handle();
+	HeadReading reading;
+	{
+		std::lock_guard input_lock(g.input_mutex);
+		reading = ShownFor(g.picture_head, g.last_read, g.picture_drawn);
+	}
+	g.picture_head.reset();
+	g.picture_drawn.reset();
+	const VrOptics optics = reading.optics;
+	slot.optics           = optics;
+	slot.head             = reading.pose;
+	slot.state            = reading.state;
 	Barrier(vk_command, slot.image.image, vk::ImageLayout::eUndefined,
 	        vk::ImageLayout::eTransferDstOptimal, 1, TRANSFER, TRANSFER_WRITE);
-	vk::ImageBlit blit {};
-	blit.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
-	blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(source.extent.width),
-	                                    static_cast<int32_t>(source.extent.height), 1};
-	blit.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
-	blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(slot.image.extent.width),
-	                                    static_cast<int32_t>(slot.image.extent.height), 1};
-	vk_command.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, slot.image.image,
-	                     vk::ImageLayout::eTransferDstOptimal, 1, &blit, vk::Filter::eLinear);
-	Barrier(vk_command, slot.image.image, vk::ImageLayout::eTransferDstOptimal,
-	        vk::ImageLayout::eTransferSrcOptimal, 1, TRANSFER_WRITE, TRANSFER_READ);
+	if (source == nullptr || flat || g.link != nullptr) {
+		vk::ClearColorValue black {};
+		black.float32[3] = 1.0f;
+		const vk::ImageSubresourceRange whole {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		vk_command.clearColorImage(slot.image.image, vk::ImageLayout::eTransferDstOptimal, &black, 1, &whole);
+		Barrier(vk_command, slot.image.image, vk::ImageLayout::eTransferDstOptimal,
+		        vk::ImageLayout::eTransferDstOptimal, 1, TRANSFER_WRITE, TRANSFER_WRITE);
+	}
+	slot.flat   = flat || source == nullptr;
+	slot.width  = source != nullptr ? source->extent.width : 0; // 0: black
+	slot.height = source != nullptr ? source->extent.height : 0;
+	slot.tables = tables;
+	if (source != nullptr) {
+		vk::ImageBlit blit {};
+		blit.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(source->extent.width),
+		                                    static_cast<int32_t>(source->extent.height), 1};
+		blit.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(slot.image.extent.width),
+		                                    static_cast<int32_t>(slot.image.extent.height), 1};
+		std::array<vk::ImageBlit, 2> blits {blit, blit};
+		const EyeTangents            fov {optics.out, optics.in, optics.top, optics.bottom};
+		if (g.link != nullptr) {
+			blits[0].dstOffsets[1] = blits[0].srcOffsets[1]; // pixel for pixel
+		}
+		for (int eye = 0; flat && g.link == nullptr && eye < 2; eye++) {
+			const auto r = FlatPictureRect(eye, source->extent.width, source->extent.height, slot.image.extent.width / 2,
+			                               slot.image.extent.height, fov, optics.eye_offset_m);
+			blits[eye].dstOffsets[0] = vk::Offset3D {r.x0, r.y0, 0};
+			blits[eye].dstOffsets[1] = vk::Offset3D {r.x1, r.y1, 1};
+		}
+		vk_command.blitImage(source->image, vk::ImageLayout::eTransferSrcOptimal, slot.image.image,
+		                     vk::ImageLayout::eTransferDstOptimal, flat && g.link == nullptr ? 2 : 1, blits.data(), vk::Filter::eLinear);
+	}
+	if (g.link != nullptr) { // handed over to the codec's device
+		vk::ImageMemoryBarrier2 give {};
+		give.srcStageMask        = TRANSFER_WRITE.stage;
+		give.srcAccessMask       = TRANSFER_WRITE.access;
+		give.oldLayout           = vk::ImageLayout::eTransferDstOptimal;
+		give.newLayout           = vk::ImageLayout::eGeneral;
+		give.srcQueueFamilyIndex = g.graphics->queue_family;
+		give.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+		give.image               = slot.image.image;
+		give.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		vk::DependencyInfo dependency {};
+		dependency.imageMemoryBarrierCount = 1;
+		dependency.pImageMemoryBarriers    = &give;
+		vk_command.pipelineBarrier2(dependency);
+	} else {
+		Barrier(vk_command, slot.image.image, vk::ImageLayout::eTransferDstOptimal,
+		        vk::ImageLayout::eTransferSrcOptimal, 1, TRANSFER_WRITE, TRANSFER_READ);
+	}
 	auto& scheduler = command.GetContext().GetCommandScheduler();
 	slot.tick       = scheduler.CurrentTick();
 	g.semaphore     = &scheduler.GetMasterSemaphore();
 	g.latest        = index;
-	std::lock_guard input_lock(g.input_mutex);
-	slot.head = g.last_head_read;
+	g.queued.notify_all();
+}
+
+void OpenXrQueueEyeSource(CommandBuffer& command, const VulkanImage& source, bool flat) {
+	QueuePicture(command, &source, flat);
+}
+
+void OpenXrShowNothing() {
+	if (g.link == nullptr) {
+		return;
+	}
+	{
+		std::lock_guard lock(g.mutex);
+		g.latest = -1; // (what is queued already is not sent any more)
+		g.blank  = true;
+	}
+	g.queued.notify_all();
+}
+
+void OpenXrQueueBlack(CommandBuffer& command) {
+	QueuePicture(command, nullptr, false);
 }
 
 } // namespace Libs::Vr

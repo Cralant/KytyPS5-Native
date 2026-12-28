@@ -56,6 +56,11 @@ export interface State {
   audio: string;
   // The console language for every game: "steam" (Steam's language, through the shortcut) or one of Kyty's codes.
   language: string;
+  // KytyLink, the link to Kyty's headset app, for the whole system. kytylink_supported: the launch wrapper in use knows it.
+  // kytylink_library: Kyty finds the codec it needs.
+  kytylink: boolean;
+  kytylink_supported: boolean;
+  kytylink_library: boolean;
   kernel: { items: KernelItem[]; method: "files" | "rpm-ostree" | "limine" | "unsupported"; ours: boolean; reboot: boolean; all_ok: boolean };
   game_running: boolean;
 }
@@ -106,6 +111,13 @@ export interface GameInfo {
   audio: string;
   // The game's own console language: "global" (the setting for every game) or one of Kyty's codes.
   language: string;
+  // The game finds a VR headset when one comes: "automatic" or "off". vr_title: the game supports VR, only then the row is shown
+  // (null: its executable was not looked at yet, findHeadset does; true as well when an older Kyty cannot say it).
+  // vr_supported: the launch wrapper in use knows the setting. vr_link: KytyLink is on, or the env file has a KYTY_VR_LINK; without either no headset comes.
+  vr: string;
+  vr_link: boolean;
+  vr_title: boolean | null;
+  vr_supported: boolean;
   // The in-game menu's file (menu/<title id>): "default" when it holds none, else game | hlx_fsr4 | hlx_dlss_e |
   // fsr3 | hlx_fsr4_full.
   upscaler: string;
@@ -355,6 +367,9 @@ export const setVblankDefault = callable<[rate: string], Result>("set_vblank_def
 export const setAudio = callable<[titleId: string, mode: string], Result>("set_audio");
 export const setAudioDefault = callable<[mode: string], Result>("set_audio_default");
 export const setLanguage = callable<[titleId: string, code: string], Result>("set_language");
+export const setKytyLink = callable<[on: boolean], Result>("set_kytylink");
+export const setVr = callable<[titleId: string, mode: string], Result>("set_vr");
+export const findHeadset = callable<[titleId: string], Result & { uses?: boolean }>("find_headset");
 export const setLanguageDefault = callable<[code: string], Result>("set_language_default");
 export const getPatches = callable<[titleId: string, again: boolean], Patches>("get_patches");
 // With no name and `on` false: all of them off.
@@ -383,7 +398,13 @@ export interface PadProfile {
   values: Record<string, string>;
   mappings: number;
 }
-export const getControllers = callable<[], { profiles: PadProfile[]; game_running: boolean }>("get_controllers");
+export interface PadProfiles {
+  profiles: PadProfile[];
+  game_running: boolean;
+  // The Kyty in use has the light brightness, the stick dead zone and the triggers' start and end.
+  shaping: boolean;
+}
+export const getControllers = callable<[], PadProfiles>("get_controllers");
 export const setController = callable<[kind: string, key: string, value: string | null], Result>("set_controller");
 // A game's mappings by kind: its own lines, the every-game lines and the shipped ones (title-defaults) under them.
 export interface GamePad {
@@ -400,6 +421,8 @@ export interface GamePads {
   game_running: boolean;
   // The Kyty in use reads strengths per game.
   game_strengths: boolean;
+  // As in PadProfiles.
+  shaping: boolean;
 }
 export const getGameControllers = callable<[titleId: string], GamePads | null>(
   "get_game_controllers",

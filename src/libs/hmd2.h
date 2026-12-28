@@ -4,6 +4,10 @@
 #include <atomic>
 #include <cstdint>
 
+namespace Libs::Vr {
+struct HeadReading;
+} // namespace Libs::Vr
+
 namespace Libs::Hmd2 {
 
 inline constexpr uint32_t PANEL_WIDTH  = 4000;
@@ -29,6 +33,8 @@ struct ReprojectionState {
 };
 
 [[nodiscard]] ReprojectionState* GetReprojectionState();
+// Between sceHmd2ReprojectionEnableVrMode and DisableVrMode: only then does the headset's port take the TV's place.
+[[nodiscard]] bool InVrMode();
 
 struct SceFVector3 {
 	float x;
@@ -36,17 +42,19 @@ struct SceFVector3 {
 	float z;
 };
 
-// The headset video-out port registers SceHmd2ReprojectionBuffer objects. The eye texture of their
-// first layer is the surface the game flips; both eyes sit side by side in it.
-struct ReprojectionSurface {
-	uint64_t address;
-	uint32_t width;
-	uint32_t height;
-	uint64_t pixel_format; // SceVideoOutPixelFormat
-};
+struct ReprojectionPicture; // libs/hmd2Picture.h
 
-[[nodiscard]] bool GetReprojectionSurface(const void*          reprojection_buffer,
-                                          ReprojectionSurface& out);
+// The headset video-out port registers SceHmd2ReprojectionBuffer objects: the picture of their first layer, shown by a
+// flip the title gives no picture of its own.
+[[nodiscard]] bool GetRegisteredPicture(const void* reprojection_buffer, ReprojectionPicture& out);
+// At the flip, when the picture is drawn: the picture sceHmd2ReprojectionSetParamWithBuffer gave for it, once. Its `count` is 0 when it cannot be shown.
+[[nodiscard]] bool TakeFlipPicture(int32_t index, int64_t flip_arg, ReprojectionPicture& out);
+// The head the tracker told a title for the picture of `flip_arg` (sceVrTracker2GetResult).
+void KeepHead(int64_t flip_arg, const Vr::HeadReading& head);
+// KYTY_VR_TRACE=1: one line for each call that belongs to a picture, the first 400 of a run after the first 3D one.
+void TraceFrame(const char* what, int64_t flip_arg, uint64_t value = 0);
+// The headset port was closed: the pictures of flips that never came are dropped.
+void DropFlipPictures();
 
 } // namespace Libs::Hmd2
 

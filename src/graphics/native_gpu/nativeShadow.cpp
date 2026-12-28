@@ -1729,6 +1729,8 @@ Host& HostCallbacks() {
 
 #if KYTY_GEM_BACKING_SUPPORTED
 #include "graphics/native_gpu/displayCopyShader.inc"
+#include "graphics/native_gpu/eyeCopyShader.inc"
+#include "graphics/native_gpu/eyeSpreadShader.inc"
 
 // A texture descriptor of a video-out buffer's layout at `base`, for the display copy: a 2D image of one level, the
 // channels as they lie in memory, no DCC (the pass gives the source its DCC dwords itself).
@@ -4311,6 +4313,104 @@ public:
 #else
 		(void)index;
 		return false;
+#endif
+	}
+
+	// ShadowCopyEyes: one dispatch per eye texture, as a job of its own like CopyDisplayNow.
+	const char* CopyEyes(const NativeEyePicture& p) {
+#if KYTY_GEM_BACKING_SUPPORTED
+		if (m_submitter == nullptr || m_gem == nullptr) {
+			return "the native path is not running";
+		}
+		if (p.eyes.empty() || p.eyes.size() > kEyeCopyMax || p.plain.size == 0 || p.plain.width < p.width * p.eyes.size()) {
+			return "not one or two textures that fit";
+		}
+		if (!m_gem->IsGpuWritable(p.plain.plain) || !m_gem->IsGpuWritable(p.plain.plain + p.plain.size - 1u)) {
+			return "its plain copy is not mapped for the GPU";
+		}
+		KeepResident(p.plain.plain, p.plain.size); // (once per buffer)
+		std::lock_guard<std::mutex> lock(m_display_copy_mutex);
+		if (!m_submitter->DisplayCopyDone()) {
+			return "the GPU has not finished an earlier copy";
+		}
+		volatile uint8_t*           area = m_submitter->DisplayCopyCpu();
+		const uint64_t              va   = m_submitter->DisplayCopyVa();
+		static_assert(sizeof(kEyeCopyShader) <= NativeSubmitter::kEyeSpreadCode - NativeSubmitter::kEyeCopyCode);
+		static_assert(sizeof(kEyeSpreadShader) <= NativeSubmitter::kEyeCopyTables - NativeSubmitter::kEyeSpreadCode);
+		if (!m_eye_copy_code) {
+			const auto put = [&](uint64_t at, std::span<const uint32_t> shader) {
+				auto* code = reinterpret_cast<volatile uint32_t*>(area + at);
+				for (size_t i = 0; i < shader.size(); i++) {
+					code[i] = shader[i];
+				}
+			};
+			put(NativeSubmitter::kEyeCopyCode, kEyeCopyShader);
+			put(NativeSubmitter::kEyeSpreadCode, kEyeSpreadShader);
+			m_eye_copy_code = true;
+		}
+		const bool   spread  = !p.map.empty();
+		const size_t map_eye = p.width + p.plain.height;
+		if (spread) {
+			if (p.map.size() < map_eye * p.eyes.size() || p.map_at < p.plain.plain || p.map_at + p.map.size_bytes() > p.plain.plain + p.plain.size) {
+				return "its foveation map does not fit";
+			}
+			// (the job of the flip before has ended: DisplayCopyDone above)
+			std::memcpy(reinterpret_cast<void*>(p.map_at), p.map.data(), p.map.size_bytes());
+		}
+		const uint64_t        code = va + (spread ? NativeSubmitter::kEyeSpreadCode : NativeSubmitter::kEyeCopyCode);
+		std::vector<uint32_t> ib;
+		auto                  set = [&](uint32_t off, std::initializer_list<uint32_t> v) {
+            ib.push_back((3u << 30u) | (static_cast<uint32_t>(v.size()) << 16u) | (0x76u << 8u) | 2u); // SET_SH_REG, compute
+            ib.push_back(off);
+            ib.insert(ib.end(), v.begin(), v.end());
+        };
+		// The compute state CopyDisplayNow sets.
+		set(0x20Cu, {static_cast<uint32_t>(code >> 8u), static_cast<uint32_t>(code >> 40u)});
+		set(0x212u, {1u | (3u << 6u) | (0xc0u << 12u) | (1u << 21u) | (1u << 30u), (4u << 1u) | (1u << 7u) | (1u << 8u) | (1u << 11u)});
+		set(0x228u, {0u});
+		set(0x204u, {0u, 0u, 0u, 8u, 8u, 1u});
+		set(0x215u, {0u, 0xffffffffu, 0xffffffffu, 0u, 0xffffffffu, 0xffffffffu});
+		for (size_t eye = 0; eye < p.eyes.size(); eye++) {
+			uint32_t d[NativeSubmitter::kEyeCopyTable / 4] = {};
+			std::copy(p.eyes[eye].begin(), p.eyes[eye].end(), d);
+			DisplayDescriptor(d + 8, p.plain, p.plain.plain);
+			// A sampler (clamped to the edge, bilinear, no mipmaps: the one PPSA01317 gives with its layers), then the map.
+			const uint64_t map = p.map_at + sizeof(float) * map_eye * eye;
+			d[16] = 0x92u;
+			d[17] = 0x00fff000u;
+			d[18] = 0x05500000u;
+			d[20] = static_cast<uint32_t>(map);
+			d[21] = static_cast<uint32_t>(map >> 32u);
+			const uint64_t at = NativeSubmitter::kEyeCopyTables + sizeof(d) * eye; // rewritten for each flip: the job starts with a cache invalidate
+			auto*          to = reinterpret_cast<volatile uint32_t*>(area + at);
+			for (size_t i = 0; i < std::size(d); i++) {
+				to[i] = d[i];
+			}
+			const uint64_t table = va + at;
+			set(0x240u, {static_cast<uint32_t>(table), static_cast<uint32_t>(table >> 32u), static_cast<uint32_t>(eye * p.width), p.width});
+			ib.push_back((3u << 30u) | (3u << 16u) | (0x15u << 8u) | 2u); // DISPATCH_DIRECT, compute
+			ib.insert(ib.end(), {(p.width + 7u) / 8u, (p.plain.height + 7u) / 8u, 1u, 1u | (1u << 2u) | (1u << 6u)});
+		}
+		while ((ib.size() & 7u) != 0) {
+			ib.push_back(0xffff1000u);
+		}
+		const double t0 = NowSecShadow();
+		if (!m_submitter->RunDisplayCopy(ib, m_gem->CreatedHandles(), 1.0, true)) {
+			return "the GPU did not take or finish the copy";
+		}
+		const double ms = (NowSecShadow() - t0) * 1000.0;
+		m_eye_copies++;
+		m_eye_copy_ms += ms;
+		m_eye_copy_max_ms = std::max(m_eye_copy_max_ms, ms);
+		if (m_eye_copies == 1 || m_eye_copies % 3600 == 0) {
+			std::fprintf(stderr, "native shadow: headset picture %llu: %zu texture(s) of %ux%u %s; submit to done %.2f ms on average, %.2f at most\n",
+			             static_cast<unsigned long long>(m_eye_copies), p.eyes.size(), p.width, p.plain.height, spread ? "spread out from their foveation" : "copied plain",
+			             m_eye_copy_ms / static_cast<double>(m_eye_copies), m_eye_copy_max_ms);
+		}
+		return nullptr;
+#else
+		(void)p;
+		return "built without the native path";
 #endif
 	}
 
@@ -10828,7 +10928,12 @@ private:
 	bool                                           m_display_copy_code = false; // the pass's code is in place
 	std::array<std::atomic<uint64_t>, 256>         m_flip_sources {};           // NoteFlipContext
 	std::array<std::atomic<uint32_t>, 256>         m_flip_copied {};            // NoteDisplayCopies: the flips with a pass
-	std::mutex                                     m_display_copy_mutex;        // CopyDisplayNow, one job at a time
+	std::mutex                                     m_display_copy_mutex;        // CopyDisplayNow and CopyEyes, one job at a time
+	static constexpr size_t                        kEyeCopyMax       = 2;
+	bool                                           m_eye_copy_code   = false;
+	uint64_t                                       m_eye_copies      = 0; // under m_display_copy_mutex, as the two below
+	double                                         m_eye_copy_ms     = 0.0;
+	double                                         m_eye_copy_max_ms = 0.0;
 	double        m_busy_s      = 0.0;
 	double        m_wait_lock_s = 0.0;
 	double        m_present_s   = 0.0;
@@ -14325,6 +14430,10 @@ void ShadowDisplayNoImport(uint64_t addr, const char* why) {
 	if (DisplayCopyMode() == 2 && addr != 0) {
 		Shadow::Instance().DisplayNoImport(addr, why);
 	}
+}
+
+const char* ShadowCopyEyes(const NativeEyePicture& picture) {
+	return Shadow::Instance().CopyEyes(picture);
 }
 
 bool ShadowDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* plain) {

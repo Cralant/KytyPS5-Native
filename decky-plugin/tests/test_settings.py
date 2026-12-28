@@ -1255,7 +1255,7 @@ class Addons(unittest.TestCase):
         self.settings = settings_file(self)
         main.ADDCONT_DIR = self.dir
         main._find_addons = lambda path: ["GHOST2APP0000000", "GHOST2BASE000000", "GHOST2DLC0000001"]
-        main._addon_key = lambda path: "k1"
+        main._addon_key = lambda path, tid: "k1"
         main._ids = lambda: (os.getuid(), os.getgid())
 
     def tearDown(self):
@@ -2176,6 +2176,53 @@ class Controllers(unittest.TestCase):
         self.running = True
         self.assertFalse(asyncio.run(p.set_controller("dualsense", "speaker_volume", "150"))["ok"])
         self.assertFalse(os.path.exists(os.path.join(main.PAD_DIR, "dualsense")))
+
+    def test_light_and_dead_zones(self):
+        emu = os.path.join(main.PAD_DIR, "kyty_emulator")
+        with open(emu, "wb") as f:
+            f.write(b"old build\0" + main.PAD_GAME_STRENGTHS + b"\0")
+        saved = main._emulator
+        main._emulator = lambda: emu
+        self.addCleanup(setattr, main, "_emulator", saved)
+        p = main.Plugin()
+        self.assertFalse(asyncio.run(p.get_controllers())["shaping"])
+        self.assertFalse(asyncio.run(p.get_game_controllers("PPSA07631"))["shaping"])
+        self.assertFalse(asyncio.run(p.set_controller("dualsense", "stick_dead_zone", "10"))["ok"])  # old Kyty
+        self.assertTrue(asyncio.run(p.set_controller("dualsense", "vibration", "40"))["ok"])
+        with open(emu, "ab") as f:
+            f.write(b"stick_dead_zone\0")
+        os.utime(emu, ns=(1, 2))  # another size and time: read again
+        self.assertTrue(asyncio.run(p.get_controllers())["shaping"])
+        self.assertTrue(asyncio.run(p.get_game_controllers("PPSA07631"))["shaping"])
+        for key, least, most in (("light_brightness", 10, 100), ("stick_dead_zone", 0, 30), ("trigger_start", 0, 50),
+                                 ("trigger_end", 50, 100)):
+            for kind in ("steam", "dualsense", "xbox", "usb-054c-09cc"):
+                for value in (least, most):
+                    self.assertTrue(asyncio.run(p.set_controller(kind, key, str(value)))["ok"], (kind, key, value))
+            for value in (str(least - 1), str(most + 1), "", "x"):
+                self.assertFalse(asyncio.run(p.set_controller("xbox", key, value))["ok"], (key, value))
+                self.assertFalse(asyncio.run(p.set_game_strength("PPSA07631", "xbox", key, value))["ok"], (key, value))
+        self.assertTrue(asyncio.run(p.set_game_strength("PPSA07631", "dualsense", "stick_dead_zone", "0"))["ok"])
+        ds = next(x for x in asyncio.run(p.get_game_controllers("PPSA07631"))["profiles"] if x["kind"] == "dualsense")
+        self.assertEqual((ds["values"], ds["game_values"]),
+                         ({"vibration": "40", "light_brightness": "100", "stick_dead_zone": "30", "trigger_start": "50",
+                           "trigger_end": "100"}, {"stick_dead_zone": "0"}))
+        for key in main.PAD_SHAPING_KEYS:
+            self.assertTrue(asyncio.run(p.set_controller("dualsense", key, None))["ok"])
+        with open(os.path.join(main.PAD_DIR, "dualsense")) as f:
+            self.assertEqual(f.read(), "vibration=40\nPPSA07631.stick_dead_zone=0\n")
+
+    def test_shaping_agrees_with_kyty(self):
+        """The keys and bounds here are the ones of padProfiles.cpp."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "src", "libs", "padProfiles.cpp"), encoding="utf-8") as f:
+            text = f.read()
+
+        def values(name):
+            return re.search(name + r" = \{(.*?)\};", text, re.S).group(1).split(",")
+        keys = [k.strip().strip('"') for k in values("kStrengthKeys")]
+        bounds = zip(map(int, values("kStrengthMin")), map(int, values("kStrengthMax")))
+        self.assertEqual(dict(zip(keys, bounds)), main.PAD_PERCENT)
 
     def test_game_mappings(self):
         path = os.path.join(main.PAD_DIR, "steam")

@@ -3,7 +3,7 @@
 // Home menu changes the same file; mappings stay there. Changes only while no game runs.
 import { DialogControlsSection, DialogControlsSectionHeader, DropdownItem, Field } from "@decky/ui";
 import { useEffect, useState } from "react";
-import { PadProfile, getControllers, setController, toast } from "./api";
+import { PadProfiles, getControllers, setController, toast } from "./api";
 import { Screen, Scroll } from "./page";
 
 // shown: an option's label is its value times this (Steam Controller haptics: 2); the file keeps the value.
@@ -42,6 +42,41 @@ const SPEAKER: Setting = {
   unset: "Default (global setting)",
   opts: pct(0, 25, 50, 75, 100, 125, 150, 200),
 };
+// padShaping.h kLightBright, kLightMedium, kLightDim.
+const LIGHT: Setting = {
+  key: "light_brightness",
+  label: "Light brightness",
+  desc: "Light bar and player lights",
+  unset: "Default (Bright)",
+  opts: [
+    ["100", "Bright"],
+    ["50", "Medium"],
+    ["20", "Dim"],
+  ],
+};
+const STICK_ZONE: Setting = {
+  key: "stick_dead_zone",
+  label: "Stick dead zone",
+  desc: "Ignored up to here",
+  unset: "Default (Off)",
+  opts: pct(0, 5, 10, 15, 20, 25, 30),
+};
+const TRIGGER_WAY: Setting[] = [
+  {
+    key: "trigger_start",
+    label: "Trigger start",
+    desc: "Ignored up to here",
+    unset: "Default (Off)",
+    opts: pct(0, 5, 10, 15, 20, 30, 40, 50),
+  },
+  {
+    key: "trigger_end",
+    label: "Trigger end",
+    desc: "Fully pulled from here",
+    unset: "Default (100%)",
+    opts: pct(100, 95, 90, 85, 80, 70, 60, 50),
+  },
+];
 // The rows of the Home menu's controller page, by kind, with its names.
 export const SETTINGS: Record<string, Setting[]> = {
   steam: [
@@ -86,8 +121,20 @@ export const SETTINGS: Record<string, Setting[]> = {
     },
     SPEAKER,
   ],
+  headset: [], // (its dead zone and triggers: partsOf)
 };
-export const settingsOf = (kind: string) => SETTINGS[kind] ?? [VIBRATION("Vibration strength")];
+// What any kind has that has the part. The menu asks the pad; here the kind says it: Sony's pads have a light bar (others
+// show the row once the file has a line), and the triggers of Nintendo's (USB vendor 057e) are buttons.
+const partsOf = (kind: string, values: Record<string, string>): Setting[] => [
+  ...(kind === "dualsense" || kind.startsWith("usb-054c-") || LIGHT.key in values ? [LIGHT] : []),
+  STICK_ZONE,
+  ...(kind.startsWith("usb-057e-") ? [] : TRIGGER_WAY),
+];
+// shaping: the Kyty in use has the settings of partsOf. values: every line of the kind that is shown.
+export const settingsOf = (kind: string, shaping: boolean, values: Record<string, string>) => [
+  ...(SETTINGS[kind] ?? [VIBRATION("Vibration strength")]),
+  ...(shaping ? partsOf(kind, values) : []),
+];
 // A value that is not an option (set by hand): as the file has it, or for a shown scale the percent shown.
 const handName = (s: Setting, value: string) =>
   s.shown && /^\d+$/.test(value) ? `${Number(value) * s.shown}%` : value;
@@ -96,11 +143,11 @@ export const optionsWith = (s: Setting, value: string): [string, string][] =>
 export const valueName = (s: Setting, value: string) => s.opts.find(([v]) => v === value)?.[1] ?? handName(s, value);
 
 export const kindName = (kind: string) =>
-  ({ steam: "Steam Controllers", dualsense: "DualSense controllers", xbox: "Xbox controllers" })[kind] ??
+  ({ steam: "Steam Controllers", dualsense: "DualSense controllers", xbox: "Xbox controllers", headset: "VR controllers" })[kind] ??
   `USB controller ${kind.slice(4).replace("-", ":")}`;
 
 export function ControllersPage() {
-  const [data, setData] = useState<{ profiles: PadProfile[]; game_running: boolean } | null>(null);
+  const [data, setData] = useState<PadProfiles | null>(null);
   const load = () => getControllers().then(setData);
   useEffect(() => {
     load();
@@ -150,7 +197,7 @@ export function ControllersPage() {
         {data.profiles.map((p) => (
           <DialogControlsSection key={p.kind}>
             <DialogControlsSectionHeader>{kindName(p.kind)}</DialogControlsSectionHeader>
-            {settingsOf(p.kind).map((s) => {
+            {settingsOf(p.kind, data.shaping, p.values).map((s) => {
               const value = p.values[s.key] ?? "";
               const opts = optionsWith(s, value);
               return (

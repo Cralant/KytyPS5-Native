@@ -260,6 +260,22 @@ bool SendGamepadEffect(SDL_Gamepad* pad, const void* data, int size) {
 }
 } // namespace Fake
 
+#include "graphics/presentation/vrInput.h"
+
+// No headset here: its controllers are not connected.
+namespace Libs::Vr {
+VrControllerInput OpenXrGetController(int) {
+	return {};
+}
+HandTouch headset_felt[2];
+int       headset_sounds = 0;
+void OpenXrVibrateSound(const HandTouch& left, const HandTouch& right) {
+	headset_felt[0] = left;
+	headset_felt[1] = right;
+	headset_sounds++;
+}
+} // namespace Libs::Vr
+
 #define SDL_GetTicks                Fake::GetTicks
 #define SDL_InitSubSystem           Fake::InitSubSystem
 #define SDL_QuitSubSystem           Fake::QuitSubSystem
@@ -324,6 +340,10 @@ bool SendGamepadEffect(SDL_Gamepad* pad, const void* data, int size) {
 #undef SDL_GetGamepadConnectionState
 
 namespace Libs::Controller {
+bool headset_in_use = false;
+bool HeadsetPadsInUse() {
+	return headset_in_use;
+}
 int GetActiveControllerId() {
 	return active_controller;
 }
@@ -449,6 +469,36 @@ void TestFormatsAndVolume() {
 	multichannel[13] = 0.4f;
 	Queue(port, multichannel.data(), 2, 12);
 	ExpectPcm({0, 0, 0.1f, 0.2f, 0, 0, 0.3f, 0.4f});
+}
+
+// The headset's controllers are in the player's hands: they get what the sound feels like, the pad on the table silence at the
+// same pace, and each port goes on with its own sound.
+void TestHeadsetFeelsTheSound() {
+	Fixture f;
+	auto    port = Open(), other = Open();
+	Libs::Controller::headset_in_use = true;
+	std::array<float, 512> tone {}, silence {};
+	for (size_t i = 0; i < 256; i++) {
+		tone[i * 2] = std::sin(6.2831853f * 200.0f * static_cast<float>(i) / 48000.0f);
+	}
+	const auto& felt = Libs::Vr::headset_felt;
+	for (int i = 0; i < 4; i++) {
+		Queue(port, tone.data(), 256);
+		Check(felt[0].strength > 0.4f && felt[1].strength == 0.0f, "the headset's controllers do not feel the title's sound on its side");
+		Queue(other, silence.data(), 256);
+		Check(felt[0].strength == 0.0f && felt[1].strength == 0.0f, "one port's sound is felt in another's");
+	}
+	Check(Libs::Vr::headset_sounds == 8 && !streams.empty(), "a piece was left out, or the pad's output did not go on");
+	std::array<float, 256 * 4> pulled {};
+	Check(SDL_GetAudioStreamData(streams.front(), pulled.data(), sizeof(pulled)) == sizeof(pulled), "the pad gets no sound at its pace");
+	Check(std::all_of(pulled.begin(), pulled.end(), [](float v) { return v == 0.0f; }), "the pad on the table shakes as well");
+	// The speaker is not felt.
+	auto speaker = Open(true);
+	Queue(speaker, tone.data(), 256);
+	Check(Libs::Vr::headset_sounds == 8, "the pad speaker's sound went to the headset's controllers");
+	Libs::Controller::headset_in_use = false;
+	Queue(port, tone.data(), 256);
+	Check(Libs::Vr::headset_sounds == 8, "the headset's controllers shake while the player has the pad");
 }
 
 void TestDiscoveryAndHotplug() {
@@ -1382,6 +1432,7 @@ int main() {
 	TestBluetoothAudioSpeakerRouting();
 	TestAudioDefaultResumeFailure();
 	TestFormatsAndVolume();
+	TestHeadsetFeelsTheSound();
 	TestDiscoveryAndHotplug();
 	TestRumbleFallbackGains();
 	TestRumbleFallbackSwitch();

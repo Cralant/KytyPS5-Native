@@ -1,0 +1,65 @@
+#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_LINKSTATUS_H_
+#define EMULATOR_SRC_GRAPHICS_PRESENTATION_LINKSTATUS_H_
+
+#include "graphics/presentation/headsetLink.h"
+
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+
+// Whether the link to a headset app is meant to be open, and what became of it. No graphics or OpenXR types: tested alone.
+namespace Libs::Vr {
+
+// KYTY_VR_LINK=<port> (1024 to 65535), or 1 for the usual port. Nothing or 0: no link, a headset is looked for on this machine.
+struct LinkPort {
+	bool     asked = false;
+	uint16_t port  = 0; // 0 with `asked`: what was asked for is no port, so no app can come
+};
+
+[[nodiscard]] inline LinkPort LinkPortFrom(const char* env) {
+	if (env == nullptr || env[0] == '\0') {
+		return {};
+	}
+	char*      end  = nullptr;
+	const long port = std::strtol(env, &end, 10);
+	if (end == env || *end != '\0') {
+		return {true, 0};
+	}
+	if (port == 0) {
+		return {};
+	}
+	return {true, port == 1 ? Link::DEFAULT_PORT : port >= 1024 && port <= 65535 ? static_cast<uint16_t>(port) : uint16_t {0}};
+}
+
+struct LinkStatus {
+	enum class Kind { NotAsked, NotRunning, Ready, Connected };
+	Kind        kind = Kind::NotAsked;
+	std::string text; // NotRunning: why; Connected: the name the app gave
+};
+[[nodiscard]] LinkStatus OpenXrLinkStatus();
+// Goes up when the status changes, for the menu.
+inline std::atomic<uint64_t> g_link_revision {0};
+
+// An app's name as the menu can show it: one line, not too long.
+[[nodiscard]] inline std::string LinkAppName(const char* name) {
+	constexpr size_t MOST = 32;
+	std::string      out;
+	for (; *name != '\0' && out.size() < MOST; name++) {
+		const auto c = static_cast<unsigned char>(*name);
+		if (c >= 0x20 && c != 0x7f) {
+			out += *name;
+		}
+	}
+	if (*name != '\0') { // (cut: not in the middle of a character)
+		while (!out.empty() && (static_cast<unsigned char>(*name) & 0xc0) == 0x80) {
+			--name;
+			out.pop_back();
+		}
+	}
+	return out;
+}
+
+} // namespace Libs::Vr
+
+#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_LINKSTATUS_H_

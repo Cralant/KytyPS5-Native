@@ -3,6 +3,7 @@
 
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <memory>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -11,8 +12,10 @@ struct VulkanImage;
 class CommandBuffer;
 } // namespace Libs::Graphics
 
-// Output to a real headset through OpenXR. Everything here is inert unless the virtual headset is
-// enabled (--vr) and an OpenXR runtime with a headset is available; KYTY_OPENXR=0 turns it off.
+// Output to a real headset through OpenXR. Everything here is inert unless a headset is allowed (--vr) and an OpenXR
+// runtime with a headset is available; KYTY_OPENXR=0 turns it off. KYTY_VR_LINK=1 (or a port) takes the headset of an app
+// on another machine in its place (headsetLink.h). A game's "VR headset" setting (menuVr.h, the Decky plugin; without one
+// whether it supports VR, --vr-auto) and the system's "KytyLink" have the run script pass both. docs/VR.md has the switches.
 namespace Libs::Vr {
 
 // Creates the OpenXR instance. Call before the Vulkan instance exists, because the runtime names
@@ -32,9 +35,20 @@ void OpenXrStartSession(Graphics::GraphicContext& graphics);
 // Stops the headset thread and destroys the session. Call before the device is destroyed.
 void OpenXrShutdown();
 
-// Render thread, headset flips only: scales the side-by-side eye image into a staging image for the
-// headset thread. The source is in transfer-source layout.
-void OpenXrQueueEyeSource(Graphics::CommandBuffer& command, const Graphics::VulkanImage& source);
+// The size of an eye's picture the headset asks for; zero without a headset.
+[[nodiscard]] vk::Extent2D OpenXrEyeSize();
+
+// Render thread, headset flips only: scales the picture into a staging image for the headset thread. It holds both
+// eyes side by side, or (`flat`) one picture for both, which hangs in front of the head (headsetLayout.h). The source
+// is in transfer-source layout.
+void OpenXrQueueEyeSource(Graphics::CommandBuffer& command, const Graphics::VulkanImage& source, bool flat);
+// The same for a headset flip that shows nothing.
+void OpenXrQueueBlack(Graphics::CommandBuffer& command);
+
+// Present thread: where Kyty's overlay goes for the headset too. Null while no app is connected or the player's switch is
+// off, and with KYTY_VR_OVERLAY=0, which also keeps the headset's controllers out of Kyty's menu.
+class HeadsetOverlay;
+[[nodiscard]] std::shared_ptr<HeadsetOverlay> OpenXrOverlay();
 
 } // namespace Libs::Vr
 

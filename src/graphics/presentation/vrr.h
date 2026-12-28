@@ -52,6 +52,11 @@ constexpr uint32_t TitleVblankHz(uint32_t configured_hz, bool title_asked, bool 
 	return configured_hz >= HIGH_RATE_HZ && !title_asked && !always ? DEFAULT_RATE_HZ : configured_hz;
 }
 
+// How many vblanks of the fastest port one of a port at `own_hz` lasts. A headset's port runs at 120 beside the TV's 60.
+constexpr uint32_t TicksPerVblank(uint32_t fastest_hz, uint32_t own_hz) {
+	return own_hz != 0 && fastest_hz > own_hz ? (fastest_hz + own_hz / 2) / own_hz : 1;
+}
+
 // The player's cap of 40 frames a second (KYTY_FLIP_RATE=40), beside 0 to 2 that count vblanks. 25 ms are no whole number of a title's 60 vblanks, but
 // with VRR time holds a cap, and a screen of 120 Hz can show a picture for that long and another one computed for its second half.
 constexpr int    CAP_40       = 3;
@@ -155,6 +160,8 @@ constexpr uint32_t     KnownHz(uint32_t gamescope_hz, float window_hz) {
 	return gamescope_hz != 0 ? gamescope_hz : window_hz > 0 ? static_cast<uint32_t>(window_hz + 0.5f) : 0; // (59.94: 60)
 }
 void                   SetPegged(bool pegged);
+// A headset's port is on: its vblanks come at a fixed rate whatever the title does, and the TV's in step with them.
+void                   SetHeadset(bool on);
 // Starts reading gamescope's state, once (not without X). With KYTY_VRR=0 too: the display's rate decides whether a title is offered the 120 Hz output.
 void Start();
 

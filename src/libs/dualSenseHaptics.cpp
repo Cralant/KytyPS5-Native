@@ -1,3 +1,5 @@
+#include "graphics/presentation/vrInput.h"
+#include "libs/hapticShape.h"
 #include "libs/dualSenseHaptics.h"
 
 #include "common/logging/log.h"
@@ -27,6 +29,9 @@ struct Stream {
 	SDL_AudioDeviceID           device     = 0;
 	uint64_t                    next_check = 0;
 	std::vector<float>          buffer;
+	// For the headset's controllers: what each side feels like (each port goes on with its own sound), and the sound with its volume.
+	Haptics::Shaper             shapers[2];
+	std::vector<float>          shaped;
 	// KYTY_DUALSENSE_BT_HAPTICS=0: the motors' last values and when they were sent (rate limit).
 	uint16_t                    motor_low  = 0;
 	uint16_t                    motor_high = 0;
@@ -427,6 +432,32 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 	frames -= first_frame;
 	if (frames == 0) {
 		return 0;
+	}
+	if (!stream->speaker && controller == Controller::GetActiveControllerId() && Controller::HeadsetPadsInUse()) {
+		// The headset's controllers take vibrations of a strength and a frequency, no sound: each piece of it becomes one a hand.
+		auto& piece = stream->shaped;
+		piece.resize(static_cast<size_t>(frames) * 2);
+		for (uint32_t frame = 0; frame < frames; frame++) {
+			for (uint32_t ch = 0; ch < 2; ch++) {
+				const auto src_ch = channels == 1 ? 0 : ch;
+				const auto index  = (static_cast<size_t>(first_frame) + frame) * channels + src_ch;
+				piece[static_cast<size_t>(frame) * 2 + ch] = (is_float ? static_cast<const float*>(data)[index] : static_cast<const int16_t*>(data)[index] / 32768.0f) *
+				                                            (volume[src_ch] / 32768.0f) * gain * (gains != nullptr ? gains[src_ch] : 1.0f);
+			}
+		}
+		// KYTY_VR_HAPTICS_DUMP=<file>: the haptic sound as it came, 32 bit float stereo (test).
+		static FILE* const dump = [] {
+			const char* path = SDL_getenv("KYTY_VR_HAPTICS_DUMP");
+			return path != nullptr && path[0] != '\0' ? std::fopen(path, "wb") : nullptr;
+		}();
+		if (dump != nullptr) {
+			(void)std::fwrite(piece.data(), sizeof(float), piece.size(), dump);
+			(void)std::fflush(dump);
+		}
+		const auto left  = stream->shapers[0].Add(piece.data(), frames, 2, static_cast<float>(stream->freq));
+		const auto right = stream->shapers[1].Add(piece.data() + 1, frames, 2, static_cast<float>(stream->freq));
+		Vr::OpenXrVibrateSound({left.strength, left.hz}, {right.strength, right.hz});
+		gain = 0.0f; // the machine's own pad lies on the table: it gets silence, and the title its usual pace
 	}
 	const bool is_dualsense = IsDualSenseId(controller);
 	// The DualSense backend drives one pad, player 1's. Another player's DualSense gets no haptic audio (a vibration port

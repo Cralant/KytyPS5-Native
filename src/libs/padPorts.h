@@ -21,13 +21,14 @@ namespace Libs::Controller {
 // conservative answer a pad-less host gives.
 inline std::atomic<bool> g_pad_speaker_port {false};
 inline std::atomic<bool> g_pad_vibration_port {false};
+inline std::atomic<bool> g_headset_vibration_port {false}; // the headset's controllers stand for the pad (openxrHeadset.cpp)
 
 inline bool ActiveControllerHasPadSpeakerPort() {
 	return g_pad_speaker_port.load(std::memory_order_relaxed);
 }
 
 inline bool ActiveControllerHasVibrationPort() {
-	return g_pad_vibration_port.load(std::memory_order_relaxed);
+	return g_pad_vibration_port.load(std::memory_order_relaxed) || g_headset_vibration_port.load(std::memory_order_relaxed);
 }
 
 inline void SetActiveControllerPadPorts(bool speaker, bool vibration) {
