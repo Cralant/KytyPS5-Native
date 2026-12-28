@@ -5265,6 +5265,25 @@ void CheckHmd2() {
               Hmd2::TakeFlipPicture(2, 8, shown) && shown.count == 2 &&
               shown.spread != nullptr && shown.spread->rows[1].size() == 64,
           "the flip did not get its tables");
+  // Memory that only the GPU may read and the CPU write is readable for Kyty, as every title's buffers are.
+  void *gpu_tables = nullptr;
+  Require(name, "table memory of the GPU",
+          LibKernel::Memory::KernelMapNamedFlexibleMemory(&gpu_tables, table_bytes, 0x32, 0, "tables") == 0,
+          "no memory for the tables");
+  std::copy_n(reinterpret_cast<const float *>(tables), 64, static_cast<float *>(gpu_tables));
+  auto gpu_eyes = eyes;
+  for (auto &spread : gpu_eyes.spread) {
+    for (auto &table : spread.textures) {
+      table[0] = static_cast<uint32_t>(reinterpret_cast<uint64_t>(gpu_tables) >> 8u);
+      table[1] = static_cast<uint32_t>((reinterpret_cast<uint64_t>(gpu_tables) >> 40u) & 0xffu) | (0x016u << 20u) | (3u << 30u);
+    }
+  }
+  auto gpu_foveated = picture;
+  gpu_foveated.layers = &gpu_eyes;
+  Require(name, "foveation tables in the GPU's memory",
+          set_picture(2, 10, &gpu_foveated, nullptr) == 0 &&
+              Hmd2::TakeFlipPicture(2, 10, shown) && shown.spread != nullptr,
+          "tables in memory with protection 0x32 were not read");
   Require(name, "foveation tables that are gone",
           set_picture(2, 9, &foveated, nullptr) == 0 &&
               LibKernel::Memory::FreeGuestMemory(tables, table_bytes) &&
