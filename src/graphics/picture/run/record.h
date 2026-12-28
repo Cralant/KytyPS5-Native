@@ -90,9 +90,8 @@ bool     CompositeDrawCount(uint32_t count);
 // draw, so that it reads the upscaler's picture; stays 0 when it shows the game's own scene.
 bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud_have,
                    Boundary* out, uint64_t* replacement_ud);
-// Before a full-screen draw that may be the pass that puts the scene and its effects together (adapters/composite/effectsPass.h). True: for this draw the pair
-// of user data registers from `user_data` on must point to `table`.
-bool TakeEffectsPass(uint64_t ps, const uint32_t* ud, uint32_t ud_have, uint32_t* user_data, uint64_t* table);
+// Before a full-screen draw that may be the pass that puts the scene and its effects together (adapters/composite/effectsPass.h). True: this draw gets `out`.
+bool TakeEffectsPass(uint64_t ps, const uint32_t* ud, uint32_t ud_have, EffectsDraw* out);
 // At a PSSR packet, a NOP that libPsml writes (`body`: its `count` words, graphics/guest_gpu/pssr.h). True when `out` holds work that writes its
 // output: the upscaler's or plain scaling's, by KYTY_NATIVE_PSSR (Pssr::Mode in adapters/pssr/packetCheck.h). `cond_exec`: it lies in
 // a conditional range; `barrier`: the translator can emit its full barrier here.
@@ -107,6 +106,8 @@ void PssrObserveDispatch(uint64_t shader, uint64_t table);
 uint64_t RefDoneAddr(uint64_t id);
 // The same for a boundary without a gate whose copies write those images (Boundary::early_copies).
 uint64_t EarlyCopiesDoneAddr(uint64_t id);
+// And for EffectsDraw::images_of, behind that draw.
+uint64_t EffectsDrawDoneAddr(uint64_t id);
 // KYTY_NATIVE_UPSCALER_STALL=1 (diagnostic): the GPU's clock at a gated boundary's end (`which` 0) and where the frame resumes after the gate (1), to measure
 // the whole stall.
 uint64_t StallStampAddr(uint64_t id, unsigned which);

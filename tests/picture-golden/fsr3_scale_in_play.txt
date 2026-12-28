@@ -1,0 +1,114 @@
+fsr3_scale_in_play: a Scale chosen while the upscaler runs, and graphics modes that allow less
+title PPSA26344 02.002.000
+  KYTY_UPSCALER_PROFILE=@profiles/PPSA26344-02.002.000-0c5377bb5fa7.json
+  KYTY_UPSCALER=fsr3
+  KYTY_UPSCALE_PRESET=quality
+
+[frame 60: the check has passed]
+  drops job 0: no
+  drops job 1: no
+  drops job 2: no
+  drops job 3: no
+  inserts work at the last job: no
+  control page:
+  asked for: start yes, stop no, the game's FSR 3 memory back no; the helper's images count as in use from now: no; threads 1
+  helper 1, stop asked 0, game's FSR 3 memory 0, new history next 1, level 10, output 3840x2160
+  frames waiting:; in flight:; gates open for:
+  log: {"event":"runtime_check","verified":1,"invocations":60,"rejected":0,"mismatches":0}
+
+[the helper starts]
+  layout: magic 314c484b, 6 images, 0x7eb0000 bytes, flags 0x59, pad 0x0
+    at 0x0, 2560x1440, pitch 2560, format 71, 8 bytes a pixel
+    at 0x1c20000, 2560x1440, pitch 2560, format 22, 4 bytes a pixel
+    at 0x2a30000, 2560x1440, pitch 2560, format 29, 4 bytes a pixel
+    at 0x3840000, 2560x1440, pitch 2560, format 1, 1 bytes a pixel
+    at 0x3bd0000, 2560x1440, pitch 2560, format 1, 1 bytes a pixel
+    at 0x3f60000, 3840x2160, pitch 3840, format 71, 8 bytes a pixel
+  r_input_color_jittered               at 0x0, 0x1c20000 bytes, 2560x1440, pitch 2560, format 71, 8 bytes a pixel
+  r_input_depth                        at 0x1c20000, 0xe10000 bytes, 2560x1440, pitch 2560, format 22, 4 bytes a pixel
+  r_input_motion_vectors               at 0x2a30000, 0xe10000 bytes, 2560x1440, pitch 2560, format 29, 4 bytes a pixel
+  r_reactive_mask                      at 0x3840000, 0x384000 bytes, 2560x1440, pitch 2560, format 1, 1 bytes a pixel
+  r_transparency_and_composition_mask  at 0x3bd0000, 0x384000 bytes, 2560x1440, pitch 2560, format 1, 1 bytes a pixel
+  rw_upscaled_output                   at 0x3f60000, 0x3f48000 bytes, 3840x2160, pitch 3840, format 71, 8 bytes a pixel
+  log: {"event":"upscaler_room","where":"start","upscaler":"FSR 3.1.4 (Kyty)","render_h":1440,"output_h":2160,"answer":"fits","need_mib":444,"given_back_mib":0,"available_mib":6000,"swappable_mib":500,"gpu_mib":5000,"gpu_limit_mib":14000}
+  log: {"event":"upscaler_fit","bytes":132841472,"bytes_without":132841472,"saved_mib":0.0,"color":[2560,1440],"output":[3840,2160],"output_from_extent":1,"grows":0}
+  log: {"event":"hlx_start_failed","why":"layout_status","errno":0,"status":1,"connect_ms":0,"layout_ms":0,"limit_ms":40000}
+  log: {"event":"error","what":"hlx server","bytes":132841472}
+
+[three frames]
+  held at 10, rendered at 1440 lines; the choice is level 10, of 1440 lines
+  control page:
+  asked for: start no, stop no, the game's FSR 3 memory back no; the helper's images count as in use from now: no; threads 0
+  helper 2, stop asked 0, game's FSR 3 memory 0, new history next 1, level 10, output 3840x2160
+  frames waiting: 61 62 63; in flight:; gates open for:
+
+[the player's choice]
+  control page:
+  asked for: start no, stop no, the game's FSR 3 memory back no; the helper's images count as in use from now: no; threads 0
+  helper 2, stop asked 0, game's FSR 3 memory 0, new history next 1, level 10, output 3840x2160
+  frames waiting: 61 62 63; in flight:; gates open for:
+  log: {"event":"render_resolution","choice":"scale:100","applies":"now, after a probe"}
+
+[all that the mode allows is found: 4K]
+  held at 0, rendered at 2160 lines; the choice is level 0, of 2160 lines
+  control page:
+  asked for: start no, stop yes, the game's FSR 3 memory back no; the helper's images count as in use from now: no; threads 1
+  helper 2, stop asked 1, game's FSR 3 memory 0, new history next 1, level 0, output 3840x2160
+  frames waiting: 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75; in flight:; gates open for:
+  log: {"event":"drs_level","was":10,"now":0,"level":0,"size":[3840,2160]}
+  log: {"event":"render_resolution","mode_best":{"height":2160,"index":0,"level":0,"steady":1},"choice":"scale:100","level":0,"size":[3840,2160],"applied":1}
+
+[a mode that allows 1656 lines]
+  held at 0, rendered at 1656 lines; the choice is level 0, of 2160 lines
+  control page:
+  asked for: start no, stop no, the game's FSR 3 memory back no; the helper's images count as in use from now: no; threads 0
+  helper 2, stop asked 1, game's FSR 3 memory 0, new history next 1, level 0, output 3840x2160
+  frames waiting: 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115; in flight:; gates open for:
+  log: {"event":"render_resolution","mode_best":{"height":1656,"index":0,"level":7,"steady":1},"choice":"scale:100","level":0,"size":[3840,2160],"applied":0}
+
+[the former mode]
+  held at 0, rendered at 2160 lines; the choice is level 0, of 2160 lines
+  control page:
+  asked for: start no, stop no, the game's FSR 3 memory back no; the helper's images count as in use from now: no; threads 0
+  helper 2, stop asked 1, game's FSR 3 memory 0, new history next 1, level 0, output 3840x2160
+  frames waiting: 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120; in flight:; gates open for:
+
+[the player's choice]
+  control page:
+  asked for: start no, stop no, the game's FSR 3 memory back no; the helper's images count as in use from now: no; threads 0
+  helper 2, stop asked 1, game's FSR 3 memory 0, new history next 1, level 0, output 3840x2160
+  frames waiting: 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120; in flight:; gates open for:
+  log: {"event":"render_resolution","choice":"scale:75","applies":"now, after a probe"}
+
+[three quarters of 4K]
+  held at 8, rendered at 1584 lines; the choice is level 8, of 1584 lines
+  control page:
+  asked for: start no, stop no, the game's FSR 3 memory back no; the helper's images count as in use from now: no; threads 0
+  helper 2, stop asked 1, game's FSR 3 memory 0, new history next 1, level 8, output 3840x2160
+  frames waiting: 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132; in flight:; gates open for:
+  log: {"event":"render_resolution","mode_best":{"height":2160,"index":0,"level":0,"steady":1},"choice":"scale:75","level":8,"size":[2816,1584],"applied":1}
+  log: {"event":"drs_level","was":0,"now":8,"level":8,"size":[2816,1584]}
+
+[the lower mode]
+  held at 8, rendered at 1584 lines; the choice is level 8, of 1584 lines
+  control page:
+  asked for: start no, stop no, the game's FSR 3 memory back no; the helper's images count as in use from now: no; threads 0
+  helper 2, stop asked 1, game's FSR 3 memory 0, new history next 1, level 8, output 3840x2160
+  frames waiting: 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137; in flight:; gates open for:
+
+[the player's choice]
+  control page:
+  asked for: start no, stop no, the game's FSR 3 memory back no; the helper's images count as in use from now: no; threads 0
+  helper 2, stop asked 1, game's FSR 3 memory 0, new history next 1, level 8, output 3840x2160
+  frames waiting: 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137; in flight:; gates open for:
+  log: {"event":"render_resolution","choice":"scale:75","applies":"now, after a probe"}
+
+[three quarters of 1656]
+  held at 13, rendered at 1224 lines; the choice is level 13, of 1224 lines
+  control page:
+  asked for: start no, stop no, the game's FSR 3 memory back no; the helper's images count as in use from now: no; threads 0
+  helper 2, stop asked 1, game's FSR 3 memory 0, new history next 1, level 13, output 3840x2160
+  frames waiting: 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149; in flight:; gates open for:
+  log: {"event":"drs_level","was":8,"now":0,"level":0,"size":[3840,2160]}
+  log: {"event":"render_resolution","mode_best":{"height":1656,"index":0,"level":7,"steady":1},"choice":"scale:75","level":13,"size":[2176,1224],"applied":1}
+  log: {"event":"drs_level","was":0,"now":13,"level":13,"size":[2176,1224]}

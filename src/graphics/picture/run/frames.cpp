@@ -71,8 +71,8 @@ AdmissionFacts Frames::AdmissionNow() const {
 	f.chosen  = choices_.Upscales();
 	f.checked = title_.Verified();
 	f.run     = upscaler_.Session().Now();
-	// (which of a title's two last passes it draws decides how the upscaler is told about colours)
-	f.starts_later = title_.Profile().LastPassHasHdr() && choices_.UpscalesAtLastPass() && !title_.LastPassSeen();
+	// (without its last pass nothing would be upscaled; and which of two a title draws decides how the upscaler is told about colours)
+	f.starts_later = choices_.UpscalesAtLastPass() && !title_.LastPassSeen();
 	return f;
 }
 AdmissionFacts Frames::Unchecked() const {
@@ -296,15 +296,15 @@ void Frames::FollowRenderSize(Size render, bool whole) {
 	int                from  = 0;
 	if (auto& written = title_.Written(); written.TwoModes()) {
 		from = written.Now();
-		if (written.Follow(seen)) to = seen;
+		if (choices_.FollowWritten(seen)) to = seen;
 	} else if (title_.FollowsSize() && title_.Verified()) {
 		const auto now = choices_.Now();
 		event          = "composite_follow_live";
 		from           = now.level;
-		to             = render_size_.Live(seen, from, Titles::LevelOfOutput(Control::LevelTarget(now)), whole);
+		to             = render_size_.Live(seen, from, whole);
+		if (to) choices_.RenderAt(*to);
 	}
 	if (!to) return;
-	choices_.RenderAt(*to);
 	if (upscaler_.Session().Running()) upscaler_.AskStop();
 	LogJson("{\"event\":\"%s\",\"from\":%d,\"to\":%d,\"render\":[%u,%u]}", event, from, *to, render.w, render.h);
 }
@@ -322,6 +322,10 @@ bool Frames::OtherLastPass() {
 // Whether the last pass will be able to give this frame to the upscaler: a TAA that is dropped for nothing shows a jittering scene.
 bool Frames::LastPassCanTake(const Frame& s) {
 	if (OtherLastPass()) return false;
+	if (other_pass_.Missing()) { // (a menu without it, or a pass that the profile does not know: the game's TAA stays until one is drawn again)
+		if (told_.last_pass_missing()) LogJson("{\"event\":\"last_pass_missing\",\"invocation\":%llu}", Ull(s.id));
+		return false;
+	}
 	const auto& output = s.res[kOutput].t;
 	const Size  render = s.n.render;
 	const bool  whole  = render == Gpu::SizeOf(output); // (the TAA scales nothing itself)
@@ -375,15 +379,24 @@ std::optional<bool> Frames::HandOver(const std::shared_ptr<const Frame>& taa, bo
 	const bool     asked_for  = KeepTaa().NextFrame() || s.keep_taa;
 	// (the filter needs a copy of the scene, and that is made in the TAA's place)
 	const bool     effects    = rank == 0 && !compute_ring && title_.Switches().taa.steady_effects && title_.Profile().last_pass->effects.shader != 0;
-	const bool     raw_fits   = effects && Composite::RawSceneFits(s);
+	const auto     raw        = effects && f.fits ? Composite::RawSceneOf(s, upscaler_.Images().region) : Composite::RawScene::None;
 	f.game_resolves           = f.fits && (asked_for || effects);
 	const WriterChoice choice = ChooseWriter(f);
 	hud_.LastPassShows(choice.writer == Writer::LaterPass);
 	if (choice.writer != Writer::LaterPass) return std::nullopt;
 	const FrameTables at {page_.Page(), static_cast<uint32_t>(s.id % kSlots), compute_ring};
 	handover_.Arm(taa, EarlyCopies(s, at, out), !choice.drop_pass);
-	if (effects && !raw_fits && told_.effects_refused()) LogJson("{\"event\":\"effects_pass_refused\",\"why\":\"the raw scene has another size, format or exposure\"}");
-	if (raw_fits && !asked_for) handover_.OfferRawScene();
+	if (effects && raw == Composite::RawScene::None && told_.effects_refused()) LogJson("{\"event\":\"effects_pass_refused\",\"why\":\"the raw scene has another size, format or exposure\"}");
+	if (raw == Composite::RawScene::AsItIs && !asked_for) handover_.OfferRawScene(s.res[kColor].t);
+	if (raw == Composite::RawScene::Exposed && !asked_for) {
+		const auto images = upscaler_.ImagesForCommands();
+		EmitExposedScene(out->before, at, s, images);
+		out->early_copies = s.id; // (as for depth and motion)
+		upscaler_.UsesImages(Upscale::ImageWork::EarlyCopies, s.id);
+		upscaler_.Session().NoteUse();
+		handover_.OfferRawScene(images.image[kColor]);
+		return true; // (the TAA runs: no copy in its place)
+	}
 	Gpu::Words copy;
 	EmitSceneCopy(copy, at, s, rank); // (its table is written in any case: without the dispatch nothing reads it)
 	if (!choice.drop_pass) return !out->before.empty();
@@ -506,7 +519,8 @@ bool Frames::UpscalerAhead(const Upscale::Machine& run) {
 	if (!busy || !Upscale::MayStart(run)) return busy;
 	// Still to be asked for. Not one that cannot come here, or not in this scene: frame generation would wait for it for ever.
 	if (title_.PssrSession()) return guides_.Chosen().maker == FrameGen::Maker::None || guides_.ForPackets(); // (Pssr::Reason::Settings)
-	return !InputUnusable() && !(title_.OnlySdrIsKnown() && title_.WasToldHdr()) && !(choices_.UpscalesAtLastPass() && render_size_.RefusedSize() != Size {});
+	return !InputUnusable() && !(title_.OnlySdrIsKnown() && title_.WasToldHdr()) && 
+	       !(choices_.UpscalesAtLastPass() && (render_size_.RefusedSize() != Size {} || no_last_pass_.load(std::memory_order_relaxed)));
 }
 
 FrameGen::Stage::Facts Frames::StageFacts() {

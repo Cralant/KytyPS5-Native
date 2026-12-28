@@ -22,6 +22,7 @@ namespace Picture::Upscale {
 enum class ImageWork : uint8_t {
 	Frame,       // the copies into them, and all that reads the picture afterwards
 	EarlyCopies, // copies into them at a TAA whose frame is upscaled at the last pass
+	EffectsDraw, // the game's draw between the two that reads one of those copies (adapters/composite/effectsPass.h)
 	Count
 };
 

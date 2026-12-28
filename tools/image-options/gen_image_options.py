@@ -3,7 +3,7 @@
 measured costs; image-pipeline-design.md section 5, "One catalog"):
   src/graphics/picture/control/imageOptionsCatalog.h   compiled into Kyty
   decky-plugin/src/imageOptions.json                   the Decky plugin's copy
-  tools/kytyps5-native/kytyps5-run.sh                  the upscalers' keys and labels, between two marks (BEGIN, END)
+  tools/kytyps5-native/kytyps5-run.sh                  the upscalers' keys and labels and the outputs, between two marks (BEGIN, END)
   decky-plugin/main.py                                 the rows' keys and their values, likewise
 
 Usage: gen_image_options.py [repository root]      (default: two levels above this script)
@@ -219,8 +219,10 @@ def generate(cat):
 
 def run_script_lines(cat):
     """The part of the run script: Python, in single quotes (the script is a heredoc of the shell's, with quotes of its own)."""
-    row = next(r for r in cat["rows"] if r["key"] == "upscaler")
-    return "UPSCALER_LABEL = {\n%s}\n" % "".join("    %r: %r,\n" % (o["value"], o["label"]) for o in row["options"])
+    options = {r["key"]: r["options"] for r in cat["rows"]}
+    outputs = tuple(sorted((o["value"] for o in options["output"] if o["value"]), key=int, reverse=True))
+    return ("UPSCALER_LABEL = {\n%s}\n" % "".join("    %r: %r,\n" % (o["value"], o["label"]) for o in options["upscaler"])
+            + "KYTY_OUTPUTS = %r  # the outputs below 4K that Kyty's upscalers can fill\n" % (outputs,))
 
 
 def plugin_lines(cat):

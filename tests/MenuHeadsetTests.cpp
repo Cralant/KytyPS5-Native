@@ -2,7 +2,6 @@
 // what the test does not reach is left without a definition (nativeGpu.cmake).
 #include "graphics/presentation/gameMenu.cpp"
 
-#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(x)                                                                                                       \
@@ -43,16 +42,7 @@ static void Menu() {
 } // namespace Libs::Graphics
 
 int main() {
-	for (const char* legacy: {"0", "1"}) { // (the choice of the menu is read once)
-		const pid_t child = fork();
-		if (child == 0) {
-			setenv("KYTY_MENU_LEGACY", legacy, 1);
-			Libs::Graphics::Menu();
-			_exit(0);
-		}
-		int status = -1;
-		CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-	}
+	Libs::Graphics::Menu();
 	std::puts("menu headset tests passed");
 	std::fflush(stdout);
 	_exit(0);

@@ -154,6 +154,7 @@ void Frames::NoteRun(Size render, bool captured, WrittenNow written) {
 		const LastPassChange change(*this, written);
 		handover_.NextRun(of_scene);
 		if (of_scene) other_pass_.NextFrame();
+		no_last_pass_.store(other_pass_.Missing(), std::memory_order_relaxed);
 	}
 	if (!captured && !choices_.UpscalesAtLastPass()) NoteMissed(render, {}); // (else Insert sees what becomes of it)
 }

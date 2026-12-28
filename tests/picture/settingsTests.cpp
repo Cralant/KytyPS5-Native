@@ -348,15 +348,14 @@ PICTURE_TEST(ChangeOfTheRow) {
 	scaled.row       = Kind::Scale;
 	scaled.row_value = 75;
 	auto best        = kTable;
-	CHECK(!AtBestLevel(scaled, false, best)); // not known
+	CHECK(!AtBestLevel(scaled, best)); // not known
 	best.best_level = 0;
-	const auto at   = AtBestLevel(scaled, false, best);
+	const auto at   = AtBestLevel(scaled, best);
 	CHECK(at && at->level == 8 && at->preset == Preset::Custom); // 1620 lines asked: 1584 is the next below
-	CHECK(!AtBestLevel(scaled, true, best));                     // an upscaler runs
 	scaled.level = 8;
-	CHECK(!AtBestLevel(scaled, false, best)); // there already
+	CHECK(!AtBestLevel(scaled, best)); // there already
 	scaled.row = Kind::Fixed;
-	CHECK(!AtBestLevel(scaled, false, best));
+	CHECK(!AtBestLevel(scaled, best));
 }
 
 // ---- What starts by itself ----

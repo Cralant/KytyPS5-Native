@@ -40,8 +40,7 @@ struct Sizing {
 	int  plan_lines = kFullLines; // at_start: the output height that size was chosen for
 	[[nodiscard]] bool Known() const { return table || at_start; }
 };
-// The outputs below 4K an upscaler of Kyty's can fill, in lines (the player's Upscale to). 0: `lines` is none of them.
-constexpr int ReducedOutput(int lines) { return lines == 1800 || lines == 1440 ? lines : 0; }
+using RenderResolution::ReducedOutput; // an output below 4K that an upscaler of Kyty's can fill (the player's Upscale to), else 0
 // The output an upscaler fills: one of those when it is Kyty's and the player asks for it, else the game's own.
 int TargetLines(bool kyty_upscaler, int output_h, int games_own);
 // The level a preset comes to at a target. kNoLevel for Dynamic and Custom, and for every preset where nobody can set the size.
@@ -64,12 +63,15 @@ public:
 	explicit WrittenSize(const WrittenLevels& levels);
 	[[nodiscard]] int  Now() const { return now_.load(std::memory_order_acquire); } // kNoLevel: none was written
 	[[nodiscard]] bool TwoModes() const;
+	void               Rewrite(const WrittenLevels& levels); // others are written in play
 	// A frame of `seen` came. True, once a change: it is the other written level, and the one in use from now on.
 	bool Follow(int seen);
 
 private:
-	const WrittenLevels levels_;
-	std::atomic<int>    now_;
+	static constexpr uint32_t Packed(const WrittenLevels& l) { return static_cast<uint32_t>(l.first + 1) << 16u | static_cast<uint32_t>(l.second + 1); }
+	[[nodiscard]] WrittenLevels Levels() const;
+	std::atomic<uint32_t>       levels_; // both, each one up
+	std::atomic<int>            now_;
 };
 
 // For a title with presets that are set before the start (a plan): whether the next start gives the size that belongs to the present choice.

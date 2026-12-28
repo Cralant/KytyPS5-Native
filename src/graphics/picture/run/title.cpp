@@ -47,16 +47,35 @@ bool Title::SlowReads() const {
 	return switches_.title.slow_reads && Profile().LastPassHasTable();
 }
 
+namespace {
+void LogSizes(const Emulator::ModeSizes& sizes) {
+	const auto& written = sizes.levels;
+	LogJson("{\"event\":\"rr_composite\",\"level\":%d,\"render\":[%d,%d],\"cinematic_level\":%d,\"cinematic\":[%d,%d],\"why\":\"%s\"}", written.first, sizes.width,
+	        sizes.height, written.second, sizes.cinematic_width, sizes.cinematic_height, written.why);
+}
+} // namespace
+
 Titles::WrittenSize& Title::Written() const {
-	return written_.Get([this] {
-		if (!switches_.title.written_size) return Titles::WrittenSize({});
-		const auto& p       = Profile();
-		const auto  sizes   = emulator_.mode_sizes(p.taa && p.last_pass, Plan().applied);
-		const auto& written = sizes.levels;
-		LogJson("{\"event\":\"rr_composite\",\"level\":%d,\"render\":[%d,%d],\"cinematic_level\":%d,\"cinematic\":[%d,%d],\"why\":\"%s\"}", written.first,
-		        sizes.width, sizes.height, written.second, sizes.cinematic_width, sizes.cinematic_height, written.why);
-		return Titles::WrittenSize(written);
+	if (const auto there = written_.There()) return *there;
+	if (!switches_.title.written_size) return written_.Get([] { return Titles::WrittenSize({}); });
+	const auto& p     = Profile();
+	const auto  sizes = emulator_.mode_sizes(p.taa && p.last_pass, Plan().applied);
+	if (!sizes) return no_size_yet_;
+	return written_.Get([&] {
+		LogSizes(*sizes);
+		writes_in_play_ = sizes->live;
+		return Titles::WrittenSize(sizes->levels);
 	});
+}
+bool Title::ReadWritten() {
+	const auto there = written_.There();
+	if (!there || !switches_.title.written_size) return false; // (not read yet: the first look finds the new ones)
+	const auto& p     = Profile();
+	const auto  sizes = emulator_.mode_sizes(p.taa && p.last_pass, Plan().applied);
+	if (!sizes) return false;
+	LogSizes(*sizes);
+	there->Rewrite(sizes->levels);
+	return true;
 }
 Titles::Sizing Title::Sizing() const {
 	return {.table = Profile().render_sizes.has_value(), .at_start = SizedAtStart(), .plan_lines = Plan().lines};

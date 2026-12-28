@@ -9,6 +9,7 @@
 #include "kernel/eventFlag.h"
 #include "kernel/eventQueue.h"
 #include "kernel/fileSystem.h"
+#include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "kernel/semaphore.h"
 #include "kernel/syncOnAddress.h"
@@ -40,6 +41,7 @@ namespace {
 
 using namespace Libs::LibKernel;
 namespace FileSystem = Libs::LibKernel::FileSystem;
+namespace Memory     = Libs::LibKernel::Memory;
 
 constexpr uint32_t kFifo = 1;
 
@@ -651,6 +653,16 @@ void AdaptiveStaticUnusedDestroy() {
 	Equal(PthreadMutexDestroy(&mutex), OK, "destroy it used");
 }
 
+// A static mutex of the plain kind destroyed before its first use: 0 with the rules (a PS5 Pro 11.60, our own probe), refused without.
+void PlainStaticUnusedDestroy() {
+	const char*  rules = std::getenv("KYTY_KERNEL_CONSOLE_RULES");
+	PthreadMutex mutex = nullptr;
+	Equal(PthreadMutexDestroy(&mutex), rules == nullptr || rules[0] != '0' ? OK : KERNEL_ERROR_EINVAL, "destroy it unused");
+	Equal(PthreadMutexLock(&mutex), OK, "its first use still makes it");
+	Equal(PthreadMutexUnlock(&mutex), OK, "unlock");
+	Equal(PthreadMutexDestroy(&mutex), OK, "destroy it used");
+}
+
 // ---- Locks destroyed while a thread is on its way out ----
 
 // Memory the allocator takes from what was just freed, full of ones: a lock read from it is held for ever.
@@ -919,6 +931,32 @@ void RwlockTryByHolder() {
 	}
 }
 
+// A call another of the title's threads makes. (A thread without a Pthread of its own is refused whatever it asks.)
+struct OtherThreadOnRwlock {
+	PthreadRwlock* lock;
+	int            result = OK;
+
+	int Call(pthread_entry_func_t entry) {
+		GuestThread thread;
+		thread.Start(entry, this);
+		thread.Join();
+		return result;
+	}
+	static void* KYTY_SYSV_ABI Unlock(void* arg) {
+		auto* self   = static_cast<OtherThreadOnRwlock*>(arg);
+		self->result = PthreadRwlockUnlock(self->lock);
+		return nullptr;
+	}
+	static void* KYTY_SYSV_ABI ReadAndUnlock(void* arg) {
+		auto* self   = static_cast<OtherThreadOnRwlock*>(arg);
+		self->result = PthreadRwlockTryrdlock(self->lock);
+		if (self->result == OK) {
+			self->result = PthreadRwlockUnlock(self->lock);
+		}
+		return nullptr;
+	}
+};
+
 // The writer that asks for its own lock with a timeout (orezraey, PS5 13.60, AnyPS5 PR 11230): the time runs out, all of it,
 // and it is still the writer.
 void RwlockTimedByWriter() {
@@ -929,11 +967,15 @@ void RwlockTimedByWriter() {
 		Equal(write ? PthreadRwlockTimedwrlock(&lock, 30000) : PthreadRwlockTimedrdlock(&lock, 30000), KERNEL_ERROR_ETIMEDOUT, "wait for itself");
 		Check(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(30), "the whole time");
 	}
-	int other = OK;
-	std::thread([&] { other = PthreadRwlockUnlock(&lock) == OK ? 1 : 0; }).join();
-	Check(other != 1, "nobody else may unlock it");
+	OtherThreadOnRwlock other {&lock};
+	Equal(other.Call(OtherThreadOnRwlock::Unlock), KERNEL_ERROR_EPERM, "nobody else may unlock it");
 	Equal(PthreadRwlockUnlock(&lock), OK, "the writer unlocks once");
 	Equal(PthreadRwlockRdlock(&lock), OK, "and it is free");
+	// A reader that asks to write (a PS5 Pro 11.60, our own probe); it stays the only reader and no writer is left waiting.
+	Equal(PthreadRwlockTimedwrlock(&lock, 30000), KERNEL_ERROR_ETIMEDOUT, "a reader waits to write");
+	Equal(other.Call(OtherThreadOnRwlock::ReadAndUnlock), OK, "others still read");
+	Equal(PthreadRwlockUnlock(&lock), OK, "the reader unlocks");
+	Equal(PthreadRwlockTrywrlock(&lock), OK, "and it is free again");
 }
 
 void RwlockCodesOff() {
@@ -946,7 +988,7 @@ void RwlockCodesOff() {
 
 // A mutex tried again by its holder (obSCEne, PS5 12.40, MIT; xXPBSXx, 11.60, AnyPS5 PR 32958).
 void AdaptiveTrylock() {
-	const bool       on   = std::getenv("KYTY_KERNEL_CONSOLE_RULES") != nullptr;
+	const bool       on   = std::getenv("KYTY_KERNEL_CONSOLE_RULES") == nullptr;
 	PthreadMutexattr attr = nullptr;
 	Equal(PthreadMutexattrInit(&attr), OK, "init");
 	for (int type = 1; type <= 4; type++) {
@@ -1002,6 +1044,22 @@ void UserEventOrder() {
 	take(1, {2}, "one at a time");
 	take(1, {1}, "one at a time");
 	take(4, {3, 2, 1}, "the reported ones went behind");
+}
+
+// A batch map that gives memory a type (operation 4): direct memory takes it, flexible memory is refused and keeps its protection (a PS5 Pro
+// 11.60, our own probe). Off: flexible memory takes the protection.
+void BatchRetype() {
+	const char* rules  = std::getenv("KYTY_KERNEL_CONSOLE_RULES");
+	const bool  on     = rules == nullptr || rules[0] != '0';
+	void*       memory = nullptr;
+	Equal(Memory::KernelMapNamedFlexibleMemory(&memory, 0x4000, 3, 0, "m"), OK, "map flexible memory");
+	Memory::KernelBatchMapEntry entry {memory, 0, 0x4000, 1, 3, 0, 4};
+	int                         done = -1;
+	Equal(Memory::KernelBatchMap2(&entry, 1, &done, 0), on ? KERNEL_ERROR_EOPNOTSUPP : OK, "type and protection");
+	Equal(done, on ? 0 : 1, "entries done");
+	int protection = -1;
+	Equal(Memory::KernelQueryMemoryProtection(memory, nullptr, nullptr, &protection), OK, "query");
+	Equal(protection, on ? 3 : 1, "its protection");
 }
 
 // ---- Plain codes ----
@@ -1133,18 +1191,22 @@ const Case kCases[] = {
     {"mutex_unlock_then_destroy_fast", MutexUnlockThenDestroy, "KYTY_GUEST_MUTEX_FAST=1"},
     {"destroyed_through_a_copy", DestroyedThroughACopy, nullptr},
     {"destroyed_by_two_threads", DestroyedByTwoThreads, nullptr},
-    {"rules_off_sema_queue_head", SemaQueueHeadOff, nullptr},
-    {"rules_off_destroyed_locks", DestroyedLocksOff, nullptr},
-    {"rules_off_rwlock_codes", RwlockCodesOff, nullptr},
-    {"rules_off_adaptive_trylock", AdaptiveTrylock, nullptr},
-    {"rules_sema_queue_head", SemaQueueHead, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_sema_queue_head_timeout", SemaQueueHeadTimeout, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_destroyed_locks", DestroyedLocks, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_rwlock_try_by_holder", RwlockTryByHolder, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_rwlock_timed_by_writer", RwlockTimedByWriter, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_adaptive_static_kept", AdaptiveStaticKept, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_adaptive_trylock", AdaptiveTrylock, "KYTY_KERNEL_CONSOLE_RULES=1"},
-    {"rules_user_event_order", UserEventOrder, "KYTY_KERNEL_CONSOLE_RULES=1"},
+    {"rules_off_sema_queue_head", SemaQueueHeadOff, "KYTY_KERNEL_CONSOLE_RULES=0"},
+    {"rules_off_destroyed_locks", DestroyedLocksOff, "KYTY_KERNEL_CONSOLE_RULES=0"},
+    {"rules_off_rwlock_codes", RwlockCodesOff, "KYTY_KERNEL_CONSOLE_RULES=0"},
+    {"rules_off_adaptive_trylock", AdaptiveTrylock, "KYTY_KERNEL_CONSOLE_RULES=0"},
+    {"rules_off_batch_retype", BatchRetype, "KYTY_KERNEL_CONSOLE_RULES=0"},
+    {"rules_off_unused_mutex", PlainStaticUnusedDestroy, "KYTY_KERNEL_CONSOLE_RULES=0"},
+    {"rules_unused_mutex", PlainStaticUnusedDestroy, nullptr},
+    {"rules_batch_retype", BatchRetype, nullptr},
+    {"rules_sema_queue_head", SemaQueueHead, nullptr},
+    {"rules_sema_queue_head_timeout", SemaQueueHeadTimeout, nullptr},
+    {"rules_destroyed_locks", DestroyedLocks, nullptr},
+    {"rules_rwlock_try_by_holder", RwlockTryByHolder, nullptr},
+    {"rules_rwlock_timed_by_writer", RwlockTimedByWriter, nullptr},
+    {"rules_adaptive_static_kept", AdaptiveStaticKept, nullptr},
+    {"rules_adaptive_trylock", AdaptiveTrylock, nullptr},
+    {"rules_user_event_order", UserEventOrder, nullptr},
 };
 
 int RunChild(const Case& c) {
@@ -1157,6 +1219,7 @@ int RunChild(const Case& c) {
 	Config::Load(options);
 	subsystems.Initialize<Log::Lifecycle>();
 	subsystems.Initialize<PthreadLifecycle>();
+	subsystems.Initialize<Memory::Lifecycle>();
 	PthreadInitSelfForMainThread();
 	c.run();
 	std::fflush(stdout);

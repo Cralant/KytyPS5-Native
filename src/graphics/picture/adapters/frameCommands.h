@@ -59,6 +59,8 @@ void EmitEarlyMask(Gpu::Words& out, const FrameTables& at, const CapturedFrame& 
 // In place of the game's TAA, when the upscaler works at the last pass: the scene as it is, times the exposure the TAA would have applied.
 // `glint_rank`: 0, or no pixel brighter than its n-th brightest neighbour.
 void EmitSceneCopy(Gpu::Words& out, const FrameTables& at, const CapturedFrame& s, uint32_t glint_rank);
+// Beside a TAA that runs: the same scene times that exposure, into the upscaler's own colour image, which is that large (composite/effectsPass.h).
+void EmitExposedScene(Gpu::Words& out, const FrameTables& at, const CapturedFrame& s, const UpscalerImages& to);
 
 // ---- Out of it ----
 

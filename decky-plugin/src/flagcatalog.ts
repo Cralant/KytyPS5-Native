@@ -259,11 +259,9 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "vrr_tell",
             screen: "vrr",
           },
-          f("KYTY_MENU_PAUSE", "Pause in menu", "Off", "While the Home menu is open the game is told the system's menu covers it, as on a console. A game that checks this pauses itself and goes on when the menu closes; one that does not check keeps running. Online games usually keep running by design. The Home menu has the same choice (Settings, Console), where it takes effect at once; both change the same setting for every game, and a value on a game's own page wins for that game"),
-          {
-            ...f("KYTY_MENU_LEGACY", "Home menu: old menu", "Off", "The old Home menu instead of the new one. The new menu is a side panel with tabs (L1 / R1) and PS5 button icons; Left / Right change values, Cross opens and runs rows; the upscaler, frame generation and a live render resolution are applied together with Square, then kept or undone after 15 s; Triangle held resets a row; Exit and Restart ask in a small card; after a change that needs a restart the menu offers one. Temporary: the old menu goes once the new one is checked"),
-            needs: "menu_legacy",
-          },
+          f("KYTY_MENU_PAUSE", "Pause in menu", "On", "While the Home menu is open the game is told the system's menu covers it, as on a console. A game that checks this pauses itself and goes on when the menu closes; one that does not check keeps running. Online games usually keep running by design. The Home menu has the same choice (Settings, Console), where it takes effect at once; both change the same setting for every game, and a value on a game's own page wins for that game", [
+            ["0", "Off"],
+          ]),
           {
             ...f("KYTY_FALLBACK_TICK", "Notices while no menu is open", "On", "On by default: when an image option stops running as set (for example the upscaler stops by itself), the notice comes up within a quarter of a second, also while no menu or overlay is drawn. Own thread: the same, checked from a thread of its own so that nothing of it runs while a frame is shown (being measured). Off: it waits until a menu or overlay is next shown", [
               ["2", "Own thread"],
@@ -498,7 +496,7 @@ export const FLAG_TABS: FlagTab[] = [
         title: "PSSR (the PS5 Pro upscaler)",
         flags: [
           {
-            ...f("KYTY_PSSR_BASE", "PSSR inputs without Pro mode", "Off", "Experimental, on the game versions Kyty knows this path for (another version: the log says so and the game runs as without this row): the game takes its PS5 Pro PSSR path while keeping its PS5 graphics settings, and its own PSSR inputs (colour, depth, motion vectors, jitter) go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1.4 (Kyty)). No Pro mode and no extra memory. The render size: where the game has its own dynamic resolution, that, within the bounds the Render resolution rows set; otherwise the preset or the Render resolution row. Needs that upscaler at start; frame generation off, FSR 3 or MAKO FG with a Kyty variant; and Upscale to not at 1080p. Otherwise the game runs as without this row (the log says why). From David's fork", [
+            ...f("KYTY_PSSR_BASE", "PSSR inputs without Pro mode", "Off", "Experimental, on the game versions Kyty knows this path for (another version: the log says so and the game runs as without this row): the game takes its PS5 Pro PSSR path while keeping its PS5 graphics settings, and its own PSSR inputs (colour, depth, motion vectors, jitter) go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1.4 (Kyty)). No Pro mode and no extra memory. The render size: where the game has its own dynamic resolution, that, within the bounds the Render resolution rows set; otherwise the preset or the Render resolution row. Needs that upscaler at start, and frame generation off, FSR 3 or MAKO FG with a Kyty variant. Otherwise the game runs as without this row (the log says why). From David's fork", [
               ["1", "On"],
               ["0", "Off"],
             ]),

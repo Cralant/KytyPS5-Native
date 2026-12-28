@@ -36,6 +36,7 @@ uint32_t              g_first_jobs_listed = 0; // how often
 bool                  g_by_packet = false; // the game has those, not a TAA
 uint64_t              g_marks     = 0;     // where the GPU writes that it is through a frame's work with the upscaler's images; 0: nowhere
 uint64_t              g_effects   = 0;     // the table that the next full-screen draw is given; 0: it keeps its own
+uint64_t              g_effects_images = 0; // EffectsDraw::images_of
 bool                  g_last_pass = false; // a full-screen draw is the last pass, which shows the upscaler's picture
 
 Words Texture(uint32_t w, uint32_t h, uint64_t base = kPicture) { // a plain 2D view, RGBA16F
@@ -213,10 +214,10 @@ bool     TakeComposite(uint64_t, uint64_t, const uint32_t*, uint32_t, Boundary* 
 	if (g_last_pass) *out = g_up.boundary, *ud = out->gate != 0 ? 0x7000000 : 0;
 	return g_last_pass;
 }
-bool     TakeEffectsPass(uint64_t, const uint32_t* ud, uint32_t have, uint32_t* user_data, uint64_t* table) {
+bool     TakeEffectsPass(uint64_t, const uint32_t* ud, uint32_t have, EffectsDraw* out) {
 	if (g_effects == 0) return false;
 	Check((have & 0xcu) == 0xcu && ud[2] == 23 && ud[3] == 24, "what the draw reads its table by");
-	*user_data = 2, *table = std::exchange(g_effects, 0);
+	*out = {.user_data = 2, .table = std::exchange(g_effects, 0), .images_of = g_effects_images};
 	return true;
 }
 bool     SkipFsr3Dispatch(uint64_t) { return false; }
@@ -231,6 +232,7 @@ void     OutputComplete(uint64_t, bool) {}
 uint64_t StallStampAddr(uint64_t, unsigned) { return 0; }
 uint64_t RefDoneAddr(uint64_t id) { return g_marks != 0 ? g_marks + id * 4 : 0; }
 uint64_t EarlyCopiesDoneAddr(uint64_t id) { return g_marks != 0 ? g_marks + 0x1000 + id * 4 : 0; }
+uint64_t EffectsDrawDoneAddr(uint64_t id) { return g_marks != 0 ? g_marks + 0x2000 + id * 4 : 0; }
 bool     FgDisplayRecorded() { return false; }
 bool     FgWatchDisplay() { return false; }
 bool     FgNoteDisplayWrite(uint64_t) { return false; }
@@ -343,6 +345,18 @@ void EffectsPassTests() {
 	g_effects = kTable;
 	Check(pairs(Translate(dcb).ib) == std::vector<uint64_t> {kTable, kGame, kGame}, "one draw with the other table");
 	Check(g_effects == 0 && Translate(dcb).ib == plain, "word for word the game's when it is not that pass");
+	const auto releases = [](const Words& ib, uint64_t address, uint32_t value) { // end marks there, and how many draws come before the first
+		size_t n = 0, draws = 0, before = 0;
+		for (size_t i = 0; i < ib.size(); i++) {
+			if (((ib[i] >> 8u) & 0xffu) == 0x2D && (ib[i] >> 30u) == 3u) draws++;
+			if (((ib[i] >> 8u) & 0xffu) == 0x49 && (ib[i] >> 30u) == 3u && i + 5 < ib.size() && (ib[i + 3] | static_cast<uint64_t>(ib[i + 4]) << 32u) == address &&
+			    ib[i + 5] == value && n++ == 0) before = draws;
+		}
+		return std::pair(n, before);
+	};
+	g_marks = 0x5000000, g_effects = kTable, g_effects_images = 7;
+	Check(releases(Translate(dcb).ib, g_marks + 0x2000 + 7 * 4, 7) == std::pair<size_t, size_t>(1, 1), "a draw that reads the upscaler's image marks its end, behind it");
+	g_marks = 0, g_effects_images = 0;
 	Picture::LogSetSink(nullptr);
 }
 

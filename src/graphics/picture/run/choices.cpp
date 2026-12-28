@@ -64,7 +64,10 @@ Control::Start Choices::LoadNow() {
 	Control::LogStart(start, Now());
 	return start;
 }
+// The size that the loader writes into the game's mode table is one of the choices. Before it is there nothing is chosen: the menu and the status line ask that early,
+// the game's passes come later.
 void Choices::Load() {
+	if (!title_.SizesKnown()) return;
 	(void)start_.Get([this] { return LoadNow(); });
 }
 // A TAA is seen only once the game draws in 3D. Its profile is for this title and version (the run script chose it), so the settings are there from
@@ -80,10 +83,24 @@ bool Choices::LibraryMissing(UpscalerKind upscaler) const {
 	return library_missing_[static_cast<size_t>(upscaler)].Get([&] { return Upscale::LibraryMissing(title_.Switches().helper.paths, upscaler); });
 }
 
+bool Choices::TakeWritten() {
+	const std::scoped_lock lock(written_);
+	if (!title_.ReadWritten()) return false;
+	const int written = title_.Written().Now(), to = written > 0 ? written : Titles::kNoLevel;
+	if (to == Now().level) return false;
+	RenderAt(to);
+	return true;
+}
+bool Choices::FollowWritten(int seen) {
+	const std::scoped_lock lock(written_);
+	if (!title_.Written().Follow(seen)) return false;
+	RenderAt(seen);
+	return true;
+}
 void Choices::RenderAt(int level) {
 	Change([&](Control::Choices& c) {
 		c.level  = level;
-		c.preset = Titles::PresetOfLevel(level, Control::LevelTarget(c), title_.Sizing());
+		c.preset = level >= 0 ? Titles::PresetOfLevel(level, Control::LevelTarget(c), title_.Sizing()) : Titles::Preset::Dynamic;
 	});
 }
 void Choices::PassSharpenOn() {

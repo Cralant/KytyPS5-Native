@@ -10,12 +10,13 @@
 namespace Picture::Control {
 
 struct StagedRows {
-	bool                     up = false, fg = false, rr = false, mv = false; // the Upscaler, Frame generation, Render resolution, MAKO FG variant row
+	bool                     up = false, fg = false, rr = false, mv = false, out = false; // the Upscaler, Frame generation, Render resolution, MAKO FG variant, Upscale to row
 	UpscalerKind             upscaler {};
 	FrameGenMode             framegen {};
 	RenderResolution::Choice render {};
 	MakoVariant::Kind        variant {};
-	[[nodiscard]] int        Count() const { return static_cast<int>(up) + static_cast<int>(fg) + static_cast<int>(rr) + static_cast<int>(mv); }
+	int                      output = 0; // as ImageSettings::output
+	[[nodiscard]] int        Count() const { return static_cast<int>(up) + static_cast<int>(fg) + static_cast<int>(rr) + static_cast<int>(mv) + static_cast<int>(out); }
 };
 struct LeftOut {
 	RowKey      row;
@@ -30,10 +31,11 @@ struct RowSetters { // each is called for its row alone
 	std::function<void(UpscalerKind)>                    upscaler;
 	std::function<void(FrameGenMode)>                    framegen;
 	std::function<void(MakoVariant::Kind)>               variant;
+	std::function<void(int)>                             output;
 };
-// The render size goes first: a table of sizes takes one only beside the game's own upscaler, and one of Kyty's then starts at that size, once.
+// The sizes go first: a table of sizes takes a render size only beside the game's own upscaler, and one of Kyty's then starts for both, once.
 void Apply(const StagedRows& rows, const RowSetters& set);
-// `before`: the same rows, with what they were. The render size goes last, for the same reason.
+// `before`: the same rows, with what they were. The render size goes last, for the same reason, and the output before the upscaler again.
 void Revert(const StagedRows& before, const RowSetters& set);
 
 } // namespace Picture::Control

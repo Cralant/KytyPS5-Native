@@ -1364,9 +1364,13 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 #endif
 		std::fflush(stdout);
 	}
+	char where[48] = ""; // (the run script shows it to the player)
+	if (InMainProgram(info->exception_address)) {
+		std::snprintf(where, sizeof(where), " (eboot+0x%" PRIx64 ")", info->exception_address - g_tls_main_program->base_vaddr);
+	}
 	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
-	     " access=%u address=0x%016" PRIx64 "\n",
-	     static_cast<unsigned>(info->type), info->native_code, info->exception_address,
+	     "%s access=%u address=0x%016" PRIx64 "\n",
+	     static_cast<unsigned>(info->type), info->native_code, info->exception_address, where,
 	     static_cast<unsigned>(info->access_violation_type), info->access_violation_vaddr);
 }
 

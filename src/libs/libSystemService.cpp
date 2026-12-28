@@ -279,7 +279,7 @@ static int KYTY_SYSV_ABI SystemServiceReceiveEvent(SystemServiceEvent* event) {
 	return OK;
 }
 
-// Graphics::MenuPause (KYTY_MENU_PAUSE=1 at start, or the Home menu's row while the game runs; off otherwise): while
+// Graphics::MenuPause (on by default; KYTY_MENU_PAUSE=0 at start or the Home menu's row turns it off): while
 // Kyty's Home menu is open the game is told the system UI covers it, as it is for a system dialog and as a console
 // tells it while its own menu is up. A title that checks this pauses itself and goes on when the menu closes; one that
 // never asks for its status is not affected. Nothing is frozen: the game's threads, sound and rendering run on, so a

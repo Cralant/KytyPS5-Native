@@ -1,0 +1,211 @@
+# Answers of a PS5 Pro (system software 11.60) to our own probe, a program of its own started by a payload loader, not inside a
+# retail title. Run once, 2026-12-27.
+#
+# The model matters for libSceAgc (a Pro has another GPU) and for module numbers: an answer that no base PS5 has given says so in
+# known-differences.txt and is not followed. The library was not initialised before its packet builders were called.
+#
+# id | NID name | arguments | return | outputs | source          (the format is described in README.md)
+
+
+group probe-destroyed-objects
+probe-gone-mutex-init | cmo1RIYva9o scePthreadMutexInit | &mutex null "kyty_probe" | 0x0 |  | probe4-pro-11.60
+probe-gone-mutex-destroy | 2Of0f+3mhhE scePthreadMutexDestroy | &mutex | 0x0 |  | probe4-pro-11.60
+probe-gone-mutex-trylock | upoVrzMHFeE scePthreadMutexTrylock | &mutex | 0x80020016 |  | probe4-pro-11.60
+probe-gone-mutex-unlock | tn3VlD0hG60 scePthreadMutexUnlock | &mutex | 0x80020016 |  | probe4-pro-11.60
+probe-gone-mutex-lock | 9UK1vLZQft4 scePthreadMutexLock | &mutex | 0x80020016 |  | probe4-pro-11.60
+probe-gone-mutex-destroy-again | 2Of0f+3mhhE scePthreadMutexDestroy | &mutex | 0x80020016 |  | probe4-pro-11.60
+probe-gone-condition-init | 2Tb92quprl0 scePthreadCondInit | &cond null "kyty_probe" | 0x0 |  | probe4-pro-11.60
+probe-gone-condition-destroy | g+PZd2hiacg scePthreadCondDestroy | &cond | 0x0 |  | probe4-pro-11.60
+probe-gone-condition-signal | kDh-NfxgMtE scePthreadCondSignal | &cond | 0x80020016 |  | probe4-pro-11.60
+probe-gone-condition-destroy-again | g+PZd2hiacg scePthreadCondDestroy | &cond | 0x80020016 |  | probe4-pro-11.60
+probe-gone-rwlock-init | 6ULAa0fq4jA scePthreadRwlockInit | &lock null "kyty_probe" | 0x0 |  | probe4-pro-11.60
+probe-gone-rwlock-destroy | BB+kb08Tl9A scePthreadRwlockDestroy | &lock | 0x0 |  | probe4-pro-11.60
+probe-gone-rwlock-tryrdlock | XD3mDeybCnk scePthreadRwlockTryrdlock | &lock | 0x80020016 |  | probe4-pro-11.60
+probe-gone-rwlock-destroy-again | BB+kb08Tl9A scePthreadRwlockDestroy | &lock | 0x80020016 |  | probe4-pro-11.60
+
+group probe-never-initialized
+probe-static-condition-destroy | g+PZd2hiacg scePthreadCondDestroy | &cond | 0x0 |  | probe4-pro-11.60
+probe-static-condition-destroy-again | g+PZd2hiacg scePthreadCondDestroy | &cond | 0x0 |  | probe4-pro-11.60
+probe-static-rwlock-trywrlock | bIHoZCTomsI scePthreadRwlockTrywrlock | &lock | 0x0 |  | probe4-pro-11.60
+probe-static-rwlock-unlock | +L98PIbGttk scePthreadRwlockUnlock | &lock | 0x0 |  | probe4-pro-11.60
+probe-static-mutex-destroy | 2Of0f+3mhhE scePthreadMutexDestroy | &mutex | 0x0 |  | probe4-pro-11.60
+probe-adaptive-static-mutex-destroy | 2Of0f+3mhhE scePthreadMutexDestroy | inout:0100000000000000 | 0x0 | 0=kept | probe4-pro-11.60
+probe-zero-condattr-init-with-it | 2Tb92quprl0 scePthreadCondInit | &cond2 &zeroattr "kyty_probe" | 0x0 |  | probe4-pro-11.60
+probe-zero-condattr-destroy | waPcxYiR3WA scePthreadCondattrDestroy | inout:0000000000000000 | 0x80020016 | 0=kept | probe4-pro-11.60
+probe-zero-rwlockattr-destroy | i2ifZ3fS2fo scePthreadRwlockattrDestroy | inout:0000000000000000 | 0x80020016 | 0=kept | probe4-pro-11.60
+
+group probe-lock-held-by-the-caller
+probe-writer-init | 6ULAa0fq4jA scePthreadRwlockInit | &lock null "kyty_probe" | 0x0 |  | probe4-pro-11.60
+probe-writer-lock | mqdNorrB+gI scePthreadRwlockWrlock | &lock | 0x0 |  | probe4-pro-11.60
+probe-writer-trywrlock | bIHoZCTomsI scePthreadRwlockTrywrlock | &lock | 0x80020010 |  | probe4-pro-11.60
+probe-writer-tryrdlock | XD3mDeybCnk scePthreadRwlockTryrdlock | &lock | 0x80020010 |  | probe4-pro-11.60
+probe-writer-timedwrlock | adh--6nIqTk scePthreadRwlockTimedwrlock | &lock 1000 | 0x8002003c |  | probe4-pro-11.60
+probe-writer-timedrdlock | iPtZRWICjrM scePthreadRwlockTimedrdlock | &lock 1000 | 0x8002003c |  | probe4-pro-11.60
+probe-writer-unlock | +L98PIbGttk scePthreadRwlockUnlock | &lock | 0x0 |  | probe4-pro-11.60
+probe-writer-unlock-again | +L98PIbGttk scePthreadRwlockUnlock | &lock | 0x80020001 |  | probe4-pro-11.60
+probe-reader-lock | Ox9i0c7L5w0 scePthreadRwlockRdlock | &lock | 0x0 |  | probe4-pro-11.60
+probe-reader-trywrlock | bIHoZCTomsI scePthreadRwlockTrywrlock | &lock | 0x80020010 |  | probe4-pro-11.60
+probe-reader-timedwrlock | adh--6nIqTk scePthreadRwlockTimedwrlock | &lock 1000 | 0x8002003c |  | probe4-pro-11.60
+probe-reader-unlock | +L98PIbGttk scePthreadRwlockUnlock | &lock | 0x0 |  | probe4-pro-11.60
+probe-adaptive-attr-init | F8bUHwAG284 scePthreadMutexattrInit | &attr | 0x0 |  | probe4-pro-11.60
+probe-adaptive-attr-type | iMp8QpE+XO4 scePthreadMutexattrSettype | &attr 4 | 0x0 |  | probe4-pro-11.60
+probe-adaptive-init | cmo1RIYva9o scePthreadMutexInit | &mutex &attr "kyty_probe" | 0x0 |  | probe4-pro-11.60
+probe-adaptive-lock | 9UK1vLZQft4 scePthreadMutexLock | &mutex | 0x0 |  | probe4-pro-11.60
+probe-adaptive-trylock | upoVrzMHFeE scePthreadMutexTrylock | &mutex | 0x80020016 |  | probe4-pro-11.60
+probe-adaptive-unlock | tn3VlD0hG60 scePthreadMutexUnlock | &mutex | 0x0 |  | probe4-pro-11.60
+probe-adaptive-destroy | 2Of0f+3mhhE scePthreadMutexDestroy | &mutex | 0x0 |  | probe4-pro-11.60
+
+group probe-attributes
+probe-attr-mutex-init | F8bUHwAG284 scePthreadMutexattrInit | &mutexattr | 0x0 |  | probe4-pro-11.60
+probe-attr-mutex-protocol-3 | 1FGvU0i9saQ scePthreadMutexattrSetprotocol | &mutexattr 3 | 0x80020016 |  | probe4-pro-11.60
+probe-attr-mutex-protocol-99 | 1FGvU0i9saQ scePthreadMutexattrSetprotocol | &mutexattr 99 | 0x80020016 |  | probe4-pro-11.60
+probe-attr-mutex-type-0 | iMp8QpE+XO4 scePthreadMutexattrSettype | &mutexattr 0 | 0x80020016 |  | probe4-pro-11.60
+probe-attr-mutex-type-99 | iMp8QpE+XO4 scePthreadMutexattrSettype | &mutexattr 99 | 0x80020016 |  | probe4-pro-11.60
+probe-attr-mutex-destroy | smWEktiyyG0 scePthreadMutexattrDestroy | &mutexattr | 0x0 |  | probe4-pro-11.60
+probe-attr-mutex-destroy-again | smWEktiyyG0 scePthreadMutexattrDestroy | &mutexattr | 0x80020016 |  | probe4-pro-11.60
+probe-attr-mutex-type-after-destroy | iMp8QpE+XO4 scePthreadMutexattrSettype | &mutexattr 1 | 0x80020016 |  | probe4-pro-11.60
+probe-attr-condition-init | m5-2bsNfv7s scePthreadCondattrInit | &condattr | 0x0 |  | probe4-pro-11.60
+probe-attr-condition-destroy | waPcxYiR3WA scePthreadCondattrDestroy | &condattr | 0x0 |  | probe4-pro-11.60
+probe-attr-condition-destroy-again | waPcxYiR3WA scePthreadCondattrDestroy | &condattr | 0x80020016 |  | probe4-pro-11.60
+probe-attr-rwlock-init | yOfGg-I1ZII scePthreadRwlockattrInit | &lockattr | 0x0 |  | probe4-pro-11.60
+probe-attr-rwlock-destroy | i2ifZ3fS2fo scePthreadRwlockattrDestroy | &lockattr | 0x0 |  | probe4-pro-11.60
+probe-attr-thread-init | nsYoNRywwNg scePthreadAttrInit | &attr | 0x0 |  | probe4-pro-11.60
+probe-attr-thread-stack-default | -fA+7ZlGDQs scePthreadAttrGetstacksize | &attr out:8*a5 | 0x0 | 1=0000010000000000 | probe4-pro-11.60
+probe-attr-thread-guard-default | txHtngJ+eyc scePthreadAttrGetguardsize | &attr out:8*a5 | 0x0 | 1=0040000000000000 | probe4-pro-11.60
+probe-attr-thread-detach-7 | -Wreprtu0Qs scePthreadAttrSetdetachstate | &attr 7 | 0x80020016 |  | probe4-pro-11.60
+probe-attr-thread-inherit-1 | eXbUSpEaTsA scePthreadAttrSetinheritsched | &attr 1 | 0x8002002d |  | probe4-pro-11.60
+probe-attr-thread-inherit-2 | eXbUSpEaTsA scePthreadAttrSetinheritsched | &attr 2 | 0x8002002d |  | probe4-pro-11.60
+probe-attr-thread-destroy | 62KCwEMmzcM scePthreadAttrDestroy | &attr | 0x0 |  | probe4-pro-11.60
+probe-cancel-state-2 | OAmWq+OHSjw scePthreadSetcancelstate | 2 out:4*a5 | 0x80020016 | 1=kept | probe4-pro-11.60
+
+group probe-semaphore
+probe-signal-create | 188x57JYp0g sceKernelCreateSema | &sema "kyty_probe" 0 1 8 null | 0x0 |  | probe4-pro-11.60
+probe-signal-zero | 4czppHBiriw sceKernelSignalSema | $sema 0 | 0x80020016 |  | probe4-pro-11.60
+probe-signal-negative | 4czppHBiriw sceKernelSignalSema | $sema -1 | 0x80020016 |  | probe4-pro-11.60
+probe-signal-past-the-maximum | 4czppHBiriw sceKernelSignalSema | $sema 8 | 0x80020016 |  | probe4-pro-11.60
+probe-signal-delete | R1Jvn8bSCW8 sceKernelDeleteSema | $sema | 0x0 |  | probe4-pro-11.60
+probe-deleted-poll | 12wOHk8ywb0 sceKernelPollSema | $sema 1 | 0x80020003 |  | probe4-pro-11.60
+probe-deleted-signal | 4czppHBiriw sceKernelSignalSema | $sema 1 | 0x80020003 |  | probe4-pro-11.60
+probe-deleted-wait | Zxa0VhQVTsk sceKernelWaitSema | $sema 1 inout:e8030000 | 0x80020003 | 2=kept | probe4-pro-11.60
+probe-deleted-cancel | 4DM06U2BNEY sceKernelCancelSema | $sema 0 out:4*a5 | 0x80020003 | 2=kept | probe4-pro-11.60
+probe-deleted-delete | R1Jvn8bSCW8 sceKernelDeleteSema | $sema | 0x80020003 |  | probe4-pro-11.60
+
+group probe-event-flag
+probe-flag-create | BpFoboUJoZU sceKernelCreateEventFlag | &flag "kyty_probe" 0x21 5 null | 0x0 |  | probe4-pro-11.60
+probe-flag-as-semaphore | 12wOHk8ywb0 sceKernelPollSema | $flag 1 | 0x80020003 |  | probe4-pro-11.60
+probe-flag-delete | 8mql9OcQnd4 sceKernelDeleteEventFlag | $flag | 0x0 |  | probe4-pro-11.60
+probe-deleted-flag-poll | 9lvj5DjHZiA sceKernelPollEventFlag | $flag 1 1 out:8*a5 | 0x80020003 | 3=kept | probe4-pro-11.60
+probe-deleted-flag-set | IOnSvHzqu6A sceKernelSetEventFlag | $flag 1 | 0x80020003 |  | probe4-pro-11.60
+probe-deleted-flag-clear | 7uhBFWRAS60 sceKernelClearEventFlag | $flag 0 | 0x80020003 |  | probe4-pro-11.60
+probe-deleted-flag-wait | JTvBflhYazQ sceKernelWaitEventFlag | $flag 1 1 out:8*a5 inout:e8030000 | 0x80020003 | 3=kept 4=kept | probe4-pro-11.60
+probe-deleted-flag-cancel | PZku4ZrXJqg sceKernelCancelEventFlag | $flag 0 out:4*a5 | 0x80020003 | 2=kept | probe4-pro-11.60
+probe-deleted-flag-delete | 8mql9OcQnd4 sceKernelDeleteEventFlag | $flag | 0x80020003 |  | probe4-pro-11.60
+
+group probe-event-queue
+probe-event-create | D0OdFMjp46I sceKernelCreateEqueue | &queue "kyty_probe" | 0x0 |  | probe4-pro-11.60
+probe-event-add-1 | 4R6-OvI2cEA sceKernelAddUserEvent | $queue 1 | 0x0 |  | probe4-pro-11.60
+probe-event-add-2 | 4R6-OvI2cEA sceKernelAddUserEvent | $queue 2 | 0x0 |  | probe4-pro-11.60
+probe-event-add-3 | 4R6-OvI2cEA sceKernelAddUserEvent | $queue 3 | 0x0 |  | probe4-pro-11.60
+probe-event-trigger-2 | F6e0kwo4cnk sceKernelTriggerUserEvent | $queue 2 null | 0x0 |  | probe4-pro-11.60
+probe-event-trigger-1 | F6e0kwo4cnk sceKernelTriggerUserEvent | $queue 1 null | 0x0 |  | probe4-pro-11.60
+probe-event-trigger-3 | F6e0kwo4cnk sceKernelTriggerUserEvent | $queue 3 null | 0x0 |  | probe4-pro-11.60
+probe-event-all | fzyMKs9kim0 sceKernelWaitEqueue | $queue out:96 3 out:4 inout:00000000 | 0x0 | 1=0200000000000000f5ff000000000000000000000000000000000000000000000100000000000000f5ff000000000000000000000000000000000000000000000300000000000000f5ff00000000000000000000000000000000000000000000 3=03000000 4=kept | probe4-pro-11.60
+probe-event-one-first | fzyMKs9kim0 sceKernelWaitEqueue | $queue out:32 1 out:4 inout:00000000 | 0x0 | 1=0200000000000000f5ff00000000000000000000000000000000000000000000 3=01000000 4=kept | probe4-pro-11.60
+probe-event-one-second | fzyMKs9kim0 sceKernelWaitEqueue | $queue out:32 1 out:4 inout:00000000 | 0x0 | 1=0100000000000000f5ff00000000000000000000000000000000000000000000 3=01000000 4=kept | probe4-pro-11.60
+probe-event-one-third | fzyMKs9kim0 sceKernelWaitEqueue | $queue out:32 1 out:4 inout:00000000 | 0x0 | 1=0300000000000000f5ff00000000000000000000000000000000000000000000 3=01000000 4=kept | probe4-pro-11.60
+probe-event-delete | jpFjmgAC5AE sceKernelDeleteEqueue | $queue | 0x0 |  | probe4-pro-11.60
+
+group probe-wait-on-address
+probe-address-changed | Hc4CaR6JBL0 sceKernelSyncOnAddressWait | in:0100000000000000 2 inout:e8030000 | 0x80020023 | 2=kept | probe4-pro-11.60
+probe-address-same-timeout | Hc4CaR6JBL0 sceKernelSyncOnAddressWait | in:0100000000000000 1 inout:e8030000 | 0x8002003c | 2=00000000 | probe4-pro-11.60
+probe-address-same-no-time | Hc4CaR6JBL0 sceKernelSyncOnAddressWait | in:0100000000000000 1 inout:00000000 | 0x8002003c | 2=kept | probe4-pro-11.60
+probe-address-null | Hc4CaR6JBL0 sceKernelSyncOnAddressWait | null 0 inout:e8030000 | 0x8002000e | 2=kept | probe4-pro-11.60
+probe-address-null-no-time | Hc4CaR6JBL0 sceKernelSyncOnAddressWait | null 0 inout:00000000 | 0x8002003c | 2=kept | probe4-pro-11.60
+probe-address-wake-nobody | q2y-wDIVWZA sceKernelSyncOnAddressWake | in:0100000000000000 1 | 0x0 |  | probe4-pro-11.60
+
+group probe-memory
+probe-memory-map | mL8NDH86iQI sceKernelMapNamedFlexibleMemory | &pages 0x14000 3 0 "kyty_probe" | 0x0 |  | probe4-pro-11.60
+probe-memory-unmap-middle | cQke9UuBQOk sceKernelMunmap | $pages+0x8000 0x4000 | 0x0 |  | probe4-pro-11.60
+probe-memory-unmap-middle-again | cQke9UuBQOk sceKernelMunmap | $pages+0x8000 0x4000 | 0x0 |  | probe4-pro-11.60
+probe-memory-unmap-all | cQke9UuBQOk sceKernelMunmap | $pages 0x14000 | 0x0 |  | probe4-pro-11.60
+probe-memory-unmap-all-again | cQke9UuBQOk sceKernelMunmap | $pages 0x14000 | 0x0 |  | probe4-pro-11.60
+probe-memory-unmap-length-0 | cQke9UuBQOk sceKernelMunmap | $pages 0 | 0x80020016 |  | probe4-pro-11.60
+probe-memory-map-odd-protection | mL8NDH86iQI sceKernelMapNamedFlexibleMemory | &odd 0x4000 0x100 0 "kyty_probe" | 0x0 |  | probe4-pro-11.60
+probe-memory-query-odd-protection | rVjRvHJ0X6c sceKernelVirtualQuery | $odd 0 out:72*a5 72 | 0x0 | 2=................................00000000000000000001000000000000116b7974795f70726f62650000000000000000000000000000000000000000000000000000000000 | probe4-pro-11.60
+probe-memory-unmap-odd-protection | cQke9UuBQOk sceKernelMunmap | $odd 0x4000 | 0x0 |  | probe4-pro-11.60
+probe-memory-map-length-0 | mL8NDH86iQI sceKernelMapNamedFlexibleMemory | &other 0 3 0 "kyty_probe" | 0x80020016 |  | probe4-pro-11.60
+
+group probe-files-and-priorities
+probe-file-close-minus-1 | UK2Tl2DWUns sceKernelClose | -1 | 0x80020009 |  | probe4-pro-11.60
+probe-file-read-minus-1 | Cg4srZ6TKbU sceKernelRead | -1 out:16*a5 16 | u64:0xffffffff80020009 | 1=kept | probe4-pro-11.60
+probe-file-fstat-minus-1 | kBwCPsYX-m4 sceKernelFstat | -1 out:256*a5 | 0x80020009 | 1=kept | probe4-pro-11.60
+probe-file-pread-minus-1 | +r3rMFwItV4 sceKernelPread | -1 out:16*a5 16 0 | u64:0xffffffff80020009 | 1=kept | probe4-pro-11.60
+probe-file-pwrite-minus-1 | nKWi-N2HBV4 sceKernelPwrite | -1 in:00000000 4 0 | u64:0xffffffff80020009 |  | probe4-pro-11.60
+probe-priority-max-policy-0 | CBNtXOoef-E sched_get_priority_max | 0 | 0xffffffff |  | probe4-pro-11.60
+probe-priority-max-policy-1 | CBNtXOoef-E sched_get_priority_max | 1 | 0x2ff |  | probe4-pro-11.60
+probe-priority-min-policy-99 | m0iS6jNsXds sched_get_priority_min | 99 | 0xffffffff |  | probe4-pro-11.60
+
+group probe-rtc
+probe-leap-year-2000 | Ug8pCwQvh0c sceRtcIsLeapYear | 2000 | 0x1 |  | probe4-pro-11.60
+probe-leap-year-9999 | Ug8pCwQvh0c sceRtcIsLeapYear | 9999 | 0x0 |  | probe4-pro-11.60
+probe-leap-year-10000 | Ug8pCwQvh0c sceRtcIsLeapYear | 10000 | 0x1 |  | probe4-pro-11.60
+probe-leap-year-0 | Ug8pCwQvh0c sceRtcIsLeapYear | 0 | 0x80b50008 |  | probe4-pro-11.60
+probe-leap-year-12000 | Ug8pCwQvh0c sceRtcIsLeapYear | 12000 | 0x1 |  | probe4-pro-11.60
+probe-leap-year-12100 | Ug8pCwQvh0c sceRtcIsLeapYear | 12100 | 0x0 |  | probe4-pro-11.60
+probe-leap-year-65536 | Ug8pCwQvh0c sceRtcIsLeapYear | 65536 | 0x1 |  | probe4-pro-11.60
+
+group probe-net-text
+probe-text-of-ipv6-loopback | 9vA2aW+CHuA sceNetInetNtop | 28 in:00000000000000000000000000000001 out:46*ab 46 | arg2 | 2=3a3a3100.................................................................................... | probe4-pro-11.60
+probe-text-of-ipv6-linux-family | 9vA2aW+CHuA sceNetInetNtop | 10 in:00000000000000000000000000000001 out:46*ab 46 | u64:0x0 | 2=kept | probe4-pro-11.60
+probe-swap-16-of-20-bits | iWQWrwiSt8A sceNetHtons | 0x12345 | 0x14523 |  | probe4-pro-11.60
+probe-swap-back-20-bits | Rbvt+5Y2iEw sceNetNtohs | 0x12345 | 0x14523 |  | probe4-pro-11.60
+
+group probe-user-service
+probe-priority-too-high | j3YMu1MVNNo sceUserServiceInitialize | in:01000000 | 0x80960005 |  | probe4-pro-11.60
+probe-priority-too-low-number | j3YMu1MVNNo sceUserServiceInitialize | in:00030000 | 0x80960005 |  | probe4-pro-11.60
+probe-initialize | j3YMu1MVNNo sceUserServiceInitialize | null | 0x0 |  | probe4-pro-11.60
+probe-initialize-again | j3YMu1MVNNo sceUserServiceInitialize | null | 0x80960003 |  | probe4-pro-11.60
+probe-login-users-null | fPhymKNvK-A sceUserServiceGetLoginUserIdList | null | 0x80960005 |  | probe4-pro-11.60
+
+group probe-system-service
+probe-player-dialog-record | m5CYKX20wfg sceSystemServiceInitializePlayerDialogParam | out:256*a5 | any | 0=400000000000000000000000ffffffff000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 | probe4-pro-11.60
+
+group probe-uri
+probe-uri-size-https | IWalAn-guFs sceHttpUriParse | null "https://kyty.test/" null out:8*a5 0 | 0x0 | 3=1600000000000000 | probe4-pro-11.60
+probe-uri-size-no-scheme | IWalAn-guFs sceHttpUriParse | null "three plain words" null out:8*a5 0 | 0x0 | 3=1800000000000000 | probe4-pro-11.60
+probe-uri-size-empty | IWalAn-guFs sceHttpUriParse | null "" null out:8*a5 0 | 0x0 | 3=0700000000000000 | probe4-pro-11.60
+probe-uri-size-all-parts | IWalAn-guFs sceHttpUriParse | null "https://user:word@kyty.test:8080/a/b?c=d#e" null out:8*a5 0 | 0x0 | 3=2700000000000000 | probe4-pro-11.60
+probe-uri-parse-https | IWalAn-guFs sceHttpUriParse | &uri:80 "https://kyty.test/" &pool:128 out:8*a5 128 | 0x0 | 3=1600000000000000 | probe4-pro-11.60
+probe-uri-parse-http | IWalAn-guFs sceHttpUriParse | &uri2:80 "http://kyty.test/a" &pool2:128 out:8*a5 128 | 0x0 | 3=1600000000000000 | probe4-pro-11.60
+probe-uri-parse-no-scheme | IWalAn-guFs sceHttpUriParse | &uri3:80 "kyty.test/a" &pool3:128 out:8*a5 128 | 0x0 | 3=1200000000000000 | probe4-pro-11.60
+probe-uri-parse-small-pool | IWalAn-guFs sceHttpUriParse | &uri4:80 "https://kyty.test/" &pool4:128 out:8*a5 4 | 0x80431022 | 3=kept | probe4-pro-11.60
+probe-uri-escape-size | YuOW3dDAKYc sceHttpUriEscape | null out:8*a5 0 "a b/c" | 0x0 | 1=0a00000000000000 | probe4-pro-11.60
+probe-uri-escape | YuOW3dDAKYc sceHttpUriEscape | out:32*a5 out:8*a5 32 "a b/c" | 0x0 | 0=61253230622532466300 1=0a00000000000000 | probe4-pro-11.60
+probe-uri-escape-small | YuOW3dDAKYc sceHttpUriEscape | out:32*a5 out:8*a5 4 "a b/c" | 0x80431022 | 0=61253230 1=kept | probe4-pro-11.60
+probe-uri-escape-room-3 | YuOW3dDAKYc sceHttpUriEscape | out:32*a5 inout:cdab000000000000 3 "save game" | 0x80431022 | 0=736176 1=kept | probe4-pro-11.60
+probe-uri-escape-room-6 | YuOW3dDAKYc sceHttpUriEscape | out:32*a5 inout:cdab000000000000 6 "save game" | 0x80431022 | 0=73617665 1=kept | probe4-pro-11.60
+probe-uri-escape-room-11 | YuOW3dDAKYc sceHttpUriEscape | out:32*a5 inout:cdab000000000000 11 "save game" | 0x80431022 | 0=7361766525323067616d65 1=kept | probe4-pro-11.60
+probe-uri-escape-room-12 | YuOW3dDAKYc sceHttpUriEscape | out:32*a5 inout:cdab000000000000 12 "save game" | 0x0 | 0=7361766525323067616d6500 1=0c00000000000000 | probe4-pro-11.60
+probe-uri-unescape | thTS+57zoLM sceHttpUriUnescape | out:32*a5 out:8*a5 32 "a%20b%2Fc" | 0x0 | 0=6120622f6300 1=0600000000000000 | probe4-pro-11.60
+
+group probe-packet-builders
+probe-clear-state-1 | PxEFhy0d5v8 sceAgcDcbClearState | commands:1024*a5 1 | arg0 | 0=001200c001000000 | probe4-pro-11.60
+probe-clear-state-25 | PxEFhy0d5v8 sceAgcDcbClearState | commands:1024*a5 0x25 | arg0 | 0=001200c005000000 | probe4-pro-11.60
+probe-context-op-1 | HabmgqPwPw0 sceAgcDcbContextStateOp | commands:1024*a5 1 | arg0 | 0=002801c00000000001800180001200c001000000 | probe4-pro-11.60
+probe-context-op-2 | HabmgqPwPw0 sceAgcDcbContextStateOp | commands:1024*a5 2 | arg0 | 0=002801c00000000003800180001200c002000000 | probe4-pro-11.60
+probe-context-op-25 | HabmgqPwPw0 sceAgcDcbContextStateOp | commands:1024*a5 0x25 | u64:0x0 | 0=001200c005000000 | probe4-pro-11.60
+probe-cond-exec-unaligned | BIPexNBSGog sceAgcDcbCondExec | commands:1024*a5 0x5610001233 0x24 | arg0 | 0=002203c030120010560000000000000024000000 | probe4-pro-11.60
+probe-cond-exec-count | BIPexNBSGog sceAgcDcbCondExec | commands:1024*a5 0x5610001230 0x4024 | arg0 | 0=002203c030120010560000000000000024000000 | probe4-pro-11.60
+probe-cond-exec-acb | qyM2bxYFPAk sceAgcAcbCondExec | commands:1024*a5 0x5610001233 0x4024 | arg0 | 0=002203c030120010560000000000000024000000 | probe4-pro-11.60
+probe-index-buffer-odd | l4fM9K-Lyks sceAgcDcbSetIndexBuffer | commands:1024*a5 0x5610000101 | arg0 | 0=002601c00001001056000000 | probe4-pro-11.60
+probe-prime-dcb | jt3pl7EN17o sceAgcDcbPrimeUtcl2 | commands:1024*a5 5 1 0x5612345678 0x4025 | arg0 | 0=005d03c00d000040004034125600000025000000 | probe4-pro-11.60
+probe-prime-acb | szG7hz2yEhA sceAgcAcbPrimeUtcl2 | commands:1024*a5 5 1 0x5612345678 0x4025 | arg0 | 0=005d03c00d000000004034125600000025000000 | probe4-pro-11.60
+probe-sem-cb-mailbox | vHX9guneRBY sceAgcCbMemSemaphore | commands:1024*a5 0x561000123c 1 0 6 | arg0 | 0=003902c03812001056000000000001c0 | probe4-pro-11.60
+probe-sem-cb-type | vHX9guneRBY sceAgcCbMemSemaphore | commands:1024*a5 0x561000123c 0 1 7 | arg0 | 0=003902c03812001056000000000010e0 | probe4-pro-11.60
+probe-sem-dcb-signal | G0jrLdvEqDw sceAgcDcbMemSemaphore | commands:1024*a5 0x561000123c 0 1 6 | arg0 | 0=007902c042030000560001c93c120010001001c0a5a5a5a5a5a5a5a5003902c03812001056000000000010c0 | probe4-pro-11.60
+probe-sem-dcb-wait | G0jrLdvEqDw sceAgcDcbMemSemaphore | commands:1024*a5 0x561000123c 1 0 7 | arg0 | 0=007902c042030000560002c93c120010003902c03812001056000000000001e0047901c042030000000000c9 | probe4-pro-11.60
+probe-sem-dcb-other | G0jrLdvEqDw sceAgcDcbMemSemaphore | commands:1024*a5 0x561000123c 1 1 2 | arg0 | 0=007902c042030000560002c93c120010003902c0381200105600000000001140 | probe4-pro-11.60
+probe-sem-acb-signal | q4VuU-QsLOE sceAgcAcbMemSemaphore | commands:1024*a5 0x561000123c 0 1 6 | arg0 | 0=007902c042030000560001c93c120010001001c0a5a5a5a5a5a5a5a5003902c03812001056000000000010c0 | probe4-pro-11.60
+probe-sem-acb-wait | q4VuU-QsLOE sceAgcAcbMemSemaphore | commands:1024*a5 0x561000123c 1 0 7 | arg0 | 0=007902c042030000560002c93c120010003902c03812001056000000000001e0007901c042030000000000c9 | probe4-pro-11.60
+probe-sem-acb-other | q4VuU-QsLOE sceAgcAcbMemSemaphore | commands:1024*a5 0x561000123c 1 1 2 | arg0 | 0=007902c042030000560002c93c120010003902c0381200105600000000001140 | probe4-pro-11.60
+probe-cf-register-wide | 73ZZdojLIgs sceAgcDcbSetCfRegisterDirect | commands:1024*a5 0x00c0ffee00123456 | arg0 | 0=006801c056340000eeffc000 | probe4-pro-11.60

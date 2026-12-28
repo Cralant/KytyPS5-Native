@@ -125,7 +125,7 @@ inline constexpr Set kSets[] = {
     {SetId::Flags, 0x10000, 4, kSlots},
     {SetId::FailFlags, 0x10100, 4, kSlots},
     {SetId::Stamps, 0x10400, 16, kSlots},
-    {SetId::ImagesDone, 0x2FE00, 4, kSharedSets * 2 * kSlots},
+    {SetId::ImagesDone, 0x2FE00, 4, kSharedSets * 3 * kSlots},
     {SetId::Hudless, 0x12400, 64, kGuideSets},
     {SetId::Composite, 0x12800, 128, kSlots},
     {SetId::Passthrough, 0x14800, 128, kSlots},

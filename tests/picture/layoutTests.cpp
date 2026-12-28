@@ -1,4 +1,5 @@
 #include "graphics/picture/upscale/imageLayout.h"
+#include "loader/renderResolution.h"
 #include "picture/check.h"
 
 #include <algorithm>
@@ -60,7 +61,7 @@ Expected Reference(const LayoutFacts& f, const Fit& fit) {
 			if (i == Role::Output) {
 				r.w = out_w, r.h = out_h;
 				const uint32_t in_h = e.plane[0].h, oh = f.output_lines;
-				if ((oh == 1800 || oh == 1440) && oh < out_h && out_h != 0 && !f.packet_keeps_output && in_h <= oh) {
+				if (RenderResolution::ReducedOutput(static_cast<int>(oh)) != 0 && oh < out_h && out_h != 0 && !f.packet_keeps_output && in_h <= oh) {
 					r.w = static_cast<uint32_t>(static_cast<uint64_t>(out_w) * oh / out_h), r.h = oh;
 				}
 			}
@@ -71,7 +72,7 @@ Expected Reference(const LayoutFacts& f, const Fit& fit) {
 			continue;
 		}
 		if (fixed && i != Role::Output) r.w = f.fixed_render.w, r.h = f.fixed_render.h;
-		if (fixed && i == Role::Output && f.upscales && f.target.w != 0 && f.target.w < out_w) r.w = f.target.w, r.h = f.target.h;
+		if (fixed && i == Role::Output && f.upscales && !f.before_last_pass && f.target.w != 0 && f.target.w < out_w) r.w = f.target.w, r.h = f.target.h;
 		if (fixed && i == Role::Output && f.upscales && f.before_last_pass) {
 			const uint32_t h = f.output_lines;
 			if (h < 2160 && h >= f.fixed_render.h) {
@@ -141,7 +142,7 @@ PICTURE_TEST(LayoutAsTheReference) {
 		f.output       = {any(0, 1920, 2560, 3840, 9000), any(0, 1080, 1440, 2160, 9000)};
 		f.fixed_render = yes(2) ? Size {} : Size {any(1280, 1920, 2560, 3840), any(720, 1080, 1440, 2160)};
 		f.target       = {any(0, 2560, 3200, 3840), any(1440, 1800, 2160)};
-		f.output_lines = any(1440, 1800, 2160);
+		f.output_lines = any(1080, 1440, 1800, 2160);
 		f.upscales     = !yes(4);
 		f.packet       = yes(3);
 		f.packet_render = {any(1280, 1920, 2560, 3840), any(720, 1080, 1440, 1620, 2160)};
@@ -166,6 +167,19 @@ PICTURE_TEST(LayoutOfAGameThatCallsFsr3) {
 	const auto s   = Plan(f, {});
 	CHECK(s.At(Role::Colour).h == 1080 && s.At(Role::Output).w == 2560 && s.At(Role::Output).h == 1440);
 	CHECK(s.bytes == 67239936); // as the log of a run at these sizes says
+}
+
+PICTURE_TEST(LayoutKeeps4KWhereMoreIsRendered) { // before the last pass, whatever the start took for the game's output
+	auto f             = Fsr3Game();
+	f.before_last_pass = true;
+	f.fixed_render     = {2560, 1440};
+	f.output_lines     = 1080;
+	for (const Size target: {Size {}, Size {1920, 1080}, Size {2560, 1440}, Size {3840, 2160}}) {
+		f.target = target;
+		CHECK(Plan(f, {}).At(Role::Output).h == 2160 && Plan(f, {}).note == OutputNote::KeptForRender);
+	}
+	f.fixed_render = {1920, 1080};
+	CHECK(Plan(f, {}).At(Role::Output).h == 1080 && Plan(f, {}).note == OutputNote::None);
 }
 
 PICTURE_TEST(LayoutOfAPacket) {

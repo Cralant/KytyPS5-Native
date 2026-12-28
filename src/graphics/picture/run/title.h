@@ -45,8 +45,11 @@ public:
 
 	// ---- Its render size ----
 	// The sizes the render mode table wrote at this start, when the title's env file asks for them (KYTY_UPSCALER_RR_COMPOSITE=1): the upscaler then
-	// works at the last pass, at one of them. Not to be asked before the loader has patched the executable.
+	// works at the last pass, at one of them. None before the loader has written them (SizesKnown), and that answer is not kept: the menu asks early.
 	Titles::WrittenSize&             Written() const;
+	bool                             ReadWritten(); // others were written in play. False: they are none of this title's upscaler
+	[[nodiscard]] bool               WritesInPlay() const { return SizesKnown() && writes_in_play_.load(std::memory_order_relaxed); }
+	[[nodiscard]] bool               SizesKnown() const { return &Written() != &no_size_yet_; }
 	[[nodiscard]] bool               FollowsSize() const { return Switches().taa.follow_size && Plan().applied; } // the upscaler starts again at the size the game goes to
 	[[nodiscard]] bool               SizedAtStart() const { return Plan().applied || Written().Now() > 0; } // it is fixed for this start
 	[[nodiscard]] Titles::Sizing     Sizing() const;
@@ -116,6 +119,8 @@ private:
 	mutable Late<const Facts::TitleProfile>          profile_;
 	mutable Late<const Titles::StartPlan>            plan_;
 	mutable Late<Titles::WrittenSize>                written_;
+	mutable Titles::WrittenSize                      no_size_yet_ {Titles::WrittenLevels {}};
+	mutable std::atomic<bool>                        writes_in_play_ {false};
 	mutable Late<Adapters::Calibration::Calibrator>  calibration_;
 };
 

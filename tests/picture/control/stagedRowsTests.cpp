@@ -3,6 +3,7 @@
 #include "picture/check.h"
 
 #include <string>
+#include <tuple>
 
 using namespace Picture::Control;
 
@@ -11,19 +12,20 @@ RowSetters Notes(std::string* to) {
 	return {.render   = [to](const RenderResolution::Choice& c) { *to += "render " + std::to_string(c.value) + ", "; },
 	        .upscaler = [to](UpscalerKind u) { *to += std::string("upscaler ") + UpscalerKey(u) + ", "; },
 	        .framegen = [to](FrameGenMode m) { *to += std::string("framegen ") + FrameGenKey(m) + ", "; },
-	        .variant  = [to](MakoVariant::Kind v) { *to += std::string("variant ") + MakoVariant::Value(v) + ", "; }};
+	        .variant  = [to](MakoVariant::Kind v) { *to += std::string("variant ") + MakoVariant::Value(v) + ", "; },
+	        .output   = [to](int h) { *to += "output " + std::to_string(h) + ", "; }};
 }
 } // namespace
 
 PICTURE_TEST(StagedRowsSizeBeforeTheUpscaler) {
-	const StagedRows all {.up = true, .fg = true, .rr = true, .mv = true, .upscaler = UpscalerKind::Fsr3, .framegen = FrameGenMode::Mako,
-	                      .render = {RenderResolution::Kind::Fixed, 1440}, .variant = MakoVariant::Kind::Game};
+	const StagedRows all {.up = true, .fg = true, .rr = true, .mv = true, .out = true, .upscaler = UpscalerKind::Fsr3, .framegen = FrameGenMode::Mako,
+	                      .render = {RenderResolution::Kind::Fixed, 1440}, .variant = MakoVariant::Kind::Game, .output = 1080};
 	std::string done;
 	Apply(all, Notes(&done));
-	CHECK(all.Count() == 4 && done == "render 1440, upscaler fsr3, framegen mako, variant game, ");
+	CHECK(all.Count() == 5 && done == "render 1440, output 1080, upscaler fsr3, framegen mako, variant game, ");
 	done.clear();
 	Revert(all, Notes(&done));
-	CHECK(done == "upscaler fsr3, framegen mako, variant game, render 1440, ");
+	CHECK(done == "output 1080, upscaler fsr3, framegen mako, variant game, render 1440, ");
 	done.clear();
 	Apply({.fg = true}, Notes(&done));
 	CHECK(done == "framegen off, ");
@@ -45,6 +47,14 @@ PICTURE_TEST(StagedRowsLeaveOutWhatIsOff) {
 	CHECK(!with.up && with.fg && with.rr && !with.mv);
 	with = staged;
 	CHECK(LeaveOut(plan(false), &with).size() == 1 && with.up && with.fg);
+	// An output that the title does not take, and one beside the game's own upscaler.
+	c.outputs_kyty = {1440}, c.output_apply = true;
+	for (const auto& [output, upscaler, reason]: {std::tuple(1440, UpscalerKind::Fsr3, ""), std::tuple(0, UpscalerKind::Fsr3, ""), std::tuple(1080, UpscalerKind::Fsr3, "no_hook"),
+	                                              std::tuple(1440, UpscalerKind::Game, "not_with:upscaler=game")}) {
+		StagedRows size {.out = true, .output = output};
+		const auto left = LeaveOut(Resolve(c, {.upscaler = upscaler, .output = output}, {}, {}), &size);
+		CHECK(size.out == left.empty() && (left.empty() ? std::string() : left[0].reason) == reason);
+	}
 	StagedRows none; // (what is not staged is not judged)
 	CHECK(LeaveOut(plan(true), &none).empty());
 }

@@ -26,7 +26,7 @@ struct Settings {
 	UpscalerKind upscaler  = UpscalerKind::Game;
 	Preset       preset    = Preset::Dynamic;
 	int          level     = Titles::kNoLevel; // the render size (titles/renderSize.h)
-	int          output_h  = 0;                // the upscaler's output: 1800 or 1440 lines, 0 the game's
+	int          output_h  = 0;                // the upscaler's output in lines (RenderResolution::kReducedOutputs), 0 the game's
 	int          sharpness = -1;               // of the upscaler, in tenths; -1: what the game asks for
 	friend bool  operator==(const Settings&, const Settings&) = default;
 };
@@ -40,7 +40,6 @@ struct Change {
 	std::optional<UpscalerKind> upscaler {};
 	std::optional<RenderSize>   render {};
 	std::optional<int>          output_h {};
-	std::optional<int>          sharpness {};
 	[[nodiscard]] Settings      Of(Settings now) const;
 };
 struct Choices: Settings {
@@ -139,8 +138,7 @@ struct Changed {
 Changed ChangeTo(const Choices& now, const Settings& asked, const ChangeFacts& facts);
 // The settings with another row that names a size, or none; all else as it is.
 Settings WithRow(const Choices& now, const RenderResolution::Choice& row, const ChangeFacts& facts);
-// The game's best level has been found: a row that is a share of it comes to a level now. Nothing while an upscaler runs, which would have to
-// start again for another size: the row then holds from the next start.
-std::optional<Settings> AtBestLevel(const Choices& now, bool upscaler_runs, const ChangeFacts& facts);
+// The game's best level has been found: a row that is a share of it comes to a level now. None: it stays at the level that it has.
+std::optional<Settings> AtBestLevel(const Choices& now, const ChangeFacts& facts);
 
 } // namespace Picture::Control

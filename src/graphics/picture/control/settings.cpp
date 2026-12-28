@@ -180,9 +180,8 @@ void LogStart(const Start& start, const Choices& now) {
 
 // ---- A change during play ----
 Settings Change::Of(Settings now) const {
-	now.upscaler  = upscaler.value_or(now.upscaler);
-	now.output_h  = output_h.value_or(now.output_h);
-	now.sharpness = sharpness.value_or(now.sharpness);
+	now.upscaler = upscaler.value_or(now.upscaler);
+	now.output_h = output_h.value_or(now.output_h);
 	if (render) {
 		now.preset = render->preset;
 		now.level  = render->level;
@@ -213,12 +212,12 @@ Changed ChangeTo(const Choices& now, const Settings& asked, const ChangeFacts& f
 Settings WithRow(const Choices& now, const RR::Choice& row, const ChangeFacts& facts) {
 	Settings s = now;
 	s.level    = RowLevel(row, LevelTarget(s), facts.best_level);
-	s.preset   = row.kind == RR::Kind::Fixed ? PresetOfLevel(s.level, LevelTarget(s), facts.sizing) : Preset::Dynamic;
+	s.preset   = s.level >= 0 ? PresetOfLevel(s.level, LevelTarget(s), facts.sizing) : Preset::Dynamic;
 	return s;
 }
 
-std::optional<Settings> AtBestLevel(const Choices& now, bool upscaler_runs, const ChangeFacts& facts) {
-	if (now.row != RR::Kind::Scale || facts.best_level < 0 || upscaler_runs) return std::nullopt;
+std::optional<Settings> AtBestLevel(const Choices& now, const ChangeFacts& facts) {
+	if (now.row != RR::Kind::Scale || facts.best_level < 0) return std::nullopt;
 	Settings s = now;
 	s.level    = RowLevel(now.Row(), LevelTarget(s), facts.best_level);
 	if (s.level == now.level) return std::nullopt;
