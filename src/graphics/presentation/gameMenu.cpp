@@ -1128,6 +1128,13 @@ void PadPartRows(int id, std::vector<PadRow>* rows) {
 }
 
 std::vector<PadRow> PadPageRows(int id) {
+	if (id == Libs::Controller::HEADSET_PAD_ID) { // (always player 1, no mapping: libs/headsetPad.h)
+		std::vector<PadRow> rows {PadRow::StickZone, PadRow::TriggerStart, PadRow::TriggerEnd, PadRow::Back};
+		if (!Profiles::Title().empty()) {
+			rows.insert(rows.begin(), PadRow::Scope);
+		}
+		return rows;
+	}
 	if (FindPad(ReadPadRows(), id) == nullptr) {
 		return {PadRow::Back}; // disconnected
 	}
@@ -2778,6 +2785,15 @@ void V2ControllerRows(V2Page& p, const MenuState& state) {
 		r.desc   = !left && !right ? "The headset is connected, its controllers are not. Pick them up or press a button on them."
 		           : sense          ? "The game takes them as the PS VR2's own controllers, with where your hands are."
 		                            : "The game takes both together as one gamepad, beside player 1's own.";
+		r.submenu  = true;
+		r.activate = [tab = state.tab] {
+			MenuState s;
+			s.page      = Page::Pad;
+			s.pad       = Libs::Controller::HEADSET_PAD_ID;
+			s.all_games = Profiles::Title().empty();
+			s.tab       = tab;
+			SetState(s);
+		};
 		p.rows.push_back(std::move(r));
 	}
 	const int keyboard = Libs::Controller::KeyboardPlayerSetting();
@@ -2834,7 +2850,10 @@ void V2PadRows(V2Page& p, const MenuState& state) {
 	const auto    kind  = Profiles::PadKind(state.pad);
 	const bool    title = !state.all_games && !Profiles::Title().empty();
 	p.title = e != nullptr ? e->name : "Controller";
-	if (e == nullptr) {
+	if (state.pad == Libs::Controller::HEADSET_PAD_ID) {
+		p.title = "VR controllers";
+		p.header.push_back("Settings apply to all " + Profiles::KindLabel(kind) + " and are kept.");
+	} else if (e == nullptr) {
 		p.header.emplace_back("Disconnected.");
 	} else if (!kind.empty()) {
 		p.header.push_back("Settings and mapping apply to all " + Profiles::KindLabel(kind) + " and are kept.");
@@ -3810,6 +3829,7 @@ void V2Back(const MenuState& state) {
 		case Page::Pad: {
 			const PadRows rows = ReadPadRows();
 			MenuState     s    = V2SettingsState(state.tab);
+			if (state.pad == Libs::Controller::HEADSET_PAD_ID && Vr::OpenXrConnected()) s.selected = rows.n; // (behind the pads)
 			for (int i = 0; i < rows.n; i++) {
 				if (rows.pads[static_cast<size_t>(i)].id == state.pad) s.selected = i;
 			}

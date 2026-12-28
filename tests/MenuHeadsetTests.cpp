@@ -23,6 +23,10 @@ void HoldHeadsetPads(uint32_t who, bool on) {
 	g_held_by = on ? g_held_by | who : g_held_by & ~who;
 	g_calls++;
 }
+namespace PadProfiles {
+static std::string g_title;
+const std::string& Title() { return g_title; }
+} // namespace PadProfiles
 } // namespace Libs::Controller
 
 static bool                 g_uses_one = false;
@@ -104,6 +108,12 @@ static void KytyLinkRow() {
 	CHECK(r.value == "Not running" && !r.enabled && r.desc == "port 5290 cannot be used");
 }
 
+static void HeadsetControllersPage() {
+	using R = std::vector<PadRow>;
+	CHECK((PadPageRows(Controller::HEADSET_PAD_ID) == R {PadRow::StickZone, PadRow::TriggerStart, PadRow::TriggerEnd, PadRow::Back}));
+	Controller::PadProfiles::g_title = "PPSA00001";
+	CHECK((PadPageRows(Controller::HEADSET_PAD_ID) == R {PadRow::Scope, PadRow::StickZone, PadRow::TriggerStart, PadRow::TriggerEnd, PadRow::Back}));
+}
 } // namespace Libs::Graphics
 
 int main() {
@@ -111,6 +121,7 @@ int main() {
 	Libs::Graphics::Menu();
 	Libs::Graphics::VrHeadsetRow();
 	Libs::Graphics::KytyLinkRow();
+	Libs::Graphics::HeadsetControllersPage();
 	std::puts("menu headset tests passed");
 	std::fflush(stdout);
 	_exit(0);

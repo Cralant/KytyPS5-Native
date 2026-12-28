@@ -815,6 +815,37 @@ void ComeBack() {
 	CHECK(presses == 1);
 }
 
+// The dead zone and the triggers' ends of the headset's controllers.
+void HandShape() {
+	using Libs::Controller::ShapeHand;
+	Libs::Vr::VrControllerInput hand;
+	hand.connected = true;
+	hand.stick_x   = 0.123f;
+	hand.stick_y   = -0.077f;
+	hand.trigger   = 0.301f;
+	const auto shaped = [&hand](int zone, int start, int end) {
+		auto h = hand;
+		ShapeHand(h, zone, start, end);
+		return h;
+	};
+	for (const auto& [zone, start, end]: {std::array {-1, -1, -1}, std::array {0, 0, 100}}) {
+		const auto h = shaped(zone, start, end);
+		CHECK(h.stick_x == 0.123f && h.stick_y == -0.077f && h.trigger == 0.301f); // to the last bit
+	}
+	auto h = shaped(20, -1, -1);
+	CHECK(h.stick_x == 0.0f && h.stick_y == 0.0f && h.trigger == 0.301f);
+	h = shaped(-1, 40, -1);
+	CHECK(h.trigger == 0.0f && h.stick_x == 0.123f);
+	CHECK(shaped(-1, -1, 50).trigger > 0.59f && shaped(-1, -1, 50).trigger < 0.61f);
+	hand.stick_x = -1.0f;
+	hand.stick_y = 0.0f;
+	hand.trigger = 0.85f;
+	h            = shaped(30, 10, 80);
+	CHECK(h.stick_x == -1.0f && h.stick_y == 0.0f && h.trigger == 1.0f); // the rim and a full pull
+	const auto pad = Libs::Controller::HeadsetAsPad(h, {});
+	CHECK(pad.left_x == 0 && pad.l2 == 255);
+}
+
 void LinkWords() {
 	using namespace Libs::Vr;
 	const auto is = [](const char* env, bool asked, int port) {
@@ -836,6 +867,7 @@ void LinkWords() {
 
 int main() {
 	ComeBack();
+	HandShape();
 	LinkWords();
 	Pictures();
 	Flips();

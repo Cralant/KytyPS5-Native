@@ -1461,6 +1461,24 @@ void TestSenseControllersComeWithTheHeadset() {
 			Vr::headset_state = Vr::HeadsetState::Absent;
 			Check(absent(before + round), "the Sense controllers stayed when the headset went");
 		}
+		// The dead zone and the triggers' ends of their own kind.
+		namespace Profiles = PadProfiles;
+		Vr::headset_state  = Vr::HeadsetState::Worn;
+		auto& hand         = Vr::headset_hands[0];
+		hand.trigger       = 0.6f;
+		hand.stick_x       = 0.1f;
+		const auto plain   = read(left);
+		Check(Profiles::PadKind(HEADSET_PAD_ID) == "headset" && plain.StickX() == 140 && plain.bytes[8] == 153, "the headset's controllers have no kind, or are changed without a setting");
+		{
+			ProfileFolder folder("controller_settings_headset");
+			Profiles::NoteHeadset(HEADSET_PAD_ID);
+			Profiles::SetStrengthPercent(HEADSET_PAD_ID, Profiles::Strength::StickDeadZone, 20);
+			Profiles::SetStrengthPercent(HEADSET_PAD_ID, Profiles::Strength::TriggerEnd, 50);
+			Check(read(left).StickX() == 128 && read(left).bytes[8] == 255, "the headset's controllers do not have the settings of their kind");
+			Profiles::SetStrengthPercent(HEADSET_PAD_ID, Profiles::Strength::TriggerStart, 50);
+			hand.trigger = 0.4f;
+			Check(read(left).bytes[8] == 0 && read(left).Buttons() == 0, "a pull before the start reached the title");
+		}
 		Check(PadClose(left) == OK && PadClose(left + 1) == OK, "the ports did not close");
 	}
 	Vr::headset_hands[0] = Vr::headset_hands[1] = {};

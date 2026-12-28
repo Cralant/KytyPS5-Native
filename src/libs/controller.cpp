@@ -719,6 +719,9 @@ void Initialize() {
 	}
 	g_keyboard_player = Config::GetKeyboardPlayer();
 	g_steam_order     = PadsJoin() ? SteamPadOrder::Read() : SteamPadOrder();
+	if (Config::VrEnabled()) {
+		PadProfiles::NoteHeadset(HEADSET_PAD_ID);
+	}
 	RefreshPlayers();
 }
 
@@ -2273,8 +2276,8 @@ bool HeadsetPadsInUse() {
 	       g_headset_used.load() >= g_own_pad_used.load();
 }
 
-// Controller `hand` of the headset (0 left, 1 right) as a title may see it.
-Vr::VrControllerInput HeadsetController(int hand) {
+// Controller `hand` of the headset without what a menu holds back.
+static Vr::VrControllerInput FreeHeadsetController(int hand) {
 	std::lock_guard lock(g_headset_mutex); // (also around the reading: one from before the menu closed must not count after it)
 	auto            in   = Vr::OpenXrGetController(hand);
 	const uint32_t  down = Vr::HandPressed(in);
@@ -2287,6 +2290,17 @@ Vr::VrControllerInput HeadsetController(int hand) {
 	Vr::HandWithout(in, off);
 	if (held) {
 		in.stick_x = in.stick_y = in.trigger = in.squeeze = 0.0f;
+	}
+	return in;
+}
+
+// Controller `hand` of the headset (0 left, 1 right) as a title may see it: behind the settings of its profile, too.
+Vr::VrControllerInput HeadsetController(int hand) {
+	using PadProfiles::Strength;
+	auto       in      = FreeHeadsetController(hand);
+	const auto percent = [](Strength what) { return PadProfiles::StrengthPercent(HEADSET_PAD_ID, what); };
+	if (in.connected) {
+		ShapeHand(in, percent(Strength::StickDeadZone), percent(Strength::TriggerStart), percent(Strength::TriggerEnd));
 	}
 	return in;
 }

@@ -62,6 +62,7 @@ constexpr std::array<const char*, static_cast<size_t>(Strength::Count)> kStrengt
 constexpr std::array<int, static_cast<size_t>(Strength::Count)> kStrengthMin = {0, 0, 0, 0, 10, 0, 0, 50};
 constexpr std::array<int, static_cast<size_t>(Strength::Count)> kStrengthMax = {100, 100, 200, 200, 100, 30, 50, 100};
 constexpr std::array<const char*, static_cast<size_t>(Option::Count)> kOptionKeys = {"grip_speaker", "receiver_mono"};
+constexpr const char* kHeadsetKind = "headset";
 // Bounds: profiles kept (kinds seen in this run), mapping lines per layer, lines of other games kept per file.
 constexpr size_t kMaxProfiles   = 16;
 constexpr size_t kMaxMapLines   = 64;
@@ -360,11 +361,13 @@ std::string KindLabel(std::string_view kind) {
 	if (kind == "xbox") {
 		return "Xbox controllers";
 	}
+	if (kind == kHeadsetKind) {
+		return "VR controllers";
+	}
 	return "controllers with USB id " + std::string(kind.size() > 4 ? kind.substr(4) : kind);
 }
 
-void NotePad(int id, uint16_t vendor, uint16_t product, SDL_GamepadType type) {
-	auto             kind = KindFor(vendor, product, type);
+static void NoteKind(int id, std::string kind) {
 	std::scoped_lock lock(g_mutex);
 	if (g_profiles.find(kind) == g_profiles.end()) {
 		if (g_profiles.size() >= kMaxProfiles) {
@@ -383,6 +386,14 @@ void NotePad(int id, uint16_t vendor, uint16_t product, SDL_GamepadType type) {
 	}
 	// No revision change: noting a pad changes no other pad's mapping.
 	g_pad_kinds[id] = std::move(kind);
+}
+
+void NotePad(int id, uint16_t vendor, uint16_t product, SDL_GamepadType type) {
+	NoteKind(id, KindFor(vendor, product, type));
+}
+
+void NoteHeadset(int id) {
+	NoteKind(id, kHeadsetKind);
 }
 
 void ForgetPad(int id) {

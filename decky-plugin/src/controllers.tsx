@@ -121,6 +121,7 @@ export const SETTINGS: Record<string, Setting[]> = {
     },
     SPEAKER,
   ],
+  headset: [], // (its dead zone and triggers: partsOf)
 };
 // What any kind has that has the part. The menu asks the pad; here the kind says it: Sony's pads have a light bar (others
 // show the row once the file has a line), and the triggers of Nintendo's (USB vendor 057e) are buttons.
@@ -142,7 +143,7 @@ export const optionsWith = (s: Setting, value: string): [string, string][] =>
 export const valueName = (s: Setting, value: string) => s.opts.find(([v]) => v === value)?.[1] ?? handName(s, value);
 
 export const kindName = (kind: string) =>
-  ({ steam: "Steam Controllers", dualsense: "DualSense controllers", xbox: "Xbox controllers" })[kind] ??
+  ({ steam: "Steam Controllers", dualsense: "DualSense controllers", xbox: "Xbox controllers", headset: "VR controllers" })[kind] ??
   `USB controller ${kind.slice(4).replace("-", ":")}`;
 
 export function ControllersPage() {

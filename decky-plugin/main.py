@@ -214,7 +214,7 @@ ENV_DEFAULT = os.path.join(CONFIG_DIR, "env-default")
 # other games, comments) and writes only while no game runs.
 PAD_DIR = os.path.join(CONFIG_DIR, "controllers")
 PAD_KINDS = ("steam", "dualsense", "xbox")
-PAD_KIND = re.compile(r"steam|dualsense|xbox|usb-[0-9a-f]{4}-[0-9a-f]{4}")
+PAD_KIND = re.compile(r"steam|dualsense|xbox|headset|usb-[0-9a-f]{4}-[0-9a-f]{4}")
 PAD_PERCENT = {"vibration": (0, 100), "trigger_effects": (0, 100), "speaker_volume": (0, 200), "trackpad_click": (0, 200),
                "light_brightness": (10, 100), "stick_dead_zone": (0, 30), "trigger_start": (0, 50),
                "trigger_end": (50, 100)}  # key: least, most
@@ -230,11 +230,13 @@ PAD_TARGET = re.compile(r"Disabled|Cross|Circle|Square|Triangle|L1|R1|L3|R3|Opti
 
 
 def _pad_kinds():
-    """steam, dualsense, xbox, then the usb-vvvv-pppp files there are (at most 32)."""
+    """steam, dualsense, xbox, a headset's controllers with KytyLink on, then the other files there are (at most 32)."""
     try:
         found = sorted(n for n in os.listdir(PAD_DIR) if PAD_KIND.fullmatch(n) and n not in PAD_KINDS)
     except OSError:
         found = []
+    if _kytylink_on() and "headset" not in found:
+        found.insert(0, "headset")
     return list(PAD_KINDS) + found[:32]
 
 
@@ -4287,7 +4289,7 @@ class Plugin:
         return {"ok": True}
 
     async def get_controllers(self):
-        """Each kind's profile: the three kinds Kyty names, then any usb-vvvv-pppp file there is."""
+        """Each kind's profile, in _pad_kinds' order."""
         def work():
             out = []
             for kind in _pad_kinds():

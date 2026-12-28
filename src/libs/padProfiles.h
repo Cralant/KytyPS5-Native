@@ -8,7 +8,7 @@
 #include <string_view>
 
 // Controller profiles: settings and button mapping per kind of controller (all Steam Controllers, all DualSenses, all
-// Xbox pads, or one USB id), kept in ~/.config/KytyPS5-Native/controllers/<kind> and changed from the Home menu.
+// Xbox pads, a headset's controllers, or one USB id), kept in ~/.config/KytyPS5-Native/controllers/<kind> and changed from the Home menu.
 //
 // File format, a line each (the menu writes it; it can be edited by hand while no game runs):
 //   vibration=30                     rumble and haptics strength in percent; absent: the global setting (Steam
@@ -79,6 +79,8 @@ std::string KindLabel(std::string_view kind);
 // A pad connects (its kind is known from then on, and its profile is read) or disconnects.
 void NotePad(int id, uint16_t vendor, uint16_t product, SDL_GamepadType type);
 void ForgetPad(int id);
+// The headset's controllers, under the id they have in the menu: kind "headset". They read the dead zone and the triggers' start and end only.
+void NoteHeadset(int id);
 // "" when the pad has not been noted.
 std::string PadKind(int id);
 

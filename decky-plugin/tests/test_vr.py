@@ -221,6 +221,18 @@ class Vr(unittest.TestCase):
                 f.write(word + "\n")
             self.assertFalse(main._kytylink_on(), word)
 
+    def test_the_headsets_controllers_are_listed_with_kytylink(self):
+        kinds = main._pad_kinds
+        self.assertNotIn("headset", kinds())
+        self.call(self.plugin.set_kytylink(True))
+        self.assertEqual(kinds(), [*main.PAD_KINDS, "headset"])
+        os.makedirs(main.PAD_DIR)
+        for name in ("headset", "usb-054c-09cc"):
+            with open(os.path.join(main.PAD_DIR, name), "w") as f:
+                f.write("stick_dead_zone=10\n")
+        self.assertEqual(kinds(), [*main.PAD_KINDS, "headset", "usb-054c-09cc"])
+        self.call(self.plugin.set_kytylink(False))
+        self.assertIn("headset", kinds())  # what was set stays in sight
 
     def test_the_wrapper_reads_the_file(self):
         """vr_supported and kytylink_supported look for the wrapper's own words."""
