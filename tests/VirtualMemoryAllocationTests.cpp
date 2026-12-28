@@ -4050,6 +4050,51 @@ void TestAmmRemapIntoPrt() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+// #70: a title's command buffer that is full: what it holds is said once it is refused.
+void TestAmmFullBufferIsDescribed() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test   = "AmmFullBufferIsDescribed";
+	constexpr uint64_t block  = 0x200000;
+	constexpr uint64_t target = kExtendedMemoryBase + 0x26000000;
+	constexpr uint64_t old    = kExtendedMemoryBase + 0x28000000;
+	setenv("KYTY_AMPR_FULL_LOG", "1", 1);
+	AmmCommandBuffer   commands(test);
+	const auto remap = commands.Find<int(KYTY_SYSV_ABI*)(void*, uint64_t, uint64_t, uint64_t, int32_t, int32_t)>("0Xo9g4goDXU");
+	const auto reset = commands.Find<int(KYTY_SYSV_ABI*)(void*)>("baQO9ez2gL4");
+	const auto append = [&](uint64_t to) { return remap(commands.header.data(), to, old, block, SceKernelProtCpuRead, 0x3f3); };
+	for (int i = 0; i < 3; i++) {
+		CheckOk(test, append(target), "append before the reset");
+	}
+	CheckOk(test, reset(commands.header.data()), "reset");
+	for (int i = 0; i < 4; i++) { // (the buffer has 64 bytes, a record 16)
+		CheckOk(test, append(i == 3 ? target + block : target), "append after the reset");
+	}
+
+	std::fflush(stderr);
+	std::FILE* file = std::tmpfile();
+	const int  kept = dup(STDERR_FILENO);
+	Check(test, file != nullptr && kept >= 0 && dup2(fileno(file), STDERR_FILENO) >= 0, "stderr to a file");
+	const int refused = append(target);
+	std::fflush(stderr);
+	dup2(kept, STDERR_FILENO);
+	close(kept);
+	std::rewind(file);
+	std::string text;
+	for (int c = std::fgetc(file); c != EOF; c = std::fgetc(file)) {
+		text.push_back(static_cast<char>(c));
+	}
+	std::fclose(file);
+	Check(test, refused != 0, "a full buffer took a record");
+	for (const char* part: {"refused (full)", "holds 4 commands in 64 of 64 bytes, 0 bytes before the first", "submitted 0 times", "2 different commands",
+	                        "4 x remap into PRT       64 bytes", "3 times: remap into PRT 0x", "[3] at 48: remap into PRT", "48 of 64 bytes, 3 commands", "(this one)"}) {
+		if (text.find(part) == std::string::npos) {
+			std::fprintf(stderr, "missing: %s\nin:\n%s", part, text.c_str());
+			Check(test, false, "the refusal does not say what the buffer holds");
+		}
+	}
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 // KYTY_AMM_TRACE_FILE (memory.cpp AmmTrace): the lines of a map, an unmap to PRT through an AMM command buffer, an
 // allocate-prt over the hole and an unmap; the once-a-second flush; the line bound; and nothing written when off.
 void TestAmmTraceFile() {
@@ -7149,6 +7194,7 @@ int main(int argc, char** argv) {
 	RunTest(TestRuntimeMemoryOwnerLifecycle);
 	RunTest(TestFlexibleMapQueryAndWholeMunmap);
 	RunTest(TestAnonymousMmapUsesFlexibleMemory);
+	RunTest(TestAmmFullBufferIsDescribed);
 	RunTest(TestAmmRemapIntoPrt);
 	RunTest(TestPartialFlexibleMunmapAndFindNext);
 	RunTest(TestFlexibleRangeEditsCoalesce);

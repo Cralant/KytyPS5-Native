@@ -708,6 +708,10 @@ struct CommandBufferState {
 	uint32_t             gather_scatter_file_id     = 0;
 	uint64_t             gather_scatter_destination = 0;
 	uint64_t             gather_scatter_file_offset = 0;
+	// Only for LogRefusedContents: when the first record since the last reset came, and what was submitted since.
+	std::chrono::steady_clock::time_point started {};
+	uint32_t                              submits        = 0;
+	uint64_t                              submitted_past = 0;
 };
 
 struct AmmUsageStatsData {
@@ -741,8 +745,13 @@ static void RegisterCommandBufferAliasLocked(uint64_t command_buffer, uint64_t b
 	}
 }
 
+static void NoteCommandBufferResetLocked(uint64_t command_buffer, const CommandBufferState& state);
+
 static void EraseCommandBufferStateLocked(uint64_t command_buffer) {
-	g_command_buffers.erase(command_buffer);
+	if (const auto it = g_command_buffers.find(command_buffer); it != g_command_buffers.end()) {
+		NoteCommandBufferResetLocked(command_buffer, it->second);
+		g_command_buffers.erase(it);
+	}
 	for (auto it = g_command_buffer_aliases.begin(); it != g_command_buffer_aliases.end();) {
 		if (it->first == command_buffer || it->second == command_buffer) {
 			it = g_command_buffer_aliases.erase(it);
@@ -875,6 +884,134 @@ static void LogRefusedAppend(const char* why, uint64_t command_buffer, const Com
 	             header ? ReadCommandBufferUnchecked<uint32_t>(command_buffer + COMMAND_BUFFER_TYPE_OFFSET) : 0u);
 }
 
+// How full the command buffers were when the title reset them, the last ones first (under g_command_buffer_mutex).
+struct CommandBufferFill {
+	uint64_t                              command_buffer = 0;
+	uint64_t                              used           = 0;
+	uint64_t                              size           = 0;
+	uint32_t                              commands       = 0;
+	uint32_t                              submits        = 0;
+	std::chrono::steady_clock::time_point started {};
+	std::chrono::steady_clock::time_point reset {};
+};
+static std::array<CommandBufferFill, 64> g_command_buffer_fills {};
+static uint64_t                          g_command_buffer_resets = 0;
+
+// KYTY_AMPR_FULL_LOG=1 (live, off by default): LogRefusedContents, and what is noted for it.
+static bool AmprFullLogOn() {
+	static const Common::Live::Int on("KYTY_AMPR_FULL_LOG", 0);
+	return on.Get() != 0;
+}
+
+static void NoteCommandBufferResetLocked(uint64_t command_buffer, const CommandBufferState& state) {
+	if (state.write_offset == 0 || !AmprFullLogOn()) {
+		return;
+	}
+	g_command_buffer_fills[g_command_buffer_resets++ % g_command_buffer_fills.size()] = {
+	    command_buffer, state.write_offset, state.size, static_cast<uint32_t>(state.commands.size()), state.submits, state.started,
+	    std::chrono::steady_clock::now()};
+}
+
+static const char* AmmCommandName(AmmCommandKind kind) {
+	switch (kind) {
+		case AmmCommandKind::MapAuto: return "map";
+		case AmmCommandKind::MapDirect: return "map direct";
+		case AmmCommandKind::Unmap: return "unmap";
+		case AmmCommandKind::MapPrt: return "map PRT";
+		case AmmCommandKind::AllocatePrt: return "allocate PRT";
+		case AmmCommandKind::UnmapToPrt: return "unmap to PRT";
+		case AmmCommandKind::RemapIntoPrt: return "remap into PRT";
+	}
+	return "?";
+}
+
+static std::string DescribeCommand(const CommandBufferState::CommandData& data, bool with_values) {
+	char text[200];
+	if (const auto* c = std::get_if<CommandBufferState::ReadFileCommand>(&data)) {
+		if (!with_values) return "read file";
+		std::snprintf(text, sizeof(text), "read file 0x%x +0x%" PRIx64 " size 0x%" PRIx64 " -> 0x%" PRIx64, c->file_id, c->file_offset, c->size, c->destination);
+	} else if (const auto* c = std::get_if<CommandBufferState::KernelEventCommand>(&data)) {
+		if (!with_values) return "kernel event";
+		std::snprintf(text, sizeof(text), "kernel event eq 0x%" PRIx64 " id %d data 0x%" PRIx64, c->eq, c->id, c->data);
+	} else if (const auto* c = std::get_if<CommandBufferState::WriteAddressCommand>(&data)) {
+		if (!with_values) return "write address";
+		std::snprintf(text, sizeof(text), "write address 0x%" PRIx64 " = 0x%" PRIx64, c->address, c->value);
+	} else if (const auto* c = std::get_if<CommandBufferState::WaitCommand>(&data)) {
+		if (!with_values) return c->is_counter ? "wait counter" : "wait address";
+		std::snprintf(text, sizeof(text), "wait %s 0x%" PRIx64 " value 0x%" PRIx64 " compare %u", c->is_counter ? "counter" : "address", c->source, c->value, c->compare);
+	} else if (const auto* c = std::get_if<CommandBufferState::WriteCounterCommand>(&data)) {
+		if (!with_values) return "write counter";
+		std::snprintf(text, sizeof(text), "write counter %u = 0x%x", c->index, c->value);
+	} else {
+		const auto& m = std::get<CommandBufferState::AmmMapCommand>(data);
+		if (!with_values) return AmmCommandName(m.kind);
+		std::snprintf(text, sizeof(text), "%s 0x%" PRIx64 " size 0x%" PRIx64 " dmem 0x%" PRIx64 " old 0x%" PRIx64 " type %d prot 0x%x", AmmCommandName(m.kind), m.va,
+		              m.size, m.dmem_offset, m.old_va, m.type, m.prot);
+	}
+	return text;
+}
+
+// #70 (KYTY_AMPR_FULL_LOG=1): what a full command buffer holds: how many records and bytes of each kind, whether the same ones come again and again, the
+// first and the last ones, whether the title submitted them, and how full the buffers were at the resets before. Twice at most.
+// Nothing is gathered for it but the time of a buffer's first record and one line for each reset.
+static void LogRefusedContents(uint64_t command_buffer, const CommandBufferState& state) {
+	static uint32_t told = 0; // (under g_command_buffer_mutex)
+	if (told++ >= 2) {
+		return;
+	}
+	struct Kind {
+		uint64_t count = 0, bytes = 0;
+	};
+	const auto                      now = std::chrono::steady_clock::now();
+	const auto                      ms  = [now](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(now - t).count(); };
+	std::map<std::string, Kind>     kinds;
+	std::map<std::string, uint64_t> same;
+	uint64_t                        known = 0;
+	const auto&                     c     = state.commands;
+	for (size_t i = 0; i < c.size(); i++) {
+		const uint64_t next = i + 1 < c.size() ? c[i + 1].record_offset : state.write_offset;
+		auto&          kind = kinds[DescribeCommand(c[i].data, false)];
+		kind.count++;
+		kind.bytes += next - c[i].record_offset; // (with the records Kyty keeps no command for that follow it)
+		known += next - c[i].record_offset;
+		same[DescribeCommand(c[i].data, true)]++;
+	}
+	std::fprintf(stderr,
+	             "ampr full: buffer 0x%llx holds %zu commands in %llu of %llu bytes, %llu bytes before the first; filled for %.1f ms; submitted %u times "
+	             "since its reset, the last time up to %llu; %zu different commands\n",
+	             static_cast<unsigned long long>(command_buffer), c.size(), static_cast<unsigned long long>(state.write_offset),
+	             static_cast<unsigned long long>(state.size), static_cast<unsigned long long>(state.write_offset - known), ms(state.started), state.submits,
+	             static_cast<unsigned long long>(state.submitted_past), same.size());
+	for (const auto& [name, kind]: kinds) {
+		std::fprintf(stderr, "ampr full:   %6llu x %-15s %7llu bytes\n", static_cast<unsigned long long>(kind.count), name.c_str(),
+		             static_cast<unsigned long long>(kind.bytes));
+	}
+	std::vector<std::pair<uint64_t, std::string>> most;
+	for (const auto& [text, count]: same) {
+		if (count > 1) most.emplace_back(count, text);
+	}
+	std::sort(most.rbegin(), most.rend());
+	for (size_t i = 0; i < std::min<size_t>(most.size(), 10); i++) {
+		std::fprintf(stderr, "ampr full:   %llu times: %s\n", static_cast<unsigned long long>(most[i].first), most[i].second.c_str());
+	}
+	for (size_t i = 0; i < c.size(); i++) {
+		if (i == 24 && c.size() > 64) {
+			std::fprintf(stderr, "ampr full:   ...\n");
+			i = c.size() - 40;
+		}
+		std::fprintf(stderr, "ampr full:   [%zu] at %llu: %s\n", i, static_cast<unsigned long long>(c[i].record_offset), DescribeCommand(c[i].data, true).c_str());
+	}
+	const uint64_t kept = std::min<uint64_t>(g_command_buffer_resets, g_command_buffer_fills.size());
+	std::fprintf(stderr, "ampr full: the last %llu of %llu resets, the newest first\n", static_cast<unsigned long long>(kept),
+	             static_cast<unsigned long long>(g_command_buffer_resets));
+	for (uint64_t i = 1; i <= kept; i++) {
+		const auto& f = g_command_buffer_fills[(g_command_buffer_resets - i) % g_command_buffer_fills.size()];
+		std::fprintf(stderr, "ampr full:   0x%llx: %llu of %llu bytes, %u commands, submitted %u times, filled from -%.1f to -%.1f ms%s\n",
+		             static_cast<unsigned long long>(f.command_buffer), static_cast<unsigned long long>(f.used), static_cast<unsigned long long>(f.size), f.commands,
+		             f.submits, ms(f.started), ms(f.reset), f.command_buffer == command_buffer ? " (this one)" : "");
+	}
+}
+
 // #70: KYTY_AMPR_CMDBUF_OVERFLOW=1 (live, off by default until it has more game tests): a record that no longer fits
 // the title's command buffer is still accepted. Kyty runs the commands from state.commands, not from the guest buffer,
 // so the record is kept there, the header's offset and count still advance, and only the copy into guest memory is
@@ -898,6 +1035,9 @@ static bool EnsureCommandBufferRecordSpace(uint64_t command_buffer, CommandBuffe
                                            uint64_t record_size, bool* in_guest) {
 	*in_guest       = true;
 	const char* why = nullptr;
+	if (state != nullptr && state->write_offset == 0 && AmprFullLogOn()) {
+		state->started = std::chrono::steady_clock::now();
+	}
 	if (state == nullptr || record_size == 0) {
 		why = "no state or empty record";
 	} else if (!ValidateCommandBufferHeader(command_buffer, state)) {
@@ -922,6 +1062,9 @@ static bool EnsureCommandBufferRecordSpace(uint64_t command_buffer, CommandBuffe
 	}
 	if (why != nullptr) {
 		LogRefusedAppend(why, command_buffer, state, record_size);
+		if (state != nullptr && state->write_offset != 0 && AmprFullLogOn()) {
+			LogRefusedContents(command_buffer, *state);
+		}
 		return false;
 	}
 	return true;
@@ -1074,6 +1217,9 @@ static bool WriteCommandBufferPointers(uint64_t command_buffer, uint64_t buffer,
 
 	std::scoped_lock lock(g_command_buffer_mutex);
 	auto&            state = g_command_buffers[command_buffer];
+	NoteCommandBufferResetLocked(command_buffer, state);
+	state.submits          = 0;
+	state.submitted_past   = 0;
 	state.buffer           = buffer;
 	state.size             = size;
 	state.write_offset     = write_offset;
@@ -3049,6 +3195,13 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	const uint64_t end = amm ? bytes : state.write_offset;
 	if (end == 0 || end > state.write_offset) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+	if (AmprFullLogOn()) {
+		std::scoped_lock lock(g_command_buffer_mutex);
+		if (const auto it = ResolveCommandBufferStateLocked(command_buffer); it != g_command_buffers.end()) {
+			it->second.submits++;
+			it->second.submitted_past = end;
+		}
 	}
 	state.commands.erase(std::lower_bound(state.commands.begin(), state.commands.end(), end,
 	                                      [](const auto& command, uint64_t offset) {
