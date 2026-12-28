@@ -63,7 +63,7 @@ static void PrintUsage() {
 	::printf(
 	    "  --stretch                            Stretch the image to the window. Default: off.\n");
 	::printf("  --no-splash                          Disable the startup splash screen.\n");
-	::printf("  --vr                                 Enable the virtual VR headset.\n");
+	::printf("  --vr                                 Allow a VR headset (docs/VR.md).\n");
 	::printf("  --trinity                            Enable experimental PS5 Pro mode for\n"
 	         "                                       supported titles. Default: off.\n");
 	::printf("  --amd-cpu                            Apply AMD CPU instruction patches.\n");
