@@ -874,11 +874,16 @@ void MenuAndView() {
 		CHECK(read(p, 1600, 0, first) == 0 && read(p, 1620, 0, 0) == first && read(p, 1630, second, 0) == first && read(p, 1650, 0, 0) == second);
 		// The title did not read for a while: nothing comes out late.
 		CHECK(read(p, 2000, 0, first) == 0 && read(p, 2001 + MenuPresses::FORGET_MS, 0, 0) == 0);
+		// Held through such a pause it is one press: given before, it goes on; waiting, it is given now.
+		CHECK(read(p, 4000, 0, first) == 0 && read(p, 4000 + WAIT, 0, first) == first && read(p, 14000, 0, first) == first && read(p, 14010, 0, first) == first && read(p, 14020, 0, 0) == 0);
+		CHECK(read(p, 15000, 0, first) == 0 && read(p, 25000, 0, first) == first && read(p, 25010, 0, 0) == 0);
+		// Neither that opened the menu comes out after one.
+		CHECK(read(p, 26000, first, second) == 0 && read(p, 36000, first, 0) == 0 && read(p, 36000 + WAIT, first, 0) == 0 && read(p, 36200, 0, 0) == 0);
 		// The headset goes while one waits.
-		CHECK(read(p, 3000, 0, first) == 0);
+		CHECK(read(p, 40000, 0, first) == 0);
 		VrControllerInput gone[2];
-		p.Step(3010, gone);
-		CHECK(gone[0].buttons == 0 && !gone[0].menu && read(p, 3020, 0, 0) == 0);
+		p.Step(40010, gone);
+		CHECK(gone[0].buttons == 0 && !gone[0].menu && read(p, 40020, 0, 0) == 0);
 	}
 	// The link stalls: the wait stands still. A press that was let go before it lasts as long as it was held, not as long as the stall.
 	const auto stalled = [&read](MenuPresses& presses, uint64_t at, uint64_t state, uint32_t left, uint32_t right) { return read(presses, at, left, right, false, MENU | VIEW, state); };

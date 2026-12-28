@@ -2003,6 +2003,13 @@ static void HeadsetControllersUnderTheMenu() {
 	right.buttons = left.buttons = 0;
 	left.menu                    = false;
 	Check(read(10) == 0 && read(10) == 0, "Menu and View came out when they were let go");
+	// View held is one press, though the title does not read for a while, and though a dialog that never had the pads ends.
+	left.buttons = Vr::VR_BUTTON_VIEW;
+	Check(read(10) == 0 && (read(100) & PAD_BUTTON_TOUCH_PAD) != 0 && (read(600) & PAD_BUTTON_TOUCH_PAD) != 0, "View was let go while the title did not read");
+	HoldHeadsetPads(2, false);
+	Check((read(10) & PAD_BUTTON_TOUCH_PAD) != 0, "the end of a dialog without the pads let go of View");
+	left.buttons = 0;
+	Check(read(10) == 0, "View stayed");
 	// One that waits when a dialog opens by itself is not given after it.
 	left.buttons = Vr::VR_BUTTON_VIEW;
 	Check(read(10) == 0, "View waits");

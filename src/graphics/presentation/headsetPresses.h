@@ -61,15 +61,14 @@ public:
 	// Two thumbs that mean "together" are taken to be up to 50 ms apart (assumed, not measured); a state of the headset and a reading of the
 	// title add up to 14 and 17 ms. More would only make Options and the touch pad late.
 	static constexpr uint64_t WAIT_MS = 80;
-	// Without a reading for so long (the title loads, the headset is away) what was before says nothing.
+	// Let go longer ago than this for all the title knows (it loads and does not read): it does not come out any more.
 	static constexpr uint64_t FORGET_MS = 500;
 
 	// At every reading of the title, `now_ms` by its clock. The left hand has what it gets of either.
 	void Step(uint64_t now_ms, VrControllerInput (&hands)[2]) {
-		if (now_ms - m_last > FORGET_MS || (!hands[0].connected && !hands[1].connected)) {
+		if (!hands[0].connected && !hands[1].connected) {
 			*this = {};
 		}
-		m_last                = now_ms;
 		const uint64_t at_ms  = std::max(hands[0].at_ms, hands[1].at_ms);
 		const uint32_t both   = hands[0].buttons | hands[1].buttons;
 		const bool     opens  = OpensMenu(hands[0], hands[1]);
@@ -87,7 +86,7 @@ private:
 	public:
 		bool Step(uint64_t now, uint64_t at, bool down, bool opens) {
 			if (!down) {
-				const bool alone = m_state == State::Waits;
+				const bool alone = m_state == State::Waits && at - m_since <= FORGET_MS;
 				if (alone) {
 					m_until = now + (at - m_since);
 				}
@@ -109,8 +108,7 @@ private:
 		State    m_state = State::Up;
 		uint64_t m_since = 0, m_until = 0; // by the headset's clock; by the title's
 	};
-	Press    m_menu, m_view;
-	uint64_t m_last = 0;
+	Press m_menu, m_view;
 };
 
 // What is down on a controller when the headset's app comes (back) was pressed while nobody saw it: it counts once it has been let go. New for

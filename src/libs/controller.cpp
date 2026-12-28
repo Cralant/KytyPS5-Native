@@ -2272,9 +2272,9 @@ void HoldHeadsetPads(uint32_t who, bool on) {
 		for (int hand = 0; hand < 2; hand++) {
 			g_headset_waiting[hand] = Vr::HandPressed(Vr::OpenXrGetController(hand));
 		}
+		g_headset_menu = {}; // (nor is the one that opened it)
 	}
 	g_headset_held = now;
-	g_headset_menu = {}; // (the press that opened the menu must not come out when it closes)
 }
 
 bool HeadsetPadsHeld() {
