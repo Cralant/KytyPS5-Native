@@ -15,7 +15,7 @@ TID = "PPSA00001"
 
 
 class Vr(unittest.TestCase):
-    NAMES = ("_ids", "CONFIG_DIR", "VR_DIR", "SETTINGS", "_emulator", "_games", "_executable_pieces")
+    NAMES = ("_ids", "CONFIG_DIR", "VR_DIR", "KYTYLINK", "PAD_DIR", "ENV_DIR", "ENV_DEFAULT", "SETTINGS", "_emulator", "_games", "_executable_pieces")
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(dir=TMP)
@@ -23,6 +23,10 @@ class Vr(unittest.TestCase):
         main._ids = lambda: (os.getuid(), os.getgid())
         main.CONFIG_DIR = os.path.join(self.dir, "config")
         main.VR_DIR = os.path.join(main.CONFIG_DIR, "vr")
+        main.KYTYLINK = os.path.join(main.CONFIG_DIR, "kytylink")
+        main.PAD_DIR = os.path.join(main.CONFIG_DIR, "controllers")
+        main.ENV_DIR = os.path.join(main.CONFIG_DIR, "env")
+        main.ENV_DEFAULT = os.path.join(main.CONFIG_DIR, "env-default")
         main.SETTINGS = os.path.join(self.dir, "settings.json")
         main.Plugin._addons_lock = None  # (a lock belongs to the event loop of one call here)
         self.game = os.path.join(self.dir, "game")
@@ -45,15 +49,15 @@ class Vr(unittest.TestCase):
 
     def test_set(self):
         path = os.path.join(main.VR_DIR, TID)
-        self.assertEqual(self.call(self.plugin.set_vr(TID, "on")), {"ok": True})
+        self.assertEqual(self.call(self.plugin.set_vr(TID, "automatic")), {"ok": True})
         with open(path) as f:
-            self.assertEqual(f.read(), "on\n")
+            self.assertEqual(f.read(), "automatic\n")
         self.assertEqual(self.call(self.plugin.set_vr(TID, "off")), {"ok": True})
         with open(path) as f:
             self.assertEqual(f.read(), "off\n")
 
     def test_refused(self):
-        for title, mode in ((TID, "yes"), (TID, ""), (TID, None), ("", "on"), ("../x", "on"), ("..", "on"), ("a/b", "on")):
+        for title, mode in ((TID, "yes"), (TID, "on"), (TID, ""), (TID, None), ("", "off"), ("../x", "off"), ("..", "off"), ("a/b", "off")):
             self.assertFalse(self.call(self.plugin.set_vr(title, mode))["ok"], (title, mode))
         self.assertFalse(os.path.exists(main.VR_DIR))
 
@@ -170,7 +174,7 @@ class Vr(unittest.TestCase):
     def test_a_game_with_the_setting_keeps_its_row(self):
         """Set in the Home menu, which also knows what the game's other modules need."""
         self.eboot(b"")
-        for word, row in (("on", True), ("off", True), ("maybe", None)):
+        for word, row in (("automatic", True), ("on", True), ("off", True), ("maybe", None)):
             os.makedirs(main.VR_DIR, exist_ok=True)
             with open(os.path.join(main.VR_DIR, TID), "w") as f:
                 f.write(word + "\n")
@@ -181,16 +185,52 @@ class Vr(unittest.TestCase):
         g = self.call(self.plugin.get_game(TID))
         self.assertEqual((g["vr"], g["vr_title"]), ("off", None))
         self.call(self.plugin.find_headset(TID))
-        self.call(self.plugin.set_vr(TID, "on"))
+        self.call(self.plugin.set_vr(TID, "automatic"))
         g = self.call(self.plugin.get_game(TID))
-        self.assertEqual((g["vr"], g["vr_title"]), ("on", True))
+        self.assertEqual((g["vr"], g["vr_title"], g["vr_link"]), ("automatic", True, False))
+        with open(os.path.join(main.VR_DIR, TID), "w") as f:
+            f.write("on\n")  # what it was called before
+        self.call(self.plugin.set_kytylink(True))
+        g = self.call(self.plugin.get_game(TID))
+        self.assertEqual((g["vr"], g["vr_title"], g["vr_link"]), ("automatic", True, True))
+
+    def test_a_link_of_the_env_file_counts_without_kytylink(self):
+        os.makedirs(main.ENV_DIR)
+        link = lambda: main._vr_link(TID)
+        for path in (os.path.join(main.ENV_DIR, TID), main.ENV_DEFAULT):
+            for text, there in (("KYTY_VR_LINK=41234\n", True), ("KYTY_VR_LINK=0\n", True), ("KYTY_VR_LINK=\n", False), ("# KYTY_VR_LINK=1\n", False)):
+                with open(path, "w") as f:
+                    f.write(text)
+                self.assertIs(link(), there, (path, text))
+            os.remove(path)
+        with open(os.path.join(main.ENV_DIR, "PPSA00002"), "w") as f:
+            f.write("KYTY_VR_LINK=1\n")  # another game's
+        self.assertIs(link(), False)
+
+    def test_kytylink(self):
+        self.assertFalse(main._kytylink_on())
+        self.assertEqual(self.call(self.plugin.set_kytylink(True)), {"ok": True})
+        with open(main.KYTYLINK) as f:
+            self.assertEqual(f.read(), "on\n")
+        self.assertTrue(main._kytylink_on())
+        self.assertEqual(self.call(self.plugin.set_kytylink(False)), {"ok": True})
+        self.assertFalse(os.path.exists(main.KYTYLINK))
+        self.assertEqual(self.call(self.plugin.set_kytylink(False)), {"ok": True})
+        for word in ("off", "On", "", "yes"):
+            with open(main.KYTYLINK, "w") as f:
+                f.write(word + "\n")
+            self.assertFalse(main._kytylink_on(), word)
+
 
     def test_the_wrapper_reads_the_file(self):
-        """vr_supported looks for the wrapper's own words."""
+        """vr_supported and kytylink_supported look for the wrapper's own words."""
         with open(os.path.join(HERE, "..", "main.py"), encoding="utf-8") as f:
-            marker = re.search(r'"vr_supported": _wrapper_has\(\'([^\']+)\'\)', f.read()).group(1)
+            text = f.read()
         with open(os.path.join(HERE, "..", "..", "tools", "kytyps5-native", "kytyps5-run.sh"), encoding="utf-8") as f:
-            self.assertIn(marker, f.read())
+            wrapper = f.read()
+        for name in ("vr_supported", "kytylink_supported"):
+            marker = re.search('"' + name + r'": _wrapper_has\(\'([^\']+)\'\)', text).group(1)
+            self.assertIn(marker, wrapper, name)
 
 
 if __name__ == "__main__":

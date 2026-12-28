@@ -142,6 +142,8 @@ struct State {
 	bool              worn  = false; // The link: as the app says.
 	bool              away  = true;  // The link: no State came since the last app went, or none ever.
 	HandsComeBack     come_back;
+	std::string       link_app;      // The name the connected app gave.
+	std::string       link_why;      // Why the link that was asked for is not open.
 	HeadsetShake      shake;
 	// GPU thread: the reading and the field of view the next picture was drawn for (OpenXrPictureHead).
 	std::optional<HeadReading>                picture_head;
@@ -976,6 +978,11 @@ void LinkMain() {
 			g.blank   = false;
 			g.running = true;
 		}
+		{
+			std::lock_guard lock(g.input_mutex);
+			g.link_app = LinkAppName(hello.name);
+		}
+		g_link_revision++;
 		Log::WriteToConsoleAndLog(fmt::format("headset link: '{}' connected, shows {}x{} an eye, {:.2f} bits a pixel and at most {} bytes a picture\n", hello.name, hello.eye_width,
 		                                      hello.eye_height, hello.bits_per_pixel, hello.picture_bytes));
 		std::atomic_bool there {true};
@@ -1096,6 +1103,7 @@ void LinkMain() {
 			g.gaze    = {};
 			g.shake   = {}; // (an app that comes back must not shake with what the title set before)
 		}
+		g_link_revision++;
 		FeedMenu(); // (lets go of everything)
 		Log::WriteToConsoleAndLog(fmt::format("headset link: the app is gone after {} pictures\n", number));
 		for (int i = 0; i < 50 && pause && g.link_open; i++) {
@@ -1228,8 +1236,11 @@ void OpenXrStartSession(GraphicContext& graphics) {
 		if (port != 0) {
 			g.link = Link::Host::Open(graphics, port, why);
 		}
+		g_link_revision++;
 		if (g.link == nullptr) {
 			Log::WriteToConsoleAndLog(fmt::format("headset link: off: {}\n", why));
+			std::lock_guard lock(g.input_mutex);
+			g.link_why = why;
 			return;
 		}
 		Log::WriteToConsoleAndLog(fmt::format("headset link: waiting for a headset app on 127.0.0.1:{}\n", port));
@@ -1403,6 +1414,17 @@ HeadsetState OpenXrHeadsetState() {
 	}
 	std::lock_guard lock(g.input_mutex);
 	return g.worn && HeadsetTalksLocked() ? HeadsetState::Worn : HeadsetState::NotWorn;
+}
+
+LinkStatus OpenXrLinkStatus() {
+	if (!Config::VrEnabled() || !AskedLink().asked) {
+		return {};
+	}
+	std::lock_guard lock(g.input_mutex);
+	if (g.link == nullptr) {
+		return {LinkStatus::Kind::NotRunning, g.link_why};
+	}
+	return g.running ? LinkStatus {LinkStatus::Kind::Connected, g.link_app} : LinkStatus {LinkStatus::Kind::Ready, {}};
 }
 
 bool OpenXrSpreadsOut() {

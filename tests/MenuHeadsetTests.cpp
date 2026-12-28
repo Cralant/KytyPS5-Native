@@ -1,7 +1,9 @@
-// Kyty's menu and the headset's controllers: it has them for exactly as long as it is open, from the moment it opens, whoever opens it. The real gameMenu.cpp;
+// Kyty's menu and the headset's controllers: it has them for exactly as long as it is open, from the moment it opens, whoever opens it. And its rows of VR:
+// "VR headset", "KytyLink" and the settings of the headset's controllers. The real gameMenu.cpp;
 // what the test does not reach is left without a definition (nativeGpu.cmake).
 #include "graphics/presentation/gameMenu.cpp"
 
+#include <fstream>
 #include <unistd.h>
 
 #define CHECK(x)                                                                                                       \
@@ -23,6 +25,15 @@ void HoldHeadsetPads(uint32_t who, bool on) {
 }
 } // namespace Libs::Controller
 
+static bool                 g_uses_one = false;
+static Libs::Vr::LinkStatus g_link;
+namespace Loader {
+bool TitleUsesHeadset() { return g_uses_one; }
+} // namespace Loader
+namespace Libs::Vr {
+LinkStatus OpenXrLinkStatus() { return g_link; }
+} // namespace Libs::Vr
+
 namespace Libs::Graphics {
 static void Menu() {
 	// The one dialog that opens by itself (FallbackNoticeTick), with no event before or after it.
@@ -39,10 +50,67 @@ static void Menu() {
 	SetState({});
 	CHECK(g_held_by == 0u && g_calls == 4);
 }
+
+static V2Row Row(void (*rows)(V2Page&)) {
+	V2Page p;
+	rows(p);
+	CHECK(p.rows.size() <= 1);
+	return p.rows.empty() ? V2Row {} : std::move(p.rows[0]);
+}
+
+static void VrHeadsetRow() {
+	const auto root = std::filesystem::temp_directory_path() / ("kyty-menuheadset-" + std::to_string(::getpid()));
+	std::filesystem::create_directories(root / "menu");
+	std::filesystem::create_directories(root / "vr");
+	unsetenv("KYTY_VR_SETTING");
+	setenv("KYTY_MENU_SETTINGS", (root / "menu" / "PPSA00001").c_str(), 1);
+	const auto write = [&](const char* word) { std::ofstream(root / "vr" / "PPSA00001") << word << "\n"; };
+	CHECK(Row(V2VrHeadsetRow).label.empty()); // a game that knows no headset
+	g_uses_one = true;
+	auto r     = Row(V2VrHeadsetRow);
+	CHECK(r.label == "VR headset" && r.value == "Off" && r.can_right && !r.can_left && !r.next);
+	r.step(1);
+	r = Row(V2VrHeadsetRow);
+	CHECK(r.value == "Automatic" && r.can_left && !r.can_right && r.next);
+	write("on"); // (what it was called before)
+	setenv("KYTY_VR_SETTING", "automatic", 1);
+	r = Row(V2VrHeadsetRow);
+	CHECK(r.value == "Automatic" && !r.next && r.desc.ends_with("KytyLink is off."));
+	Config::ConfigOptions options;
+	options.vr_enabled = true;
+	Config::Load(options);
+	CHECK(Row(V2VrHeadsetRow).desc.find("KytyLink") == std::string::npos);
+	r.reset();
+	r = Row(V2VrHeadsetRow);
+	CHECK(r.value == "Off" && r.next);
+	g_uses_one = false;
+	CHECK(Row(V2VrHeadsetRow).label == "VR headset"); // set once: the row stays
+	std::filesystem::remove_all(root);
+}
+
+static void KytyLinkRow() {
+	using Kind = Vr::LinkStatus::Kind;
+	CHECK(Row(V2KytyLinkRow).label.empty()); // not meant to be open: nothing of it is seen
+	g_link = {Kind::Ready, {}};
+	auto r = Row(V2KytyLinkRow);
+	CHECK(r.label == "KytyLink" && r.value == "Ready" && r.enabled);
+	CHECK(!r.can_left && !r.can_right && !r.step && !r.activate && !r.reset); // no switch
+	g_link = {Kind::Connected, "Steam Frame"};
+	CHECK(Row(V2KytyLinkRow).value == "Connected: Steam Frame");
+	g_link = {Kind::Connected, ""}; // (an app that gives no name)
+	CHECK(Row(V2KytyLinkRow).value == "Connected");
+	g_link = {Kind::NotRunning, "port 5290 cannot be used"};
+	r      = Row(V2KytyLinkRow);
+	CHECK(r.value == "Not running" && !r.enabled && r.desc == "port 5290 cannot be used");
+}
+
 } // namespace Libs::Graphics
 
 int main() {
+	Config::Initialize();
 	Libs::Graphics::Menu();
+	Libs::Graphics::VrHeadsetRow();
+	Libs::Graphics::KytyLinkRow();
 	std::puts("menu headset tests passed");
 	std::fflush(stdout);
 	_exit(0);

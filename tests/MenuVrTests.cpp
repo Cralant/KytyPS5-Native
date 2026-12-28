@@ -35,8 +35,8 @@ TEST(MenuVr, OffStaysAChoice) {
 	};
 	EXPECT_EQ(MV::Read(file), MV::Choice::None);
 	ASSERT_TRUE(MV::Write(file, true));
-	EXPECT_EQ(MV::Read(file), MV::Choice::On);
-	EXPECT_EQ(line(), "on");
+	EXPECT_EQ(MV::Read(file), MV::Choice::Automatic);
+	EXPECT_EQ(line(), "automatic");
 	ASSERT_TRUE(MV::Write(file, false));
 	EXPECT_EQ(MV::Read(file), MV::Choice::Off);
 	EXPECT_EQ(line(), "off");
@@ -49,16 +49,18 @@ TEST(MenuVr, OffStaysAChoice) {
 TEST(MenuVr, ChangesAreAgainstWhatTheStartWasGiven) {
 	const auto root    = TempRoot();
 	const auto file    = MV::FileFor((root / "menu" / "PPSA00001").c_str());
-	const auto changed = [&file](const char* setting) { return MV::ChangesNextStart(MV::Read(file), MV::StartedOn(setting)); };
+	const auto changed = [&file](const char* setting) { return MV::ChangesNextStart(MV::Read(file), MV::StartedAutomatic(setting)); };
 	EXPECT_FALSE(changed(nullptr)); // no file: as off
 	std::filesystem::create_directories(file.parent_path());
-	std::ofstream(file) << "on\n"; // (as the plugin does)
-	EXPECT_TRUE(changed(nullptr));
-	EXPECT_TRUE(changed(""));
-	EXPECT_FALSE(changed("on"));
+	for (const char* word: {"automatic\n", "on\n"}) { // (as the plugin does, and as it did)
+		std::ofstream(file) << word;
+		EXPECT_TRUE(changed(nullptr));
+		EXPECT_TRUE(changed(""));
+		EXPECT_FALSE(changed("automatic"));
+	}
 	std::ofstream(file) << "off\n";
 	EXPECT_FALSE(changed(nullptr));
-	EXPECT_TRUE(changed("on"));
+	EXPECT_TRUE(changed("automatic"));
 	std::filesystem::remove_all(root);
 }
 
@@ -66,12 +68,14 @@ TEST(MenuVr, AnotherWordIsNoChoice) {
 	const auto root = TempRoot();
 	const auto file = MV::FileFor((root / "menu" / "PPSA00001").c_str());
 	std::filesystem::create_directories(file.parent_path());
-	for (const char* word: {"", "1\n", "On\n", "onward\n"}) {
+	for (const char* word: {"", "1\n", "On\n", "onward\n", "Automatic\n", "automatically\n"}) {
 		std::ofstream(file) << word;
 		EXPECT_EQ(MV::Read(file), MV::Choice::None) << word;
 	}
-	std::ofstream(file) << "on  \r\n";
-	EXPECT_EQ(MV::Read(file), MV::Choice::On);
+	for (const char* word: {"on  \r\n", "automatic \r\n", "automatic"}) {
+		std::ofstream(file) << word;
+		EXPECT_EQ(MV::Read(file), MV::Choice::Automatic) << word;
+	}
 	std::filesystem::remove_all(root);
 }
 

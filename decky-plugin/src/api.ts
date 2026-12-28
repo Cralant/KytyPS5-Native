@@ -56,6 +56,9 @@ export interface State {
   audio: string;
   // The console language for every game: "steam" (Steam's language, through the shortcut) or one of Kyty's codes.
   language: string;
+  // KytyLink, the link to Kyty's headset app, for the whole system. kytylink_supported: the launch wrapper in use knows it.
+  kytylink: boolean;
+  kytylink_supported: boolean;
   kernel: { items: KernelItem[]; method: "files" | "rpm-ostree" | "limine" | "unsupported"; ours: boolean; reboot: boolean; all_ok: boolean };
   game_running: boolean;
 }
@@ -106,9 +109,11 @@ export interface GameInfo {
   audio: string;
   // The game's own console language: "global" (the setting for every game) or one of Kyty's codes.
   language: string;
-  // The game starts with the VR headset: "on" or "off". vr_title: the game uses one, only then the row is shown (null: its
-  // executable was not looked at yet, findHeadset does). vr_supported: the launch wrapper in use knows the setting.
+  // The game finds a VR headset when one comes: "automatic" or "off". vr_title: the game uses one, only then the row is shown
+  // (null: its executable was not looked at yet, findHeadset does). vr_supported: the launch wrapper in use knows the
+  // setting. vr_link: KytyLink is on, or the env file has a KYTY_VR_LINK; without either no headset comes.
   vr: string;
+  vr_link: boolean;
   vr_title: boolean | null;
   vr_supported: boolean;
   // The in-game menu's file (menu/<title id>): "default" when it holds none, else game | hlx_fsr4 | hlx_dlss_e |
@@ -360,6 +365,7 @@ export const setVblankDefault = callable<[rate: string], Result>("set_vblank_def
 export const setAudio = callable<[titleId: string, mode: string], Result>("set_audio");
 export const setAudioDefault = callable<[mode: string], Result>("set_audio_default");
 export const setLanguage = callable<[titleId: string, code: string], Result>("set_language");
+export const setKytyLink = callable<[on: boolean], Result>("set_kytylink");
 export const setVr = callable<[titleId: string, mode: string], Result>("set_vr");
 export const findHeadset = callable<[titleId: string], Result & { uses?: boolean }>("find_headset");
 export const setLanguageDefault = callable<[code: string], Result>("set_language_default");

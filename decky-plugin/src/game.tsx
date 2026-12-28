@@ -836,14 +836,16 @@ function SettingsTab(props: {
         <DropdownItem
           label="VR headset"
           description={
-            game.vr_supported
-              ? "On: the game can be played in a VR headset, with Kyty's headset app. Applies from the game's next start"
-              : "Needs a newer Kyty: update it in Setup"
+            !game.vr_supported
+              ? "Needs a newer Kyty: update it in Setup"
+              : game.vr === "automatic" && !game.vr_link
+                ? "KytyLink is off"
+                : "Applies from the game's next start"
           }
           disabled={!game.vr_supported}
           rgOptions={[
             { data: "off", label: "Off (default)" },
-            { data: "on", label: "On" },
+            { data: "automatic", label: "Automatic" },
           ]}
           selectedOption={game.vr}
           onChange={(option) => apply({ vr: option.data }, () => setVr(game.title_id, option.data))}

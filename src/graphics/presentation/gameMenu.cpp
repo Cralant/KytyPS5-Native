@@ -3,6 +3,7 @@
 #include "graphics/presentation/menuLanguage.h"
 #include "graphics/presentation/menuPause.h"
 #include "graphics/presentation/menuUserName.h"
+#include "graphics/presentation/linkStatus.h"
 #include "graphics/presentation/menuVr.h"
 
 #include "graphics/native_gpu/nativeShadow.h"
@@ -2071,7 +2072,7 @@ int NextStartChanges() {
 		}
 	}
 	if (const auto file = MenuVr::FileFor(std::getenv("KYTY_MENU_SETTINGS")); !file.empty()) {
-		c += MenuVr::ChangesNextStart(MenuVr::Read(file), MenuVr::StartedOn(std::getenv("KYTY_VR_SETTING"))) ? 1 : 0;
+		c += MenuVr::ChangesNextStart(MenuVr::Read(file), MenuVr::StartedAutomatic(std::getenv("KYTY_VR_SETTING"))) ? 1 : 0;
 	}
 	c += Loader::PadGlyphs::NeedsRestart() ? 1 : 0; // (Controller prompts chosen in a run that started without them)
 	return c;
@@ -3250,6 +3251,48 @@ void V2HdrPattern(const ImVec2& display, int row) {
 	raw({c.x - u, c.y - u}, {c.x + u, c.y + u}, level);
 }
 
+// VR headset: whether this game may find one (menuVr.h). Only for a game that uses the headset's library, or that
+// has the setting already.
+void V2VrHeadsetRow(V2Page& p) {
+	if (const auto file = MenuVr::FileFor(std::getenv("KYTY_MENU_SETTINGS")); !file.empty()) {
+		const auto chosen     = MenuVr::Read(file);
+		const bool started    = MenuVr::StartedAutomatic(std::getenv("KYTY_VR_SETTING"));
+		if (chosen != MenuVr::Choice::None || Loader::TitleUsesHeadset()) {
+			const bool vr  = chosen == MenuVr::Choice::Automatic;
+			const auto set = [file](bool automatic) {
+				if (!MenuVr::Write(file, automatic)) {
+					Common::Live::Stat("[menu] VR headset row: the file could not be written");
+				}
+				g_revision.fetch_add(1, std::memory_order_acq_rel);
+			};
+			V2Row v;
+			v.label     = "VR headset";
+			v.value     = vr ? "Automatic" : "Off";
+			v.can_left  = vr;
+			v.can_right = !vr;
+			v.next      = MenuVr::ChangesNextStart(chosen, started);
+			v.desc      = std::string("Automatic: in the headset when one comes, else on the TV. Applies at the next start.") +
+			              (started && !Config::VrEnabled() ? " KytyLink is off." : "");
+			v.step      = [vr, set](int d) { set(d > 0 ? true : d < 0 ? false : !vr); };
+			v.activate  = [vr, set] { set(!vr); };
+			v.reset     = [set] { set(false); };
+			p.rows.push_back(std::move(v));
+		}
+	}
+}
+
+// KytyLink is switched in the Decky plugin, for the whole system: here only what became of it, when it was to be open.
+void V2KytyLinkRow(V2Page& p) {
+	if (const auto link = Vr::OpenXrLinkStatus(); link.kind != Vr::LinkStatus::Kind::NotAsked) {
+		V2Row k;
+		k.label   = "KytyLink";
+		k.enabled = link.kind != Vr::LinkStatus::Kind::NotRunning;
+		k.value   = !k.enabled ? "Not running" : link.kind != Vr::LinkStatus::Kind::Connected ? "Ready" : link.text.empty() ? "Connected" : "Connected: " + link.text;
+		k.desc    = link.kind == Vr::LinkStatus::Kind::Connected ? "" : k.enabled ? "Waits for the headset app." : link.text;
+		p.rows.push_back(std::move(k));
+	}
+}
+
 // The Console tab mixes rows kept for this game with rows for every game: a heading over each group says which.
 void V2ConsoleRows(V2Page& p) {
 	const auto heading = [&p](const char* label) {
@@ -3291,33 +3334,7 @@ void V2ConsoleRows(V2Page& p) {
 		l.reset     = [set] { set(-1); };
 		p.rows.push_back(std::move(l));
 	}
-	// VR headset: whether this game starts with one (menuVr.h). Only for a game that uses the headset's library, or that
-	// has the setting already.
-	if (const auto file = MenuVr::FileFor(std::getenv("KYTY_MENU_SETTINGS")); !file.empty()) {
-		const auto chosen     = MenuVr::Read(file);
-		const bool started_on = MenuVr::StartedOn(std::getenv("KYTY_VR_SETTING"));
-		if (chosen != MenuVr::Choice::None || Loader::TitleUsesHeadset()) {
-			const bool vr  = chosen == MenuVr::Choice::On;
-			const auto set = [file](bool on) {
-				if (!MenuVr::Write(file, on)) {
-					Common::Live::Stat("[menu] VR headset row: the file could not be written");
-				}
-				g_revision.fetch_add(1, std::memory_order_acq_rel);
-			};
-			V2Row v;
-			v.label     = "VR headset";
-			v.value     = vr ? "On" : "Off";
-			v.can_left  = vr;
-			v.can_right = !vr;
-			v.next      = MenuVr::ChangesNextStart(chosen, started_on);
-			v.desc      = std::string("On: the game can be played in a VR headset, with Kyty's headset app. Applies at the next start. Running now: ") +
-			              (!Config::VrEnabled() ? "off." : started_on ? "on." : "on, by --vr in its arguments.");
-			v.step      = [vr, set](int d) { set(d > 0 ? true : d < 0 ? false : !vr); };
-			v.activate  = [vr, set] { set(!vr); };
-			v.reset     = [set] { set(false); };
-			p.rows.push_back(std::move(v));
-		}
-	}
+	V2VrHeadsetRow(p);
 	heading("All games");
 	const bool on = MenuPause::On();
 	V2Row      r;
@@ -3347,6 +3364,7 @@ void V2ConsoleRows(V2Page& p) {
 		overridden(h, "KYTY_AUDIO_HEADPHONES");
 		p.rows.push_back(std::move(h));
 	}
+	V2KytyLinkRow(p);
 	if (Config::VrEnabled()) { // (a headset can only come to a game that was started for one)
 		const bool vr = Vr::OpenXrSwitchedOn();
 		const auto set = [](bool on) {
@@ -5174,7 +5192,7 @@ int TakeGameMenuPadSync() noexcept {
 uint64_t GameMenuRevision() noexcept {
 	return g_revision.load(std::memory_order_acquire) + Libs::Controller::PadRouterRevision() +
 	       Profiles::Revision() + Loader::GraphicsSettings::Revision() + DeckyBundle::Revision() +
-	       MakoModel::Revision() + NativeUpscaler::MenuBudgetChanges();
+	       MakoModel::Revision() + NativeUpscaler::MenuBudgetChanges() + Vr::g_link_revision.load(std::memory_order_relaxed);
 }
 
 // The menu's font has no Asian scripts; the overlay's own one carries the system's fonts for them (AddSystemFontFallbacks). The one

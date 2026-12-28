@@ -315,10 +315,13 @@ AUDIO_DIR = os.path.join(CONFIG_DIR, "audio")
 # file, and the one for every game. Without either the wrapper takes Steam's language from the shortcut.
 LANGUAGE_DIR = os.path.join(CONFIG_DIR, "language")
 LANGUAGE_DEFAULT = os.path.join(CONFIG_DIR, "language-default")
-# Whether a game starts with the VR headset (the wrapper's --vr and KYTY_VR_LINK), vr/<title id>: "on" or "off"; no file
-# is off. The Home menu's "VR headset" row writes it too.
+# Whether a game finds a VR headset when one comes (the wrapper's --vr and KYTY_VR_LINK), vr/<title id>: "automatic" or
+# "off"; no file is off, "on" is what automatic was called before. The Home menu's "VR headset" row writes it too.
 VR_DIR = os.path.join(CONFIG_DIR, "vr")
-VR_MODES = ("off", "on")
+VR_MODES = ("off", "automatic")
+# KytyLink, for the whole system: "on", or no file for off. Until there is a service the wrapper opens the link with a game
+# whose VR headset row is not off.
+KYTYLINK = os.path.join(CONFIG_DIR, "kytylink")
 # The in-game menu's choices, ~/.config/KytyPS5-Native/menu/<title id>: KYTY_UPSCALER, KYTY_FRAMEGEN and
 # KYTY_FLIP_RATE lines Kyty writes when they are switched on its Upscaling page; the launch wrapper reads
 # them at the next start, over the game's title-defaults and under its env file. The game page sets the
@@ -2039,7 +2042,7 @@ def _needs_headset_library(path):
 def _vr_title(s, tid, path):
     """Whether the game has the VR headset setting: it was set once (here or in the Home menu, which also sees what
     the game's other modules need), or its executable needs the headset's library. None: not looked at yet."""
-    if _word_read(os.path.join(VR_DIR, tid), VR_MODES):
+    if _vr_mode(tid):
         return True
     seen = s.get("headset")
     seen = seen.get(tid) if isinstance(seen, dict) else None
@@ -2278,6 +2281,21 @@ def _word_read(path, words):
     except OSError:
         return None
     return word if word in words else None
+
+
+def _kytylink_on():
+    return _word_read(KYTYLINK, ("on",)) is not None
+
+
+def _vr_link(tid):
+    """Whether the wrapper lets this game look for a headset: KytyLink, or a KYTY_VR_LINK of the env files, which wins over it."""
+    return _kytylink_on() or any(_keys_read(p).get("KYTY_VR_LINK") for p in (os.path.join(ENV_DIR, tid), ENV_DEFAULT))
+
+
+def _vr_mode(tid):
+    """The game's VR headset setting, None without one."""
+    word = _word_read(os.path.join(VR_DIR, tid), VR_MODES + ("on",))
+    return "automatic" if word == "on" else word
 
 
 def _keys_read(path):
@@ -3534,6 +3552,8 @@ class Plugin:
             "vblank": _vblank_read(VBLANK_DEFAULT) or "screen",
             "audio": _audio_read(AUDIO_DEFAULT) or "auto",
             "language": _word_read(LANGUAGE_DEFAULT, TROPHY_LOCALES) or "steam",
+            "kytylink": _kytylink_on(),
+            "kytylink_supported": _wrapper_has('"$CONFIG/kytylink"'),
             "ps5_apu": _ps5_apu(),
             "kernel": _kernel_status(),
             "game_running": _game_running(),
@@ -3980,9 +4000,10 @@ class Plugin:
             "audio": _audio_read(os.path.join(AUDIO_DIR, title_id)) or "global",
             "language": _word_read(os.path.join(LANGUAGE_DIR, title_id), TROPHY_LOCALES) or "global",
             # The VR headset row: shown for a game that uses one (None: find_headset looks), with a wrapper that reads it.
-            "vr": _word_read(os.path.join(VR_DIR, title_id), VR_MODES) or "off",
+            "vr": _vr_mode(title_id) or "off",
+            "vr_link": _vr_link(title_id),
             "vr_title": _vr_title(s, title_id, g["path"]),
-            "vr_supported": _wrapper_has('"$CONFIG/vr/$TITLE"'),
+            "vr_supported": _wrapper_has('"$CONFIG/kytylink"'),
             **_launch_settings(title_id, param.get("contentVersion") or ""),
             "facts": _param_facts(param),
             "format": _dump_format(g["path"]),
@@ -4221,13 +4242,22 @@ class Plugin:
         return {"ok": True}
 
     async def set_vr(self, title_id, mode):
-        """Whether this game starts with the VR headset, "on" or "off"."""
+        """Whether this game finds a VR headset when one comes, "automatic" or "off"."""
         if mode not in VR_MODES or not _title_ok(title_id):
             return {"ok": False, "log": "not a VR headset setting of a game"}
         try:
             await asyncio.to_thread(_audio_write, os.path.join(VR_DIR, title_id), mode)
         except OSError as e:
             decky.logger.exception("vr file")
+            return {"ok": False, "log": str(e)}
+        return {"ok": True}
+
+    async def set_kytylink(self, on):
+        """KytyLink for the whole system. Off leaves no file."""
+        try:
+            await asyncio.to_thread(_audio_write, KYTYLINK, "on" if on is True else None)
+        except OSError as e:
+            decky.logger.exception("kytylink file")
             return {"ok": False, "log": str(e)}
         return {"ok": True}
 

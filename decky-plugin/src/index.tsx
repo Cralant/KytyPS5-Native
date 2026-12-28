@@ -1,7 +1,7 @@
-import { ButtonItem, Field, PanelSection, PanelSectionRow, staticClasses } from "@decky/ui";
+import { ButtonItem, Field, PanelSection, PanelSectionRow, ToggleField, staticClasses } from "@decky/ui";
 import { definePlugin, routerHook } from "@decky/api";
 import { FaPlaystation } from "react-icons/fa";
-import { getShortcuts, usePlugin } from "./api";
+import { getShortcuts, setKytyLink, toast, usePlugin } from "./api";
 import { watchAddons } from "./addons";
 import { ControllersPage } from "./controllers";
 import { FlagsPage } from "./flags";
@@ -13,11 +13,11 @@ import { Page } from "./page";
 import { CONTROLLERS_PAGE, FLAGS_PAGE, GAME_PAGE, PAGE_ROUTE, openPage } from "./routes";
 import { kytyFrom, kytyReplaced, kytyVersion, modeText, setupNeeds } from "./setup";
 
-// The side panel: which Kyty runs, what needs doing (each opens the Setup tab), and the way to the
-// plugin's page. A game's settings are on its own page; the panel is not there during a game, as
+// The side panel, the plugin's main page: which Kyty runs, what needs doing (each opens the Setup tab), KytyLink, and the way
+// to the plugin's full page. A game's settings are on its own page; the panel is not there during a game, as
 // Steam is unloaded then.
 function Content() {
-  const { state, syncing } = usePlugin();
+  const { state, busy, syncing, run } = usePlugin();
 
   if (!state) return <PanelSection><PanelSectionRow><Field label="Loading..." /></PanelSectionRow></PanelSection>;
 
@@ -47,6 +47,20 @@ function Content() {
           </ButtonItem>
         </PanelSectionRow>
       ))}
+      <PanelSectionRow>
+        <ToggleField
+          label="KytyLink"
+          description={state.kytylink_supported ? "For Kyty's headset app" : "Needs a newer Kyty"}
+          checked={state.kytylink}
+          disabled={!!busy || !state.kytylink_supported}
+          onChange={(on) =>
+            run("KytyLink", async () => {
+              const r = await setKytyLink(on);
+              if (!r.ok) toast(r.log || "failed");
+            })
+          }
+        />
+      </PanelSectionRow>
       <PanelSectionRow>
         <ButtonItem
           layout="below"
