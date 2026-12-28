@@ -1185,6 +1185,25 @@ void TestStickDeadZone() {
 	Check(left(128, 120) && right(135, 128), "host input went through the pad's dead zone");
 	SetAxis(HOST_INPUT_CONTROLLER_ID, Axis::LeftY, 128);
 	SetRightStick(HOST_INPUT_CONTROLLER_ID, 128, 128);
+	// A pad at rest reports its noise all the time: the mouse keeps what it gave, on both axes.
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 220, 60);
+	for (const int noise: {130, 126, 140, 128}) {
+		SetAxis(1, Axis::RightX, noise);
+		SetAxis(1, Axis::RightY, 256 - noise);
+		Check(right(220, 60), "a pad at rest cut the stick the mouse gave");
+	}
+	// Moved out of its zone the pad has the stick, and lets go of it at rest.
+	SetAxis(1, Axis::RightX, 0);
+	Check(right(0, 60), "a pad that is moved did not take the stick from the mouse");
+	SetAxis(1, Axis::RightX, 128);
+	Check(right(128, 60), "a pad back at rest did not let go of the stick");
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 128, 128);
+	// The tilt taken over from the mouse goes back to it as it was.
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 140, 128);
+	ToggleGyroEmulation(1);
+	ToggleGyroEmulation(1);
+	Check(right(140, 128), "the pad's dead zone cut the mouse after the tilt");
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 128, 128);
 	// The tilt is the whole stick; the dead zone is back after it.
 	SetAxis(1, Axis::RightX, 140);
 	ToggleGyroEmulation(1);
@@ -1201,6 +1220,10 @@ void TestStickDeadZone() {
 	Profiles::SetStrengthPercent(1, Profiles::Strength::StickDeadZone, -1);
 	SetAxis(1, Axis::RightY, 130);
 	Check(right(128, 130), "the dead zone stayed after it was taken away");
+	// Without a dead zone the noise of one axis leaves the mouse's other one alone, as it did.
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 220, 60);
+	SetAxis(1, Axis::RightY, 131);
+	Check(right(220, 131), "without a dead zone a pad's axis moved the other one");
 }
 
 void TestLightBrightness() {

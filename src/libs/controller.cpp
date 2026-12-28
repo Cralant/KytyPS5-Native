@@ -201,7 +201,7 @@ private:
 	void ApplyVibration();
 	void ApplyLightBar(std::array<uint8_t, 3> rgb, const char* record);
 	void UpdateLight();
-	// The left (0) or right (1) stick as pad `id` gave it, behind the dead zone of its profile.
+	// The left (0) or right (1) stick as pad `id` holds it, behind the dead zone of its profile.
 	std::array<int, 2> StickOfPad(int id, int stick) const;
 	bool SendTriggerEffect(const PadTriggerEffectParam& param);
 	void UpdateTriggerEffectState();
@@ -216,7 +216,10 @@ private:
 	bool             m_gyro_emulation  = false;
 	uint64_t         m_emulated_time   = 0;
 	std::array<int, 2> m_emulated_stick {128, 128};
-	std::array<int, 4> m_stick_in {128, 128, 128, 128}; // the sticks as the devices gave them, before a dead zone
+	bool               m_emulated_by_pad = false; // the tilt's stick is the pad's, not the mouse's
+	// The pad's own sticks, apart from what the keyboard and the mouse give: as it holds them, and as they went to the title last.
+	std::array<int, 4> m_stick_in {128, 128, 128, 128};
+	std::array<int, 4> m_stick_out {128, 128, 128, 128};
 	// Accelerometer gravity direction in the reset frame.
 	std::array<float, 3> m_up_reference {0.0f, 1.0f, 0.0f};
 	bool                 m_up_reference_valid = false;
@@ -793,7 +796,9 @@ void GameController::SetDevices(int active_id, bool carry_output) {
 	m_gyro_emulation = false;
 	m_emulated_time  = 0;
 	m_emulated_stick = {128, 128};
-	m_stick_in       = {128, 128, 128, 128};
+	m_emulated_by_pad = false;
+	m_stick_in        = {128, 128, 128, 128};
+	m_stick_out       = {128, 128, 128, 128};
 	m_up_reference_valid = false;
 	m_states_num    = 0;
 	m_first_state   = 0;
@@ -899,17 +904,19 @@ void GameController::Axis(int id, Controller::Axis axis, int value) {
 		int axis_id = static_cast<int>(axis);
 
 		EXIT_IF(axis_id < 0 || axis_id >= static_cast<int>(Controller::Axis::AxisMax));
-		if (axis_id < static_cast<int>(m_stick_in.size())) {
+		if (id != HOST_INPUT_CONTROLLER_ID && axis_id < static_cast<int>(m_stick_in.size())) {
 			m_stick_in[axis_id] = value;
-			if (id != HOST_INPUT_CONTROLLER_ID && !(m_gyro_emulation && axis_id >= 2)) {
-				// The dead zone is round: one axis moves what the other gives.
+			if (!(m_gyro_emulation && axis_id >= 2)) {
+				// The dead zone is round: one axis moves what the other gives. A pad that gives what it gave before, one at rest
+				// above all, leaves the stick to the mouse.
 				const int  first = axis_id & ~1;
 				const auto stick = StickOfPad(id, first / 2);
 				for (int i = 0; i < 2; i++) {
-					if (first + i == axis_id || m_state.axes[first + i] != stick[i]) {
+					if (stick[i] != m_stick_out[first + i]) {
 						PadRecord(m_player, "A %d %d", first + i, stick[i]);
+						m_stick_out[first + i]  = stick[i];
+						m_state.axes[first + i] = stick[i];
 					}
-					m_state.axes[first + i] = stick[i];
 				}
 				AddState();
 				return;
@@ -919,6 +926,7 @@ void GameController::Axis(int id, Controller::Axis axis, int value) {
 
 		if (m_gyro_emulation && (axis == Controller::Axis::RightX || axis == Controller::Axis::RightY)) {
 			m_emulated_stick[axis == Controller::Axis::RightY ? 1 : 0] = value;
+			m_emulated_by_pad = id != HOST_INPUT_CONTROLLER_ID;
 			UpdateEmulatedTilt();
 			return;
 		}
@@ -954,10 +962,9 @@ void GameController::RightStick(int id, int x, int y) {
 	if (m_active_id == id || id == HOST_INPUT_CONTROLLER_ID) {
 		m_state.time = LibKernel::KernelGetProcessTime();
 		PadRecord(m_player, "R %d %d", x, y);
-		m_stick_in[static_cast<int>(Axis::RightX)] = x;
-		m_stick_in[static_cast<int>(Axis::RightY)] = y;
 		if (m_gyro_emulation) {
-			m_emulated_stick = {x, y};
+			m_emulated_stick  = {x, y};
+			m_emulated_by_pad = id != HOST_INPUT_CONTROLLER_ID;
 			UpdateEmulatedTilt();
 			return;
 		}
@@ -1156,8 +1163,12 @@ void GameController::ToggleGyroEmulation(int id) {
 	m_emulated_time  = 0;
 	m_state.time     = LibKernel::KernelGetProcessTime();
 	if (m_gyro_emulation) {
-		m_emulated_stick = {m_stick_in[static_cast<int>(Axis::RightX)], // (the tilt has no dead zone)
-		                    m_stick_in[static_cast<int>(Axis::RightY)]};
+		const std::array<int, 2> now {m_state.axes[static_cast<int>(Axis::RightX)], m_state.axes[static_cast<int>(Axis::RightY)]};
+		m_emulated_by_pad = now[0] == m_stick_out[static_cast<int>(Axis::RightX)] && now[1] == m_stick_out[static_cast<int>(Axis::RightY)];
+		m_emulated_stick  = now;
+		if (m_emulated_by_pad) { // (the tilt has no dead zone)
+			m_emulated_stick = {m_stick_in[static_cast<int>(Axis::RightX)], m_stick_in[static_cast<int>(Axis::RightY)]};
+		}
 		m_state.axes[static_cast<int>(Axis::RightX)] = 128;
 		m_state.axes[static_cast<int>(Axis::RightY)] = 128;
 		UpdateEmulatedTilt();
@@ -1165,9 +1176,14 @@ void GameController::ToggleGyroEmulation(int id) {
 		m_state.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
 		m_state.accel       = {0.0f, 1.0f, 0.0f};
 		m_state.gyro        = {};
-		m_stick_in[static_cast<int>(Axis::RightX)] = m_emulated_stick[0];
-		m_stick_in[static_cast<int>(Axis::RightY)] = m_emulated_stick[1];
-		const auto stick = StickOfPad(m_active_id, 1);
+		if (m_emulated_by_pad) {
+			m_stick_in[static_cast<int>(Axis::RightX)] = m_emulated_stick[0];
+			m_stick_in[static_cast<int>(Axis::RightY)] = m_emulated_stick[1];
+		}
+		const auto pads  = StickOfPad(m_active_id, 1);
+		const auto stick = m_emulated_by_pad ? pads : m_emulated_stick; // (the mouse has no dead zone)
+		m_stick_out[static_cast<int>(Axis::RightX)]  = pads[0];
+		m_stick_out[static_cast<int>(Axis::RightY)]  = pads[1];
 		m_state.axes[static_cast<int>(Axis::RightX)] = stick[0];
 		m_state.axes[static_cast<int>(Axis::RightY)] = stick[1];
 		AddState();
@@ -1189,6 +1205,7 @@ void GameController::ResetInputState() {
 	m_state.buttons = 0;
 	std::fill_n(m_state.axes, 4, 128);
 	m_stick_in.fill(128);
+	m_stick_out.fill(128);
 	std::fill_n(m_state.axes + 4, 2, 0);
 	UpdateTriggerEffectState();
 	for (auto& touch: m_state.touch) {
