@@ -864,7 +864,8 @@ static uint32_t TitleVblankHzNow() {
 }
 
 // The vblank rate of one port. A title with a headset has its port at 120 a second and the TV's at 60, and counts time
-// in the TV's: PPSA01317 ran at twice its speed when both had 120.
+// in the TV's: PPSA01317 ran at twice its speed when both had 120. For every title, with a headset or not, and without a
+// switch: a second port in the default mode beside a main port at 120 gets 60.
 static uint32_t PortVblankHz(const VideoOutConfig& cfg) {
 	return Vrr::TitleVblankHz(OutputHzNow(), cfg.output_mode != VIDEO_OUT_OUTPUT_MODE_DEFAULT,
 	                          Vrr::HighRateAlwaysApplies(HighRateAlways(), Config::VblankFrequencyAuto()));
