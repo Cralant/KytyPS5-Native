@@ -28,12 +28,12 @@ static void Menu() {
 	// The one dialog that opens by itself (FallbackNoticeTick), with no event before or after it.
 	SetState({Page::FallbackAsk});
 	CHECK(GameMenuOpen() && g_held_by == 1u && g_calls == 1);
-	SetState({Page::Main, ItemResume}); // from page to page: nobody lets go in between
+	SetState({Page::Main}); // from page to page: nobody lets go in between
 	SetState({Page::Settings});
 	CHECK(g_held_by == 1u && g_calls == 1);
 	SetState({});
 	CHECK(!GameMenuOpen() && g_held_by == 0u && g_calls == 2);
-	SetState({Page::Main, ItemResume}); // the player
+	SetState({Page::Main}); // the player
 	CHECK(g_held_by == 1u);
 	SetState({});
 	SetState({});
