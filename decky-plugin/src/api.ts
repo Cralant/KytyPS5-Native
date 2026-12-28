@@ -106,6 +106,11 @@ export interface GameInfo {
   audio: string;
   // The game's own console language: "global" (the setting for every game) or one of Kyty's codes.
   language: string;
+  // The game starts with the VR headset: "on" or "off". vr_title: the game uses one, only then the row is shown (null: its
+  // executable was not looked at yet, findHeadset does). vr_supported: the launch wrapper in use knows the setting.
+  vr: string;
+  vr_title: boolean | null;
+  vr_supported: boolean;
   // The in-game menu's file (menu/<title id>): "default" when it holds none, else game | hlx_fsr4 | hlx_dlss_e |
   // fsr3 | hlx_fsr4_full.
   upscaler: string;
@@ -355,6 +360,8 @@ export const setVblankDefault = callable<[rate: string], Result>("set_vblank_def
 export const setAudio = callable<[titleId: string, mode: string], Result>("set_audio");
 export const setAudioDefault = callable<[mode: string], Result>("set_audio_default");
 export const setLanguage = callable<[titleId: string, code: string], Result>("set_language");
+export const setVr = callable<[titleId: string, mode: string], Result>("set_vr");
+export const findHeadset = callable<[titleId: string], Result & { uses?: boolean }>("find_headset");
 export const setLanguageDefault = callable<[code: string], Result>("set_language_default");
 export const getPatches = callable<[titleId: string, again: boolean], Patches>("get_patches");
 // With no name and `on` false: all of them off.

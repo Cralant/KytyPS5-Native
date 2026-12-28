@@ -22,6 +22,7 @@ import {
   Patches,
   Result,
   findAddons,
+  findHeadset,
   getGame,
   getPatches,
   formatName,
@@ -30,6 +31,7 @@ import {
   setAudio,
   setGameHdr,
   setLanguage,
+  setVr,
   setPatch,
   setPresentMode,
   setRenderResolution,
@@ -167,6 +169,7 @@ export function GamePage() {
   useEffect(() => {
     let open = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let looked = false; // for the use of a VR headset, once per visit
     const load = async () => {
       let g: GameInfo | null;
       try {
@@ -179,6 +182,12 @@ export function GamePage() {
       setFailed("");
       setGame(g);
       if (g && !g.addons_known) timer = setTimeout(load, 1500);
+      if (g && g.vr_title === null && !looked) {
+        looked = true;
+        findHeadset(titleId)
+          .then((r) => open && r.ok && setGame((now) => now && { ...now, vr_title: !!r.uses }))
+          .catch(() => undefined);
+      }
     };
     load();
     readPatches(titleId, false).then((p) => {
@@ -823,6 +832,23 @@ function SettingsTab(props: {
         selectedOption={game.hdr}
         onChange={(option) => apply({ hdr: option.data }, () => setGameHdr(game.title_id, option.data))}
       />
+      {game.vr_title && (
+        <DropdownItem
+          label="VR headset"
+          description={
+            game.vr_supported
+              ? "On: the game can be played in a VR headset, with Kyty's headset app. Applies from the game's next start"
+              : "Needs a newer Kyty: update it in Setup"
+          }
+          disabled={!game.vr_supported}
+          rgOptions={[
+            { data: "off", label: "Off (default)" },
+            { data: "on", label: "On" },
+          ]}
+          selectedOption={game.vr}
+          onChange={(option) => apply({ vr: option.data }, () => setVr(game.title_id, option.data))}
+        />
+      )}
       <Action
         label="Flags"
         description="Kyty's switches for this game, over the ones for every game and the game's defaults"

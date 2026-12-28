@@ -146,6 +146,10 @@ struct Program {
 	bool                            reference_only              = false;
 };
 
+// Whether a program loaded so far names the headset's library (libSceHmd2) among the modules it needs: a title that can
+// be played in VR. Any thread.
+bool TitleUsesHeadset();
+
 // Calls of stubbed (unresolved) imports so far on this thread, all programs.
 uint64_t UnresolvedImportStubCalls();
 

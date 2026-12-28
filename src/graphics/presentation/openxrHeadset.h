@@ -14,7 +14,8 @@ class CommandBuffer;
 
 // Output to a real headset through OpenXR. Everything here is inert unless the virtual headset is
 // enabled (--vr) and an OpenXR runtime with a headset is available; KYTY_OPENXR=0 turns it off. KYTY_VR_LINK=1 (or a
-// port) takes the headset of an app on another machine in its place (headsetLink.h).
+// port) takes the headset of an app on another machine in its place (headsetLink.h). A game's "VR headset" setting
+// (menuVr.h, the Decky plugin) has the run script pass both.
 namespace Libs::Vr {
 
 // Creates the OpenXR instance. Call before the Vulkan instance exists, because the runtime names

@@ -297,6 +297,10 @@ AUDIO_DIR = os.path.join(CONFIG_DIR, "audio")
 # file, and the one for every game. Without either the wrapper takes Steam's language from the shortcut.
 LANGUAGE_DIR = os.path.join(CONFIG_DIR, "language")
 LANGUAGE_DEFAULT = os.path.join(CONFIG_DIR, "language-default")
+# Whether a game starts with the VR headset (the wrapper's --vr and KYTY_VR_LINK), vr/<title id>: "on" or "off"; no file
+# is off. The Home menu's "VR headset" row writes it too.
+VR_DIR = os.path.join(CONFIG_DIR, "vr")
+VR_MODES = ("off", "on")
 # The in-game menu's choices, ~/.config/KytyPS5-Native/menu/<title id>: KYTY_UPSCALER, KYTY_FRAMEGEN and
 # KYTY_FLIP_RATE lines Kyty writes when they are switched on its Upscaling page; the launch wrapper reads
 # them at the next start, over the game's title-defaults and under its env file. The game page sets the
@@ -1954,41 +1958,107 @@ _LABEL = re.compile(rb"(?<![A-Z0-9])([A-Z0-9]{16})\x00")
 _LABEL_LINE = re.compile(r"^[A-Z0-9]{16}(=.+)?$")
 
 
-def _executable_labels(path):
-    """Every label-shaped string of the game's eboot.bin, read in pieces (it can be 200 MB)."""
-    zar = path.endswith(".zar")
+def _executable_pieces(path):
+    """The game's eboot.bin, read in pieces (it can be 200 MB). Raises OSError when it cannot be read to its end. Close
+    it (contextlib.closing) when leaving early: Kyty then stops unpacking an archive's."""
+    if not path.endswith(".zar"):
+        with open(_overlaid(path, "eboot.bin"), "rb") as f:
+            while piece := f.read(8 << 20):
+                yield piece
+        return
+    pipe = subprocess.Popen([_emulator(), "--zar-cat", path, "eboot.bin"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
-        if zar:
-            pipe = subprocess.Popen([_emulator(), "--zar-cat", path, "eboot.bin"],
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            stream = pipe.stdout
-        else:
-            pipe = None
-            stream = open(_overlaid(path, "eboot.bin"), "rb")
-    except OSError as e:
-        decky.logger.error("add-ons of %s: %s", path, e)
-        return None
+        while piece := pipe.stdout.read(8 << 20):
+            yield piece
+        if pipe.wait() != 0:
+            raise OSError("Kyty could not read eboot.bin in the archive")
+    finally:
+        pipe.kill()  # (nothing when it has ended)
+        pipe.stdout.close()
+        pipe.wait()
+
+
+def _executable_labels(path):
+    """Every label-shaped string of the game's eboot.bin; None when unreadable."""
     found = set()
     tail = b""
-    with stream:
-        while True:
-            piece = stream.read(8 << 20)
-            if not piece:
-                break
+    try:
+        for piece in _executable_pieces(path):
             data = tail + piece
             found.update(m.group(1).decode() for m in _LABEL.finditer(data))
             tail = data[-17:]  # a label cut by the piece's end is whole in the next one
-    if pipe is not None and pipe.wait() != 0:
+    except OSError as e:
+        decky.logger.error("add-ons of %s: %s", path, e)
         return None
     return found
 
 
-def _addon_key(path):
+# The headset's library as an executable names it among those it needs: a game that can be played in VR.
+HEADSET_LIBRARY = b"libSceHmd2.prx\0"
+
+
+def _needs_headset_library(path):
+    """Whether the game's eboot.bin needs the headset's library; None when unreadable."""
+    tail = b""
     try:
-        st = os.stat(path if path.endswith(".zar") else os.path.join(path, "eboot.bin"))
+        with contextlib.closing(_executable_pieces(path)) as pieces:
+            for piece in pieces:
+                data = tail + piece
+                if HEADSET_LIBRARY in data:
+                    return True
+                tail = data[1 - len(HEADSET_LIBRARY):]
+    except OSError as e:
+        decky.logger.error("VR of %s: %s", path, e)
+        return None
+    return False
+
+
+def _vr_title(s, tid, path):
+    """Whether the game has the VR headset setting: it was set once (here or in the Home menu, which also sees what
+    the game's other modules need), or its executable needs the headset's library. None: not looked at yet."""
+    if _word_read(os.path.join(VR_DIR, tid), VR_MODES):
+        return True
+    seen = s.get("headset")
+    seen = seen.get(tid) if isinstance(seen, dict) else None
+    key = _addon_key(path, tid)
+    # (an entry that is not one of _vr_look's counts as none: the game is looked at again)
+    return bool(seen.get("uses")) if key and isinstance(seen, dict) and seen.get("key") == key else None
+
+
+def _vr_look(tid, path):
+    """Looks into the game's executable once, and again only when it changed (settings.json, "headset")."""
+    known = _vr_title(_load(), tid, path)
+    if known is not None:
+        return known
+    key, uses = _addon_key(path, tid), _needs_headset_library(path)
+    if key and uses is not None:
+        with _settings() as s:
+            if not isinstance(s.get("headset"), dict):
+                s["headset"] = {}
+            seen = s["headset"]
+            seen.pop(tid, None)
+            seen[tid] = {"key": key, "uses": uses}
+            while len(seen) > SHORTCUT_GAMES_MAX:
+                del seen[next(iter(seen))]
+    return uses
+
+
+def _addon_key(path, tid):
+    """Names the executable the game gets, by its place, size and time: what was read from another one no longer counts.
+    "" without one. The one in <title id>.overlay (_overlaid) comes before the folder's or the archive's."""
+    if path.endswith(".zar"):
+        own = path
+        over = os.path.join(os.path.dirname(os.path.abspath(path)), tid + ".overlay", "eboot.bin")
+        file = over if os.path.isfile(over) else own
+    else:
+        own = os.path.join(path, "eboot.bin")
+        file = _overlaid(path, "eboot.bin")
+    try:
+        st = os.stat(file)
     except OSError:
         return ""
-    return f"{path}|{st.st_size}|{int(st.st_mtime)}"
+    return f"{path if file == own else file}|{st.st_size}|{int(st.st_mtime)}"
 
 
 def _own_label(path):
@@ -2763,7 +2833,8 @@ def _addons_scan(games, again=""):
     found are on. Lines the user wrote into a game's file by hand stay, as the game's extra ones."""
     done = 0
     for g in games:
-        tid, key = g["title_id"], _addon_key(g["path"])
+        tid = g["title_id"]
+        key = _addon_key(g["path"], tid)
         entry = _load().get("addcont", {}).get(tid)
         if not key or (entry and entry.get("key") == key and tid != again):
             continue
@@ -3878,11 +3949,15 @@ class Plugin:
             "patches_on": len(patches.get("on", [])),
             "addons": _addons(title_id, entry),
             # False while the game's executable is still being read for the first time.
-            "addons_known": bool(entry) and entry.get("key") == _addon_key(g["path"]),
+            "addons_known": bool(entry) and entry.get("key") == _addon_key(g["path"], title_id),
             "present_mode": _present_mode(title_id),
             "vblank": _vblank_read(os.path.join(VBLANK_DIR, title_id)) or "global",
             "audio": _audio_read(os.path.join(AUDIO_DIR, title_id)) or "global",
             "language": _word_read(os.path.join(LANGUAGE_DIR, title_id), TROPHY_LOCALES) or "global",
+            # The VR headset row: shown for a game that uses one (None: find_headset looks), with a wrapper that reads it.
+            "vr": _word_read(os.path.join(VR_DIR, title_id), VR_MODES) or "off",
+            "vr_title": _vr_title(s, title_id, g["path"]),
+            "vr_supported": _wrapper_has('"$CONFIG/vr/$TITLE"'),
             **_launch_settings(title_id, param.get("contentVersion") or ""),
             "facts": _param_facts(param),
             "format": _dump_format(g["path"]),
@@ -4119,6 +4194,32 @@ class Plugin:
             decky.logger.exception("language default file")
             return {"ok": False, "log": str(e)}
         return {"ok": True}
+
+    async def set_vr(self, title_id, mode):
+        """Whether this game starts with the VR headset, "on" or "off"."""
+        if mode not in VR_MODES or not _title_ok(title_id):
+            return {"ok": False, "log": "not a VR headset setting of a game"}
+        try:
+            await asyncio.to_thread(_audio_write, os.path.join(VR_DIR, title_id), mode)
+        except OSError as e:
+            decky.logger.exception("vr file")
+            return {"ok": False, "log": str(e)}
+        return {"ok": True}
+
+    async def find_headset(self, title_id):
+        """Whether this game uses a VR headset: its page asks once per executable, which is read for it."""
+        g = next((g for g in await asyncio.to_thread(_games) if g["title_id"] == title_id), None)
+        if g is None:
+            return {"ok": False, "log": "no such game"}
+        if Plugin._addons_lock is None:
+            Plugin._addons_lock = asyncio.Lock()
+        async with Plugin._addons_lock:
+            try:
+                uses = await asyncio.to_thread(_vr_look, title_id, g["path"])
+            except OSError as e:
+                decky.logger.exception("vr of %s", title_id)
+                return {"ok": False, "log": str(e)}
+        return {"ok": uses is not None, "uses": bool(uses)}
 
     async def set_audio(self, title_id, mode):
         if mode not in AUDIO_MODES + ("global",) or not title_id or os.path.basename(title_id) != title_id or title_id in (".", ".."):

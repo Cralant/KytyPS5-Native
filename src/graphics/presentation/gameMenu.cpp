@@ -3,6 +3,7 @@
 #include "graphics/presentation/menuLanguage.h"
 #include "graphics/presentation/menuPause.h"
 #include "graphics/presentation/menuUserName.h"
+#include "graphics/presentation/menuVr.h"
 
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/picture/control/cadenceSwitches.h"
@@ -39,6 +40,7 @@
 #include "loader/renderFixedTier.h"
 #include "loader/renderModeTable.h"
 #include "loader/renderStepTable.h"
+#include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 #include "loader/timeStep.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -2458,6 +2460,9 @@ int NextStartChanges() {
 			c += s.pending_restart ? 1 : 0;
 		}
 	}
+	if (const auto file = MenuVr::FileFor(std::getenv("KYTY_MENU_SETTINGS")); !file.empty()) {
+		c += MenuVr::ChangesNextStart(MenuVr::Read(file), MenuVr::StartedOn(std::getenv("KYTY_VR_SETTING"))) ? 1 : 0;
+	}
 	c += Loader::PadGlyphs::NeedsRestart() ? 1 : 0; // (Controller prompts chosen in a run that started without them)
 	return c;
 }
@@ -3660,6 +3665,33 @@ void V2ConsoleRows(V2Page& p) {
 		l.reset     = [set] { set(-1); };
 		p.rows.push_back(std::move(l));
 	}
+	// VR headset: whether this game starts with one (menuVr.h). Only for a game that uses the headset's library, or that
+	// has the setting already.
+	if (const auto file = MenuVr::FileFor(std::getenv("KYTY_MENU_SETTINGS")); !file.empty()) {
+		const auto chosen     = MenuVr::Read(file);
+		const bool started_on = MenuVr::StartedOn(std::getenv("KYTY_VR_SETTING"));
+		if (chosen != MenuVr::Choice::None || Loader::TitleUsesHeadset()) {
+			const bool vr  = chosen == MenuVr::Choice::On;
+			const auto set = [file](bool on) {
+				if (!MenuVr::Write(file, on)) {
+					Common::Live::Stat("[menu] VR headset row: the file could not be written");
+				}
+				g_revision.fetch_add(1, std::memory_order_acq_rel);
+			};
+			V2Row v;
+			v.label     = "VR headset";
+			v.value     = vr ? "On" : "Off";
+			v.can_left  = vr;
+			v.can_right = !vr;
+			v.next      = MenuVr::ChangesNextStart(chosen, started_on);
+			v.desc      = std::string("On: the game can be played in a VR headset, with Kyty's headset app. Applies at the next start. Running now: ") +
+			              (!Config::VrEnabled() ? "off." : started_on ? "on." : "on, by --vr in its arguments.");
+			v.step      = [vr, set](int d) { set(d > 0 ? true : d < 0 ? false : !vr); };
+			v.activate  = [vr, set] { set(!vr); };
+			v.reset     = [set] { set(false); };
+			p.rows.push_back(std::move(v));
+		}
+	}
 	heading("All games");
 	const bool on = MenuPause::On();
 	V2Row      r;
@@ -3696,7 +3728,7 @@ void V2ConsoleRows(V2Page& p) {
 			g_revision.fetch_add(1, std::memory_order_acq_rel);
 		};
 		V2Row v;
-		v.label     = "VR headset";
+		v.label     = "Headset connected";
 		v.value     = vr ? "On" : "Off";
 		v.can_left  = vr;
 		v.can_right = !vr;

@@ -573,6 +573,10 @@ add_executable(menu_language_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MenuLangu
 target_link_libraries(menu_language_tests kyty_test_gtest)
 target_include_directories(menu_language_tests PRIVATE ${inc_headers})
 
+add_executable(menu_vr_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MenuVrTests.cpp")
+target_link_libraries(menu_vr_tests kyty_test_gtest)
+target_include_directories(menu_vr_tests PRIVATE ${inc_headers})
+
 add_executable(hdr_calibration_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HdrCalibrationTests.cpp")
 target_link_libraries(hdr_calibration_tests kyty_test_gtest)
 target_include_directories(hdr_calibration_tests PRIVATE ${inc_headers})
@@ -910,6 +914,7 @@ if(BUILD_TESTING)
 	add_test(NAME pad_players COMMAND $<TARGET_FILE:pad_players_tests>)
 	add_test(NAME menu_user_name COMMAND $<TARGET_FILE:menu_user_name_tests>)
 	add_test(NAME menu_language COMMAND $<TARGET_FILE:menu_language_tests>)
+	add_test(NAME menu_vr COMMAND $<TARGET_FILE:menu_vr_tests>)
 	add_test(NAME menu_every_game COMMAND $<TARGET_FILE:menu_every_game_tests>)
 	add_test(NAME hdr_calibration COMMAND $<TARGET_FILE:hdr_calibration_tests>)
 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
@@ -997,6 +1002,7 @@ if(BUILD_TESTING)
 		pad_players_tests
 		menu_user_name_tests
 		menu_language_tests
+		menu_vr_tests
 		menu_every_game_tests
 		hdr_calibration_tests
 		host_input_tests

@@ -1244,7 +1244,7 @@ class Addons(unittest.TestCase):
         self.settings = settings_file(self)
         main.ADDCONT_DIR = self.dir
         main._find_addons = lambda path: ["GHOST2APP0000000", "GHOST2BASE000000", "GHOST2DLC0000001"]
-        main._addon_key = lambda path: "k1"
+        main._addon_key = lambda path, tid: "k1"
         main._ids = lambda: (os.getuid(), os.getgid())
 
     def tearDown(self):
