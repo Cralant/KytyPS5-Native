@@ -55,7 +55,8 @@ private:
 
 // Menu and View as a title gets them. Pressed together they are not meant for it, but one of them is always first: each waits for the other
 // before the title gets it, by the headset's clock: while no state comes, nobody knows whether the other one is down. One that was let go
-// meanwhile was meant alone: the title gets it then, in this reading at least and for as long as it was held.
+// meanwhile was meant alone: the title gets it then, in this reading at least and for as long as it was held. (After more than a second without
+// a state the controllers count as put down: what is held then is pressed anew, like every other button.)
 class MenuPresses {
 public:
 	// Two thumbs that mean "together" are taken to be up to 50 ms apart (assumed, not measured); a state of the headset and a reading of the
