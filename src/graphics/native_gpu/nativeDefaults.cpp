@@ -94,7 +94,7 @@ void ApplyNativeDefaults() {
 		return;
 	}
 	EndWithReason(kExitNativeStart, "This computer cannot run the game", "Kyty needs the PS5's chip: a BC-250, or a PS5 running Linux",
-	              "No such GPU was found (PCI 1002:13fe, 1002:13da, 1002:13fc).");
+	              "No such GPU was found.");
 }
 
 } // namespace Libs::Graphics::NativeGpu

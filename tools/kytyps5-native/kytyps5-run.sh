@@ -111,6 +111,7 @@ case ${1:-} in
 esac
 
 GAME=${1:?game folder}
+GAME_OPTIONS=("${@:2}") # (as started, for the report of a crash: end_details)
 KEEP_STEAM=0
 LAUNCHER=0
 LAUNCHER_ARGS=()
@@ -1391,39 +1392,182 @@ rm -f "$MARKER" "$VIDEO_FLAG" "$END_NOTICE"
 # (0), Restart game, a stop from outside (HUP, INT, TERM), a player who had already left from the Home menu, and exit 70
 # without a reason of Kyty's: that is a GPU that did not come free, and the screen needs the GPU.
 end_reason() { # <exit status> <1: the player left from the menu>
-	local text title='The game ended unexpectedly' note='Progress the game has not saved is lost.' log=' The log has the details.'
-	[ "${KYTYPS5_LOG:-1}" = 0 ] && log=' Logging is off for this game (KYTYPS5_LOG=0).'
+	local title='Your game ran into a problem and had to close.' face=crash text where refused
+	local note="Anything you hadn't saved is lost." again='Start again'
 	KYTYS_REASON=0
 	[ -s "$END_NOTICE" ] && { KYTYS_REASON=1; return 0; }
-	[ "$2" = 1 ] && return 0
-	case $1 in
-	0 | "$RESTART_STATUS" | 70 | 129 | 130 | 143) return 0 ;;
-	1 | 126 | 127) # Kyty refused the game's path or an option, or could not be run: no game has started
-		title='The game did not start' note=
-		if [ -e "$GAME" ]; then text="Kyty could not start it (status $1)"; else text='Its folder or file was not found. Is its drive connected?'; fi ;;
-	65) text='Kyty found an error it cannot go on from' ;; # (its assert's _Exit(321))
-	137) text='It was ended from outside, most often because the memory ran out' ;;
+	# (an end without a problem: the next crash is no "same as last time")
+	[ "$2" = 1 ] && { rm -f "$LAST_END"; return 0; }
+	[ "$1" = 0 ] && rm -f "$LAST_END"
+	case $1 in 0 | "$RESTART_STATUS" | 70 | 129 | 130 | 143) return 0 ;; esac
+	END_DETAILS=$(end_details "$1")
+	where=$(sed -n 's/^where=//p' <<< "$END_DETAILS")
+	refused=$(sed -n 's/^refused=//p' <<< "$END_DETAILS")
+	[ -e "$GAME" ] || refused="Not started (status $1)"
+	case $1${refused:+r} in
+	1r | 65r | 126* | 127*) # Kyty refused the game's path or an option, or could not be run: no game has started
+		if [ -e "$GAME" ]; then
+			title='The game did not start.' note='Check its settings in the Decky plugin.' again='Try again'
+			[[ $refused = *eboot.bin* ]] && note='Its files look incomplete. Copy the game again.'
+		else
+			title="Kyty can't find this game." face=missing note='Is its drive connected?' again='Try again'
+		fi
+		text=${refused:-Not started (status $1)} ;;
+	137*) text='Ended from outside (status 137)'
+		if [ "$(oom_kills)" -gt "$OOM_KILLS" ]; then
+			title='Memory ran out, so your game was closed.' face=memory
+			note='Lower the render resolution in the Decky plugin.'
+		else
+			title='Something outside the game closed it.'
+		fi ;;
+	65*) text=${where:-Kyty found an error it cannot go on from} ;; # (its assert's _Exit(321))
 	*) if [ "$1" -gt 128 ] && [ "$1" -lt 193 ]; then text="It crashed (SIG$(kill -l $(($1 - 128)) 2>/dev/null))"; else text="It ended with the error status $1"; fi ;;
 	esac
-	note+=$log
-	printf 'title=%s\nstate=ended\ntext=%s\nnote=%s\n' "$title" "$text" "${note# }" > "$END_NOTICE"
+	# The same end as the last one of this game: starting it again is not the whole advice any more.
+	# Only for a place that is known, with the same Kyty and the same version of the game.
+	where=${where:+$where, $(stat -c %Y.%s "$EMU" 2>/dev/null), $(sed -n 's/^game_version=//p' <<< "$END_DETAILS")}
+	[ -n "$where" ] && [ "$(cat "$LAST_END" 2>/dev/null)" = "$where" ] && note='Same as last time. Please send the report.'
+	printf '%s\n' "$where" > "$LAST_END"
+	printf 'title=%s\nstate=ended\ntext=%s\nnote=%s\nagain=%s\nface=%s\n' "$title" "$text" "$note" "$again" "$face" > "$END_NOTICE"
 }
-end_notice() {
+LAST_END=$SHARE/data/.last-end-$TITLE
+# How often the kernel's out-of-memory killer took a process of this unit.
+oom_kills() {
+	local n
+	n=$(sed -n 's/^oom_kill //p' "/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)/memory.events" 2>/dev/null)
+	echo "${n:-0}"
+}
+OOM_KILLS=$(oom_kills)
+RUN_FROM=$EPOCHSECONDS LOG_FROM=$(stat -c %s "$LOG" 2>/dev/null || echo 0) END_DETAILS=
+# What the screen and its QR code say beside the reason: the game's name and version, what the log says about the crash
+# (where=, for end_reason), the report's lines, and the switches this start was given by the player's own files and options, the
+# most special first (the title defaults are known from the build). No user name and no path of the home folder. The report is
+# written to the log as well, with all switches.
+end_details() { # <exit status>
+	PARAM=$PARAM python3 -I - "$1" "$TITLE" "$LOG" "$LOG_FROM" "$((EPOCHSECONDS - RUN_FROM))" "$CONFIG" \
+		"$([ "$KYTYS_REASON" = 1 ] && sed -n 's/^text=//p' "$END_NOTICE")" "${GAME_OPTIONS[@]}" <<'PY' 2>/dev/null
+import glob, json, os, re, signal, sys, time
+status, title, log, start, ran, config, reason = sys.argv[1:8]
+status, start, ran = int(status), int(start), int(ran)
+home, user = os.path.expanduser('~'), os.environ.get('USER') or os.path.basename(os.path.expanduser('~'))
+def clean(s, most=200): # (people publish the report: of a path only the last part stays, drives and folders carry names)
+    s = ''.join(c if c.isprintable() else ' ' for c in s)
+    s = re.sub(r'(?<![\w.])(?:~|' + re.escape(home) + r')?/(?=\S)(?:[^/]*/)+', '.../', s.replace(home + '/', '~/')).replace(home, '~')
+    if user: s = re.sub(r'(?i)(?<![a-z0-9])' + re.escape(user) + r'(?![a-z0-9])', '<user>', s)
+    return s.strip()[:most]
+def say(key, value):
+    if value: print(key + '=' + value)
+def signame(n):
+    try: return signal.Signals(n).name
+    except ValueError: return 'signal %d' % n
+name = version = ''
+try:
+    p = json.loads(os.environ.get('PARAM', ''))
+    version = clean(str(p.get('contentVersion') or ''), 12)
+    t = p.get('localizedParameters') or {}
+    name = clean(str((t.get(t.get('defaultLanguage')) or {}).get('titleName') or ''), 80)
+except (ValueError, AttributeError, TypeError): pass
+say('game', name); say('game_id', clean(title, 40)); say('game_version', version)
+# The last error block of this run, and the frames of the title's own code before it.
+text = ''
+try:
+    with open(log, 'rb') as f:
+        f.seek(max(start, os.path.getsize(log) - 4000000))
+        text = f.read().decode('utf-8', 'replace')
+except OSError: pass
+where = error = ''
+frames = []
+if status == 65:
+    # (Kyty's assert ends its text with a line break or not: " in <file>:<line>" follows on a line of its own or on the same)
+    m = list(re.finditer(r'^--- (?:Fatal )?Error ---\n(.{0,2000}?)\n? in (?:[^\s]*/)?([^/\s]+\.(?:cpp|inc|h):\d+)$', text, re.M | re.S))
+    if m:
+        error, place = clean(m[-1].group(1)), clean(m[-1].group(2), 60)
+        frames = re.findall(r'^  \[ *\d+\] [0-9a-f]+ (eboot\+0x[0-9a-f]+)$', text[max(0, m[-1].start() - 8000):m[-1].start()], re.M)[:4]
+        h = re.search(r'Unhandled host exception: type=\d+ code=(\d+) pc=0x0*([0-9a-f]+)(?: \((eboot\+0x[0-9a-f]+)\))?', error)
+        if h and re.search(r'^guest fatal assert', text[max(0, m[-1].start() - 12000):m[-1].start()], re.M):
+            where = 'The game stopped itself at ' + (h.group(3) or '0x' + h.group(2))
+        elif h: where = ('It crashed at %s (%s)' % (h.group(3), signame(int(h.group(1))))) if h.group(3) else 'It crashed outside its own code (%s)' % signame(int(h.group(1)))
+        elif error.startswith('Guest abort'): # (the title's own abort(): Kyty names the caller before)
+            a = re.findall(r'^Guest abort: called from 0x[0-9a-f]+ \((\S+?)(?:\.bin)?\+(0x[0-9a-f]+)\)', text, re.M)
+            where = 'The game stopped itself' + (' at %s+%s' % a[-1] if a else '')
+        elif re.match(r"Can't open \S*/eboot\.bin$", error): say('refused', error) # (no game has started)
+        else: where = 'Kyty stopped: ' + error
+        error += ' in ' + place
+# Refused before a game began: Kyty prints why, then how it is used.
+if status == 1:
+    m = list(re.finditer(r'^(.+)\n(?:Debug|Release), .*, ver = .*\n', text, re.M))
+    if m: say('refused', clean(m[-1].group(1), 160) or 'Kyty refused an option')
+    elif not text.strip() or os.environ.get('KYTYPS5_LOG') == '0':
+        if ran < 10: say('refused', 'Not started (status 1)')
+say('where', where)
+report = [', '.join(x for x in (name, title, version) if x)]
+how = signame(status - 128) + ', ' if 128 < status < 193 else ''
+report.append('Ended: %sstatus %d after %s' % (how, status, '%d h %02d min' % (ran // 3600, ran // 60 % 60) if ran >= 3600 else '%d min %02d s' % (ran // 60, ran % 60)))
+if reason: report.append('Reason: ' + clean(reason, 160))
+if status == 1 and m: report.append('Refused: ' + clean(m[-1].group(1), 160))
+if where and not where.startswith('Kyty stopped'): report.append(where)
+elif error: report.append('Error: ' + clean(error, 160))
+if frames: report.append('Called from: ' + ' '.join(x[6:] for x in frames))
+ids = ''
+for f in glob.glob('/sys/class/drm/card*/device/device'):
+    try: ids += open(f).read()
+    except OSError: pass
+report.append(('BC-250' if '0x13fe' in ids else 'PS5' if '0x13da' in ids or '0x13fc' in ids else 'Other GPU') + ', kernel ' + os.uname().release)
+report.append(time.strftime('%Y-%m-%d %H:%M'))
+flags, seen = [], set()
+def flag(key, value):
+    if key in seen or key == 'KYTYPS5_PIN' or not re.match(r'(KYTY|RADV|AMD|VK|HLX|MESA)', key) or re.search(r'USER_?NAME|TOKEN|PASS|SECRET', key): return
+    seen.add(key)
+    flags.append(re.sub(r'^KYTY_', '', key) + '=' + clean(value, 80))
+for a in sys.argv[8:]:
+    if a.startswith('--') and not a.startswith('--user-name'): flags.append('='.join(clean(x, 80) for x in a.split('=', 1)))
+for path in ('menu/' + title, 'env/' + title, 'env-default'):
+    try: lines = open(os.path.join(config, path), encoding='utf-8', errors='replace').read().splitlines()
+    except OSError: continue
+    for l in lines:
+        k, eq, v = l.split('#')[0].strip().partition('=')
+        if eq: flag(k, os.environ.get(k, v)) # (what this start really had)
+for l in report: say('report', l)
+for l in flags: say('flag', l)
+try:
+    with open(log, 'a', encoding='utf-8') as f:
+        f.write('== report\n' + ''.join('   ' + l + '\n' for l in report) + '   Flags (without KYTY_): ' + ' '.join(flags) + '\n')
+except OSError: pass
+PY
+}
+end_notice() { # <exit status>
 	[ -s "$END_NOTICE" ] || return 0
-	local log=$LOG
-	[ "${LOG#"$HOME"/}" = "$LOG" ] || log="~/${LOG#"$HOME"/}"
-	echo "where=$TITLE, log: $log" >> "$END_NOTICE"
+	[ -n "$END_DETAILS" ] || END_DETAILS=$(end_details "$1")
+	local log="Log: $LOG"
+	[ "${LOG#"$HOME"/}" = "$LOG" ] || log="Log: ~/${LOG#"$HOME"/}"
+	[ "${KYTYPS5_LOG:-1}" = 0 ] && log='Logging is off for this game (KYTYPS5_LOG=0)'
+	{
+		[ "$KYTYS_REASON" = 1 ] && case $1 in 70 | 71 | 72) echo face=gpu ;; *) echo face=crash ;; esac
+		[ "$KYTYS_REASON" = 1 ] && echo "again=$([ "$1" = 72 ] && echo Try || echo Start) again"
+		grep -v '^where=\|^refused=' <<< "$END_DETAILS"
+		grep -q '^game_id=' <<< "$END_DETAILS" || echo "game_id=$TITLE"
+		echo "log=$log"
+	} >> "$END_NOTICE"
 	echo "== $(date) $([ "$KYTYS_REASON" = 1 ] && echo 'ended by Kyty' || echo 'ended unexpectedly'): $(sed -n 's/^text=//p' "$END_NOTICE")" >> "$LOG"
 	if [ "$LAUNCHER" = 0 ]; then
 		touch "$VIDEO_FLAG"
 		front "$VIDEO_APPID"
-		# In the background with a wait, so a stop of this script is not held up by the screen (it closes when we end).
-		KYTY_GAMESCOPE_APPID=$VIDEO_APPID "$EMU" --progress-screen "$END_NOTICE" >> "$LOG" 2>&1 &
+		# In the background with a wait, so a stop of this script is not held up by the screen (it closes when we end). It
+		# stays 60 seconds, for a photo of its QR code. Circle: on to Steam. Cross (its status 10): the game starts again, as
+		# with Restart game (below).
+		SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_GAMESCOPE_APPID=$VIDEO_APPID "$EMU" --progress-screen "$END_NOTICE" >> "$LOG" 2>&1 &
 		local screen=$!
-		( sleep 20; kill -KILL $screen 2>/dev/null ) 9>&- & # (without the lock: its sleep outlives the kill below)
-		local guard=$!
-		wait $screen 2>/dev/null
-		kill $guard 2>/dev/null
+		# Not longer than 70: on a GPU that hangs the window never opens, and the process may not even take a kill. Steam comes
+		# back without it then.
+		local i=0
+		while kill -0 $screen 2>/dev/null && [ $i -lt 140 ]; do sleep 0.5; i=$((i + 1)); done
+		if [ $i -lt 140 ]; then
+			wait $screen 2>/dev/null
+			[ $? = 10 ] && EMU_STATUS=$RESTART_STATUS AGAIN=1
+		else
+			kill -KILL $screen 2>/dev/null
+			echo "== $(date) the end screen did not close (a hung GPU?): going on without it" >> "$LOG"
+		fi
 		rm -f "$VIDEO_FLAG"
 	fi
 	rm -f "$END_NOTICE"
@@ -1561,9 +1705,9 @@ EMU_STATUS=$?
 wait $WATCH
 [ $? = 10 ] || [ -e "$MARKER" ] && LEFT=1 || LEFT=0 # (the exit video's watcher saw the player leave)
 end_reason "$EMU_STATUS" "$LEFT"
-end_notice
+end_notice "$EMU_STATUS"
 keep_flips
-# Restart game from the Home menu (see the top): once more as started, unless 3 restarts happened in the last 60 s.
+# Restart game from the Home menu (see the top), or Cross on the screen above: once more as started, unless 3 restarts happened in the last 60 s.
 # KYTYPS5_RESTARTS holds their times (epoch seconds, the last 60 s only). Any other status (Exit game's 0, a crash, a
 # stop) ends the session as before.
 if [ "$EMU_STATUS" = "$RESTART_STATUS" ]; then
@@ -1573,11 +1717,12 @@ if [ "$EMU_STATUS" = "$RESTART_STATUS" ]; then
 		case $t in *[!0-9]* | '') continue ;; esac
 		[ $((now - t)) -lt 60 ] && recent+=("$t")
 	done
-	if [ ${#recent[@]} -ge 3 ]; then
+	# (Cross on the end screen is a person's press each time: neither refused nor counted)
+	if [ "${AGAIN:-0}" = 0 ] && [ ${#recent[@]} -ge 3 ]; then
 		echo "== $(date) restart not done: ${#recent[@]} restarts in the last 60 s already (a loop guard); the game stays closed" >> "$LOG"
 	else
-		recent+=("$now")
-		echo "== $(date) restart from the Home menu (exit $RESTART_STATUS): starting the game again (${#recent[@]} in the last 60 s)" >> "$LOG"
+		[ "${AGAIN:-0}" = 1 ] || recent+=("$now")
+		echo "== $(date) restart from the Home menu or the end screen (status $RESTART_STATUS): starting the game again (${#recent[@]} in the last 60 s)" >> "$LOG"
 		env=()
 		for e in "${START_ENV[@]}"; do
 			case $e in KYTYPS5_RESTARTS=*) ;; *) env+=("$e") ;; esac
@@ -1587,7 +1732,7 @@ if [ "$EMU_STATUS" = "$RESTART_STATUS" ]; then
 		cd "$START_DIR" 2>/dev/null || cd /
 		if [ -x "$0" ]; then
 			shopt -s execfail
-			exec env -i "${env[@]}" KYTYPS5_RESTARTS="${recent[*]}" "$0" "$@"
+			exec env -i "${env[@]}" KYTYPS5_RESTARTS="${recent[*]:-0}" "$0" "$@" # (never empty: it also marks a restart; 0 is long past)
 		fi
 		echo "== $(date) restart failed: $0 could not be started again" >> "$LOG"
 	fi

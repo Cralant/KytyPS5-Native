@@ -7253,8 +7253,8 @@ public:
 		std::thread([this, trigger, reset, refused, error] {
 			const double now = NowSecShadow();
 			if (refused) {
-				WriteEndNotice("The game was stopped", "Its GPU work could not be submitted (" + trigger + (error.empty() ? "" : ", " + error) + ")",
-				               "The log has the details.");
+				WriteEndNotice("Kyty had to close your game.", "Its GPU work could not be submitted (" + trigger + (error.empty() ? "" : ", " + error) + ")",
+				               "Anything you hadn't saved is lost.");
 			}
 			StopAndExit(trigger, now + 2.0, reset);
 		}).detach();
@@ -7378,7 +7378,7 @@ private:
 		}
 		VaJournal::WriteRingFile(trigger.c_str());
 		if (idle) { // (the reason's screen needs the GPU: not after a ring that did not come free)
-			WriteEndNotice("The game was stopped", "The GPU stopped working on the game (" + trigger + ")", "The log and gpu-fault.txt have the details.");
+			WriteEndNotice("The GPU stopped, so Kyty closed your game.", "GPU stopped (" + trigger + "); details in gpu-fault.txt", "Anything you hadn't saved is lost.");
 		}
 		WriteGpuFault(trigger, outcome);
 		std::fprintf(stderr, "native watch: %s: title's GPU work %s, exit %d\n", trigger.c_str(), outcome, m_watch_exit_code);
