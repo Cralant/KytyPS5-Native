@@ -1118,10 +1118,13 @@ struct HeadsetPlain {
 static std::mutex                                         g_headset_plain_mutex;
 static std::array<HeadsetPlain, VIDEO_OUT_BUFFER_NUM_MAX> g_headset_plains;
 
-// Behind the pixels: where each column and row of the eyes comes from in their textures (NativeEyePicture::map).
-static uint64_t HeadsetMapSize(const Hmd2::ReprojectionPicture& picture) {
+// Behind the pixels: where each column and row of the eyes comes from in their textures (NativeEyePicture::map), and the room for that.
+static uint64_t HeadsetMapRoom(const Hmd2::ReprojectionPicture& picture) {
 	const auto eye = HeadsetEyeSize(picture);
-	return picture.spread != nullptr ? sizeof(float) * (eye.width + eye.height) * picture.count : 0;
+	return sizeof(float) * (eye.width + eye.height) * picture.count;
+}
+static uint64_t HeadsetMapSize(const Hmd2::ReprojectionPicture& picture) {
+	return picture.spread != nullptr ? HeadsetMapRoom(picture) : 0;
 }
 
 // The bytes a picture's plain copy takes, without its map; 0 for a picture that cannot be shown.
@@ -1140,22 +1143,28 @@ static uint64_t HeadsetPixelsSize(const Hmd2::ReprojectionPicture& picture) {
 // Makes room for a picture of buffer `index`. On the title's thread, at registration and when it describes a flip: an
 // allocation waits for the title's other memory calls, and one of those (an unmap) can wait for the GPU thread, which
 // makes the copies. Not under g_headset_plain_mutex for the same reason. A copy only grows, and what it had is not given
-// back (the GPU may still use it): a title's first registration is as large as its eyes, so that is not expected.
+// back (the GPU may still use it, and nobody counts by whom). A title's first registration is as large as its eyes, so with
+// the room for the map from the start that is not expected; if it happens, by half at least, so that all a buffer has
+// outgrown stays below twice what it has.
 static void ReserveHeadsetPlain(int index, const Hmd2::ReprojectionPicture& picture) {
 	constexpr uint64_t align = 65536;
-	uint64_t           size  = HeadsetPixelsSize(picture) + HeadsetMapSize(picture);
+	uint64_t           size  = HeadsetPixelsSize(picture) + HeadsetMapRoom(picture);
 	if (picture.spread_from && picture.spread == nullptr) {
 		// Whether its tables can be used is only known at the flip: room for both sizes.
 		static const auto any    = std::make_shared<const Hmd2::SpreadTables>();
 		auto              spread = picture;
 		spread.spread            = any;
-		size                     = std::max(size, HeadsetPixelsSize(spread) + HeadsetMapSize(spread));
+		size                     = std::max(size, HeadsetPixelsSize(spread) + HeadsetMapRoom(spread));
 	}
 	auto& plain = g_headset_plains[static_cast<size_t>(index)];
 	{
 		std::lock_guard<std::mutex> lock(g_headset_plain_mutex);
 		if (plain.size >= size) {
 			return;
+		}
+		if (plain.size != 0) {
+			std::fprintf(stderr, "video out: headset picture: the plain copy of buffer %d grows, %llu MiB stay unused\n", index, static_cast<unsigned long long>(plain.size >> 20u));
+			size = std::max(size, plain.size + plain.size / 2);
 		}
 	}
 	const uint64_t base = LibKernel::Memory::AllocateRuntimeMemory(0, size + align, Common::VirtualMemory::Mode::ReadWrite, "headset_plain");
