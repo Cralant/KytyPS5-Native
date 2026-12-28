@@ -32,11 +32,12 @@ headset app, which shows them through OpenXR (SteamVR). Tried with one title, PP
 A title that supports VR then plays in the headset when one comes, else on the TV. **VR headset: Off**, on the title's page in
 the plugin or in Kyty's menu, Console, keeps it on the TV; the default is Automatic. Both switches count from the title's next
 start, but in the menu of a title that was started for a headset the row does it at once: Off unplugs the headset and
-its controllers, Automatic plugs them in again.
+its controllers, Automatic plugs them in again. With `--vr` in a launcher's own arguments an Off is for that run only.
 
 A title supports VR when its executable names the headset's library, `libSceHmd2`, among the modules it needs
 (`kyty_emulator --supports-vr <title>` says so). Any other runs as with KytyLink off. One with the library only in a module
-of its own is not found: it has the row in the menu, on Off, and Automatic there makes it look for a headset.
+of its own is not found: it has the row in the menu, on Off, and Automatic there makes it look for a headset. A title that
+goes on with a second executable keeps what the first had, an unplugged headset included.
 
 The menu's Console tab then says what the link does: "Ready", "Connected: ..." or "Not running", with the reason
 (the port is taken, or the library below is missing). In Controllers there are the stick dead zone and the triggers of the

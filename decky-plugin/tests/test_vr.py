@@ -34,6 +34,8 @@ class Vr(unittest.TestCase):
         main._games = lambda s=None: [{"title_id": TID, "name": "G", "path": self.game, "size": 1}]
         self.emulator = os.path.join(self.dir, "kyty_emulator")
         main._emulator = lambda: self.emulator
+        main._kyty = lambda: {"emulator": self.emulator, "dir": self.dir}
+        self.wrapper("--vr-auto")
         # Its answer is "yes" when the executable has the word headset in it (the overlay's first, as Kyty does).
         self.kyty("""[ $# = 2 ] && [ "$1" = --supports-vr ] || exit 1
 f="$2/../%s.overlay/eboot.bin"; [ -f "$f" ] || f="$2/eboot.bin"; [ -f "$f" ] || exit 1
@@ -56,6 +58,10 @@ grep -q headset "$f" && echo yes || echo no
         with open(self.emulator, "w") as f:
             f.write("#!/bin/sh\n" + text)
         os.chmod(self.emulator, 0o755)
+
+    def wrapper(self, text):
+        with open(os.path.join(self.dir, "kytyps5-run.sh"), "w") as f:
+            f.write(text)
 
     def asked(self):
         try:
@@ -207,6 +213,23 @@ grep -q headset "$f" && echo yes || echo no
         self.call(self.plugin.set_kytylink(True))
         g = self.call(self.plugin.get_game(TID))
         self.assertEqual((g["vr"], g["vr_title"], g["vr_link"]), ("automatic", True, True))
+
+    def test_an_older_kyty_is_said_and_not_asked(self):
+        """It cannot say which game supports VR: every game has the row then, greyed, but for those known to have none."""
+        self.eboot(b"headset")
+        self.wrapper("a run script of before")
+        g = self.call(self.plugin.get_game(TID))
+        self.assertEqual((g["vr_supported"], g["vr_title"]), (False, True))  # (a page asks for null only)
+        self.assertEqual(self.call(self.plugin.find_headset(TID)), {"ok": True, "uses": True})
+        self.assertEqual(self.asked(), 0)
+        self.assertNotIn("headset", main._load())
+        self.wrapper("--vr-auto")  # the update
+        g = self.call(self.plugin.get_game(TID))
+        self.assertEqual((g["vr_supported"], g["vr_title"]), (True, None))
+        self.eboot(b"")
+        self.call(self.plugin.find_headset(TID))
+        self.wrapper("a run script of before")
+        self.assertIs(self.call(self.plugin.get_game(TID))["vr_title"], False)
 
     def test_the_codec_is_looked_for_where_kyty_looks(self):
         program, copy, system = (os.path.join(self.dir, d) for d in ("program", "copy", "system"))

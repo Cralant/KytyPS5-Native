@@ -662,10 +662,14 @@ static thread_local uint64_t t_unresolved_stub_calls = 0;
 void (*g_reference_fault_hook)(uint64_t pc, uint64_t address) = nullptr;
 
 static std::atomic<bool> g_title_uses_headset {false};
-static std::atomic<bool> g_title_supports_vr {false};
+static std::atomic<int>  g_title_supports_vr {-1}; // (not known yet)
 
 bool TitleSupportsVr() {
-	return g_title_supports_vr.load(std::memory_order_relaxed);
+	return g_title_supports_vr.load(std::memory_order_relaxed) == 1;
+}
+
+void SetTitleSupportsVr(bool supports) {
+	g_title_supports_vr.store(supports ? 1 : 0, std::memory_order_relaxed);
 }
 
 bool TitleUsesHeadset() {
@@ -3005,7 +3009,8 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 	if (std::ranges::any_of(program->dynamic_info->import_modules, [](const ModuleId& m) { return IsHeadsetModule(m.name); })) {
 		g_title_uses_headset.store(true, std::memory_order_relaxed);
 		if (!elf->IsShared()) {
-			g_title_supports_vr.store(true, std::memory_order_relaxed);
+			int unknown = -1;
+			g_title_supports_vr.compare_exchange_strong(unknown, 1, std::memory_order_relaxed);
 		}
 	}
 	GetDynModules(elf, &program->dynamic_info->export_modules, program->dynamic_info->str_table,

@@ -257,6 +257,14 @@ TEST(TitleVr, TheExecutableDecides) {
 	load(ET_DYNAMIC, "libSceHmd2", "kyty_vr_module.prx");
 	EXPECT_TRUE(TitleUsesHeadset());
 	EXPECT_FALSE(TitleSupportsVr());
+	// A second executable of the title (in a process of its own, as with LoadExec): the first one has said it.
+	EXPECT_EXIT(
+	    {
+		    SetTitleSupportsVr(false);
+		    load(ET_DYNEXEC, "libSceHmd2", "kyty_vr_second.bin");
+		    _exit(TitleSupportsVr() ? 1 : 0);
+	    },
+	    testing::ExitedWithCode(0), "");
 	load(ET_DYNEXEC, "libSceHmd2", "kyty_vr_eboot.bin");
 	EXPECT_TRUE(TitleSupportsVr());
 }

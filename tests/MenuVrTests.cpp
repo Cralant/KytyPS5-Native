@@ -51,18 +51,34 @@ TEST(MenuVr, WithoutAChoiceATitleThatSupportsVrIsOnAutomatic) {
 		EXPECT_TRUE(MV::IsAutomatic(MV::Choice::Automatic, supports));
 		EXPECT_FALSE(MV::IsAutomatic(MV::Choice::Off, supports));
 	}
-	EXPECT_EQ(MV::Started(nullptr), MV::Choice::None);
-	EXPECT_EQ(MV::Started(""), MV::Choice::None);
-	EXPECT_EQ(MV::Started("off"), MV::Choice::Off);
-	EXPECT_EQ(MV::Started("automatic"), MV::Choice::Automatic);
+}
+
+// What the run script tells of a start, and what it leaves out.
+TEST(MenuVr, WhatAStartWasGiven) {
+	using enum MV::Choice;
+	const auto same = [](const MV::Start& s, MV::Choice setting, bool link, bool launcher) {
+		return s.setting == setting && s.link == link && s.launcher == launcher;
+	};
+	EXPECT_TRUE(same(MV::Started(false, nullptr, nullptr, nullptr), None, false, false)); // KytyLink off
+	EXPECT_TRUE(same(MV::Started(false, "", "", nullptr), None, false, false));
+	EXPECT_TRUE(same(MV::Started(false, "automatic", nullptr, nullptr), Automatic, false, false));
+	EXPECT_TRUE(same(MV::Started(false, "off", nullptr, nullptr), Off, true, false)); // KytyLink on
+	EXPECT_TRUE(same(MV::Started(false, nullptr, "1", nullptr), None, true, false));  // a title without VR
+	EXPECT_TRUE(same(MV::Started(true, nullptr, "1", nullptr), None, true, false));
+	EXPECT_TRUE(same(MV::Started(true, "automatic", "0", nullptr), Automatic, true, false));
+	// --vr in the launcher's arguments, or by hand
+	EXPECT_TRUE(same(MV::Started(true, nullptr, nullptr, nullptr), None, false, true));
+	EXPECT_TRUE(same(MV::Started(true, "automatic", nullptr, nullptr), Automatic, false, true));
+	EXPECT_TRUE(same(MV::Started(true, "off", nullptr, nullptr), Off, true, true));
+	EXPECT_TRUE(same(MV::Started(true, "automatic", "1", "1"), Automatic, true, true));
 }
 
 // What the row shows, and what Restart game counts.
 TEST(MenuVr, AStartWithoutVrWaitsForTheNext) {
 	using enum MV::Choice;
-	const auto look = [](MV::Choice chosen, MV::Choice started, bool supports) { return MV::Look(chosen, started, supports, false, true); };
+	const auto look = [](MV::Choice chosen, MV::Choice started, bool supports) { return MV::Look(chosen, {started, true, false, false}, supports, true); };
 	for (const auto [chosen, started, supports, automatic, waits]: {
-	         std::tuple {None, None, true, true, false}, // KytyLink is off
+	         std::tuple {None, None, true, true, false},
 	         std::tuple {Off, None, true, false, true},
 	         std::tuple {Automatic, None, true, true, false},
 	         std::tuple {Off, Off, true, false, false},
@@ -76,6 +92,10 @@ TEST(MenuVr, AStartWithoutVrWaitsForTheNext) {
 		const auto now = look(chosen, started, supports);
 		EXPECT_EQ(now.automatic, automatic) << static_cast<int>(chosen) << static_cast<int>(started) << supports;
 		EXPECT_EQ(now.waits, waits) << static_cast<int>(chosen) << static_cast<int>(started) << supports;
+		// With KytyLink off the next start is the same, whatever is chosen.
+		const auto off = MV::Look(chosen, {started, false, false, false}, supports, true);
+		EXPECT_EQ(off.automatic, automatic);
+		EXPECT_FALSE(off.waits);
 	}
 }
 
@@ -84,17 +104,23 @@ TEST(MenuVr, AStartWithVrShowsWhatIsPluggedIn) {
 	for (const auto started: {None, Automatic}) {
 		for (const bool plugged: {false, true}) {
 			for (const auto chosen: {None, Off, Automatic}) {
-				const auto now = MV::Look(chosen, started, true, true, plugged);
+				const auto now = MV::Look(chosen, {started, true, true, false}, true, plugged);
 				EXPECT_EQ(now.automatic, plugged);
 				// The row writes what it does: only a change in Decky, or a file that could not be written, waits.
 				EXPECT_EQ(now.waits, (chosen != Off) != plugged) << static_cast<int>(chosen) << plugged;
 			}
 		}
 	}
-	// --vr of the launcher with the setting on Off: it is there at the next start, too.
-	const auto theirs = MV::Look(Off, Off, true, true, true);
-	EXPECT_TRUE(theirs.automatic);
-	EXPECT_FALSE(theirs.waits);
+	// --vr in the launcher's arguments: it is there at the next start, too, whatever is chosen.
+	for (const auto started: {None, Off, Automatic}) {
+		for (const auto chosen: {None, Off, Automatic}) {
+			for (const bool plugged: {false, true}) {
+				const auto theirs = MV::Look(chosen, {started, true, true, true}, true, plugged);
+				EXPECT_EQ(theirs.automatic, plugged);
+				EXPECT_EQ(theirs.waits, !plugged);
+			}
+		}
+	}
 }
 
 TEST(MenuVr, AnotherWordIsNoChoice) {

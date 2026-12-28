@@ -2038,14 +2038,17 @@ def _supports_vr(path):
 
 def _vr_title(s, tid, path):
     """Whether the game has the VR headset setting: it was set once (here or in the Home menu, which also sees what
-    the game's other modules need), or it supports VR. None: not looked at yet."""
+    the game's other modules need), or it supports VR. None: not looked at yet. With an older Kyty, which cannot say it,
+    the row is there as well, greyed: it asks for a newer one."""
     if _vr_mode(tid):
         return True
     seen = s.get("headset")
     seen = seen.get(tid) if isinstance(seen, dict) else None
     key = _addon_key(path, tid)
     # (an entry that is not one of _vr_look's counts as none: the game is looked at again)
-    return bool(seen.get("uses")) if key and isinstance(seen, dict) and seen.get("key") == key else None
+    if key and isinstance(seen, dict) and seen.get("key") == key:
+        return bool(seen.get("uses"))
+    return None if _wrapper_has("--vr-auto") else True
 
 
 def _vr_look(tid, path):

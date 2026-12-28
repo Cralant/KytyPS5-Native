@@ -86,6 +86,8 @@ void               OpenXrSwitch(bool on);
 // The title has left the headset: an app shows nothing until the next picture.
 void               OpenXrShowNothing();
 [[nodiscard]] bool OpenXrSwitchedOn();
+// Set by LoadExec for the title's next program while the switch is off: it starts with the headset unplugged.
+inline constexpr const char* UnpluggedVariable = "KYTY_VR_UNPLUGGED";
 // Whether Kyty's menu and a title's dialogs can be seen and answered in the headset (KYTY_VR_OVERLAY=0: on the TV only).
 [[nodiscard]] bool OpenXrOverlayAllowed();
 

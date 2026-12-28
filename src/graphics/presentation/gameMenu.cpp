@@ -2042,8 +2042,12 @@ void CloseMenu() {
 	SetState({});
 }
 
+MenuVr::Start VrStart() {
+	return MenuVr::Started(Config::VrEnabled(), std::getenv("KYTY_VR_SETTING"), std::getenv("KYTY_VR_LINK"), std::getenv("KYTY_VR_LAUNCHER"));
+}
+
 MenuVr::State VrState(const std::filesystem::path& file) {
-	return MenuVr::Look(MenuVr::Read(file), MenuVr::Started(std::getenv("KYTY_VR_SETTING")), Loader::TitleSupportsVr(), Config::VrEnabled(), Vr::OpenXrSwitchedOn());
+	return MenuVr::Look(MenuVr::Read(file), VrStart(), Loader::TitleSupportsVr(), Vr::OpenXrSwitchedOn());
 }
 
 // Restart game's count (menu V2): choices made for the next start that differ from what this start began with. An empty
@@ -3314,7 +3318,7 @@ void V2VrHeadsetRow(V2Page& p) {
 		if (now.waits) v.desc += now.automatic ? " From the next start: Off." : " From the next start: Automatic.";
 	} else {
 		if (!now.waits) v.desc += " Applies at the next start.";
-		if (MenuVr::IsAutomatic(MenuVr::Started(std::getenv("KYTY_VR_SETTING")), Loader::TitleSupportsVr())) v.desc += " KytyLink is off.";
+		if (!VrStart().link) v.desc += " KytyLink is off.";
 	}
 	v.step     = [now, set](int d) { set(d > 0 ? true : d < 0 ? false : !now.automatic); };
 	v.activate = [now, set] { set(!now.automatic); };

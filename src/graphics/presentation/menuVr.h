@@ -44,10 +44,19 @@ enum class Choice { None, Off, Automatic }; // None: no file, or a word that is 
 	return FromWord(word.substr(0, word.find_first_of(" \t\r\n")));
 }
 
-// What this start was given: KYTY_VR_SETTING, the run script's. Not whether there is VR in it: with KytyLink off there is
-// none, and the arguments of a start from the launcher may have --vr whatever the setting says.
-[[nodiscard]] inline Choice Started(const char* vr_setting) {
-	return FromWord(vr_setting != nullptr ? vr_setting : "");
+// What this start was given, by the run script's variables and Config::VrEnabled.
+struct Start {
+	Choice setting;  // KYTY_VR_SETTING. None as well for Off with KytyLink off: such a start has nothing of VR in it.
+	bool   link;     // a link was meant to be opened, or would have been without the Off. Else KytyLink is off, and the setting does nothing.
+	bool   vr;       // it may have a headset
+	bool   launcher; // since the launcher's own arguments have --vr, whatever the setting says: the next one may, too
+};
+
+// vr_link: KYTY_VR_LINK. launcher: KYTY_VR_LAUNCHER, set where the rest does not tell it.
+[[nodiscard]] inline Start Started(bool vr, const char* vr_setting, const char* vr_link, const char* launcher) {
+	const auto setting = FromWord(vr_setting != nullptr ? vr_setting : "");
+	const bool link    = setting == Choice::Off || (vr_link != nullptr && vr_link[0] != '\0');
+	return {setting, link, vr, vr && (launcher != nullptr || !link || setting == Choice::Off)};
 }
 
 struct State {
@@ -56,11 +65,10 @@ struct State {
 };
 
 // `chosen` is read anew each time: the Decky plugin may have changed it since the start. plugged_in: OpenXrSwitchedOn.
-[[nodiscard]] inline State Look(Choice chosen, Choice started, bool supports_vr, bool vr_start, bool plugged_in) {
+[[nodiscard]] inline State Look(Choice chosen, const Start& start, bool supports_vr, bool plugged_in) {
 	const bool next = IsAutomatic(chosen, supports_vr);
-	const bool was  = IsAutomatic(started, supports_vr);
-	if (!vr_start) return {next, next != was};
-	return {plugged_in, was && next != plugged_in}; // (else the launcher's --vr brought it, and does again)
+	if (!start.vr) return {next, start.link && next != IsAutomatic(start.setting, supports_vr)};
+	return {plugged_in, (next || start.launcher) != plugged_in};
 }
 
 // False on failure.

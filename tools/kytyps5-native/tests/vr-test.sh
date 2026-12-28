@@ -1,8 +1,8 @@
 #!/bin/bash
 # kytyps5-run.sh: the game's VR headset setting (~/.config/KytyPS5-Native/vr/<title id>, automatic or off; on is read as
 # automatic) and KytyLink (~/.config/KytyPS5-Native/kytylink, on or off). Runs the real script with a fake kyty_emulator
-# that keeps its arguments, KYTY_VR_LINK and KYTY_VR_SETTING. Checks: KytyLink off (nothing passed), off (nothing but the
-# menu's mark, with KytyLink on too), no file with KytyLink on (--vr-auto and the link: Kyty looks whether the game supports
+# that keeps its arguments and its environment's KYTY_VR_*. Checks: KytyLink off (nothing passed), off (nothing but the
+# menu's mark, with KytyLink on; nothing at all with it off), no file with KytyLink on (--vr-auto and the link: Kyty looks whether the game supports
 # VR), automatic (--vr, the link and the mark), --vr in the launcher's arguments with off, a link of the env file's own, a
 # word that is neither, another game's file, a start from the launcher, off and automatic chosen and Restart game.
 # Usage: bash tools/kytyps5-native/tests/vr-test.sh [kytyps5-run.sh]   (default: the one beside tests/)
@@ -17,6 +17,8 @@ check() { # <name> <shell condition>
 }
 vr() { [ "$(grep -cx -- --vr "$T/emu-args")" = "$1" ] && [ "$(grep -cx -- --vr-auto "$T/emu-args")" = "${2:-0}" ]; } # <--vr> [<--vr-auto>]
 link() { [ "$(cat "$T/emu-link" 2> /dev/null)" = "$1" ]; } # ("unset": not in the environment)
+launcher() { [ "$(cat "$T/emu-launcher" 2> /dev/null)" = "$1" ]; } # KYTY_VR_LAUNCHER, the same
+nothing() { ! grep -q "KYTY_VR" "$T/emu-env"; } # no word of VR in the environment
 marked() { [ "$(cat "$T/emu-setting" 2> /dev/null)" = "$1" ]; } # KYTY_VR_SETTING, the same
 logged() { grep -rhq "$1" "$T/out" "$T/share" 2> /dev/null; }
 
@@ -28,7 +30,7 @@ setup() {
 	cp -p "$SRC" "$T/bin/kytyps5-run.sh"
 	printf '{"titleId": "%s", "contentVersion": "01.000.000"}\n' "$ID" > "$T/game/sce_sys/param.json"
 	printf 'EBOOT' > "$T/game/eboot.bin"
-	printf '#!/bin/bash\n[ "${1:-}" = --zar-cat ] && exit 1\nfor a; do [ "$a" = --game ] && printf "%%s\\n" "$@" > %q && echo "${KYTY_VR_LINK-unset}" > %q && echo "${KYTY_VR_SETTING-unset}" > %q; done\nexit 0\n' "$T/emu-args" "$T/emu-link" "$T/emu-setting" > "$T/bin/kyty_emulator"
+	printf '#!/bin/bash\n[ "${1:-}" = --zar-cat ] && exit 1\nfor a; do [ "$a" = --game ] && printf "%%s\\n" "$@" > %q && echo "${KYTY_VR_LINK-unset}" > %q && echo "${KYTY_VR_SETTING-unset}" > %q && echo "${KYTY_VR_LAUNCHER-unset}" > %q && env > %q; done\nexit 0\n' "$T/emu-args" "$T/emu-link" "$T/emu-setting" "$T/emu-launcher" "$T/emu-env" > "$T/bin/kyty_emulator"
 	printf '#!/bin/sh\ncase "$*" in *show*) echo 0 ;; esac\nexit 0\n' > "$T/stub/systemctl"
 	printf '#!/bin/sh\nexit 0\n' > "$T/stub/systemd-run"
 	printf '#!/bin/sh\necho "GAMESCOPE_DISPLAY_HDR_ENABLED(CARDINAL) = 0"\n' > "$T/stub/xprop"
@@ -44,7 +46,7 @@ run() { # [launch options...]
 echo "== no file, KytyLink off: nothing of it"
 setup; rm "$C/kytylink"; run
 check "started" '[ -s "$T/emu-args" ]'
-check "no --vr, no link, no mark" 'vr 0 && link unset && marked unset'
+check "no --vr, no link, no mark" 'vr 0 && nothing'
 check "nothing logged" '! logged "VR headset"'
 cp "$T/emu-args" /tmp/kyty-vr-test-args.$$; sed -i "s#$T#T#g" /tmp/kyty-vr-test-args.$$
 rm -rf "$T"
@@ -65,12 +67,11 @@ setup; run --launcher -- --game "$T/game"
 check "from the launcher, too" 'vr 0 1 && link 1'
 rm -rf "$T"
 
-for word in off automatic; do
-	echo "== $word, KytyLink off"
-	setup; rm "$C/kytylink"; printf '%s\n' $word > "$C/vr/$ID"; run
-	check "no --vr, no link" 'vr 0 && link unset && marked $word'
-	rm -rf "$T"
-done
+echo "== off, KytyLink off: nothing of it"
+setup; rm "$C/kytylink"; printf 'off\n' > "$C/vr/$ID"; run
+check "no --vr, no link, no mark" 'vr 0 && nothing'
+check "nothing logged" '! logged "VR headset"'
+rm -rf "$T"
 
 for word in automatic on; do
 	echo "== $word"
@@ -92,7 +93,18 @@ done
 
 echo "== off, with --vr in the launcher's arguments"
 setup; printf 'off\n' > "$C/vr/$ID"; run --launcher -- --game "$T/game" --vr
-check "theirs, and no link" 'vr 1 && link unset && marked off'
+check "theirs, and no link" 'vr 1 && link unset && marked off && launcher 1'
+rm "$C/kytylink"; run --launcher -- --game "$T/game" --vr
+check "KytyLink off: theirs alone" 'vr 1 && nothing'
+rm -rf "$T"
+
+echo "== --vr in the launcher's arguments, KytyLink on"
+setup; run --launcher -- --game "$T/game" --vr
+check "no file: said to the menu" 'vr 1 1 && link 1 && marked unset && launcher 1'
+printf 'automatic\n' > "$C/vr/$ID"; run --launcher -- --game "$T/game" --vr
+check "automatic: said to the menu" 'vr 2 && link 1 && marked automatic && launcher 1'
+run --launcher -- --game "$T/game"
+check "without theirs" 'vr 1 && launcher unset'
 rm -rf "$T"
 
 for change in "automatic off" "none off" "off automatic"; do

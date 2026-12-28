@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <magic_enum.hpp>
 
@@ -276,7 +277,7 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 		} else if (arg == "--guest-exec") {
-			options.elf = Common::PathFromUtf8(Common::FixFilenameSlash(value));
+			options.title_elf = std::exchange(options.elf, Common::PathFromUtf8(Common::FixFilenameSlash(value)));
 			options.config.guest_arguments.assign(argv + i + 1, argv + argc);
 			break;
 		} else if (arg == "--game-patch") {

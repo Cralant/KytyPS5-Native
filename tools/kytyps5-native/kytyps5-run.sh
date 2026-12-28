@@ -1695,19 +1695,21 @@ oom_adj() {
 			;;
 		esac
 	fi
-	[ -z "$vr_word" ] || export KYTY_VR_SETTING=$vr_word # (for the menu: what this start was given)
-	if [ "$vr_word" != off ]; then
-		if [ -z "${KYTY_VR_LINK:-}" ] && [ -f "$CONFIG/kytylink" ] && [ "$(head -1 "$CONFIG/kytylink" | tr -d '[:space:]')" = on ]; then
-			export KYTY_VR_LINK=1
-		fi
-		if [ -z "${KYTY_VR_LINK:-}" ]; then
-			[ -z "$vr_word" ] || echo "VR headset automatic, but KytyLink is off: on the TV"
-		elif [ -z "$vr_word" ]; then
-			EXTRA_ARGS+=(--vr-auto)
-		else
+	if [ -n "${KYTY_VR_LINK:-}" ] || { [ -f "$CONFIG/kytylink" ] && [ "$(head -1 "$CONFIG/kytylink" | tr -d '[:space:]')" = on ]; }; then
+		[ -z "$vr_word" ] || export KYTY_VR_SETTING=$vr_word # (for the menu: what this start was given)
+		for a in "${LAUNCHER_ARGS[@]}"; do [ "$a" = --vr ] && export KYTY_VR_LAUNCHER=1; done # (the same: Off does not last)
+		[ "$vr_word" = off ] || [ -n "${KYTY_VR_LINK:-}" ] || export KYTY_VR_LINK=1
+		case $vr_word in
+		off) ;;
+		automatic)
 			EXTRA_ARGS+=(--vr)
 			echo "VR headset automatic (from $CONFIG/vr/$TITLE, KYTY_VR_LINK=$KYTY_VR_LINK)"
-		fi
+			;;
+		*) EXTRA_ARGS+=(--vr-auto) ;;
+		esac
+	elif [ "$vr_word" = automatic ]; then
+		export KYTY_VR_SETTING=automatic
+		echo "VR headset automatic, but KytyLink is off: on the TV"
 	fi
 	if [ "${KYTYPS5_LOG:-1}" = 0 ]; then
 		EXTRA_ARGS+=(--printf-direction Silent)
