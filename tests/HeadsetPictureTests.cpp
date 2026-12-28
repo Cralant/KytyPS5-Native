@@ -292,7 +292,19 @@ void Spread() {
 	why            = nullptr;
 	layer.foveated = 0;
 	CHECK(!FindSpreadTables(layer, &why) && why == nullptr);
-	layer.foveated                 = 1;
+	layer.foveated = 1;
+	// As long as the link carries them, and as long for one eye as for the other.
+	const auto wide = [&](size_t left, size_t right) {
+		auto l = layer;
+		put(base, left, l.spread[0].textures[0]);
+		put(base, right, l.spread[1].textures[0]);
+		why              = nullptr;
+		const auto found = FindSpreadTables(l, &why);
+		CHECK(found.has_value() == (why == nullptr));
+		return found.has_value();
+	};
+	CHECK(wide(4096, 4096) && !wide(4097, 4097) && !wide(16384, 16384) && !wide(2400, 2396));
+	why                            = nullptr;
 	layer.spread[1].textures[0][1] = 0; // another format
 	CHECK(!FindSpreadTables(layer, &why) && why != nullptr);
 	// Another size: the same places, within a pixel's worth.

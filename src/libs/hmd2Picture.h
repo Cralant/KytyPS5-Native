@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/shader/shaderBindings.h"
 
+#include "graphics/presentation/headsetLink.h"
 #include "graphics/presentation/vrInput.h"
 
 #include <algorithm>
@@ -179,7 +180,7 @@ inline void ResampleSpreadTable(std::span<const float> table, std::span<float> o
 }
 
 // The tables of a VR3D layer, found but not read: the GPU writes them while it draws the picture. Nothing without
-// foveation, and, with the reason, for tables of a form that is not known.
+// foveation, and, with the reason, for tables of a form that is not known or that the link cannot carry (the app would hang up).
 [[nodiscard]] inline std::optional<SpreadSource> FindSpreadTables(const SceHmd2ReprojectionSettingVr3d& layer, const char** why) {
 	if (layer.head.layerType != REPROJECTION_LAYER_TYPE_VR3D || layer.foveated != 1) {
 		return std::nullopt;
@@ -195,6 +196,10 @@ inline void ResampleSpreadTable(std::span<const float> table, std::span<float> o
 				return std::nullopt;
 			}
 			source.at[eye][way] = {reinterpret_cast<const float*>(t.Base40()), t.Width5() + 1u};
+			if (source.at[eye][way].size() > Vr::Link::MAX_EYE_SIZE || source.at[eye][way].size() != source.at[0][way].size()) {
+				*why = "foveation tables longer than 4096, or of two lengths: the picture stays as it was drawn";
+				return std::nullopt;
+			}
 		}
 	}
 	return source;

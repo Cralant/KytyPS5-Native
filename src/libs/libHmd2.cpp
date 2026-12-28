@@ -27,7 +27,9 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 
@@ -438,10 +440,12 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParam(int32_t index, int64_t fli
 	return option != nullptr ? ERROR_PARAMETER_INVALID : OK;
 }
 
-// What cannot be shown is said, at most 8 times a run.
+// What cannot be shown is said, each reason once a run.
 static void SayNotShown(const char* where, const char* why) {
-	static std::atomic<uint32_t> said {0};
-	if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+	static std::mutex                 mutex;
+	static std::set<std::string_view> said; // (all of them are literals)
+	std::scoped_lock                  lock {mutex};
+	if (said.insert(why).second) {
 		Log::WriteToConsoleAndLog(fmt::format("Hmd2: {}: not shown: {}\n", where, why));
 	}
 }
