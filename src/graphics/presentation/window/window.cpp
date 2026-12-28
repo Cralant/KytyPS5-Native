@@ -498,8 +498,8 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 // sticks centred, triggers released, no touch: ResetInputState, as the system overlay does; no rotation) while the menu
 // holds the pads. Closed: the sticks and triggers as they are now, so a stick released while the menu was open does not
 // stay pushed in the game. Buttons held across the close are not pressed for the game; their releases reach it as before.
+// (The headset's controllers: SetState of gameMenu.cpp.)
 static void SyncPadsForMenu(bool opened, double time_s) {
-	Controller::HoldHeadsetPads(1u, opened);
 	if (opened) {
 		Controller::ResetInputState();
 	}
@@ -591,6 +591,10 @@ void WindowContext::ProcessEvent(double time_s) {
 	}
 	if (ProcessSystemOverlayInput(*event)) {
 		return;
+	}
+	if ((event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_UP || event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION) &&
+	    static_cast<int>(event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION ? event->gaxis.which : event->gbutton.which) == Controller::HEADSET_PAD_ID) {
+		return; // (the title reads the headset's controllers itself)
 	}
 	if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {
 		ProcessWindowEvent(event->window);

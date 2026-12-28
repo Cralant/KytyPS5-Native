@@ -12,12 +12,13 @@
 namespace Libs::Vr::Link {
 
 inline constexpr uint32_t MAGIC        = 0x4c56594bu; // "KYVL"
-inline constexpr uint16_t VERSION      = 7;
+inline constexpr uint16_t VERSION      = 8;
 inline constexpr uint32_t MAX_MESSAGE  = 32u * 1024u * 1024u;
 inline constexpr uint32_t MAX_EYE_SIZE = 4096; // of a texture for one eye, and of its tables
+inline constexpr uint32_t MAX_OVERLAY_SIZE = 4096; // of the emulator's menu, either way
 inline constexpr uint16_t DEFAULT_PORT = 5290;
 
-enum class Kind : uint16_t { Hello = 1, State = 2, Picture = 3, Received = 4, Vibrate = 5, Sound = 6 };
+enum class Kind : uint16_t { Hello = 1, State = 2, Picture = 3, Received = 4, Vibrate = 5, Sound = 6, Overlay = 7 };
 
 struct Header {
 	uint32_t magic   = MAGIC;
@@ -50,10 +51,11 @@ enum HandButton : uint32_t {
 struct Hand {
 	uint32_t connected = 0;
 	uint32_t buttons   = 0;
+	uint32_t has       = 0; // the buttons this controller has at all, pressed or not
 	Pose     pose; // from the seat, as the head
 	float    trigger = 0.0f, squeeze = 0.0f, stick_x = 0.0f, stick_y = 0.0f;
 };
-static_assert(sizeof(Hand) == 56);
+static_assert(sizeof(Hand) == 60);
 
 // Emulator to app, at each change and at least twice a second: how strongly the controllers shake from now on, 0 to 1, and how fast (0: as the
 // controller likes), until the next one.
@@ -92,7 +94,7 @@ struct State {
 	uint32_t worn = 0;                        // whether the headset is on the player's head
 	Hand     hands[2];                        // left, right
 };
-static_assert(sizeof(State) == 224);
+static_assert(sizeof(State) == 232);
 
 // App to emulator, as soon as a Picture is there: its number.
 struct Received {
@@ -121,6 +123,23 @@ struct Picture {
 	uint32_t rows        = 0;
 };
 static_assert(sizeof(Picture) == 104);
+
+// Emulator to app: the emulator's own menu, messages, a title's dialogs and keyboard: a picture with transparency that the
+// app hangs in the room in front of the title's. 8 bits each of red, green, blue and alpha, display-encoded, the colour
+// already multiplied by alpha. Only what changed is sent; the app keeps the rest. The coded bytes of that part follow
+// (overlayCode.h).
+struct Overlay {
+	uint64_t number      = 0;
+	uint32_t width       = 0; // of the whole; 0: nothing to show, take it away
+	uint32_t height      = 0;
+	uint32_t x           = 0; // what changed; the first one after nothing or after a new size is the whole
+	uint32_t y           = 0;
+	uint32_t part_width  = 0;
+	uint32_t part_height = 0;
+	uint32_t wants_input = 0; // 1: a menu or dialog is open that takes the controllers; 0: only a message
+	uint32_t reserved    = 0;
+};
+static_assert(sizeof(Overlay) == 40);
 
 } // namespace Libs::Vr::Link
 

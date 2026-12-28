@@ -347,7 +347,18 @@ public:
 		return SendParts(parts, 3);
 	}
 
-	// One whole message: pictures and sound are sent from threads of their own.
+	bool SendOverlay(const Overlay& overlay, std::span<const uint8_t> code) override {
+		if (sizeof(overlay) + code.size() > MAX_MESSAGE) {
+			return false;
+		}
+		Header header;
+		header.kind = Kind::Overlay;
+		header.size = static_cast<uint32_t>(sizeof(overlay) + code.size());
+		iovec parts[3] {{&header, sizeof(header)}, {const_cast<Overlay*>(&overlay), sizeof(overlay)}, {const_cast<uint8_t*>(code.data()), code.size()}};
+		return SendParts(parts, code.empty() ? 2 : 3);
+	}
+
+	// One whole message: pictures, sound and the menu are sent from threads of their own.
 	bool SendParts(iovec* parts, size_t count) {
 		std::lock_guard lock(m_sending);
 		msghdr          message {};

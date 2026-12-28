@@ -43,6 +43,8 @@ public:
 	virtual bool SendVibrate(const Vibrate& v) = 0;
 	// Stereo samples. From any thread; may wait for a picture that is on its way out.
 	virtual bool SendSound(uint32_t rate, std::span<const int16_t> stereo) = 0;
+	// A part of the emulator's menu, coded (overlayCode.h); without bytes: that there is nothing to show.
+	virtual bool SendOverlay(const Overlay& overlay, std::span<const uint8_t> code) = 0;
 	// Ends the connection; Listen and Send return.
 	virtual void Hang() = 0;
 	// Frees the images. Before the device goes.

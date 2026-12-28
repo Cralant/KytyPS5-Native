@@ -8,7 +8,11 @@
 #include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/presentation/headsetLayout.h"
+#include "graphics/presentation/headsetLenses.h"
 #include "graphics/presentation/headsetLinkHost.h"
+#include "graphics/presentation/headsetMenuPad.h"
+#include "graphics/presentation/headsetOverlay.h"
+#include "graphics/presentation/headsetShake.h"
 #include "graphics/presentation/vrInput.h"
 #include "libs/audioHeadphones.h"
 #include "libs/controller.h"
@@ -18,6 +22,7 @@
 #include "libs/padPorts.h"
 
 #define XR_USE_GRAPHICS_API_VULKAN
+#include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -133,14 +138,10 @@ struct State {
 	uint64_t          state = 0; // The link's State::sequence of `head`.
 	uint64_t          state_ms = 0; // When the link's last State came (NowMs).
 	bool              worn  = false; // The link: as the app says.
-	struct {
-		float    motors[2] {};
-		uint64_t motors_until[2] {}; // ms; a pad's rumble ends by itself too when a title never ends it
-		HandTouch sound[2];
-		uint64_t sound_until = 0; // ms
-	} shake;
-	// GPU thread: the reading the next picture was drawn for (OpenXrPictureHead).
+	HeadsetShake      shake;
+	// GPU thread: the reading and the field of view the next picture was drawn for (OpenXrPictureHead).
 	std::optional<HeadReading>                picture_head;
+	std::optional<FieldOfView>                picture_drawn;
 	std::shared_ptr<const Hmd2::SpreadTables> picture_tables;
 
 	// With KYTY_VR_LINK the headset is on another machine and `thread` is LinkMain; `running` holds while an app is there.
@@ -150,6 +151,13 @@ struct State {
 	std::condition_variable     queued; // a new `latest` or `wanted`, under `mutex`
 	bool                        blank = false; // tell the app to show nothing, under `mutex`
 	vk::Extent2D                wanted; // the size the title's pictures need, when the images are too small
+
+	// Kyty's menu in that headset.
+	std::atomic_bool                overlay_open {false}; // there is an `overlay`
+	std::mutex                      overlay_mutex;
+	std::shared_ptr<HeadsetOverlay> overlay; // while an app is there
+	std::mutex                      menu_mutex;
+	HeadsetMenuPad                  menu_pad;
 };
 
 State g;
@@ -744,6 +752,7 @@ void GotState(const Link::State& s) {
 		c.stick_y     = h.stick_y;
 		c.stick_click = (h.buttons & Link::HAND_STICK) != 0;
 		c.buttons     = h.buttons;
+		c.has         = h.has;
 	}
 	// A Sense controller has Square and Triangle on the left, Cross and Circle on the right, Options on the right.
 	g.input[0].primary   = down(Link::HAND_X | Link::HAND_LEFT);
@@ -755,20 +764,56 @@ void GotState(const Link::State& s) {
 	(void)CombineEyes(left, right, o.eye_offset_m * 2.0f, g.optics);
 }
 
-// How the controllers shake now, in steps, so that nearby values are not sent.
-Link::Vibrate Shake() {
-	const float     strength = Controller::GetSettingScale(Controller::Setting::VibrationIntensity); // (the sound has it in it already)
-	std::lock_guard lock(g.input_mutex);
-	const auto&     k     = g.shake;
-	const uint64_t  now   = NowMs();
-	Link::Vibrate   v;
-	for (int i = 0; i < 2 && HeadsetTalksLocked(); i++) {
-		const float motor = now < k.motors_until[i] ? std::clamp(k.motors[i] * strength, 0.0f, 1.0f) : 0.0f;
-		const float sound = now < k.sound_until ? k.sound[i].strength : 0.0f;
-		(i == 0 ? v.left : v.right)       = std::round(std::max(motor, sound) * 32.0f) / 32.0f;
-		(i == 0 ? v.left_hz : v.right_hz) = std::round((sound >= motor ? k.sound[i].hz : i == 0 ? 65.0f : 180.0f) / 4.0f) * 4.0f; // (a pad's large motor is slow, its small one fast)
+// KYTY_VR_OVERLAY=0: Kyty's menu stays on the TV, and with the pads of this machine.
+bool OverlayAllowed() {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_VR_OVERLAY");
+		return e == nullptr || std::strcmp(e, "0") != 0;
+	}();
+	return on;
+}
+
+// The headset's controllers in Kyty's menu and dialogs: as the events of a pad of their own (window.cpp keeps them from the
+// title, which reads the controllers itself). At each State, and while none comes, so that nothing stays pressed.
+void FeedMenu() {
+	if (!OverlayAllowed()) {
+		return;
 	}
-	return v;
+	const auto which = static_cast<SDL_JoystickID>(Controller::HEADSET_PAD_ID);
+	const auto press = [which](HeadsetMenuPad::Button button, bool down) {
+		static constexpr SDL_GamepadButton BUTTONS[HeadsetMenuPad::BUTTON_COUNT] = {
+		    SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH,
+		    SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
+		    SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT};
+		SDL_Event event {};
+		event.type           = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+		event.gbutton.which  = which;
+		event.gbutton.button = static_cast<Uint8>(BUTTONS[button]);
+		event.gbutton.down   = down;
+		SDL_PushEvent(&event);
+	};
+	const auto stick = [which](float x, float y) {
+		for (const auto& [axis, value]: {std::pair {SDL_GAMEPAD_AXIS_RIGHTX, x}, std::pair {SDL_GAMEPAD_AXIS_RIGHTY, -y}}) { // (a pad's counts downwards)
+			SDL_Event event {};
+			event.type        = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+			event.gaxis.which = which;
+			event.gaxis.axis  = static_cast<Uint8>(axis);
+			event.gaxis.value = static_cast<Sint16>(std::clamp(value, -1.0f, 1.0f) * 32767.0f);
+			SDL_PushEvent(&event);
+		}
+	};
+	std::lock_guard lock(g.menu_mutex); // (also around the reading: two threads come here, and the later one has to be the newer)
+	const bool      on = OpenXrSwitchedOn();
+	g.menu_pad.Step(on ? OpenXrGetController(0) : VrControllerInput {}, on ? OpenXrGetController(1) : VrControllerInput {}, Controller::HeadsetPadsHeld(), press, stick);
+}
+
+// How the controllers shake now.
+Link::Vibrate Shake() {
+	const float strength = Controller::GetSettingScale(Controller::Setting::VibrationIntensity);
+	// (a title that opened Sense controllers has no pad of this machine in their place)
+	const bool      theirs = Controller::PadVrPortsOpen() || Controller::HeadsetPadsInUse();
+	std::lock_guard lock(g.input_mutex);
+	return g.shake.Now(theirs && g.worn && HeadsetTalksLocked(), strength, NowMs());
 }
 
 // Images large enough for what the title shows. Commands recorded before may still write the ones there.
@@ -939,7 +984,10 @@ void LinkMain() {
 		std::atomic_bool there {true};
 		bool             pause = false;
 		std::thread      listener([&] {
-            g.link->Listen(GotState);
+            g.link->Listen([](const Link::State& s) {
+                GotState(s);
+                FeedMenu();
+            });
             there = false;
         });
 		std::optional<SoundSender> sound;
@@ -949,6 +997,11 @@ void LinkMain() {
 		uint64_t      sent = 0, number = 0;
 		std::optional<ShakeSender> shake;
 		shake.emplace();
+		if (OverlayAllowed()) {
+			std::lock_guard lock(g.overlay_mutex);
+			g.overlay      = std::make_shared<HeadsetOverlay>(*g.graphics, *g.link);
+			g.overlay_open = true;
+		}
 		float    sum = 0.0f, most = 0.0f;
 		while (there && g.link_open) {
 			bool too_small = false;
@@ -971,6 +1024,7 @@ void LinkMain() {
 				KeepLenses();
 			}
 			ShakeSender::Look();
+			FeedMenu();
 			const bool ready = g.link->WaitReceived(number);
 			bool       blank = false;
 			if (ready) {
@@ -1022,6 +1076,14 @@ void LinkMain() {
 			}
 		}
 		g.link->Hang();
+		if (const auto overlay = [] {
+			    std::lock_guard lock(g.overlay_mutex);
+			    g.overlay_open = false;
+			    return std::exchange(g.overlay, nullptr);
+		    }();
+		    overlay != nullptr) {
+			overlay->Stop();
+		}
 		sound.reset();
 		shake.reset();
 		listener.join();
@@ -1034,7 +1096,9 @@ void LinkMain() {
 			Controller::g_headset_vibration_port.store(false, std::memory_order_relaxed);
 			g.head    = {};
 			g.gaze    = {};
+			g.shake   = {}; // (an app that comes back must not shake with what the title set before)
 		}
+		FeedMenu(); // (lets go of everything)
 		Log::WriteToConsoleAndLog(fmt::format("headset link: the app is gone after {} pictures\n", number));
 		for (int i = 0; i < 50 && pause && g.link_open; i++) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1260,23 +1324,25 @@ HeadReading OpenXrReadHead() {
 	return reading;
 }
 
-void OpenXrPictureHead(const std::optional<HeadReading>& head, std::shared_ptr<const Hmd2::SpreadTables> tables) {
+void OpenXrPictureHead(const std::optional<HeadReading>& head, const std::optional<FieldOfView>& drawn, std::shared_ptr<const Hmd2::SpreadTables> tables) {
 	g.picture_head   = head;
+	g.picture_drawn  = drawn;
 	g.picture_tables = std::move(tables);
+}
+
+bool OpenXrVibrates() {
+	return g.link != nullptr;
 }
 
 void OpenXrVibrateHand(int hand, float strength) {
 	std::lock_guard lock(g.input_mutex);
-	g.shake.motors[hand]       = strength;
-	g.shake.motors_until[hand] = NowMs() + 65500; // (RUMBLE_DURATION_MS of controller.cpp)
+	g.shake.Motor(hand, strength, NowMs());
 }
 
 void OpenXrVibrateSound(const HandTouch& left, const HandTouch& right) {
 	{
 		std::lock_guard lock(g.input_mutex);
-		g.shake.sound[0]    = left;
-		g.shake.sound[1]    = right;
-		g.shake.sound_until = NowMs() + 60;
+		g.shake.Sound(left, right, NowMs());
 	}
 	g.shaken = true;
 	g.shaken.notify_one();
@@ -1295,6 +1361,14 @@ void OpenXrSwitch(bool on) {
 
 bool OpenXrSwitchedOn() {
 	return g_switched_on;
+}
+
+std::shared_ptr<HeadsetOverlay> OpenXrOverlay() {
+	if (!g.overlay_open || !g_switched_on) {
+		return nullptr;
+	}
+	std::lock_guard lock(g.overlay_mutex);
+	return g.overlay;
 }
 
 bool OpenXrConnected() {
@@ -1353,24 +1427,22 @@ VrGaze OpenXrGetGaze() {
 	return g.gaze;
 }
 
-// The lenses of the headset that was there last. A title may ask for them once, at its start, before an app has connected; what it draws for the
-// wrong ones is shown right, but covers less of the headset's view, or draws what nobody sees.
-static std::string LensesFile() {
+static std::string LensesPath() {
 	const char* config = std::getenv("XDG_CONFIG_HOME");
 	const char* home   = std::getenv("HOME");
 	return (config != nullptr && config[0] != '\0' ? std::string(config) : std::string(home != nullptr ? home : ".") + "/.config") + "/KytyPS5-Native/headset-lenses";
 }
 
 static void LoadLenses() {
-	float o[5] = {};
-	if (FILE* f = std::fopen(LensesFile().c_str(), "r")) {
-		const bool all = std::fscanf(f, "%f %f %f %f %f", &o[0], &o[1], &o[2], &o[3], &o[4]) == 5;
-		std::fclose(f);
-		const float left[4] = {o[0], o[1], o[2], o[3]}, right[4] = {o[1], o[0], o[2], o[3]};
-		std::lock_guard lock(g.input_mutex);
-		if (all && g.state_ms == 0 && CombineEyes(left, right, o[4], g.optics)) {
-			std::fprintf(stderr, "headset link: the lenses of the last headset: %.3f out, %.3f in, %.3f up, %.3f down, %.1f mm apart\n", o[0], o[1], o[2], o[3], o[4] * 1000.0f);
-		}
+	const auto lenses = LensFile(LensesPath()).Load();
+	if (!lenses) {
+		return;
+	}
+	const auto&     o = *lenses;
+	std::lock_guard lock(g.input_mutex);
+	if (g.state_ms == 0) { // (else the headset itself has said them)
+		g.optics = o;
+		std::fprintf(stderr, "headset link: the lenses of the last headset: %.3f out, %.3f in, %.3f up, %.3f down, %.1f mm apart\n", o.out, o.in, o.top, o.bottom, o.eye_offset_m * 2000.0f);
 	}
 }
 
@@ -1380,15 +1452,8 @@ void KeepLenses() {
 		std::lock_guard lock(g.input_mutex);
 		now = g.optics;
 	}
-	static VrOptics kept;
-	if (std::abs(now.out - kept.out) + std::abs(now.in - kept.in) + std::abs(now.top - kept.top) + std::abs(now.bottom - kept.bottom) + std::abs(now.eye_offset_m - kept.eye_offset_m) < 0.0003f) {
-		return;
-	}
-	kept = now;
-	if (FILE* f = std::fopen(LensesFile().c_str(), "w")) {
-		std::fprintf(f, "%.5f %.5f %.5f %.5f %.5f\n", now.out, now.in, now.top, now.bottom, now.eye_offset_m * 2.0f);
-		std::fclose(f);
-	}
+	static LensFile file(LensesPath()); // (the link's thread only)
+	file.Keep(now, NowMs());
 }
 
 VrOptics OpenXrGetOptics() {
@@ -1436,6 +1501,7 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 		if (g.wanted.width != 0 || first.image == nullptr || first.extent.width < need.width || first.extent.height < need.height) {
 			g.wanted = {std::max(g.wanted.width, need.width), std::max(g.wanted.height, need.height)};
 			g.picture_head.reset();
+			g.picture_drawn.reset();
 			g.queued.notify_all();
 			return; // (this picture is not sent; the next ones are, once there are images)
 		}
@@ -1449,9 +1515,10 @@ static void QueuePicture(CommandBuffer& command, const VulkanImage* source, bool
 	HeadReading reading;
 	{
 		std::lock_guard input_lock(g.input_mutex);
-		reading = g.picture_head.value_or(g.last_read);
+		reading = ShownFor(g.picture_head, g.last_read, g.picture_drawn);
 	}
 	g.picture_head.reset();
+	g.picture_drawn.reset();
 	const VrOptics optics = reading.optics;
 	slot.optics           = optics;
 	slot.head             = reading.pose;

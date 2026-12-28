@@ -3,6 +3,7 @@
 
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <memory>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -42,6 +43,11 @@ void OpenXrShutdown();
 void OpenXrQueueEyeSource(Graphics::CommandBuffer& command, const Graphics::VulkanImage& source, bool flat);
 // The same for a headset flip that shows nothing.
 void OpenXrQueueBlack(Graphics::CommandBuffer& command);
+
+// Present thread: where Kyty's overlay goes for the headset too. Null while no app is connected or the player's switch is
+// off, and with KYTY_VR_OVERLAY=0, which also keeps the headset's controllers out of Kyty's menu.
+class HeadsetOverlay;
+[[nodiscard]] std::shared_ptr<HeadsetOverlay> OpenXrOverlay();
 
 } // namespace Libs::Vr
 

@@ -1,9 +1,14 @@
 // What a title gives the headset to show (libs/hmd2Picture.h), and where a flat picture goes in the eyes' image
 // (graphics/presentation/headsetLayout.h). The structures are those PPSA01317 passed (run of 2026-12-27).
+#include "../tools/headset-app/handDrive.h"
 #include "libs/audioMix.h"
 #include "libs/hapticShape.h"
 #include "libs/headsetPad.h"
 #include "graphics/presentation/headsetLayout.h"
+#include "graphics/presentation/headsetLenses.h"
+#include "graphics/presentation/headsetMenuPad.h"
+#include "graphics/presentation/headsetShake.h"
+#include "graphics/presentation/overlayChange.h"
 #include "graphics/presentation/vrInput.h"
 #include "libs/hmd2Picture.h"
 
@@ -11,7 +16,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <limits>
 #include <span>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace Libs::Hmd2;
@@ -338,22 +347,176 @@ void HapticShape() {
 		(void)s.Add(standing.data(), 4800, 2, 48000);
 	}
 	CHECK(s.Add(standing.data(), 4800, 2, 48000).strength < 0.02f); // an offset is not felt
+	// A knock of 12 ms at the start of a piece is felt as strongly however long the piece is.
+	for (const size_t count: {256, 512, 1024, 2048}) {
+		std::vector<float> long_one(8192, 0.0f);
+		for (size_t i = 0; i < 576; i++) {
+			long_one[i] = static_cast<float>(std::sin(6.283185307 * 150.0 * static_cast<double>(i) / 48000));
+		}
+		Libs::Haptics::Shaper one;
+		float                 most = 0.0f;
+		for (size_t at = 0; at + count <= long_one.size(); at += count) {
+			most = std::max(most, one.Add(long_one.data() + at, count, 1, 48000).strength);
+		}
+		CHECK(most > 0.9f);
+	}
+	// A sample that is no number costs itself only.
+	std::vector<float>    broken(256, 0.0f);
+	Libs::Haptics::Shaper after;
+	broken[100] = std::numeric_limits<float>::quiet_NaN();
+	broken[101] = std::numeric_limits<float>::infinity();
+	CHECK(after.Add(broken.data(), 256, 1, 48000).strength == 0.0f);
+	phase = 0;
+	CHECK(std::abs(play(after, 100, 0.5f, 0.1f, phase).hz - 100.0f) < 15.0f && play(after, 100, 0.5f, 0.1f, phase).strength > 0.2f);
+}
+
+// Knocks and hum of a motor (tools/headset-app/handDrive.h), as the app drives it: once for each picture of the headset.
+void HandDrives() {
+	struct Ran {
+		std::vector<double> knocks; // when each began, ms
+		float               first = 0.0f;  // how strong the first push was
+		double              push_ms = 0.0; // and until when it lasted, by what the motor is told
+		float               last = 0.0f;   // what runs at the end
+		float               most_later = 0.0f; // after the first knock and its pause
+	};
+	const auto run = [](double hz, double ms, auto strength) {
+		HandDrive drive;
+		Ran       out;
+		for (double now = 0.0; now < 499.0; now += 1000.0 / hz) { // (it has been still for a while)
+			CHECK(drive.Next(0.0f, now) == 0.0f);
+		}
+		double before = drive.knock;
+		for (int i = 0; i * 1000.0 / hz < ms; i++) {
+			const double now   = 500.0 + i * 1000.0 / hz;
+			const float  motor = drive.Next(strength(now - 500.0), now);
+			if (drive.knock != before) {
+				before = drive.knock;
+				out.knocks.push_back(now);
+				out.first = out.knocks.size() == 1 ? motor : out.first;
+			}
+			if (out.knocks.size() == 1 && now - out.knocks[0] < HandDrive::APART_MS) {
+				out.push_ms = motor > 0.0f ? now - out.knocks[0] + drive.run_ms : out.push_ms;
+			} else if (!out.knocks.empty()) {
+				out.most_later = std::max(out.most_later, motor);
+			}
+			out.last = motor;
+		}
+		return out;
+	};
+	for (const double hz: {72.0, 90.0, 120.0}) {
+		// A menu's tick (PPSA01317): one push of 25 ms at 0.80. The player has approved it: it stays.
+		const auto tick = run(hz, 1000, [](double t) { return t < 12.0 ? 1.0f : 0.0f; });
+		CHECK(tick.knocks.size() == 1 && std::abs(tick.first - 0.80f) < 1e-6f && std::abs(tick.push_ms - 25.0) < 1e-6 && tick.most_later == 0.0f);
+		// A knock that lasts is a longer push, but still one.
+		const auto lasts = run(hz, 1000, [](double t) { return t < 60.0 ? 1.0f : 0.0f; });
+		CHECK(lasts.knocks.size() == 1 && std::abs(lasts.push_ms - 45.0) < 1e-6);
+		// A tone that starts suddenly: a knock, then its hum, not a second knock when the pause is over.
+		for (const float level: {0.3f, 0.5f, 0.8f, 1.0f}) {
+			const auto tone = run(hz, 2000, [level](double) { return level; });
+			CHECK(tone.knocks.size() == 1 && tone.last > HandDrive::FLOOR && tone.last <= HandDrive::CEILING && tone.most_later <= HandDrive::CEILING);
+		}
+		// What rises clearly above it is a knock again.
+		CHECK(run(hz, 1000, [](double t) { return t < 300.0 ? 0.3f : 1.0f; }).knocks.size() == 2);
+		// Knocks in quick turns: never closer than 66 ms, and none is left out that comes slower.
+		const auto fast = run(hz, 2000, [](double t) { return std::fmod(t, 30.0) < 12.0 ? 1.0f : 0.0f; });
+		bool       apart = fast.knocks.size() > 10;
+		for (size_t i = 1; i < fast.knocks.size(); i++) {
+			apart = apart && fast.knocks[i] - fast.knocks[i - 1] > HandDrive::APART_MS;
+		}
+		CHECK(apart);
+		CHECK(run(hz, 1990, [](double t) { return std::fmod(t, 200.0) < 15.0 ? 1.0f : 0.0f; }).knocks.size() == 10);
+		// Silence ends the hum.
+		CHECK(run(hz, 1000, [](double t) { return t < 500.0 ? 0.8f : 0.0f; }).last == 0.0f);
+	}
+}
+
+// How the headset's controllers shake (headsetShake.h).
+void Shakes() {
+	Libs::Vr::HeadsetShake shake;
+	const auto             still = [](const Libs::Vr::Link::Vibrate& v) { return v.left == 0.0f && v.right == 0.0f; };
+	CHECK(still(shake.Now(true, 1.0f, 1000)));
+	shake.Motor(0, 1.0f, 1000);
+	shake.Motor(1, 0.5f, 1000);
+	const auto v = shake.Now(true, 0.5f, 60000); // held, at the player's half strength
+	CHECK(v.left == 0.5f && v.right == 0.25f && v.left_hz == 64.0f && v.right_hz == 180.0f);
+	CHECK(still(shake.Now(false, 1.0f, 2000)));   // taken off, or the player holds the machine's pad
+	CHECK(!still(shake.Now(true, 1.0f, 2100)));
+	CHECK(still(shake.Now(true, 1.0f, 66500)));   // a title that never ends it
+	shake.Sound({0.75f, 120.0f}, {}, 70000);
+	const auto sound = shake.Now(true, 0.5f, 70059); // (the player's strength is in it already)
+	CHECK(sound.left == 0.75f && sound.left_hz == 120.0f && sound.right == 0.0f);
+	CHECK(still(shake.Now(true, 1.0f, 70060)));
+}
+
+// The last headset's lenses, for a title that asks before one is there.
+void Lenses() {
+	namespace fs   = std::filesystem;
+	const fs::path folder = fs::temp_directory_path() / ("headset_lenses_test." + std::to_string(getpid()));
+	const auto     file   = (folder / "headset-lenses").string();
+	const auto     near   = [](const Libs::Vr::VrOptics& a, const Libs::Vr::VrOptics& b) {
+		return std::abs(a.out - b.out) < 1e-4f && std::abs(a.in - b.in) < 1e-4f && std::abs(a.top - b.top) < 1e-4f && std::abs(a.bottom - b.bottom) < 1e-4f && std::abs(a.eye_offset_m - b.eye_offset_m) < 1e-4f;
+	};
+	const Libs::Vr::VrOptics first {1.4f, 0.9f, 1.1f, 1.2f, 0.032f}, second {1.5f, 0.9f, 1.1f, 1.2f, 0.033f};
+	fs::remove_all(folder);
+	Libs::Vr::LensFile lenses(file);
+	CHECK(!lenses.Load());
+	lenses.Keep(first, 1000); // no folder: tried again, but not at every picture
+	fs::create_directories(folder);
+	lenses.Keep(first, 5999);
+	CHECK(!lenses.Load());
+	lenses.Keep(first, 6000);
+	CHECK(lenses.Load() && near(*lenses.Load(), first));
+	fs::remove(file);
+	lenses.Keep(first, 7000); // nothing new
+	CHECK(!lenses.Load());
+	lenses.Keep(second, 7001);
+	CHECK(lenses.Load() && near(*lenses.Load(), second));
+	for (const char* damaged: {"", "1.4 0.9 1.1", "1.4 0.9 1.1 1.2 nan\n", "9 0.9 1.1 1.2 0.064\n", "text\n"}) {
+		FILE* f = std::fopen(file.c_str(), "w");
+		CHECK(f != nullptr);
+		if (f != nullptr) {
+			std::fputs(damaged, f);
+			std::fclose(f);
+		}
+		CHECK(!lenses.Load());
+	}
+	fs::remove_all(folder);
 }
 
 // What was drawn counts, not what the headset has by now: PPSA01317 keeps the field of view of its start.
 void DrawnFieldOfView() {
 	SceHmd2ReprojectionSettingVr3d layer {};
-	const float                    drawn[2][4] = {{1.376f, 0.839f, 1.0f, 1.1f}, {0.839f, 1.376f, 1.0f, 1.1f}};
+	layer.head.layerType = 0x10;
+	const float drawn[2][4] = {{1.376f, 0.839f, 1.0f, 1.1f}, {0.839f, 1.376f, 1.0f, 1.1f}};
 	std::memcpy(layer.fov, drawn, sizeof(drawn));
-	Libs::Vr::VrOptics o;
-	o.out = 1.68f, o.in = 1.22f, o.top = 1.72f, o.bottom = 1.18f, o.eye_offset_m = 0.035f;
-	const auto headset = o;
-	TakeDrawnFieldOfView(layer, o);
-	CHECK(o.out == 1.376f && o.in == 0.839f && o.top == 1.0f && o.bottom == 1.1f && o.eye_offset_m == 0.035f);
-	o              = headset;
-	layer.fov[0][2] = 0.0f; // nothing there
-	TakeDrawnFieldOfView(layer, o);
-	CHECK(o.out == headset.out && o.top == headset.top);
+	Libs::Vr::HeadReading last;
+	last.optics = {1.68f, 1.22f, 1.72f, 1.18f, 0.035f};
+	last.state  = 7;
+	const auto fov   = DrawnFieldOfView(&layer);
+	const auto taken = [](const Libs::Vr::VrOptics& o, float eyes) { return o.out == 1.376f && o.in == 0.839f && o.top == 1.0f && o.bottom == 1.1f && o.eye_offset_m == eyes; };
+	CHECK(fov.has_value());
+	auto reading                = last;
+	reading.optics.eye_offset_m = 0.031f;
+	reading.state               = 5;
+	CHECK(Libs::Vr::ShownFor(reading, last, fov).state == 5 && taken(Libs::Vr::ShownFor(reading, last, fov).optics, 0.031f));
+	// Also when it is not known which head pose the picture was drawn for,
+	CHECK(Libs::Vr::ShownFor(std::nullopt, last, fov).state == 7 && taken(Libs::Vr::ShownFor(std::nullopt, last, fov).optics, 0.035f));
+	// and when both eyes lie side by side in one texture.
+	auto one = Registered();
+	std::memcpy(&one.data[8], &one.data[0], 32);
+	std::memcpy(layer.head.textures, one.data, sizeof(layer.head.textures));
+	ReprojectionPicture picture;
+	const char*         why = nullptr;
+	CHECK(ReadReprojectionPicture(layer.head.layerType, layer.head.textures, picture, &why) && picture.count == 1 && picture.stereo && DrawnFieldOfView(&layer).has_value());
+	// Without one, or with nothing that can be, the headset's stay. A flat layer has none (and is shorter: nothing behind its head is read).
+	CHECK(Libs::Vr::ShownFor(reading, last, std::nullopt).optics.out == 1.68f);
+	layer.fov[0][2] = 0.0f;
+	CHECK(!DrawnFieldOfView(&layer));
+	std::memcpy(layer.fov, drawn, sizeof(drawn));
+	layer.fov[1][0] = 0.9f; // the eyes do not mirror each other
+	CHECK(!DrawnFieldOfView(&layer));
+	const auto film = Film();
+	CHECK(!DrawnFieldOfView(&film));
 }
 
 // The sound for the headset: the output's streams in turn, period after period.
@@ -405,6 +568,207 @@ void Mix() {
 	CHECK(out.size() == 3 && out[2].size() == 2 && near(out[2][0], 1.0f) && near(out[2][1], 1.0f)); // held at full scale
 }
 
+// Kyty's overlay for a headset app (overlayChange.h): its size, what changed, the messages and when they go.
+void OverlaySizes() {
+	using Libs::Vr::OverlaySizeFor;
+	using Size = Libs::Vr::OverlaySize;
+	CHECK((OverlaySizeFor(1920, 1080) == Size {1920, 1080}));
+	CHECK((OverlaySizeFor(1280, 800) == Size {1280, 800})); // never larger than it was laid out
+	CHECK((OverlaySizeFor(3840, 2160) == Size {1920, 1080}));
+	CHECK((OverlaySizeFor(2560, 1440) == Size {1920, 1080}));
+	CHECK((OverlaySizeFor(3440, 1440) == Size {1920, 804}));
+	CHECK((OverlaySizeFor(0, 1080) == Size {}) && (OverlaySizeFor(1920, 0) == Size {}));
+	const auto tall = OverlaySizeFor(1000, 100000);
+	CHECK(tall.height == Libs::Vr::Link::MAX_OVERLAY_SIZE && tall.width == 41);
+	CHECK((OverlaySizeFor(100000, 10) == Size {1920, 1}));
+}
+
+void OverlayChanges() {
+	using Libs::Vr::ChangedPart;
+	using Part = Libs::Vr::OverlayPart;
+	const Libs::Vr::OverlaySize size {37, 23};
+	std::vector<uint8_t>        a(size_t {size.width} * size.height * 4, 7), b = a;
+	const auto                  touch = [&](uint32_t x, uint32_t y, uint32_t byte) { b[(size_t {y} * size.width + x) * 4 + byte] ^= 1; };
+	CHECK(!ChangedPart(a.data(), b.data(), size));
+	touch(5, 9, 3); // one bit of one pixel's alpha
+	CHECK((ChangedPart(a.data(), b.data(), size) == Part {5, 9, 1, 1}));
+	touch(30, 4, 0);
+	touch(12, 20, 1);
+	CHECK((ChangedPart(a.data(), b.data(), size) == Part {5, 4, 26, 17}));
+	touch(0, 0, 0);
+	touch(36, 22, 2);
+	CHECK((ChangedPart(a.data(), b.data(), size) == Part {0, 0, 37, 23}));
+	// Against the plain way, for pictures with a few changed pixels.
+	uint32_t seed = 1;
+	const auto next = [&seed](uint32_t below) { return (seed = seed * 1664525u + 1013904223u) / 65536u % below; };
+	for (int round = 0; round < 500; round++) {
+		b = a;
+		uint32_t x0 = size.width, y0 = size.height, x1 = 0, y1 = 0;
+		for (uint32_t n = 1 + next(4); n != 0; n--) {
+			const uint32_t x = next(size.width), y = next(size.height);
+			b[(size_t {y} * size.width + x) * 4 + next(4)] = 9;
+			x0 = std::min(x0, x), y0 = std::min(y0, y), x1 = std::max(x1, x + 1), y1 = std::max(y1, y + 1);
+		}
+		CHECK((ChangedPart(a.data(), b.data(), size) == Part {x0, y0, x1 - x0, y1 - y0}));
+	}
+}
+
+void OverlayMessages() {
+	using Part = Libs::Vr::OverlayPart;
+	const Libs::Vr::OverlaySize hd {1920, 1080}, small {1280, 720};
+	Libs::Vr::OverlayOrder      order;
+	uint64_t                    last = 0;
+	const auto                  in_turn = [&last](const std::vector<Libs::Vr::Link::Overlay>& messages) {
+        for (const auto& m: messages) {
+            CHECK(m.number == ++last);
+            CHECK(m.part_width != 0 && m.part_height != 0 && m.x + m.part_width <= m.width && m.y + m.part_height <= m.height);
+            CHECK(m.reserved == 0);
+        }
+        return messages.size();
+	};
+	CHECK(!order.Gone() && !order.Shows() && order.Whole(hd)); // nothing was shown: nothing to take away
+	// The first is the whole, in one message, whatever is said to have changed.
+	auto m = order.Show(hd, Part {3, 3, 4, 4}, false);
+	CHECK(in_turn(m) == 1 && m[0].width == 1920 && m[0].height == 1080 && m[0].x == 0 && m[0].y == 0 && m[0].part_width == 1920 && m[0].part_height == 1080 && m[0].wants_input == 0);
+	CHECK(order.Shows() && !order.Whole(hd) && order.Whole(small));
+	CHECK(order.Show(hd, std::nullopt, false).empty());
+	m = order.Show(hd, Part {100, 50, 300, 40}, true);
+	CHECK(in_turn(m) == 1 && m[0].x == 100 && m[0].y == 50 && m[0].part_width == 300 && m[0].part_height == 40 && m[0].wants_input == 1);
+	// Only what it is for changed.
+	m = order.Show(hd, std::nullopt, false);
+	CHECK(in_turn(m) == 1 && m[0].part_width == 1 && m[0].part_height == 1 && m[0].wants_input == 0);
+	// A large part goes in bands that lie under each other without a gap.
+	m = order.Show(hd, Part {0, 7, 1920, 1000}, false);
+	CHECK(in_turn(m) > 1);
+	uint32_t y = 7;
+	for (const auto& band: m) {
+		CHECK(band.y == y && band.x == 0 && band.part_width == 1920 && size_t {band.part_width} * band.part_height * 4 <= Libs::Vr::OverlayOrder::BAND_BYTES);
+		y += band.part_height;
+	}
+	CHECK(y == 1007);
+	// Another size is whole again.
+	m = order.Show(small, std::nullopt, true);
+	CHECK(in_turn(m) == 1 && m[0].width == 1280 && m[0].part_width == 1280 && m[0].part_height == 720 && m[0].wants_input == 1);
+	// It goes away once; what comes next is whole.
+	const auto gone = order.Gone();
+	CHECK(gone && gone->number == ++last && gone->width == 0 && gone->height == 0 && gone->part_width == 0 && gone->wants_input == 0);
+	CHECK(!order.Gone() && order.Whole(small));
+	m = order.Show(small, Part {1, 1, 1, 1}, false);
+	CHECK(in_turn(m) == 1 && m[0].part_width == 1280 && m[0].part_height == 720);
+	// Beyond the link's limits: nothing, and what was shown stays.
+	CHECK(order.Show({4097, 100}, std::nullopt, false).empty() && order.Show({100, 4097}, std::nullopt, false).empty() && order.Show({0, 5}, std::nullopt, false).empty());
+	CHECK(!order.Whole(small));
+	CHECK(in_turn(order.Show({4096, 4096}, std::nullopt, false)) == 1);
+}
+
+void OverlayTurns() {
+	for (const double hz: {48.0, 59.94, 60.0, 90.0, 120.0, 144.0}) {
+		Libs::Vr::OverlayPace pace;
+		int                   taken = 0;
+		for (int i = 0; i < static_cast<int>(hz * 10.0); i++) {
+			const auto now = static_cast<int64_t>(i * 1000000.0 / hz) + (i % 3 - 1) * 700; // (vblanks do not come to the microsecond)
+			if (pace.Due(now)) {
+				pace.Taken(now);
+				taken++;
+			}
+		}
+		CHECK(taken <= 301 && taken >= (hz < 50.0 ? 235 : 280));
+	}
+	Libs::Vr::OverlayPace pace; // 2 MB: not again for a fifth of a second
+	pace.Taken(0);
+	pace.Sent(10000, 2000000);
+	CHECK(!pace.Due(209000) && pace.Due(210000));
+	pace.Taken(210000);
+	pace.Sent(211000, 1000); // a small one changes nothing
+	CHECK(!pace.Due(243000) && pace.Due(244000));
+}
+
+// The headset's controllers in Kyty's menu: single presses, in the order they are given.
+void MenuPad() {
+	using namespace Libs::Vr;
+	HeadsetMenuPad    pad;
+	VrControllerInput left, right;
+	left.connected = right.connected = true;
+	std::string log;
+	const auto  step = [&](bool held) {
+        log.clear();
+        pad.Step(left, right, held, [&](HeadsetMenuPad::Button b, bool down) { log += (down ? "+" : "-") + std::to_string(b) + " "; },
+		         [&](float x, float y) { log += "stick " + std::to_string(static_cast<int>(x * 16.0f)) + "," + std::to_string(static_cast<int>(y * 16.0f)) + " "; });
+        return log;
+	};
+	CHECK(step(false).empty());
+	// In the title: only what opens the menu is told.
+	right.buttons = VR_BUTTON_A | VR_BUTTON_BUMPER;
+	left.stick_y = 1.0f;
+	right.stick_y = -1.0f;
+	CHECK(step(false).empty());
+	left.buttons  = VR_BUTTON_VIEW;
+	CHECK(step(false) == "+4 ");
+	right.buttons |= VR_BUTTON_MENU;
+	CHECK(step(false) == "+5 ");
+	// The menu is open: what was held before it does nothing in it, the opening buttons are let go.
+	right.stick_y = 0.0f;
+	CHECK(step(true).empty());
+	left.buttons = right.buttons = 0;
+	left.stick_y = 0.0f;
+	CHECK(step(true) == "-4 -5 ");
+	// Every button by its meaning.
+	const std::pair<uint32_t, const char*> buttons[] = {{VR_BUTTON_A, "+0 "}, {VR_BUTTON_B, "+1 "}, {VR_BUTTON_X, "+2 "}, {VR_BUTTON_Y, "+3 "}, {VR_BUTTON_UP, "+8 "},
+	                                                    {VR_BUTTON_DOWN, "+9 "}, {VR_BUTTON_LEFT, "+10 "}, {VR_BUTTON_RIGHT, "+11 "}, {VR_BUTTON_BUMPER, "+7 "}};
+	for (const auto& [button, text]: buttons) {
+		right.buttons = button;
+		CHECK(step(true) == text);
+		CHECK(step(true).empty()); // once
+		right.buttons = 0;
+		CHECK(step(true) == "-" + std::string(text + 1));
+	}
+	left.buttons = VR_BUTTON_BUMPER;
+	CHECK(step(true) == "+6 ");
+	left.buttons = 0;
+	step(true);
+	// The left stick steps like the arrows and does not flutter; from one way to the other the first is let go before.
+	left.stick_x = 0.5f;
+	CHECK(step(true).empty());
+	left.stick_x = 0.7f;
+	CHECK(step(true) == "+11 ");
+	left.stick_x = 0.5f;
+	CHECK(step(true).empty());
+	left.stick_x = -0.9f;
+	CHECK(step(true) == "-11 +10 ");
+	left.stick_x = 0.0f;
+	left.stick_y = 0.8f;
+	CHECK(step(true) == "-10 +8 ");
+	left.stick_y = 0.1f;
+	CHECK(step(true) == "-8 ");
+	// The right one scrolls, in steps, and stops when the menu is left.
+	right.stick_y = 0.5f;
+	CHECK(step(true) == "stick 0,8 ");
+	right.stick_y = 0.51f;
+	CHECK(step(true).empty());
+	CHECK(step(false) == "stick 0,0 ");
+	right.stick_y = 0.0f;
+	// Controllers with View: the left stick pressed with Menu is only that (a player who runs and wants Options).
+	left.has         = VR_BUTTON_VIEW | VR_BUTTON_STICK;
+	right.has        = VR_BUTTON_MENU | VR_BUTTON_STICK;
+	left.stick_click = true;
+	right.buttons    = VR_BUTTON_MENU;
+	CHECK(step(false) == "+5 ");
+	right.buttons = 0;
+	CHECK(step(false) == "-5 ");
+	// Without View it stands for it.
+	left.has = VR_BUTTON_MENU | VR_BUTTON_STICK;
+	CHECK(step(false).empty());
+	left.buttons = VR_BUTTON_MENU;
+	CHECK(step(false) == "+4 +5 ");
+	// The app goes: nothing stays pressed.
+	left = right = {};
+	CHECK(step(true) == "-4 -5 ");
+	// One controller alone: its stick steps.
+	right.connected = true;
+	right.stick_y   = -1.0f;
+	CHECK(step(true).starts_with("+9 "));
+}
+
 } // namespace
 
 int main() {
@@ -418,6 +782,14 @@ int main() {
 	Mix();
 	DrawnFieldOfView();
 	HapticShape();
+	HandDrives();
+	Shakes();
+	Lenses();
+	OverlaySizes();
+	OverlayChanges();
+	OverlayMessages();
+	OverlayTurns();
+	MenuPad();
 	std::printf(g_failed == 0 ? "headset picture tests passed\n" : "headset picture tests: %d failed\n", g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

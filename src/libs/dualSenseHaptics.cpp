@@ -29,6 +29,9 @@ struct Stream {
 	SDL_AudioDeviceID           device     = 0;
 	uint64_t                    next_check = 0;
 	std::vector<float>          buffer;
+	// For the headset's controllers: what each side feels like (each port goes on with its own sound), and the sound with its volume.
+	Haptics::Shaper             shapers[2];
+	std::vector<float>          shaped;
 	// KYTY_DUALSENSE_BT_HAPTICS=0: the motors' last values and when they were sent (rate limit).
 	uint16_t                    motor_low  = 0;
 	uint16_t                    motor_high = 0;
@@ -432,8 +435,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 	}
 	if (!stream->speaker && controller == Controller::GetActiveControllerId() && Controller::HeadsetPadsInUse()) {
 		// The headset's controllers take vibrations of a strength and a frequency, no sound: each piece of it becomes one a hand.
-		static Haptics::Shaper shapers[2];
-		static std::vector<float> piece;
+		auto& piece = stream->shaped;
 		piece.resize(static_cast<size_t>(frames) * 2);
 		for (uint32_t frame = 0; frame < frames; frame++) {
 			for (uint32_t ch = 0; ch < 2; ch++) {
@@ -452,8 +454,8 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 			(void)std::fwrite(piece.data(), sizeof(float), piece.size(), dump);
 			(void)std::fflush(dump);
 		}
-		const auto left  = shapers[0].Add(piece.data(), frames, 2, static_cast<float>(stream->freq));
-		const auto right = shapers[1].Add(piece.data() + 1, frames, 2, static_cast<float>(stream->freq));
+		const auto left  = stream->shapers[0].Add(piece.data(), frames, 2, static_cast<float>(stream->freq));
+		const auto right = stream->shapers[1].Add(piece.data() + 1, frames, 2, static_cast<float>(stream->freq));
 		Vr::OpenXrVibrateSound({left.strength, left.hz}, {right.strength, right.hz});
 		gain = 0.0f; // the machine's own pad lies on the table: it gets silence, and the title its usual pace
 	}

@@ -13,15 +13,18 @@ struct HandDrive {
 	double last   = 0;     // ms
 	double knock  = -1000; // when the last one began
 	float  push   = 0, struck = 0;
+	bool   over   = true;  // it has let go since: what stays strong is a tone, not one knock after the other
 	double run_ms = 40;    // how long the motor is to run by itself with what Next returned
 
 	// `strength`: the strongest since the last call, 0 to 1. Returns how strong the motor is to run from now on.
 	float Next(float strength, double now) {
 		const float dt = static_cast<float>(std::clamp(now - last, 0.0, 100.0));
 		last           = now;
-		if (strength > 0.10f && strength > trough * 1.8f + 0.06f && now - knock > APART_MS) {
+		over           = over || strength < struck * 0.7f;
+		if (strength > 0.10f && strength > trough * 1.8f + 0.06f && now - knock > APART_MS && (over || strength > struck * 1.3f)) {
 			knock  = now;
 			struck = strength;
+			over   = false;
 			push   = 0.50f + 0.30f * std::min(strength, 1.0f);
 		}
 		trough            = strength < trough ? strength : trough + (strength - trough) * (1.0f - std::exp(-dt / 110.0f));

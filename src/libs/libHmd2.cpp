@@ -512,13 +512,11 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParamWithBuffer(int32_t index, i
 			SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", problem);
 		}
 	}
-	picture.head = g_heads.Find(flip_arg);
-	if (picture.count == 2 && picture.head) {
-		SceHmd2ReprojectionSettingVr3d layer {};
-		std::memcpy(&layer, param->settings, sizeof(layer));
-		auto&      drawn = picture.head->optics;
-		const auto given = drawn;
-		TakeDrawnFieldOfView(layer, drawn);
+	picture.head  = g_heads.Find(flip_arg);
+	picture.drawn = DrawnFieldOfView(param->settings);
+	if (picture.drawn && picture.head) {
+		const auto&                  drawn = *picture.drawn;
+		const auto&                  given = picture.head->optics;
 		static std::atomic<uint32_t> told {0}; // (the width, as a mark of a change)
 		const auto                   mark = static_cast<uint32_t>((drawn.out + drawn.in) * 1000.0f) << 16u | static_cast<uint32_t>((given.out + given.in) * 1000.0f);
 		if (told.exchange(mark) != mark) {
@@ -526,7 +524,7 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParamWithBuffer(int32_t index, i
 			             drawn.top, drawn.bottom, given.out, given.in, given.top, given.bottom, given.eye_offset_m * 2000.0f);
 		}
 	}
-	if (picture.count == 2) {
+	if (picture.stereo) {
 		g_stereo_seen = true;
 		if (!picture.head) {
 			SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", "the head pose of this picture is not known: the last one is used");

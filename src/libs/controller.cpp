@@ -1534,6 +1534,9 @@ static bool AxisUsed(int id, Axis axis, int value) {
 }
 
 void PadUsed(int id) {
+	if (id == HEADSET_PAD_ID) {
+		return;
+	}
 	Common::LockGuard lock(g_router_mutex);
 	if (PadsJoin()) {
 		ClaimPlayerOneIfSilent(id);
@@ -1555,11 +1558,12 @@ void SetButton(int id, uint32_t button, bool down) {
 
 void SetAxis(int id, Axis axis, int value) {
 	Common::LockGuard lock(g_router_mutex);
-	if (PadsJoin() && id != HOST_INPUT_CONTROLLER_ID && AxisUsed(id, axis, value)) {
+	const bool used = (PadsJoin() || Config::VrEnabled()) && id != HOST_INPUT_CONTROLLER_ID && AxisUsed(id, axis, value);
+	if (used && PadsJoin()) {
 		ClaimPlayerOneIfSilent(id);
 	}
 	if (auto* player = PlayerForDevice(id)) {
-		if (id != HOST_INPUT_CONTROLLER_ID && player == g_players[0].get() && AxisUsed(id, axis, value)) {
+		if (used && player == g_players[0].get()) { // (asked for only with a headset: HeadsetPadsInUse)
 			g_own_pad_used = SDL_GetTicks();
 		}
 		player->Axis(id, axis, value);
@@ -1728,6 +1732,9 @@ bool HasPlayerJoined(int player) {
 }
 
 int PadPlayer(int id) {
+	if (id == HEADSET_PAD_ID) {
+		return 0;
+	}
 	Common::LockGuard lock(g_router_mutex);
 	const auto self = std::find_if(g_pad_players.begin(), g_pad_players.end(), [id](const auto& p) { return p.first == id; });
 	return self != g_pad_players.end() ? self->second : -1;
@@ -2114,46 +2121,63 @@ uint8_t StickDeadZone() {
 }
 
 static std::atomic<uint32_t> g_headset_held {0}; // HoldHeadsetPads
+static std::mutex            g_headset_mutex;    // changes of g_headset_held, g_headset_waiting; nothing is waited for under it
+static uint32_t              g_headset_waiting[2] {}; // what was pressed under the menu and was not let go since
+
+// Everything that can be pressed on a controller of the headset, a bit each: its buttons and, above them, what a title gets by its place.
+constexpr float    HEADSET_PRESSED = 0.1f;
+constexpr uint32_t HEADSET_PRIMARY = 1u << 16u, HEADSET_SECONDARY = 1u << 17u, HEADSET_CLICK = 1u << 18u, HEADSET_MENU = 1u << 19u, HEADSET_TRIGGER = 1u << 20u,
+                   HEADSET_SQUEEZE = 1u << 21u;
+static uint32_t HeadsetPressed(const Vr::VrControllerInput& in) {
+	return in.buttons | (in.primary ? HEADSET_PRIMARY : 0u) | (in.secondary ? HEADSET_SECONDARY : 0u) | (in.stick_click ? HEADSET_CLICK : 0u) | (in.menu ? HEADSET_MENU : 0u) |
+	       (in.trigger > HEADSET_PRESSED ? HEADSET_TRIGGER : 0u) | (in.squeeze > HEADSET_PRESSED ? HEADSET_SQUEEZE : 0u);
+}
 
 void HoldHeadsetPads(uint32_t who, bool on) {
-	if (on) {
-		g_headset_held |= who;
-	} else {
-		g_headset_held &= ~who;
+	std::lock_guard lock(g_headset_mutex);
+	const uint32_t  before = g_headset_held;
+	const uint32_t  now    = on ? before | who : before & ~who;
+	if (before != 0 && now == 0) {
+		// The press that closed the menu is still down, and the title may not have read the controllers since: what is down now is not for it.
+		for (int hand = 0; hand < 2; hand++) {
+			g_headset_waiting[hand] = HeadsetPressed(Vr::OpenXrGetController(hand));
+		}
 	}
+	g_headset_held = now;
+}
+
+bool HeadsetPadsHeld() {
+	return g_headset_held != 0;
 }
 
 // What shakes: the controllers in the player's hands, not those lying on the table. The headset's as soon as it is worn, the machine's pad once it
 // was used after them.
 bool HeadsetPadsInUse() {
-	return Vr::OpenXrHeadsetState() == Vr::HeadsetState::Worn && (Vr::OpenXrGetController(0).connected || Vr::OpenXrGetController(1).connected) &&
+	return Vr::OpenXrVibrates() && Vr::OpenXrHeadsetState() == Vr::HeadsetState::Worn && (Vr::OpenXrGetController(0).connected || Vr::OpenXrGetController(1).connected) &&
 	       g_headset_used.load() >= g_own_pad_used.load();
 }
 
 // Controller `hand` of the headset (0 left, 1 right) as a title may see it.
 Vr::VrControllerInput HeadsetController(int hand) {
-	static std::atomic<uint32_t> waiting[2] {}; // what was pressed under the menu and was not let go since
-	auto                         in      = Vr::OpenXrGetController(hand);
-	constexpr float              PRESSED = 0.1f;
-	constexpr uint32_t           PRIMARY = 1u << 16u, SECONDARY = 1u << 17u, CLICK = 1u << 18u, MENU = 1u << 19u, TRIGGER = 1u << 20u, SQUEEZE = 1u << 21u;
-	const uint32_t               down = in.buttons | (in.primary ? PRIMARY : 0u) | (in.secondary ? SECONDARY : 0u) | (in.stick_click ? CLICK : 0u) | (in.menu ? MENU : 0u) |
-	                      (in.trigger > PRESSED ? TRIGGER : 0u) | (in.squeeze > PRESSED ? SQUEEZE : 0u);
-	const bool                   held = g_headset_held != 0;
+	std::lock_guard lock(g_headset_mutex); // (also around the reading: one from before the menu closed must not count after it)
+	auto            in   = Vr::OpenXrGetController(hand);
+	const uint32_t  down = HeadsetPressed(in);
+	const bool      held = g_headset_held != 0;
 	if (down != 0 || std::abs(in.stick_x) > 0.4f || std::abs(in.stick_y) > 0.4f) {
 		g_headset_used = SDL_GetTicks();
 	}
-	const uint32_t               off  = held ? down : waiting[hand] & down;
-	waiting[hand]                     = off;
+	const uint32_t off      = held ? down : g_headset_waiting[hand] & down;
+	g_headset_waiting[hand] = off;
 	if (held) {
 		in.stick_x = in.stick_y = 0.0f;
 	}
 	in.buttons &= ~off;
-	in.primary     = in.primary && (off & PRIMARY) == 0;
-	in.secondary   = in.secondary && (off & SECONDARY) == 0;
-	in.stick_click = in.stick_click && (off & CLICK) == 0;
-	in.menu        = in.menu && (off & MENU) == 0;
-	in.trigger     = (off & TRIGGER) != 0 || held ? 0.0f : in.trigger;
-	in.squeeze     = (off & SQUEEZE) != 0 || held ? 0.0f : in.squeeze;
+	in.primary     = in.primary && (off & HEADSET_PRIMARY) == 0;
+	in.secondary   = in.secondary && (off & HEADSET_SECONDARY) == 0;
+	in.stick_click = in.stick_click && (off & HEADSET_CLICK) == 0;
+	in.menu        = in.menu && (off & HEADSET_MENU) == 0;
+	in.trigger     = (off & HEADSET_TRIGGER) != 0 || held ? 0.0f : in.trigger;
+	in.squeeze     = (off & HEADSET_SQUEEZE) != 0 || held ? 0.0f : in.squeeze;
 	return in;
 }
 
@@ -2293,14 +2317,15 @@ int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 	     static_cast<int>(param->large_motor), static_cast<int>(param->small_motor));
 
 	// A Sense controller of the headset shakes itself; without one player 1's pad stands in for the pair (padVr.cpp).
-	if (const int hand = PadVrHand(handle); hand >= 0 && Vr::OpenXrGetController(hand).connected) {
+	if (const int hand = PadVrHand(handle); hand >= 0 && Vr::OpenXrVibrates() && Vr::OpenXrGetController(hand).connected) {
 		Vr::OpenXrVibrateHand(hand, static_cast<float>(std::max(param->large_motor, param->small_motor)) / 255.0f);
 		return OK;
 	}
 	// The headset's two controllers are player 1's pad too: the one of them that is in use shakes, the other is stopped.
-	const bool headset = handle == PAD_HANDLE && !PadVrPortsOpen() && HeadsetPadsInUse();
+	const bool pair    = handle == PAD_HANDLE && Vr::OpenXrVibrates() && !PadVrPortsOpen();
+	const bool headset = pair && HeadsetPadsInUse();
 	PlayerForHandle(handle)->SetVibration(headset ? 0 : param->large_motor, headset ? 0 : param->small_motor);
-	if (handle == PAD_HANDLE && !PadVrPortsOpen()) {
+	if (pair) {
 		Vr::OpenXrVibrateHand(0, headset ? static_cast<float>(param->large_motor) / 255.0f : 0.0f);
 		Vr::OpenXrVibrateHand(1, headset ? static_cast<float>(param->small_motor) / 255.0f : 0.0f);
 	}

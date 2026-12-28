@@ -14,9 +14,13 @@
 // to the log. The folder holds the pages as page1.rgba to page5.rgba, 1600 x 900.
 // --lens <out>,<in>,<up>,<down>,<half the eye distance in mm>, several times: with --no-headset, the made-up headset's lenses, each for 8 s after
 // the first 3D picture, the head still and the wheel straight; with --dump a picture of each goes to <file>-1.bmp and so on, to measure what a title does with them.
+// The emulator's own menu, messages and dialogs come beside the title's picture and hang in front of it, or alone. With --no-headset and --dump each
+// one goes to <file>.overlay-<number>-<width>x<height>.rgba as it came, and to ...-shown-<width>x<height>.rgba as a headset would get it (first 64).
+// While there is nothing of the emulator to show the app says why itself: it waits for a game, or the last one has ended (<file>.message-<which>-...).
 // --record: up to 2400 3D pictures at a quarter of their size, grey, each behind its Picture header, to compare what a
 // title drew with the head pose it goes with.
 #include "headsetLink.h"
+#include "overlayCode.h"
 #include "handDrive.h"
 #include "../../src/libs/hapticShape.h"
 
@@ -37,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -61,6 +66,7 @@ using Clock    = std::chrono::steady_clock;
 namespace {
 
 #include "spread.inc"
+#include "messages.inc"
 
 std::atomic_bool g_run {true};
 
@@ -210,6 +216,109 @@ struct Speaker {
 	}
 };
 
+// ---- The emulator's menu and messages
+
+// A flat picture hangs upright straight ahead of the seat, this far away and this wide.
+constexpr float PLANE_DISTANCE_M = 2.5f;
+constexpr float PLANE_WIDTH_M    = 3.2f;
+// The menu covers the same part of the view (65 degrees), so that it lies on a flat picture as on a screen, and a 1920 wide one has about a pixel of the
+// headset for each of its own. Before a flat picture it hangs just in front of it. In a 3D title it is nearer: the title's own things, a dashboard at
+// 0.7 m, are nearer still and the menu is drawn over them, which the eyes mind less the smaller the step is. Its size in the
+// view stays, and with it how large the text is.
+constexpr float OVERLAY_DISTANCE_M    = 2.4f;
+constexpr float OVERLAY_DISTANCE_3D_M = 1.5f;
+
+// The whole picture as far as it has come. The wire's thread puts the parts in, the headset's loop takes what changed.
+struct Overlay {
+	std::mutex            mutex; // all below; the loop never waits for it
+	Link::Overlay         info;  // the last; width 0: nothing to show
+	std::vector<uint8_t>  whole; // as it came
+	std::vector<uint8_t>  made;  // what a headset gets: `step` pixels of the whole to one
+	uint32_t              step = 0, width = 0, height = 0; // of `made`
+	uint32_t              left = 0, top = 0, right = 0, bottom = 0; // of `made`, changed since the loop looked; right 0: nothing
+	bool                  fresh = false;
+	std::atomic<float>    density {0}; // the headset's pixels to a tangent of 1; 0: not known
+	uint8_t               cover[256];
+
+	Overlay() {
+		// The emulator blends as on a screen, with display-encoded colours; a headset's runtime blends light. For black that is another alpha, or shadows
+		// and the menu's panels would let through several times what they do on a screen. Over black the colours come out exact either way.
+		for (int i = 0; i < 256; i++) {
+			const double through = 1.0 - i / 255.0;
+			cover[i] = static_cast<uint8_t>(std::lround(255.0 * (1.0 - (through <= 0.04045 ? through / 12.92 : std::pow((through + 0.055) / 1.055, 2.4)))));
+		}
+	}
+	// False: not one that belongs to what was there before, or damaged.
+	bool Put(const Link::Overlay& o, std::span<const uint8_t> coded) {
+		std::lock_guard lock(mutex);
+		if (o.width == 0 || o.height == 0) { Drop(o.number); return true; }
+		if (o.width > Link::MAX_OVERLAY_SIZE || o.height > Link::MAX_OVERLAY_SIZE || o.part_width == 0 || o.part_height == 0 || o.x >= o.width || o.y >= o.height ||
+		    o.part_width > o.width - o.x || o.part_height > o.height - o.y) { return false; }
+		const size_t stride = size_t {o.width} * 4;
+		if (info.width != o.width || info.height != o.height) {
+			if (o.part_width != o.width || o.part_height != o.height) { return false; }
+			whole.resize(stride * o.height);
+			step = 0;
+		}
+		if (!Link::DecodeOverlay(coded, o.part_width, o.part_height, whole.data() + stride * o.y + size_t {o.x} * 4, stride)) { Drop(o.number); return false; }
+		info = o;
+		if (!Fit()) { Make(o.x / step, o.y / step, (o.x + o.part_width + step - 1) / step, (o.y + o.part_height + step - 1) / step); }
+		return true;
+	}
+	void Clear() {
+		std::lock_guard lock(mutex);
+		Drop(0);
+	}
+	// At most two of its pixels, each way, to one of the headset's: a runtime mixes the two nearest and would skip the others, so that small text would sparkle at
+	// each move of the head. What the headset shows is known only once it is worn. True: all of it was made anew. With the mutex.
+	bool Fit() {
+		if (info.width == 0) { return false; }
+		const float fine = static_cast<float>(info.width) * PLANE_DISTANCE_M / PLANE_WIDTH_M, seen = density;
+		uint32_t    n    = 1;
+		while (seen > 0 && fine > 2.0f * seen * static_cast<float>(n) && n < 8) { n *= 2; }
+		if (n == step) { return false; }
+		step  = n;
+		width = (info.width + n - 1) / n, height = (info.height + n - 1) / n;
+		made.resize(size_t {width} * height * 4);
+		right = 0;
+		Make(0, 0, width, height);
+		return true;
+	}
+
+private:
+	void Drop(uint64_t number) {
+		fresh       = fresh || info.width != 0;
+		info        = {};
+		info.number = number;
+		right       = 0;
+	}
+	void Make(uint32_t from_x, uint32_t from_y, uint32_t to_x, uint32_t to_y) {
+		for (uint32_t y = from_y; y < to_y; y++) {
+			uint8_t* to = made.data() + (size_t {y} * width + from_x) * 4;
+			if (step == 1) {
+				const size_t bytes = size_t {to_x - from_x} * 4;
+				std::memcpy(to, whole.data() + (to - made.data()), bytes);
+				for (size_t i = 3; i < bytes; i += 4) { to[i] = cover[to[i]]; }
+				continue;
+			}
+			const uint32_t end_y = std::min((y + 1) * step, info.height);
+			for (uint32_t x = from_x; x < to_x; x++, to += 4) {
+				const uint32_t end_x = std::min((x + 1) * step, info.width);
+				uint32_t       sum[4] {}, n = 0;
+				for (uint32_t v = y * step; v < end_y; v++) {
+					const uint8_t* p = whole.data() + (size_t {v} * info.width + x * step) * 4;
+					for (uint32_t u = x * step; u < end_x; u++, p += 4, n++) { sum[0] += p[0], sum[1] += p[1], sum[2] += p[2], sum[3] += p[3]; }
+				}
+				for (auto& c: sum) { c = (c + n / 2) / n; }
+				to[0] = static_cast<uint8_t>(sum[0]), to[1] = static_cast<uint8_t>(sum[1]), to[2] = static_cast<uint8_t>(sum[2]), to[3] = cover[sum[3]];
+			}
+		}
+		if (right == 0) { left = from_x, top = from_y, bottom = 0; }
+		left = std::min(left, from_x), top = std::min(top, from_y), right = std::max(right, to_x), bottom = std::max(bottom, to_y);
+		fresh = true;
+	}
+};
+
 // ---- The wire
 
 struct Received {
@@ -235,11 +344,16 @@ struct Wire {
 	Shake      shake_now[2], shake_most[2]; // how the controllers shake; the strongest since the last look: a knock may be over before a picture is due
 	double     shake_since = 0; // the emulator says it at least twice a second
 	std::atomic<uint32_t> shakes {0};
+	std::atomic_bool speaks {false}; // the emulator has said something in this connection
+	std::atomic_bool ended {false};  // the last connection in which it did has ended, and there was none since
 	std::thread      thread;
 	Speaker          speaker; // the wire's thread, but for its figures
+	Overlay          overlay;
 
 	void TakeShake(const Link::Vibrate& v) {
-		const Shake     hands[2] {{v.left, v.left_hz}, {v.right, v.right_hz}};
+		// (one value that is no number would stay in the figures of HandDrive for good)
+		const auto      sane = [](float f, float most) { return std::isfinite(f) ? std::clamp(f, 0.0f, most) : 0.0f; };
+		const Shake     hands[2] {{sane(v.left, 1), sane(v.left_hz, 1000)}, {sane(v.right, 1), sane(v.right_hz, 1000)}};
 		std::lock_guard lock(shake_mutex);
 		for (int i = 0; i < 2; i++) {
 			shakes += hands[i].strength != shake_now[i].strength || hands[i].hz != shake_now[i].hz ? 1 : 0;
@@ -270,6 +384,24 @@ struct Wire {
 		std::memcpy(message + sizeof(header), data, size);
 		const int all = static_cast<int>(sizeof(header) + size);
 		return to != INVALID_SOCKET && ::send(to, reinterpret_cast<const char*>(message), all, 0) == all;
+	}
+	// The emulator's menu, after its Header. False: the rest of the stream cannot be made sense of; a new connection starts with a whole one.
+	bool ReadOverlay(SOCKET s, uint32_t size, std::vector<uint8_t>& coded) {
+		Link::Overlay o;
+		if (size < sizeof(o) || size > Link::MAX_MESSAGE || !Read(s, &o, sizeof(o))) { return false; }
+		const size_t rest = size - sizeof(o);
+		bool         ok   = o.part_width <= Link::MAX_OVERLAY_SIZE && o.part_height <= Link::MAX_OVERLAY_SIZE && rest <= 1 + size_t {o.part_width} * o.part_height * 4;
+		if (ok) {
+			coded.resize(rest);
+			if (!Read(s, coded.data(), rest)) { return false; }
+			ok = overlay.Put(o, coded);
+		}
+		static int told = 0;
+		if (!ok && told++ < 8) {
+			std::printf("a menu picture was refused: number %llu, %ux%u, part %ux%u at %u,%u in %zu bytes\n", static_cast<unsigned long long>(o.number), o.width, o.height, o.part_width, o.part_height, o.x, o.y, rest);
+			std::fflush(stdout);
+		}
+		return ok;
 	}
 	static bool Read(SOCKET s, void* to, size_t size) {
 		for (auto* p = static_cast<char*>(to); size != 0;) {
@@ -319,11 +451,13 @@ struct Wire {
 			{ std::lock_guard lock(mutex); socket = s; }
 			bool heard = false;
 			Received   in;
+			std::vector<uint8_t> coded;
 			while (greeted && g_run) {
 				Link::Header header;
 				if (!Read(s, &header, sizeof(header))) { break; }
 				in.first = Now();
 				heard    = true;
+				if (header.magic == Link::MAGIC && header.version == Link::VERSION) { speaks = true, ended = false; }
 				if (header.magic == Link::MAGIC && header.version == Link::VERSION && header.kind == Link::Kind::Vibrate && header.size == sizeof(Link::Vibrate)) {
 					Link::Vibrate v;
 					if (!Read(s, &v, sizeof(v))) { break; }
@@ -336,6 +470,10 @@ struct Wire {
 					std::vector<int16_t> stereo(size_t {sound.frames} * 2);
 					if (!Read(s, stereo.data(), stereo.size() * 2)) { break; }
 					if (!speaker.Play(sound.rate, stereo)) { break; } // (the next greeting says so)
+					continue;
+				}
+				if (header.magic == Link::MAGIC && header.version == Link::VERSION && header.kind == Link::Kind::Overlay) {
+					if (!ReadOverlay(s, header.size, coded)) { break; }
 					continue;
 				}
 				if (header.magic != Link::MAGIC || header.version != Link::VERSION || header.kind != Link::Kind::Picture ||
@@ -369,6 +507,8 @@ struct Wire {
 				fresh = true;
 			}
 			TakeShake({});
+			overlay.Clear();
+			if (speaks.exchange(false)) { ended = true; }
 			if (up.exchange(false)) { std::printf("connection lost\n"); told = false; }
 			if (!heard && !told) { std::printf("waiting for the emulator at %s:%s\n", host.c_str(), port.c_str()); std::fflush(stdout); told = true; } // (a tunnel takes the call without one)
 			if (g_run) { std::this_thread::sleep_for(std::chrono::milliseconds(300)); }
@@ -540,7 +680,7 @@ struct Image {
 		i.extent      = {w, h, 1};
 		i.mipLevels = i.arrayLayers = 1;
 		i.samples     = VK_SAMPLE_COUNT_1_BIT;
-		i.usage       = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		i.usage       = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 		Vk(vkCreateImage(gpu.device, &i, nullptr, &image), "vkCreateImage");
 		VkMemoryRequirements r;
 		vkGetImageMemoryRequirements(gpu.device, image, &r);
@@ -553,6 +693,33 @@ struct Image {
 		v.format           = f;
 		v.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 		Vk(vkCreateImageView(gpu.device, &v, nullptr, &view), "vkCreateImageView");
+	}
+	// Its pixels, four bytes each, for `use`. In the general layout.
+	template <class F> void Pixels(const Gpu& gpu, F use) const {
+		const VkDeviceSize size = VkDeviceSize(width) * height * 4;
+		VkBufferCreateInfo bi {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		bi.size  = size;
+		bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		VkBuffer buffer;
+		Vk(vkCreateBuffer(gpu.device, &bi, nullptr, &buffer), "vkCreateBuffer");
+		VkMemoryRequirements r;
+		vkGetBufferMemoryRequirements(gpu.device, buffer, &r);
+		VkMemoryAllocateInfo a {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, r.size,
+		                        gpu.Memory(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)};
+		VkDeviceMemory memory;
+		Vk(vkAllocateMemory(gpu.device, &a, nullptr, &memory), "vkAllocateMemory");
+		Vk(vkBindBufferMemory(gpu.device, buffer, memory, 0), "vkBindBufferMemory");
+		gpu.Begin();
+		VkBufferImageCopy c {};
+		c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		c.imageExtent      = {width, height, 1};
+		vkCmdCopyImageToBuffer(gpu.cmd, image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &c);
+		gpu.Run();
+		uint8_t* p = nullptr;
+		Vk(vkMapMemory(gpu.device, memory, 0, size, 0, reinterpret_cast<void**>(&p)), "vkMapMemory");
+		use(p, size);
+		vkDestroyBuffer(gpu.device, buffer, nullptr);
+		vkFreeMemory(gpu.device, memory, nullptr);
 	}
 	void Free(const Gpu& gpu) {
 		vkDestroyImageView(gpu.device, view, nullptr);
@@ -695,35 +862,8 @@ struct Decoder {
 		gpu.Barrier(rgb.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
 		return true;
 	}
-	// The picture's pixels, four bytes each, for `use`.
-	template <class F> void Pixels(F use) const {
-		const VkDeviceSize size = VkDeviceSize(rgb.width) * rgb.height * 4;
-		VkBufferCreateInfo bi {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-		bi.size  = size;
-		bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-		VkBuffer buffer;
-		Vk(vkCreateBuffer(gpu.device, &bi, nullptr, &buffer), "vkCreateBuffer");
-		VkMemoryRequirements r;
-		vkGetBufferMemoryRequirements(gpu.device, buffer, &r);
-		VkMemoryAllocateInfo a {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, r.size,
-		                        gpu.Memory(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)};
-		VkDeviceMemory memory;
-		Vk(vkAllocateMemory(gpu.device, &a, nullptr, &memory), "vkAllocateMemory");
-		Vk(vkBindBufferMemory(gpu.device, buffer, memory, 0), "vkBindBufferMemory");
-		gpu.Begin();
-		VkBufferImageCopy c {};
-		c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-		c.imageExtent      = {rgb.width, rgb.height, 1};
-		vkCmdCopyImageToBuffer(gpu.cmd, rgb.image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &c);
-		gpu.Run();
-		uint8_t* p = nullptr;
-		Vk(vkMapMemory(gpu.device, memory, 0, size, 0, reinterpret_cast<void**>(&p)), "vkMapMemory");
-		use(p, size);
-		vkDestroyBuffer(gpu.device, buffer, nullptr);
-		vkFreeMemory(gpu.device, memory, nullptr);
-	}
 	void Record(const Link::Picture& info, std::vector<uint8_t>& to) const {
-		Pixels([&](const uint8_t* p, VkDeviceSize) {
+		rgb.Pixels(gpu, [&](const uint8_t* p, VkDeviceSize) {
 			const auto* head = reinterpret_cast<const uint8_t*>(&info);
 			to.insert(to.end(), head, head + sizeof(info));
 			const uint32_t n = std::max(rgb.height / 432u, 1u); // 432 rows
@@ -737,7 +877,7 @@ struct Decoder {
 		});
 	}
 	void Dump(const char* path) const {
-		Pixels([&](uint8_t* p, VkDeviceSize size) {
+		rgb.Pixels(gpu, [&](uint8_t* p, VkDeviceSize size) {
 		if (FILE* f = std::fopen(path, "wb")) {
 			uint8_t h[54] = {'B', 'M'};
 			const auto put = [&](int at, uint32_t v) { std::memcpy(h + at, &v, 4); };
@@ -750,6 +890,99 @@ struct Decoder {
 		}
 		});
 	}
+};
+
+// The emulator's menu, or a message of the app, on the GPU.
+struct OverlayImage {
+	const Gpu&     gpu;
+	bool           says = true; // in the log what it shows
+	Image          image; // general layout
+	Link::Overlay  info;  // what it shows; width 0: nothing
+	VkBuffer       buffer = VK_NULL_HANDLE;
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	uint8_t*       pixels = nullptr;
+	VkDeviceSize   room   = 0;
+
+	void Room(VkDeviceSize size) {
+		if (size <= room) { return; }
+		vkDestroyBuffer(gpu.device, buffer, nullptr); // (the GPU is idle: every picture is waited for)
+		vkFreeMemory(gpu.device, memory, nullptr);
+		VkBufferCreateInfo bi {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		bi.size  = size;
+		bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		Vk(vkCreateBuffer(gpu.device, &bi, nullptr, &buffer), "vkCreateBuffer");
+		VkMemoryRequirements r;
+		vkGetBufferMemoryRequirements(gpu.device, buffer, &r);
+		VkMemoryAllocateInfo a {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, r.size, gpu.Memory(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+		Vk(vkAllocateMemory(gpu.device, &a, nullptr, &memory), "vkAllocateMemory");
+		Vk(vkBindBufferMemory(gpu.device, buffer, memory, 0), "vkBindBufferMemory");
+		Vk(vkMapMemory(gpu.device, memory, 0, size, 0, reinterpret_cast<void**>(&pixels)), "vkMapMemory");
+		room = size;
+	}
+	// Brings in what changed; `show` then records what else to do with the image, and runs it. `whole`, if given, gets the picture as it came.
+	template <class F> void Update(Overlay& from, F show, std::vector<uint8_t>* whole) {
+		std::unique_lock lock(from.mutex, std::try_to_lock); // a part is being unpacked: the next picture will do
+		if (!lock.owns_lock()) { return; }
+		from.Fit();
+		if (!from.fresh) { return; }
+		from.fresh     = false;
+		const auto was = info;
+		info           = from.info;
+		if (info.width == 0) {
+			if (says && was.width != 0) { std::printf("menu: gone (%llu)\n", static_cast<unsigned long long>(info.number)); std::fflush(stdout); }
+			return;
+		}
+		const uint32_t w = from.width, h = from.height, left = from.left, top = from.top, wide = from.right - from.left, high = from.bottom - from.top;
+		const bool     made = image.width != w || image.height != h;
+		Room(VkDeviceSize {wide} * high * 4);
+		for (uint32_t y = 0; y < high; y++) { std::memcpy(pixels + size_t {y} * wide * 4, from.made.data() + (size_t {top + y} * w + left) * 4, size_t {wide} * 4); }
+		if (whole != nullptr) { *whole = from.whole; }
+		from.right = 0;
+		lock.unlock();
+		if (made) { // the first of a size is always the whole
+			if (image.width != 0) { image.Free(gpu); }
+			image.Make(gpu, w, h, VK_FORMAT_R8G8B8A8_UNORM);
+		}
+		if (says && (was.width != info.width || was.height != info.height || was.wants_input != info.wants_input)) {
+			std::printf("menu: %ux%u, shown with %ux%u, %s\n", info.width, info.height, w, h, info.wants_input != 0 ? "takes the controllers" : "a message");
+			std::fflush(stdout);
+		}
+		gpu.Begin();
+		gpu.Barrier(image.image, made ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+		VkBufferImageCopy c {};
+		c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		c.imageOffset      = {static_cast<int32_t>(left), static_cast<int32_t>(top), 0};
+		c.imageExtent      = {wide, high, 1};
+		vkCmdCopyBufferToImage(gpu.cmd, buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+		gpu.Barrier(image.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+		show();
+	}
+};
+
+// What the app says itself (messages.inc) while there is nothing of the emulator to show.
+struct Message {
+	enum What { NOTHING, WAITING, ENDED };
+	Overlay      picture;
+	OverlayImage image;
+	What         what = NOTHING, wanted = NOTHING;
+	double       since = 0;
+
+	// Once for each picture of the headset. A black picture is one, too: the title wants it. Only after a second: a connection that is made anew at once
+	// (after a damaged message, or with another output for the sound) is no end.
+	void Look(const Wire& wire, bool menu) {
+		const What now = wire.up || menu ? NOTHING : wire.ended ? ENDED : WAITING;
+		if (now != wanted) { wanted = now, since = Now(); }
+		if (wanted == what || (wanted != NOTHING && Now() - since < 1000)) { return; }
+		what = wanted;
+		std::printf("message: %s\n", Name());
+		std::fflush(stdout);
+		if (what == NOTHING) { picture.Clear(); return; }
+		Link::Overlay o;
+		o.number = 1;
+		o.width = o.part_width = MESSAGE_WIDTH, o.height = o.part_height = MESSAGE_HEIGHT;
+		(void)picture.Put(o, what == ENDED ? std::span<const uint8_t>(MESSAGE_ENDED) : std::span<const uint8_t>(MESSAGE_WAITING));
+	}
+	const char* Name() const { return what == ENDED ? "ended" : what == WAITING ? "waiting" : "nothing"; }
 };
 
 // ---- Figures, once a second
@@ -842,10 +1075,6 @@ struct Figures {
 
 // ---- OpenXR
 
-// A flat picture hangs upright straight ahead of the seat, this far away and this wide.
-constexpr float PLANE_DISTANCE_M = 2.5f;
-constexpr float PLANE_WIDTH_M    = 3.2f;
-
 struct Headset {
 	XrInstance  instance = XR_NULL_HANDLE;
 	XrSystemId  system   = XR_NULL_SYSTEM_ID;
@@ -865,7 +1094,7 @@ struct Headset {
 		std::vector<XrSwapchainImageVulkanKHR> images;
 		uint32_t                               width = 0, height = 0, layers = 0;
 	};
-	Chain       eyes_chain, flat_chain; // two layers, one for each eye; one layer, for both
+	Chain       eyes_chain, flat_chain, overlay_chain, message_chain; // two layers, one for each eye; one layer, for both; the same
 	XrPosef     plane {{0, 0, 0, 1}, {0, 0, -PLANE_DISTANCE_M}}; // where a flat picture hangs, from the seat: straight ahead
 	bool        has_gaze = false, running = false, focused = false, over = false;
 	std::string name;
@@ -1063,7 +1292,9 @@ struct Headset {
 				const auto bg = info(static_cast<Pad>(p));
 				XrActionStateBoolean v {XR_TYPE_ACTION_STATE_BOOLEAN};
 				xrGetActionStateBoolean(session, &bg, &v);
-				if (v.isActive == XR_TRUE && v.currentState == XR_TRUE) { h.buttons |= PADS[p].button; }
+				if (v.isActive != XR_TRUE) { continue; } // (not on this controller)
+				h.has |= PADS[p].button;
+				if (v.currentState == XR_TRUE) { h.buttons |= PADS[p].button; }
 			}
 			XrPosef p;
 			if (Locate(hand_space[i], seat, time, XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT, p)) { h.pose = FromXr(p); }
@@ -1192,8 +1423,8 @@ struct Headset {
 			}
 		}
 	}
-	// The decoder's picture into the next image of the swapchain. Records into gpu.cmd and runs it.
-	void Show(const Gpu& gpu, const Decoder& from, const Chain& chain) const {
+	// A picture, in the general layout, into the next image of the swapchain. Records into gpu.cmd and runs it.
+	void Show(const Gpu& gpu, VkImage from, const Chain& chain) const {
 		uint32_t i = 0;
 		XrSwapchainImageAcquireInfo ai {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
 		XrSwapchainImageWaitInfo    wi {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
@@ -1207,10 +1438,20 @@ struct Headset {
 			c[eye] = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {static_cast<int32_t>(eye * width), 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, eye, 1}, {0, 0, 0}, {width, height, 1}};
 		}
 		gpu.Barrier(to, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, layers);
-		vkCmdCopyImage(gpu.cmd, from.rgb.image, VK_IMAGE_LAYOUT_GENERAL, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, layers, c);
+		vkCmdCopyImage(gpu.cmd, from, VK_IMAGE_LAYOUT_GENERAL, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, layers, c);
 		gpu.Barrier(to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, layers);
 		gpu.Run();
 		Check(xrReleaseSwapchainImage(chain.handle, &ri), "releasing an image");
+	}
+	// The emulator's menu, or a message of the app: before the title's picture, from the seat as that one, so that both go along when the player recentres.
+	void Hang(XrCompositionLayerQuad& quad, const Chain& chain, bool in_3d) const {
+		const float away   = in_3d ? OVERLAY_DISTANCE_3D_M : OVERLAY_DISTANCE_M, wide = PLANE_WIDTH_M * away / PLANE_DISTANCE_M;
+		quad.layerFlags    = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT; // its colours are multiplied by it already
+		quad.space         = seat != XR_NULL_HANDLE ? seat : local;
+		quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+		quad.subImage      = {chain.handle, {{0, 0}, {static_cast<int32_t>(chain.width), static_cast<int32_t>(chain.height)}}, 0};
+		quad.pose          = {{0, 0, 0, 1}, {0, 0, -away}};
+		quad.size          = {wide, wide * static_cast<float>(chain.height) / static_cast<float>(chain.width)};
 	}
 	// The views of a picture, at the pose and with the field of view it was drawn for.
 	XrSpace Place(XrTime time, const Link::Picture& p, XrCompositionLayerProjectionView (&views)[2]) const {
@@ -1481,7 +1722,10 @@ int main(int argc, char** argv) {
 	}
 	std::snprintf(wire.hello.name, sizeof(wire.hello.name), "%s", no_headset ? "test" : headset.name.c_str());
 	std::printf("making %ux%u an eye, %.2f bits for each pixel of the title\n", w, h, bits);
-	Decoder decoder(gpu);
+	Decoder      decoder(gpu);
+	OverlayImage overlay {gpu};
+	Message      message {{}, {gpu, false}};
+	uint32_t     overlays_dumped = 0;
 	wire.thread = std::thread([&] { wire.Main(); });
 
 	Figures       figures;
@@ -1510,6 +1754,18 @@ int main(int argc, char** argv) {
 		}
 		shown = p;
 		have  = true;
+	};
+	// What came of the emulator's menu, or a message of the app, as files.
+	const auto dump_overlay = [&](const std::string& kind, const OverlayImage& it, const std::vector<uint8_t>& whole) {
+		const auto put = [&](const char* what, uint32_t wide, uint32_t high, const uint8_t* p) {
+			const std::string name = dump + "." + kind + what + std::to_string(wide) + "x" + std::to_string(high) + ".rgba";
+			if (FILE* f = std::fopen(name.c_str(), "wb")) {
+				std::fwrite(p, 4, size_t {wide} * high, f);
+				std::fclose(f);
+			}
+		};
+		put("-", it.info.width, it.info.height, whole.data());
+		it.image.Pixels(gpu, [&](const uint8_t* p, VkDeviceSize) { put("-shown-", it.image.width, it.image.height, p); });
 	};
 	while (g_run && !headset.over && (seconds == 0 || Now() - start < seconds * 1000)) {
 		Link::State state;
@@ -1556,7 +1812,16 @@ int main(int argc, char** argv) {
 			state.worn         = since >= off_from && since < off_to && off_to > 0 ? 0 : 1;
 			if (state.worn != worn) { worn = state.worn; std::printf("the headset is %s (made up)\n", worn != 0 ? "worn" : "not worn"); }
 			if (wire.Send(Link::Kind::State, &state, sizeof(state))) { figures.Sent(sequence); }
+			wire.overlay.density = message.picture.density = static_cast<float>(w) / (state.optics.out + state.optics.in);
 			take([&] { gpu.Run(); });
+			std::vector<uint8_t> whole;
+			const bool           keep = !dump.empty() && overlays_dumped < 64;
+			overlay.Update(wire.overlay, [&] { gpu.Run(); }, keep ? &whole : nullptr);
+			if (!whole.empty()) { overlays_dumped++; dump_overlay("overlay-" + std::to_string(overlay.info.number), overlay, whole); }
+			message.Look(wire, overlay.info.width != 0);
+			std::vector<uint8_t> said;
+			message.image.Update(message.picture, [&] { gpu.Run(); }, dump.empty() ? nullptr : &said);
+			if (!said.empty()) { dump_overlay(std::string("message-") + message.Name(), message.image, said); }
 			if (!lenses.empty() && !dump.empty() && have && in.info.flat_width == 0 && lens_dumped < lenses.size() && in_3d != 0 && Now() - in_3d > 8000.0 * static_cast<double>(lens_dumped) + 6500) {
 				const auto& o = in.info.optics;
 				std::printf("lens %zu: the picture says out %.4f in %.4f up %.4f down %.4f, eyes %.1f mm apart\n", lens_dumped + 1, o.out, o.in, o.top, o.bottom, o.eye_offset_m * 2000);
@@ -1610,12 +1875,22 @@ int main(int argc, char** argv) {
 			const bool  flat = p.flat_width != 0;
 			auto&       to   = flat ? headset.flat_chain : headset.eyes_chain;
 			headset.MakeSwapchain(to, flat ? p.flat_width : w, flat ? p.flat_height : h, flat ? 1 : 2);
-			headset.Show(gpu, decoder, to);
+			headset.Show(gpu, decoder.rgb.image, to);
 		});
+		if (state.optics.out + state.optics.in > 0.1f) { wire.overlay.density = message.picture.density = static_cast<float>(headset.wanted_width) / (state.optics.out + state.optics.in); }
+		overlay.Update(wire.overlay, [&] {
+			headset.MakeSwapchain(headset.overlay_chain, overlay.image.width, overlay.image.height, 1);
+			headset.Show(gpu, overlay.image.image, headset.overlay_chain);
+		}, nullptr);
+		message.Look(wire, overlay.info.width != 0);
+		message.image.Update(message.picture, [&] {
+			headset.MakeSwapchain(headset.message_chain, message.image.image.width, message.image.image.height, 1);
+			headset.Show(gpu, message.image.image.image, headset.message_chain);
+		}, nullptr);
 		XrCompositionLayerProjection       layer {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
 		XrCompositionLayerProjectionView   views[2];
-		XrCompositionLayerQuad             quad {XR_TYPE_COMPOSITION_LAYER_QUAD};
-		const XrCompositionLayerBaseHeader* layers[1];
+		XrCompositionLayerQuad             quad {XR_TYPE_COMPOSITION_LAYER_QUAD}, menu {XR_TYPE_COMPOSITION_LAYER_QUAD};
+		const XrCompositionLayerBaseHeader* layers[2]; // (the title's picture, and the menu or a message)
 		XrFrameEndInfo                     fe {XR_TYPE_FRAME_END_INFO, nullptr, frame.predictedDisplayTime, XR_ENVIRONMENT_BLEND_MODE_OPAQUE};
 		if (have && frame.shouldRender == XR_TRUE) {
 			if (shown.flat_width != 0) {
@@ -1633,9 +1908,16 @@ int main(int argc, char** argv) {
 				layers[0]       = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer);
 			}
 			fe.layerCount   = 1;
-			fe.layers       = layers;
 			figures.shown++;
 		}
+		if (overlay.info.width != 0 && frame.shouldRender == XR_TRUE) { // also without a picture of the title
+			headset.Hang(menu, headset.overlay_chain, have && shown.flat_width == 0);
+			layers[fe.layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&menu);
+		} else if (message.image.info.width != 0 && frame.shouldRender == XR_TRUE) {
+			headset.Hang(menu, headset.message_chain, have && shown.flat_width == 0);
+			layers[fe.layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&menu);
+		}
+		fe.layers = layers;
 		headset.Check(xrEndFrame(headset.session, &fe), "xrEndFrame");
 		figures.Say(wire);
 	}

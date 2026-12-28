@@ -83,25 +83,32 @@ struct ReprojectionPicture {
 	std::optional<SpreadSource>            spread_from;      // set for foveated eyes
 	std::shared_ptr<const SpreadTables>    spread;           // read from it when the picture flips; null: the textures are taken as evenly spaced
 	std::optional<Vr::HeadReading>         head;             // what it was drawn for, when the title asked for this flip
+	std::optional<Vr::FieldOfView>         drawn;            // and the field of view it was drawn with, when the layer says one
 };
 
-// The field of view a layer says it was drawn for, over the optics the title was given; those stay where it says none that can be. PPSA01317
+// The field of view a layer says it was drawn for; nothing for one of a flat picture and where it says none that can be. PPSA01317
 // reads the headset's field of view once, at its start, and draws for that whatever headset comes later; the eyes' distance it follows.
-inline void TakeDrawnFieldOfView(const SceHmd2ReprojectionSettingVr3d& layer, Vr::VrOptics& optics) {
+// `settings` points to the layer, of either kind.
+[[nodiscard]] inline std::optional<Vr::FieldOfView> DrawnFieldOfView(const void* settings) {
+	SceHmd2ReprojectionSettingHead head {};
+	std::memcpy(&head.layerType, settings, sizeof(head.layerType));
+	if (head.layerType != REPROJECTION_LAYER_TYPE_VR3D) { // (a flat one is shorter)
+		return std::nullopt;
+	}
+	SceHmd2ReprojectionSettingVr3d layer {};
+	std::memcpy(&layer, settings, sizeof(layer));
 	const auto& l = layer.fov[0];
 	const auto& r = layer.fov[1];
 	const auto  near = [](float a, float b) { return std::abs(a - b) < 0.001f; };
 	for (const float v: {l[0], l[1], l[2], l[3]}) {
 		if (!(v > 0.2f && v < 4.0f)) {
-			return;
+			return std::nullopt;
 		}
 	}
 	if (near(l[0], r[1]) && near(l[1], r[0]) && near(l[2], r[2]) && near(l[3], r[3])) { // (the eyes mirror each other: VrOptics can say no more)
-		optics.out    = l[0];
-		optics.in     = l[1];
-		optics.top    = l[2];
-		optics.bottom = l[3];
+		return Vr::FieldOfView {l[0], l[1], l[2], l[3]};
 	}
+	return std::nullopt;
 }
 
 // `textures` points to the layer's descriptors. False, with the reason, for what cannot be shown.

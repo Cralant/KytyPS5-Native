@@ -94,6 +94,21 @@ struct HeadReading {
 	uint64_t state = 0; // the link's State::sequence (headsetLink.h); 0 without
 };
 
+// The tangents a picture was drawn with, as the title says (VrOptics without the eyes' distance).
+struct FieldOfView {
+	float out = 0.0f, in = 0.0f, top = 0.0f, bottom = 0.0f;
+};
+
+// What a picture is shown for: the reading it was drawn for, or, when that is not known, the last of all; and in either case the
+// field of view that was drawn, when the title says one.
+[[nodiscard]] inline HeadReading ShownFor(const std::optional<HeadReading>& reading, const HeadReading& last, const std::optional<FieldOfView>& drawn) {
+	HeadReading out = reading.value_or(last);
+	if (drawn) {
+		out.optics = {drawn->out, drawn->in, drawn->top, drawn->bottom, out.optics.eye_offset_m};
+	}
+	return out;
+}
+
 // The head readings of the pictures under way, by the flip argument the title asks and flips with. Bounded: the oldest
 // is overwritten; a title has at most 16 flips pending. A title that asks again for the same picture draws it for the
 // last answer.
@@ -154,14 +169,15 @@ struct VrControllerInput {
 	bool   stick_click = false;
 	bool   menu        = false;
 	uint32_t buttons   = 0; // VrButton: all of them, for a title that gets a pad (libs/headsetPad.h)
+	uint32_t has       = 0; // VrButton: those it has at all, as far as that is known
 };
 
 // Latest head pose; not valid, at the origin, while no headset session tracks the head.
 [[nodiscard]] HeadReading OpenXrReadHead();
 
-// GPU thread, before the headset picture is queued: the reading it was drawn for (without one, the last reading of all),
-// and for eyes that are queued as the title squeezed them the tables to spread them out with.
-void OpenXrPictureHead(const std::optional<HeadReading>& head, std::shared_ptr<const Hmd2::SpreadTables> tables);
+// GPU thread, before the headset picture is queued: the reading and the field of view it was drawn for (ShownFor), and for
+// eyes that are queued as the title squeezed them the tables to spread them out with.
+void OpenXrPictureHead(const std::optional<HeadReading>& head, const std::optional<FieldOfView>& drawn, std::shared_ptr<const Hmd2::SpreadTables> tables);
 // Whether the headset's end spreads a title's foveated eyes out itself and wants them as they were drawn.
 [[nodiscard]] bool OpenXrSpreadsOut();
 
@@ -179,6 +195,9 @@ void OpenXrPictureHead(const std::optional<HeadReading>& head, std::shared_ptr<c
 // using the keyboard or gamepad.
 [[nodiscard]] VrControllerInput OpenXrGetController(int hand);
 
+// Whether the headset's controllers can be made to shake: those of an app over the link. A headset on this machine is not given
+// vibration yet, so there the machine's pad keeps it.
+[[nodiscard]] bool OpenXrVibrates();
 // Shakes the headset's controllers (0 to 1, left and right). Motors: as a title set them, until it sets them again. Sound: what
 // a title plays on a pad's actuators, for the next moment only.
 void OpenXrVibrateHand(int hand, float strength); // 0 left, 1 right

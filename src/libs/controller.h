@@ -17,6 +17,8 @@ struct Lifecycle {
 };
 
 constexpr int HOST_INPUT_CONTROLLER_ID = -1000;
+// The headset's controllers in Kyty's menu and dialogs (openxrHeadset.cpp): player 1's, no pad of this machine.
+constexpr int HEADSET_PAD_ID = -1001;
 
 constexpr int PAD_ERROR_INVALID_ARG          = -2137915391; /* 0x80920001 */
 constexpr int PAD_ERROR_INVALID_HANDLE       = -2137915389; /* 0x80920003 */
@@ -214,9 +216,12 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data);
 // Whether the title opened a Sense controller's port (padVr.cpp): then it gets the headset's controllers there and not as a pad.
 [[nodiscard]] bool PadVrPortsOpen();
 // Kyty's menu or a dialog of the system has the pads (`who`: a bit for each). The headset's controllers do not come as events that
-// can be kept from the title: they are read at rest then, and what is still pressed afterwards counts once it has been let go.
+// can be kept from the title: they are read at rest then, and what is still pressed when the last one lets go counts once it has
+// been let go. Any thread.
 void HoldHeadsetPads(uint32_t who, bool on);
-// Whether player 1 plays with the headset's controllers now and not with a pad of this machine: vibration goes there only.
+[[nodiscard]] bool HeadsetPadsHeld();
+// Whether player 1 plays with the headset's controllers now and not with a pad of this machine: vibration goes there only. Never for
+// controllers that cannot be made to shake from here (Vr::OpenXrVibrates).
 [[nodiscard]] bool HeadsetPadsInUse();
 int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num);
 int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param);

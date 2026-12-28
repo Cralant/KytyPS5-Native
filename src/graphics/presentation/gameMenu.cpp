@@ -196,6 +196,11 @@ void SetState(MenuState state) {
 		std::scoped_lock lock(g_mutex);
 		was_open = g_state.page != Page::Closed;
 		g_state  = state;
+		if ((state.page != Page::Closed) != was_open) {
+			// Here and not at the next event (TakeGameMenuPadSync): a dialog that opens by itself has none, and without this none would come,
+			// for the headset's controllers give events only while they are held. The old menu needs it too.
+			Libs::Controller::HoldHeadsetPads(1u, !was_open);
+		}
 	}
 	const bool open = state.page != Page::Closed;
 	g_open.store(open, std::memory_order_release);
