@@ -26,6 +26,7 @@ struct Emulator {
 	struct ModeSizes {
 		Titles::WrittenLevels levels;
 		int                   width = 0, height = 0, cinematic_width = 0, cinematic_height = 0; // 0: the game's own
+		bool                  live = false; // they can change in play
 	};
 	std::optional<ModeSizes> (*mode_sizes)(bool last_pass, bool start_plan) = nullptr; // none: the loader has not got there yet
 	// PSSR on a base console, where the game never asks for it by itself: opened by the loader, for executables that it knows (loader/pssrUnlock.h).

@@ -270,6 +270,9 @@ void KernelSemaObject::WakeWaiters(WaitWakes* wakes) {
 			// On a console the counts wait for the first in the queue (a Poll, or a Wait that finds enough, may still
 			// take them), and stay free when it times out.
 			if (ConsoleRulesOn()) {
+				if (std::any_of(it, m_waiting_threads.end(), [&](const WaitingThread* other) { return other->need_count <= CountOf(state); })) {
+					(void)ConsoleRuleApplies(ConsoleRule::SemaphoreQueueHead);
+				}
 				break;
 			}
 			skipped = true;

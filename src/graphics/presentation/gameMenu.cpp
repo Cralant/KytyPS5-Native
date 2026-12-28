@@ -88,7 +88,7 @@ namespace Libs::Graphics {
 namespace {
 namespace MakoVariant = Picture::Control::MakoVariant;
 
-enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, Picture, Controllers, Pad, PadMapping, ConfirmExit, ConfirmRestart,
+enum class Page : uint8_t { Closed, Main, Pad, PadMapping, ConfirmExit, ConfirmRestart,
                             ConfirmKeep, ConfirmLeave, // menu V2's keep / revert and leave-page prompts
                             Settings,                  // menu V2: the tabbed settings (MenuState::tab)
                             AskRestart,              // menu V2: "Restart now to apply?" (V2AskRestart)
@@ -101,26 +101,14 @@ enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, Picture, Controller
                             HdrAdjust,                 // menu V2: the Adjust HDR page (V2HdrRows)
                             PadJoin };                 // menu V2: the PS button of a pad without a player (V2PadJoin)
 
-enum MainItem : int {
-	ItemResume,
-	ItemMonitoring,
-	ItemUpscaling, // "Graphics": the Upscaling page (upscaling rows, Post-processing, the title's graphics settings)
-	ItemCheats,
-	ItemControllers,
-	ItemRestart, // only when the launch wrapper offers a restart (RestartExitCode()); skipped otherwise
-	ItemExit,
-	MainItemCount
-};
-// Graphics settings on the Upscaling page (loader/graphicsSettings.h): one row per setting, then these.
+// The In-game tab (loader/graphicsSettings.h): one row per setting, then these.
 enum GraphicsAction : int { GfxApply, GfxSave, GfxRestore, GfxActionCount };
-// Controllers page: one row per pad, the keyboard, Back.
+// The Controllers tab: one row per pad, then the keyboard.
 constexpr int kPadRowsMax = 8;
 struct PadRows {
 	std::array<Libs::Controller::PadEntry, kPadRowsMax> pads {};
 	int                                                n = 0;
 	[[nodiscard]] int Keyboard() const { return n; }
-	[[nodiscard]] int Back() const { return n + 1; }
-	[[nodiscard]] int Count() const { return n + 2; }
 };
 PadRows ReadPadRows() {
 	PadRows rows;
@@ -128,20 +116,15 @@ PadRows ReadPadRows() {
 	return rows;
 }
 // Render resolution (Game / Scale / Fixed and its value): a title with a backend for it (PPSA38500's live render scale,
-// Ghost of Yotei's mapped table), live where the backend can, kept in the menu file. Render resolution as a preset and
-// output resolution: choices for the next start (the title sizes its frame for them at boot), written to the menu
-// file; shown when the title offers more than its own size (UpscalingItems).
-enum UpscalingItem : int { UpItemUpscaler, UpItemSharpness, UpItemFrameGen, UpItemFlipRate, UpItemRenderMode, UpItemRenderValue, UpItemRenderFloor, UpItemRender, UpItemOutput, UpItemHlxBackend, UpItemDespeckle, UpItemBack };
+// or a mapped dynamic-resolution table), live where the backend can, kept in the menu file. And HLX's backend.
+enum UpscalingItem : int { UpItemRenderMode, UpItemRenderValue, UpItemRenderFloor, UpItemHlxBackend };
 // The Exit and Restart confirm pages: the action, Cancel.
-enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel, ConfirmItemCount };
-// menu V2: the keep / revert dialog after an Apply, and the prompt on leaving a page with staged rows.
-enum KeepItem : int { KeepKeep, KeepRevert, KeepItemCount };
+enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel };
+// The prompt on leaving a page with staged rows.
 enum LeaveItem : int { LeaveApply, LeaveDiscard, LeaveCancel, LeaveItemCount };
-// Picture page (post-processing, presentation/postFx.h), a submenu of the Upscaling page under this name: the values in
-// PostFx::Value's order, then Reset and Back.
-constexpr const char* kPictureName = "Post-processing";
-enum PictureItem : int { PicSharpen, PicDeband, PicSaturation, PicVibrance, PicContrast, PicGamma, PicBrightness, PicLut, PicReset, PicBack, PicItemCount };
-static_assert(PicLut == static_cast<int>(PostFx::Value::LutMix) && PicReset == static_cast<int>(PostFx::Value::Count));
+// The Picture tab (post-processing, presentation/postFx.h): the values in PostFx::Value's order.
+enum PictureItem : int { PicSharpen, PicDeband, PicSaturation, PicVibrance, PicContrast, PicGamma, PicBrightness, PicLut };
+static_assert(PicLut == static_cast<int>(PostFx::Value::LutMix) && PicLut + 1 == static_cast<int>(PostFx::Value::Count));
 
 struct MenuState {
 	Page page      = Page::Closed;
@@ -165,19 +148,6 @@ std::string g_cheat_message;
 bool g_back_down  = false;
 bool g_start_down = false;
 
-// The Home menu of menu-design.md (V2) is the default. KYTY_MENU_LEGACY=1 brings back the old menu while V2 is checked
-// on the titles; the old menu and this switch go once it is no longer needed.
-bool MenuV2() {
-	static const bool on = [] {
-		const char* v      = std::getenv("KYTY_MENU_LEGACY");
-		const bool  legacy = v != nullptr && std::strcmp(v, "1") == 0;
-		if (legacy) {
-			std::fprintf(stderr, "game menu: KYTY_MENU_LEGACY=1: the old menu\n");
-		}
-		return !legacy;
-	}();
-	return on;
-}
 std::atomic<int>  g_pad_sync {0};         // menu V2: 1 the menu opened, 2 it closed (TakeGameMenuPadSync)
 std::atomic<bool> g_save_pending {false}; // menu V2: a menu-file change waits for the menu to close
 void SaveMenuChoiceNow();
@@ -194,10 +164,11 @@ void SetState(MenuState state) {
 		std::scoped_lock lock(g_mutex);
 		was_open = g_state.page != Page::Closed;
 		g_state  = state;
+		g_cheat_message.clear(); // (what a patch row answered: gone with the next move, the row's own text is back)
 	}
 	const bool open = state.page != Page::Closed;
 	g_open.store(open, std::memory_order_release);
-	if (MenuV2() && open != was_open) {
+	if (open != was_open) {
 		g_pad_sync.store(open ? 1 : 2, std::memory_order_release);
 		if (!open) {
 			HoldStop();
@@ -208,8 +179,6 @@ void SetState(MenuState state) {
 	}
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
 }
-
-int ItemCount(const MenuState& state);
 
 // ---- Render and output resolution for the next start (per game, the menu file) ----
 // The run script (kytyps5-run.sh) passes what this title offers: KYTY_MENU_RENDER_PRESETS (presets it has render
@@ -223,7 +192,8 @@ static_assert(std::size(kPresetKeys) == static_cast<size_t>(NativeUpscaler::Pres
 struct NextStart {
 	bool        loaded = false;
 	std::string preset; // KYTY_UPSCALE_PRESET line ("" none: the game's own size)
-	std::string output; // KYTY_UPSCALE_OUTPUT line ("" none: the 4K the PS5 reports)
+	std::string output; // KYTY_UPSCALE_OUTPUT ("": the 4K the PS5 reports)
+	bool        output_line = false; // the player has chosen it: its line stays, for 4K too, which else gives way to the title's default
 	std::string output_start; // without a line: the start's KYTY_UPSCALE_OUTPUT (title-defaults or env file), shown as the choice
 	std::string hlx_backend; // KYTY_HLX_BACKEND line ("" none: the env file's, else D3D12)
 	std::string render; // KYTY_RENDER_RESOLUTION line ("" none: the title default; loader/renderResolution.h)
@@ -291,11 +261,11 @@ NextStart NextStartChoice() {
 				if (g_next.framegen_rows[i].empty()) g_next.framegen_rows[i] = former[i];
 			}
 		}
-		bool output_line = !g_next.output.empty();
+		g_next.output_line = !g_next.output.empty();
 		if (g_next.output == "2160" || g_next.output == "2160p") g_next.output.clear();
 		// No line: the output this start runs at (title-defaults' upscale_output with a Kyty upscaler, or the env file's)
 		// is what the Output row, the status line and the plan show, and what the next start keeps (gaps.md G41).
-		if (const int h = StartOutputHeight(); !output_line && h > 0) g_next.output = g_next.output_start = std::to_string(h);
+		if (const int h = StartOutputHeight(); !g_next.output_line && h > 0) g_next.output = g_next.output_start = std::to_string(h);
 		g_next0 = g_next;
 		// Without a line: what this start used, so a choice there and back is no change (NextStartChanges)
 		const auto start = [](std::string& v, const char* key, const char* unset) {
@@ -350,18 +320,6 @@ std::vector<std::string> RenderChoices() {
 	return out;
 }
 
-// "" first (4K), then the heights the upscaler of the next start offers (the Upscaling page's, kept in the menu file).
-std::vector<std::string> OutputChoices() {
-	std::vector<std::string> out; // lowest first, the screen's size ("") last, as the catalog's row
-	const bool hlx = NativeUpscaler::TitleSupported() && NativeUpscaler::CurrentSettings().upscaler != NativeUpscaler::UpscalerKind::Game;
-	const auto offered = SplitList(std::getenv(hlx ? "KYTY_MENU_OUTPUT_HLX" : "KYTY_MENU_OUTPUT_GAME"));
-	for (const char* h: {"1080", "1440", "1800"}) {
-		if (std::find(offered.begin(), offered.end(), h) != offered.end()) out.emplace_back(h);
-	}
-	out.emplace_back("");
-	return out;
-}
-
 // A render preset's height at the 4K output (catalog preset_heights; 0: none, dynamic or not a preset).
 int PresetHeightOf(const std::string& p) {
 	for (const auto& ph: Picture::Control::Catalog::kPresetHeights) {
@@ -380,14 +338,6 @@ std::string RenderChoiceName(const std::string& p) {
 		if (p == kPresetKeys[i]) return NativeUpscaler::PresetName(static_cast<NativeUpscaler::Preset>(i));
 	}
 	return p;
-}
-
-std::string OutputChoiceName(const std::string& h) {
-	if (h.empty()) return "4K";
-	if (h == "1800") return "1800p";
-	if (h == "1440") return "1440p";
-	if (h == "1080") return "1080p";
-	return h;
 }
 
 // ---- Render resolution: Game / Scale / Fixed (loader/renderResolution.h), one choice per game in the menu file ----
@@ -431,6 +381,8 @@ struct KeepState { // what Revert puts back
 	Staged                       before;       // the rows that were applied, as they were
 	std::string                  variant_line; // g_next.framegen_rows[0] before the Apply
 	std::string                  render_line;  // g_next.render before it
+	std::string                  output;       // g_next.output before it, and
+	bool                         output_line = false; // whether it had a line
 	unsigned                     user_set = 0; // g_user_set before it
 	unsigned                     fb_over  = 0; // g_fb_over before it
 	uint64_t                     deadline_ns = 0;
@@ -473,9 +425,9 @@ bool TableAt4k() {
 }
 
 bool RrLive(RrBackend b) {
-	return (b == RrBackend::Live && Loader::LiveRenderScale::Changes()) || b == RrBackend::Step || b == RrBackend::Bounds ||
+	return (b == RrBackend::Live && Loader::LiveRenderScale::Changes()) || (b == RrBackend::Mode && Loader::RenderModeTable::State().live) || b == RrBackend::Step || b == RrBackend::Bounds ||
 	       (b == RrBackend::Tier && Loader::RenderFixedTier::State().plan_h == 0) ||
-	       (b == RrBackend::Table && NativeUpscaler::CurrentSettings().upscaler == NativeUpscaler::UpscalerKind::Game && TableAt4k());
+	       (b == RrBackend::Table && TableAt4k());
 }
 
 // What a backend offers now, and what a choice comes to.
@@ -619,12 +571,10 @@ RrShown RrShownChoice(const RrView& v) {
 
 // What the rows show: menu V2's staged choice while there is one, else RrShownChoice.
 RrShown RrDisplayChoice(const RrView& v) {
-	if (MenuV2()) {
-		if (const Staged st = StagedNow(); st.rr) {
-			RrShown s;
-			s.c = st.render;
-			return s;
-		}
+	if (const Staged st = StagedNow(); st.rr) {
+		RrShown s;
+		s.c = st.render;
+		return s;
 	}
 	return RrShownChoice(v);
 }
@@ -732,7 +682,7 @@ void RrApply(const RrView& v, const RR::Choice& c) {
 	} else if (v.backend == RrBackend::Step) {
 		Loader::RenderStepTable::Request(static_cast<int>(c.kind), c.value);
 	} else if (v.backend == RrBackend::Mode) {
-		Loader::RenderModeTable::Request(static_cast<int>(c.kind), c.value); // (the next start's)
+		Loader::RenderModeTable::Request(static_cast<int>(c.kind), c.value); // (not live: the next start's)
 	} else if (v.backend == RrBackend::Bounds) {
 		Loader::RenderDrsBounds::Request(static_cast<int>(c.kind), c.value, c.floor);
 	} else if (v.backend == RrBackend::Tier) {
@@ -762,7 +712,10 @@ void StepRenderResolution(UpscalingItem item, int step) {
 			now_pct = v.ps5_h > 0 && v.now_h > 0 ? static_cast<int>(std::lround(100.0 * v.now_h / v.ps5_h)) : 100;
 		} else {
 			const auto i = NativeUpscaler::RenderResolutionState();
-			now_h        = i.now_h > 0 ? i.now_h : v.target_h;
+			// (the height the Scale in use comes to, not the measured one: while the mode's best size is looked for, that is the best)
+			const RR::Choice in_use = RrShownChoice(v).c;
+			const int        held   = in_use.kind == RR::Kind::Scale ? RrHeight(v, in_use) : 0;
+			now_h        = held > 0 ? held : i.now_h > 0 ? i.now_h : v.target_h;
 			now_pct      = i.mode_best_h > 0 && i.now_h > 0 ? static_cast<int>(std::lround(100.0 * i.now_h / i.mode_best_h)) : 100;
 		}
 		to.value = to.kind == RR::Kind::Scale ? RR::Snap(v.scales, now_pct) : to.kind == RR::Kind::Fixed ? RR::Snap(v.heights, now_h) : 0;
@@ -775,7 +728,7 @@ void StepRenderResolution(UpscalingItem item, int step) {
 		to.value = RR::StepValue(v.heights, s.c.value, step);
 	}
 	if (to == s.c) return;
-	if (MenuV2() && v.live) { // staged until Apply (a choice back at the one in use is no change)
+	if (v.live) { // staged until Apply (a choice back at the one in use is no change)
 		const RR::Choice in_use = RrShownChoice(v).c;
 		std::scoped_lock lock(g_stage_mutex);
 		g_staged.rr     = to != in_use;
@@ -805,7 +758,6 @@ std::string HlxBackendNext() { // "vulkan", or anything else (D3D12)
 	return !next.hlx_backend.empty() ? next.hlx_backend : v != nullptr ? v : "";
 }
 
-// The note under the Upscaling page's rows for the selected row ("" none).
 // ---- menu V2: the image options of this title (graphics/picture/control/imageOptions.h) ----
 // The Graphics tab's rows, their greyed options with reasons, the memory and status lines come from
 // Picture::Control::Resolve over what Kyty knows of the title now. The engine still applies its own rules.
@@ -858,6 +810,10 @@ std::string V2Strip(std::string v); // (below)
 
 // What runs other than asked (G47): the run script's (KYTY_FALLBACKS, read once), without the rows the player has
 // applied since (g_fb_over), and Kyty's own since.
+// Whether Kyty's upscalers take another output during play. Not where the engine takes it itself, and not in a start that told the game of a 1080p screen.
+bool OutputApplies() {
+	return (NativeUpscaler::TitleSupported() || (NativeUpscaler::PssrRoute() && NativeUpscaler::UpscalerCanChange())) && !ScreenOf1080() && !Loader::RenderDrsBounds::State().target;
+}
 const std::vector<IP::Fallback>& StartFallbacks() {
 	static const std::vector<IP::Fallback> start = IP::ParseFallbacks(std::getenv("KYTY_FALLBACKS"));
 	return start;
@@ -896,12 +852,14 @@ V2Image V2ImageNow(bool staged = true) {
 	const auto drs        = Loader::RenderDrsBounds::State();
 	c.output_caps_render  = drs.target;
 	c.output_live         = drs.target;
+	c.output_apply        = OutputApplies();
 	if (const int h = StartOutputHeight(); h > 0) { // the output this start runs at is one the title takes (G41)
 		auto& o = ScreenOf1080() ? c.outputs_game : c.outputs_kyty;
 		if (std::find(o.begin(), o.end(), h) == o.end()) o.push_back(h);
 	}
 	c.pssr_path           = Loader::PssrUnlock::Find(IP::Catalog::CanonicalTitle(t.id.c_str()), t.version.c_str()) != nullptr; // (pssrUnlock.h)
-	c.pssr_live           = Loader::LiveRenderScale::Pssr();
+	c.pssr_runs           = PssrRoute() && UpscalerCanChange();
+	c.pssr_live           = Loader::LiveRenderScale::Pssr() || v.backend == RrBackend::Bounds; // (the bounds hold on either path)
 	c.fg_guides           = c.profile; // (the menu offers FSR 3 on every title with a profile)
 	c.hudless             = FgHasHudless();
 	c.files_there[static_cast<size_t>(Picture::FrameGen::Maker::Mako)] = MakoPackage();
@@ -959,6 +917,7 @@ V2Image V2ImageNow(bool staged = true) {
 	n.framegen            = FrameGen();
 	const char* out_env   = env_row(IP::RowKey::Output, "KYTY_UPSCALE_OUTPUT");
 	n.output              = std::atoi(out_env != nullptr ? out_env : next.output.c_str());
+	if (c.output_apply && n.upscaler != UpscalerKind::Game) n.output = CurrentSettings().output_h; // (what it makes now)
 	n.fps_cap             = VideoOut::VideoOutFlipRateOverride();
 	const char* hb_env    = env_row(IP::RowKey::HlxBackend, "KYTY_HLX_BACKEND");
 	n.hlx_vulkan          = (hb_env != nullptr ? std::string(hb_env) : HlxBackendNext()) == "vulkan";
@@ -979,6 +938,7 @@ V2Image V2ImageNow(bool staged = true) {
 	} else if (!next.upscaler.empty()) {
 		im.want.upscaler = IP::UpscalerOfKey(next.upscaler);
 	}
+	if (st.out) im.want.output = st.output;
 	if (st.mv) {
 		im.want.mako_kyty = st.variant != MakoVariant::Kind::Program;
 		im.want.mako_flow = st.variant != MakoVariant::Kind::Game;
@@ -995,7 +955,7 @@ V2Image V2ImageNow(bool staged = true) {
 	// now), and so is the render size of a backend that sets it at start.
 	im.run        = n;
 	im.run.source = PssrRoute() ? IP::Source::Pssr : IP::Source::Standard;
-	im.run.output = drs.target ? (drs.output_h >= 2160 ? 0 : drs.output_h) : StartOutputHeight();
+	im.run.output = drs.target ? (drs.output_h >= 2160 ? 0 : drs.output_h) : c.output_apply && im.run.upscaler != UpscalerKind::Game ? n.output : StartOutputHeight();
 	if (v.backend == RrBackend::Mode || v.backend == RrBackend::Tier || (v.backend == RrBackend::Live && !v.live)) {
 		im.run.render_h = v.now_h;
 	} else if (v.backend == RrBackend::Bounds) {
@@ -1049,165 +1009,6 @@ const IP::OptionState& V2Opt(const IP::Plan& p, IP::RowKey k, int i) {
 	static const IP::OptionState none;
 	const auto& o = p.Row(k).options;
 	return i >= 0 && i < static_cast<int>(o.size()) ? o[static_cast<size_t>(i)] : none;
-}
-
-std::string UpscalingNote(UpscalingItem item) {
-	if (item == UpItemUpscaler) {
-		return Loader::LiveRenderScale::Active()
-		           ? "Changes from the next frame; kept for the next start. The render size stays the Render resolution rows' "
-		             "with every upscaler."
-		           : "Changes from the next frame; kept for the next start.";
-	}
-	if (item == UpItemSharpness) {
-		return "Used by FSR 3.1.4 (Kyty) only: the game's TAA and HLX keep their own. Changes now; kept for the next start.";
-	}
-	if (item == UpItemDespeckle) {
-		return "Clamps lone pixels before the upscaler. Off keeps 1-pixel detail but can leave black specks on water; Specks "
-		       "and glints also calms sparkles. Kept for the next start.";
-	}
-	if (item == UpItemFlipRate) {
-		IP::ImageSettings s;
-		s.fps_cap  = VideoOut::VideoOutFlipRateOverride();
-		s.framegen = NativeUpscaler::FrameGen();
-		return IP::CapDescription(s, DisplayNow()) + " Changes now; kept for the next start.";
-	}
-	if (item == UpItemHlxBackend) {
-		const char* v = std::getenv("KYTY_MENU_HLX_VULKAN");
-		return std::string("For HLX DLSS, from the next start (a value pinned in the game's env file wins over this row). D3D12 is the default and the "
-		                   "faster one (HLX DLSS 4.4 ms a frame against 5.4 ms on Vulkan, measured at 4K). ") +
-		       (v != nullptr && std::string(v) == "built" ? "HelixSR's Vulkan kernels are built already."
-		                                                  : "The first start with Vulkan builds HelixSR's Vulkan kernels before the game "
-		                                                    "starts: about 23 minutes, once.");
-	}
-	if (item == UpItemRenderMode || item == UpItemRenderValue || item == UpItemRenderFloor) {
-		const RrView v = RrViewNow();
-		std::string  n = "Game: what the game renders on a PS5. Scale: a share of that. Fixed: one height in every mode. Kept for "
-		                 "the next start. ";
-		if (v.backend == RrBackend::Step && v.unavailable) {
-			return "Not available for this version of the game: its resolution controls were found in 01.001.005.";
-		}
-		if (v.backend == RrBackend::Tier && v.unavailable) {
-			return "Not available for this version of the game: its resolution controls were found in 01.019.000.";
-		}
-		if (v.plan_h > 0) {
-			return "Game: what the game renders on a PS5. Fixed: one render size in every scene. From the next start: with a Kyty upscaler the "
-			       "game starts at the size chosen here and keeps it. The output stays 4K.";
-		}
-		if (v.backend == RrBackend::Tier) {
-			return "Game: dynamic resolution as on a PS5 (up to 1368p in a level, 1872p and more in menus). Fixed: one "
-			       "render size in every scene (the game's Fixed Resolution setting). Kept for the next start. 2160, 1872 and "
-			       "1368p are sizes the game offers and change now (the game rebuilds its render targets: a short pause); the sizes "
-			       "between them resize one of the game's sizes when it starts: from the next start. The output stays 4K.";
-		}
-		if (v.backend == RrBackend::Bounds && v.unavailable) {
-			return "Not available for this version of the game: its resolution controls were found in another one.";
-		}
-		if (v.backend == RrBackend::Bounds && item == UpItemRenderFloor) return RR::LowestNote(RrGameFloorHeight());
-		if (v.backend == RrBackend::Bounds) return n + RR::BoundsNote(RrGameFloorHeight(), v.ps5_h, 2160);
-		const bool gt7 = v.backend == RrBackend::Mode && Loader::RenderModeTable::State().game == Loader::RenderModeTable::Game::Gt7;
-		if (v.backend == RrBackend::Mode && v.unavailable) {
-			return std::string("Not available for this version of the game: its resolution controls were found in ") +
-			       (gt7 ? "01.710.000." : "01.007.000.");
-		}
-		if (gt7) {
-			return n + "From the next start: the game sizes its render targets when it starts. Its own size is 3840x2160 "
-			           "(checkerboard); smaller sizes only, the output stays 4K. Photo mode and Scapes keep their own sizes.";
-		}
-		if (v.backend == RrBackend::Mode) {
-			return n + "From the next start: the game sizes its render targets when it starts. Scale: a share of the Performance "
-			           "mode's 1440p (the Cinematic mode keeps native 4K). Fixed: that height in the Performance and the Cinematic "
-			           "mode. The output stays 4K; the game's own TAA scales up.";
-		}
-		if (v.backend == RrBackend::Step) {
-			n += "Changes now. The game's resolution is dynamic within its graphics mode's range; Scale and Fixed hold one step of "
-			     "it (Fixed: the mode's nearest height not above the one chosen), and follow a change of mode.";
-		} else if (v.backend == RrBackend::Live) {
-			n += std::string(v.live ? "Changes now, through the game's graphics reset (a short pause)." : "From the next start.") + " Up to " + std::to_string(v.heights.empty() ? 0 : v.heights.front()) +
-			     "p: the game plans its render memory at start.";
-		} else if (v.backend == RrBackend::Table) {
-			n += "The game's resolution is dynamic: the value is an upper limit, and its graphics mode can allow less; Scale follows the "
-			     "mode. ";
-			n += v.live ? "Changes now." :
-			     !TableAt4k() ? "Applies at the 4K output only." :
-			                    "With HLX or FSR 3.1.4 (Kyty) it applies at the next start: a change during play would restart the upscaler.";
-		}
-		return n;
-	}
-	if (item == UpItemRender && Loader::LiveRenderScale::Active()) {
-		return "With HLX the render size is the render preset's, from the next start. With the game's own TAA the Render resolution "
-		       "rows take its place and change it during play.";
-	}
-	return "";
-}
-
-// The Upscaling page's rows in order: the upscaler rows for a title with a profile, the Render resolution rows for a
-// title with a backend for them (the value row unless Game), else the render preset row (next start) when the title
-// offers more than its own size, the output resolution row, Back.
-std::vector<UpscalingItem> UpscalingItems() {
-	std::vector<UpscalingItem> v;
-	if (NativeUpscaler::TitleSupported()) {
-		// (menu V2 only: the legacy page draws its first rows by these values, so it keeps the original four)
-		v = MenuV2() ? std::vector<UpscalingItem> {UpItemUpscaler, UpItemSharpness, UpItemDespeckle, UpItemFrameGen, UpItemFlipRate}
-		             : std::vector<UpscalingItem> {UpItemUpscaler, UpItemSharpness, UpItemFrameGen, UpItemFlipRate};
-	}
-	if (const RrView rv = RrViewNow(); rv.backend != RrBackend::None) {
-		v.push_back(UpItemRenderMode);
-		if (!rv.unavailable && RrDisplayChoice(rv).c.kind != RR::Kind::Game) v.push_back(UpItemRenderValue);
-		if (!rv.unavailable && rv.backend == RrBackend::Bounds) v.push_back(UpItemRenderFloor); // (Saros: the lower limit)
-	} else if (RenderChoices().size() > 1) {
-		v.push_back(UpItemRender);
-	}
-	if (OutputChoices().size() > 1 || !NextStartChoice().output.empty()) v.push_back(UpItemOutput);
-	if (HlxBackendOffered()) v.push_back(UpItemHlxBackend);
-	v.push_back(UpItemBack);
-	return v;
-}
-
-// The Upscaling page's index of `selected`: UpItemBack past the upscaling rows (Picture entry, graphics settings, Back).
-UpscalingItem UpscalingItemAt(int selected) {
-	const auto v = UpscalingItems();
-	return v[static_cast<size_t>(std::clamp(selected, 0, static_cast<int>(v.size()) - 1))];
-}
-
-// The Upscaling page's row that opens the Picture page: right after the upscaling rows, on every title.
-int PictureEntryRow() {
-	return static_cast<int>(UpscalingItems().size()) - 1;
-}
-
-// The title's graphics settings rows on the Upscaling page, after the Picture entry and before Back: one per setting
-// and the GraphicsAction rows; none for a title without graphics settings.
-int GraphicsRowCount() {
-	const auto snap = Loader::GraphicsSettings::Snapshot();
-	return snap.active ? static_cast<int>(snap.settings.size()) + static_cast<int>(GfxActionCount) : 0;
-}
-
-// The graphics settings row at the Upscaling page's `selected`, -1 for an upscaling row or Back.
-int GraphicsRowAt(int selected) {
-	const int row = selected - PictureEntryRow() - 1;
-	return row >= 0 && row < GraphicsRowCount() ? row : -1;
-}
-
-int ItemCount(Page page) {
-    if (page == Page::Upscaling) {
-        return static_cast<int>(UpscalingItems().size()) + 1 + GraphicsRowCount(); // and the Picture entry
-    }
-    if (page == Page::Cheats) {
-        return static_cast<int>(Loader::GamePatch::ListCheats().size()) + 1; // Back
-    }
-    if (page == Page::Picture) {
-        return static_cast<int>(PicItemCount);
-    }
-    if (page == Page::Controllers) {
-        return ReadPadRows().Count();
-    }
-    if (page == Page::ConfirmKeep) {
-        return static_cast<int>(KeepItemCount);
-    }
-    if (page == Page::ConfirmLeave) {
-        return static_cast<int>(LeaveItemCount);
-    }
-    return page == Page::ConfirmExit || page == Page::ConfirmRestart ? static_cast<int>(ConfirmItemCount) :
-                                                                      static_cast<int>(MainItemCount);
 }
 
 // Left / Right on a pad's Player value. Where pads join, None is one of the values: the pad's player leaves.
@@ -1339,15 +1140,6 @@ std::vector<int> MappingRows(int id) {
 	return rows;
 }
 
-int ItemCount(const MenuState& state) {
-	if (state.page == Page::Pad) {
-		return static_cast<int>(PadPageRows(state.pad).size());
-	}
-	if (state.page == Page::PadMapping) {
-		return static_cast<int>(MappingRows(state.pad).size());
-	}
-	return ItemCount(state.page);
-}
 
 Profiles::Strength StrengthOf(PadRow row) {
 	return row == PadRow::Vibration ? Profiles::Strength::Vibration
@@ -1505,42 +1297,41 @@ void SaveMenuChoiceNow() {
 	NextStart              next      = NextStartChoice();
 	// Menu V2: a next-start choice the image pipeline greys (another row blocks it, a missing package) is not written:
 	// the line keeps its default (Picture::Control::Resolve, the rows' reasons).
-	if (MenuV2()) {
-		const V2Image im = V2ImageNow();
-		std::string   said; // (G47 G4: a notice when what is left out changes, not a silent default next start)
-		const auto    blocked = [&im, &said](IP::RowKey k, const std::string& value) {
+	const V2Image im = V2ImageNow();
+	std::string   said; // (G47 G4: a notice when what is left out changes, not a silent default next start)
+	const auto    blocked = [&im, &said](IP::RowKey k, const std::string& value) {
             const int i = IP::OptionIndex(k, value);
             if (i < 0 || V2Opt(im.plan, k, i).ok) return false;
             said += std::string(said.empty() ? "" : "\n") + IP::RowLabel(k) + " " + IP::OptionLabel(k, i) + ": " +
                     IP::ReasonText(V2Opt(im.plan, k, i).reason);
             return true;
-		};
-		if (blocked(IP::RowKey::Output, next.output)) {
-			next.output.clear();
-			// (live: the size in use goes on, so it is the one kept)
-			if (const auto drs = Loader::RenderDrsBounds::State(); drs.target) {
-				const std::string now = std::to_string(drs.output_h);
-				if (const int i = IP::OptionIndex(IP::RowKey::Output, now); i >= 0 && V2Opt(im.plan, IP::RowKey::Output, i).ok) next.output = now;
-			}
+	};
+	if (blocked(IP::RowKey::Output, next.output)) {
+		next.output.clear();
+		next.output_line = false;
+		// (live: the size in use goes on, so it is the one kept)
+		if (const auto drs = Loader::RenderDrsBounds::State(); drs.target) {
+			const std::string now = std::to_string(drs.output_h);
+			if (const int i = IP::OptionIndex(IP::RowKey::Output, now); i >= 0 && V2Opt(im.plan, IP::RowKey::Output, i).ok) next.output = now;
 		}
-		if (blocked(IP::RowKey::Upscaler, next.upscaler)) next.upscaler.clear();
-		if (blocked(IP::RowKey::Source, next.source)) next.source.clear();
-		if (blocked(IP::RowKey::FrameGen, next.framegen)) next.framegen.clear();
-		if (blocked(IP::RowKey::MakoVariant, next.framegen_rows[0])) next.framegen_rows[0].clear();
-		if (blocked(IP::RowKey::MakoHudMask, next.framegen_rows[2])) next.framegen_rows[2].clear();
-		static std::mutex  said_mutex;
-		static std::string last_said;
-		bool               news = false;
-		{
-			std::scoped_lock lock(said_mutex);
-			news      = said != last_said;
-			last_said = said;
-		}
-		if (news) {
-			if (!said.empty()) {
-				std::fprintf(stderr, "game menu: not saved for the next start: %s\n", said.c_str());
-				NotifySystemMessage("Not saved for the next start", said);
-			}
+	}
+	if (blocked(IP::RowKey::Upscaler, next.upscaler)) next.upscaler.clear();
+	if (blocked(IP::RowKey::Source, next.source)) next.source.clear();
+	if (blocked(IP::RowKey::FrameGen, next.framegen)) next.framegen.clear();
+	if (blocked(IP::RowKey::MakoVariant, next.framegen_rows[0])) next.framegen_rows[0].clear();
+	if (blocked(IP::RowKey::MakoHudMask, next.framegen_rows[2])) next.framegen_rows[2].clear();
+	static std::mutex  said_mutex;
+	static std::string last_said;
+	bool               news = false;
+	{
+		std::scoped_lock lock(said_mutex);
+		news      = said != last_said;
+		last_said = said;
+	}
+	if (news) {
+		if (!said.empty()) {
+			std::fprintf(stderr, "game menu: not saved for the next start: %s\n", said.c_str());
+			NotifySystemMessage("Not saved for the next start", said);
 		}
 	}
 	std::vector<std::string> kept;
@@ -1557,10 +1348,10 @@ void SaveMenuChoiceNow() {
 			had_framegen = had_framegen || key == "KYTY_FRAMEGEN";
 			if (key == "KYTY_UPSCALE_PRESET" || key == "KYTY_UPSCALE_OUTPUT" || key == "KYTY_HLX_BACKEND" || key == "KYTY_RENDER_RESOLUTION") continue;
 			if (supported && (key == "KYTY_UPSCALER" || key == "KYTY_FRAMEGEN" || key == "KYTY_FLIP_RATE" || key == "KYTY_HLX_DESPECKLE")) continue;
-			if (!supported && MenuV2() && key == "KYTY_FRAMEGEN" && !next.framegen.empty()) continue; // (written below)
+			if (!supported && key == "KYTY_FRAMEGEN" && !next.framegen.empty()) continue; // (written below)
 			if (key == "KYTY_SHARPEN" || key == "KYTY_UPSCALER_SHARPNESS") continue; // (the Sharpening row's line, below)
 			if (key == "KYTY_UPSCALER_FIT") continue; // (from when it was a row; nobody reads it here)
-			if (MenuV2() && (key == "KYTY_IMAGE_SOURCE" || key == kFrameGenKeys[0] || key == kFrameGenKeys[1] ||
+			if ((key == "KYTY_IMAGE_SOURCE" || key == kFrameGenKeys[0] || key == kFrameGenKeys[1] ||
 			                 key == kFrameGenKeys[2] || key == kFrameGenKeys[3] || key == kFrameGenFormerKeys[1] || key == kFrameGenFormerKeys[3] ||
 			                 key == "KYTY_MAKO_FG_RUNTIME" || key == "KYTY_MAKO_FG_MOTION")) {
 				continue; // (the next-start rows' lines, below, from NextStartChoice)
@@ -1586,14 +1377,14 @@ void SaveMenuChoiceNow() {
 	if (FILE* f = std::fopen(tmp.c_str(), "w")) {
 		if (supported) {
 			const unsigned user = g_user_set.load();
-			if (MenuV2() && !next.upscaler.empty()) { // (the next start's: a title whose Upscaler row does not change during play)
+			if (!next.upscaler.empty()) { // (the next start's: a title whose Upscaler row does not change during play)
 				std::fprintf(f, "KYTY_UPSCALER=%s\n", next.upscaler.c_str());
-			} else if (!MenuV2() || had_upscaler || (user & kUserUpscaler) != 0) {
+			} else if (had_upscaler || (user & kUserUpscaler) != 0) {
 				std::fprintf(f, "KYTY_UPSCALER=%s\n", IP::UpscalerKey(CurrentSettings().upscaler));
 			}
-			if (MenuV2() && !next.framegen.empty()) { // (the next start's: MAKO FG or FSR 3 across the start-only switch)
+			if (!next.framegen.empty()) { // (the next start's: MAKO FG or FSR 3 across the start-only switch)
 				std::fprintf(f, "KYTY_FRAMEGEN=%s\n", next.framegen.c_str());
-			} else if (!MenuV2() || had_framegen || (user & kUserFrameGen) != 0) {
+			} else if (had_framegen || (user & kUserFrameGen) != 0) {
 				std::fprintf(f, "KYTY_FRAMEGEN=%s\n", IP::FrameGenKey(FrameGen()));
 			}
 			if (const int d = NativeUpscaler::Despeckle(); d != 1) { // (the composite route's clean-up; without the line: 1)
@@ -1605,14 +1396,14 @@ void SaveMenuChoiceNow() {
 				std::fprintf(f, "KYTY_FLIP_RATE=title\n");
 			}
 		}
-		if (!supported && MenuV2() && !next.framegen.empty()) std::fprintf(f, "KYTY_FRAMEGEN=%s\n", next.framegen.c_str());
+		if (!supported && !next.framegen.empty()) std::fprintf(f, "KYTY_FRAMEGEN=%s\n", next.framegen.c_str());
 		for (const auto& l: kept) {
 			std::fputs(l.c_str(), f);
 		}
 		if (!next.preset.empty()) {
 			std::fprintf(f, "KYTY_UPSCALE_PRESET=%s\n", next.preset.c_str());
 		}
-		if (next.output != next.output_start) { // (4K over the start's own: a 2160 line, which the run script keeps)
+		if (next.output_line || next.output != next.output_start) { // (4K over the start's own: a 2160 line, which the run script keeps)
 			std::fprintf(f, "KYTY_UPSCALE_OUTPUT=%s\n", next.output.empty() ? "2160" : next.output.c_str());
 		}
 		if (!next.hlx_backend.empty()) {
@@ -1621,10 +1412,8 @@ void SaveMenuChoiceNow() {
 		if (!next.render.empty()) {
 			std::fprintf(f, "KYTY_RENDER_RESOLUTION=%s\n", next.render.c_str());
 		}
-		if (MenuV2()) {
-			if (!next.source.empty()) std::fprintf(f, "KYTY_IMAGE_SOURCE=%s\n", next.source.c_str());
-			for (const auto& [key, value]: Picture::Control::FrameGenLines(next.framegen_rows)) std::fprintf(f, "%s=%s\n", key.c_str(), value.c_str());
-		}
+		if (!next.source.empty()) std::fprintf(f, "KYTY_IMAGE_SOURCE=%s\n", next.source.c_str());
+		for (const auto& [key, value]: Picture::Control::FrameGenLines(next.framegen_rows)) std::fprintf(f, "%s=%s\n", key.c_str(), value.c_str());
 		// The Sharpening row (every title; the upscaler's own or CAS). Without the line: Game.
 		if (const int sh = NativeUpscaler::Sharpen(); sh >= 0) std::fprintf(f, "KYTY_SHARPEN=%s\n", Picture::Control::SharpenValue(sh).c_str());
 		std::fputs(PostFx::SaveLines().c_str(), f);
@@ -1650,7 +1439,7 @@ void SaveMenuChoiceNow() {
 // row as the running upscaler's plan has it. A greyed size is only shown, with its reason, and the size in use goes on; it
 // is sent once another row's change makes it valid (each change ends in SaveMenuChoice).
 void V2SendOutput() {
-	if (!MenuV2() || !Loader::RenderDrsBounds::State().target) return;
+	if (!Loader::RenderDrsBounds::State().target) return;
 	const V2Image im = V2ImageNow();
 	const int     i  = im.plan_now.Row(IP::RowKey::Output).selected;
 	if (V2Opt(im.plan_now, IP::RowKey::Output, i).ok) Loader::RenderDrsBounds::RequestOutput(std::atoi(IP::OptionValue(IP::RowKey::Output, i)));
@@ -1658,7 +1447,7 @@ void V2SendOutput() {
 
 void SaveMenuChoice() {
 	V2SendOutput();
-	if (MenuV2() && GameMenuOpen()) {
+	if (GameMenuOpen()) {
 		g_save_pending.store(true);
 		return;
 	}
@@ -1761,15 +1550,24 @@ void V2StepImage(IP::RowKey k, int step) {
 			break;
 		}
 		default: {
+			// Upscale to, where Kyty's upscaler that is chosen takes another one during play: with Apply, as the upscaler itself.
+			const int  shown         = im.plan.Row(IP::RowKey::Output).selected; // (an unknown value runs as 4K)
+			const int  output_to     = cyc(shown >= 0 ? shown : IP::OptionIndex(IP::RowKey::Output, ""), IP::OptionCount(IP::RowKey::Output));
+			const bool output_staged = im.plan.Row(IP::RowKey::Output).when == IP::When::Apply;
+			if (k == IP::RowKey::Output) {
+				std::scoped_lock lock(g_stage_mutex);
+				g_staged.output = std::atoi(IP::OptionValue(k, output_to));
+				g_staged.out    = output_staged && g_staged.output != RR::ReducedOutput(im.now.output);
+			}
 			std::scoped_lock lock(g_next_mutex);
 			switch (k) {
 				case IP::RowKey::Source: // (the plan's: PSSR also where a Kyty upscaler implies it, Picture::Control::Resolve)
 					toggle(g_next.source, "pssr", "standard", im.plan.Row(IP::RowKey::Source).selected == 1);
 					break;
 				case IP::RowKey::Output: {
-					const int at  = IP::OptionIndex(k, g_next.output);
-					const int to  = cyc(at >= 0 ? at : IP::OptionIndex(k, ""), IP::OptionCount(k)); // (an unknown value runs as 4K)
-					g_next.output = IP::OptionValue(k, to);
+					if (output_staged) break;
+					g_next.output      = IP::OptionValue(k, output_to);
+					g_next.output_line = true;
 					// (a title whose engine takes the target itself: SaveMenuChoice below sends it, V2SendOutput)
 					break;
 				}
@@ -1786,7 +1584,6 @@ void V2StepImage(IP::RowKey k, int step) {
 }
 
 void StepUpscaling(UpscalingItem item, int step) {
-	using namespace NativeUpscaler;
 	if (item == UpItemRenderMode || item == UpItemRenderValue || item == UpItemRenderFloor) { // written to the menu file, applied now where live
 		StepRenderResolution(item, step);
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
@@ -1802,114 +1599,6 @@ void StepUpscaling(UpscalingItem item, int step) {
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
 		return;
 	}
-	if (item == UpItemRender || item == UpItemOutput) { // the next start's choice, written to the menu file now
-		const auto choices = item == UpItemRender ? RenderChoices() : OutputChoices();
-		{
-			NextStartChoice(); // loaded before the change
-			std::scoped_lock lock(g_next_mutex);
-			std::string&     cur = item == UpItemRender ? g_next.preset : g_next.output;
-			const auto       it  = std::find(choices.begin(), choices.end(), cur);
-			const int        n   = static_cast<int>(choices.size());
-			// A value no longer offered (another upscaler, another wrapper) steps to the first or last choice.
-			const int at = it != choices.end() ? static_cast<int>(it - choices.begin()) : (step < 0 ? 0 : n - 1);
-			cur          = choices[static_cast<size_t>((at + (step < 0 ? n - 1 : 1)) % n)];
-			if (item == UpItemOutput && Loader::RenderDrsBounds::State().target) Loader::RenderDrsBounds::RequestOutput(std::atoi(cur.c_str()));
-		}
-		SaveMenuChoice();
-		g_revision.fetch_add(1, std::memory_order_acq_rel);
-		return;
-	}
-	if (item == UpItemFrameGen) { // Off <-> FSR 3.1.4 FG (2x), live: the next flip
-		// Off -> 2x -> dynamic 60 -> Off (dynamic: offered since the user's decision of 2026-12-18, gaps.md G37)
-		const Staged       st   = StagedNow();
-		const FrameGenMode from = MenuV2() && st.fg ? st.framegen : FrameGen();
-		// (KYTY_FRAMEGEN=mako at start: Off <-> MAKO FG instead.)
-		const int n = static_cast<int>(FrameGenMode::Fsr3Dynamic) + 1;
-		const auto to = Picture::Control::Mako::Selected() ? (from == FrameGenMode::Off ? (Picture::Control::Mako::DynamicSelected() ? FrameGenMode::MakoDynamic : FrameGenMode::Mako) : FrameGenMode::Off)
-		                                         : static_cast<FrameGenMode>((static_cast<int>(from) + (step < 0 ? n - 1 : 1)) % n);
-		if (MenuV2()) { // staged until Apply
-			{
-				std::scoped_lock lock(g_stage_mutex);
-				g_staged.fg       = to != FrameGen();
-				g_staged.framegen = to;
-			}
-			g_revision.fetch_add(1, std::memory_order_acq_rel);
-			return;
-		}
-		SetFrameGen(to);
-		SaveMenuChoice();
-		g_revision.fetch_add(1, std::memory_order_acq_rel);
-		return;
-	}
-	if (item == UpItemFlipRate) { // live: the game's own -> Off (KYTY_FLIP_RATE 0, every vblank) -> On (1, every 2nd) -> ...
-		// Off is 0, not the title's own rate: a title that caps itself (the open-world title asks for 1) would stay capped.
-		// The game's own is offered again (issue 14: once changed, the title's rate could not be chosen any more).
-		// Every 3rd vblank (2) comes only from KYTY_FLIP_RATE; stepping from it goes on as from 1.
-		static constexpr int kRates[] = {-1, 0, 1};
-		const int            flip     = VideoOut::VideoOutFlipRateOverride();
-		const int            at       = flip < 0 ? 0 : flip == 0 ? 1 : 2;
-		const int            next     = kRates[(at + (step < 0 ? 2 : 1)) % 3];
-		g_flip_rate_title             = next < 0;
-		VideoOut::VideoOutSetFlipRateOverride(next);
-		SaveMenuChoice();
-		g_revision.fetch_add(1, std::memory_order_acq_rel);
-		return;
-	}
-	if (item == UpItemDespeckle) { // the composite route's scene clean-up, live: off -> specks -> specks and glints
-		NativeUpscaler::SetDespeckle((NativeUpscaler::Despeckle() + (step < 0 ? 2 : 1)) % 3);
-		SaveMenuChoice();
-		g_revision.fetch_add(1, std::memory_order_acq_rel);
-		return;
-	}
-	if (item == UpItemSharpness && MenuV2()) { // the Sharpening row, live: Game -> Off -> 1 .. 10 (the upscaler's own or CAS)
-		NativeUpscaler::SetSharpen(std::clamp(NativeUpscaler::Sharpen() + (step < 0 ? -1 : 1), -1, 10));
-		SaveMenuChoice();
-		g_revision.fetch_add(1, std::memory_order_acq_rel);
-		return;
-	}
-	if (item == UpItemSharpness) { // FSR 3.1.4 (Kyty)'s RCAS, live: the game's -> off -> 0.1 -> .. -> 1.0 -> the game's
-		const int n = 12; // -1 .. 10
-		ApplySettings({.sharpness = (CurrentSettings().sharpness + 1 + (step < 0 ? n - 1 : 1)) % n - 1});
-		SaveMenuChoice();
-		g_revision.fetch_add(1, std::memory_order_acq_rel);
-		return;
-	}
-	if (item != UpItemUpscaler) {
-		return;
-	}
-	const auto s = CurrentSettings();
-	// The game's own -> those in the helper -> those in this process -> ...; one whose files are not on this PC (UpscalerAvailable: HLX FSR 4 Full from a
-	// release without it) is skipped.
-	static constexpr auto kOrder = [] {
-		namespace Upscale = Picture::Upscale;
-		std::array<UpscalerKind, static_cast<size_t>(UpscalerKind::Count)> order {UpscalerKind::Game};
-		size_t                                                             n = 1;
-		for (const auto server: {Upscale::Server::Helper, Upscale::Server::Here}) {
-			for (const auto& d: Upscale::kUpscalers) {
-				if (d.server == server) order[n++] = d.kind;
-			}
-		}
-		return order;
-	}();
-	const int n = static_cast<int>(std::size(kOrder));
-	const Staged       st   = StagedNow();
-	const UpscalerKind from = MenuV2() && st.up ? st.upscaler : s.upscaler;
-	int       i = static_cast<int>(std::find(std::begin(kOrder), std::end(kOrder), from) - std::begin(kOrder)) % n;
-	do {
-		i = (i + (step < 0 ? n - 1 : 1)) % n;
-	} while (!UpscalerAvailable(kOrder[i]));
-	if (MenuV2()) { // staged until Apply
-		{
-			std::scoped_lock lock(g_stage_mutex);
-			g_staged.up       = kOrder[i] != s.upscaler;
-			g_staged.upscaler = kOrder[i];
-		}
-		g_revision.fetch_add(1, std::memory_order_acq_rel);
-		return;
-	}
-	ApplySettings({.upscaler = kOrder[i]});
-	SaveMenuChoice();
-	g_revision.fetch_add(1, std::memory_order_acq_rel);
 }
 
 // Picture page: a value steps by its menu step within its range, live (the next frame), and is kept in the menu file.
@@ -1959,7 +1648,6 @@ void LeaveGame() {
 	SDL_PushEvent(&quit);
 }
 
-void Back(const MenuState& state);
 void ApplyStaged(MenuState after);
 void KeepResolve(bool keep);
 bool LeavePrompt(const MenuState& from, MenuState to);
@@ -1976,10 +1664,10 @@ void ActivateGraphics(int row, int step) {
 		return;
 	}
 	if (row < n) {
-		if (step == 0 && MenuV2()) {
+		if (step == 0) {
 			return; // (Cross never steps a value)
 		}
-		(void)Gfx::StageStep(snap.settings[static_cast<size_t>(row)].id, step == 0 ? 1 : step);
+		(void)Gfx::StageStep(snap.settings[static_cast<size_t>(row)].id, step);
 		return;
 	}
 	if (step != 0) {
@@ -1993,183 +1681,19 @@ void ActivateGraphics(int row, int step) {
 	}
 }
 
-void Activate(const MenuState& state) {
-	if (state.page == Page::Main) {
-		switch (state.selected) {
-			case ItemResume: SetState({}); break;
-			case ItemMonitoring:
-				if (!MenuV2()) StepMonitoring(1);
-				break;
-			case ItemUpscaling:
-				// Scale on a mapped table: the game's graphics mode may have changed since the last probe.
-				if (RrWhich() == RrBackend::Table && RrLive(RrBackend::Table)) NativeUpscaler::RenderResolutionReprobe();
-				Loader::GraphicsSettings::RefreshReadbackNow(); // the graphics settings rows: read at the next flip
-				SetState({Page::Upscaling, 0});
-				break;
-            case ItemCheats:
-                SetCheatMessage("");
-                SetState({Page::Cheats, 0});
-                break;
-			case ItemControllers: SetState({Page::Controllers, 0}); break;
-			case ItemRestart:
-				if (RestartExitCode() != 0) SetState({Page::ConfirmRestart, MenuV2() ? ConfirmCancel : ConfirmExitGame});
-				break;
-			case ItemExit: SetState({Page::ConfirmExit, MenuV2() ? ConfirmCancel : ConfirmExitGame}); break;
-			default: break;
+// The leave prompt's answer (LeaveItem).
+void AnswerLeave(int answer) {
+	if (answer == LeaveApply) {
+		ApplyStaged(g_leave_to);
+	} else if (answer == LeaveDiscard) {
+		{
+			std::scoped_lock lock(g_stage_mutex);
+			g_staged = {};
 		}
-		return;
-	}
-	if (state.page == Page::Controllers) {
-		const PadRows rows = ReadPadRows();
-		if (state.selected >= rows.Back()) {
-			SetState({Page::Main, ItemControllers});
-		} else if (state.selected < rows.n) {
-			SetState({Page::Pad, 0, rows.pads[static_cast<size_t>(state.selected)].id, Profiles::Title().empty()});
-		} else if (!MenuV2()) {
-			ActivateControllers(state.selected, 0); // (the keyboard row: Left / Right with menu V2)
-		}
-		return;
-	}
-	if (state.page == Page::Pad) {
-		const auto rows = PadPageRows(state.pad);
-		const auto row  = rows[static_cast<size_t>(std::clamp(state.selected, 0, static_cast<int>(rows.size()) - 1))];
-		if (row == PadRow::Back) {
-			Back(state);
-		} else if (row == PadRow::Mapping) {
-			SetState({Page::PadMapping, 0, state.pad, state.all_games}); // the scope carries over
-		} else if (!MenuV2() || row == PadRow::Scope || row == PadRow::Player) { // (an on/off row; Player: make it player 1)
-			StepPadRow(state, row, 0);
-		}
-		return;
-	}
-	if (state.page == Page::PadMapping) {
-		const auto rows = MappingRows(state.pad);
-		const int  row  = rows[static_cast<size_t>(std::clamp(state.selected, 0, static_cast<int>(rows.size()) - 1))];
-		if (row == kBackRow) {
-			Back(state);
-		} else if (!MenuV2() || row == kScopeRow || row == kResetRow) { // (an on/off row, an action)
-			StepMappingRow(state, row, 0);
-		}
-		return;
-	}
-    if (state.page == Page::Picture) {
-        if (state.selected == PicBack) {
-            SetState({Page::Upscaling, PictureEntryRow()});
-        } else if (state.selected == PicReset) {
-            PostFx::Reset();
-            SaveMenuChoice();
-            g_revision.fetch_add(1, std::memory_order_acq_rel);
-        } else if (!MenuV2()) {
-            StepPicture(state.selected, 1);
-        }
-        return;
-    }
-    if (state.page == Page::Upscaling) {
-        if (const int gfx_row = GraphicsRowAt(state.selected); gfx_row >= 0) {
-            ActivateGraphics(gfx_row, 0);
-        } else if (state.selected == PictureEntryRow()) {
-            SetState({Page::Picture, 0});
-        } else if (const UpscalingItem item = UpscalingItemAt(state.selected); item == UpItemBack) {
-            if (!LeavePrompt(state, {Page::Main, ItemUpscaling})) SetState({Page::Main, ItemUpscaling});
-        } else if (!MenuV2()) {
-            StepUpscaling(item, 1);
-        }
-        return;
-    }
-    if (state.page == Page::Cheats) {
-        const auto cheats = Loader::GamePatch::ListCheats();
-        if (state.selected < static_cast<int>(cheats.size())) {
-            const auto result = Loader::GamePatch::ToggleCheat(static_cast<size_t>(state.selected));
-            SetCheatMessage(result.message);
-        } else {
-            SetState({Page::Main, ItemCheats});
-        }
-        return;
-    }
-	if (state.page == Page::ConfirmKeep) {
-		KeepResolve(state.selected == KeepKeep);
-		return;
-	}
-	if (state.page == Page::ConfirmLeave) {
-		if (state.selected == LeaveApply) {
-			ApplyStaged(g_leave_to);
-		} else if (state.selected == LeaveDiscard) {
-			{
-				std::scoped_lock lock(g_stage_mutex);
-				g_staged = {};
-			}
-			SetState(g_leave_to);
-		} else {
-			SetState(g_leave_back);
-		}
-		return;
-	}
-	if (state.page == Page::ConfirmRestart) {
-		// The same way out as Exit game (the window loop ends, Kyty exits through its normal path), with the
-		// wrapper's restart status; no exit marker, so no exit video.
-		if (state.selected == ConfirmExitGame) {
-			SetState({});
-			MarkUserRestart();
-			LeaveGame();
-		} else {
-			SetState({Page::Main, ItemRestart});
-		}
-		return;
-	}
-	if (state.selected == ConfirmExitGame) {
-		SetState({});
-        MarkUserExit();
-        LeaveGame();
+		SetState(g_leave_to);
 	} else {
-		SetState({Page::Main, ItemExit});
+		SetState(g_leave_back);
 	}
-}
-
-void Back(const MenuState& state) {
-    if (state.page == Page::Picture) {
-        SetState({Page::Upscaling, PictureEntryRow()});
-        return;
-    }
-    if (state.page == Page::Upscaling) {
-        if (!LeavePrompt(state, {Page::Main, ItemUpscaling})) SetState({Page::Main, ItemUpscaling});
-        return;
-    }
-    if (state.page == Page::ConfirmKeep) { // Circle: Revert
-        KeepResolve(false);
-        return;
-    }
-    if (state.page == Page::ConfirmLeave) { // Circle: Cancel
-        SetState(g_leave_back);
-        return;
-    }
-    if (state.page == Page::Controllers) {
-        SetState({Page::Main, ItemControllers});
-        return;
-    }
-    if (state.page == Page::Pad) {
-        const PadRows rows = ReadPadRows();
-        int           at   = 0;
-        for (int i = 0; i < rows.n; i++) {
-            if (rows.pads[static_cast<size_t>(i)].id == state.pad) {
-                at = i;
-            }
-        }
-        SetState({Page::Controllers, at});
-        return;
-    }
-    if (state.page == Page::PadMapping) {
-        const auto rows = PadPageRows(state.pad);
-        const auto it   = std::find(rows.begin(), rows.end(), PadRow::Mapping);
-        SetState({Page::Pad, it != rows.end() ? static_cast<int>(it - rows.begin()) : 0, state.pad, state.all_games});
-        return;
-    }
-    if (state.page == Page::Cheats) {
-        SetState({Page::Main, ItemCheats});
-    } else if (state.page == Page::ConfirmRestart) {
-        SetState({Page::Main, ItemRestart});
-    } else {
-	    SetState(state.page == Page::ConfirmExit ? MenuState {Page::Main, ItemExit} : MenuState {});
-    }
 }
 
 // menu V2: a held D-pad direction repeats after 400 ms, 8 steps a second, 16 after 1.5 s. An SDL timer posts a
@@ -2235,20 +1759,30 @@ void KeepTimerStop() {
 }
 
 // Applies the staged rows together and opens the keep / revert dialog; `after`: where Keep or Revert goes.
+void OutputLineBack(const KeepState& k) { // the menu file's line as it was: a choice that is not kept leaves none
+	std::scoped_lock lock(g_next_mutex);
+	g_next.output      = k.output;
+	g_next.output_line = k.output_line;
+}
+
 void ApplyStaged(MenuState after) {
 	using namespace NativeUpscaler;
-	const V2Image im = MenuV2() ? V2ImageNow() : V2Image {}; // (while they are staged: they are judged together, as the rows show them)
+	const V2Image im = V2ImageNow(); // (while they are staged: they are judged together, as the rows show them)
 	Staged        st;
 	{
 		std::scoped_lock lock(g_stage_mutex);
 		st       = g_staged;
 		g_staged = {};
 	}
-	if (MenuV2()) {
-		for (const auto& o: IP::LeaveOut(im.plan, &st)) { // (greyed; said on screen, not only in the log: G47 G3)
-			std::fprintf(stderr, "game menu: %s %s left out: %s\n", IP::RowName(o.row), IP::OptionValue(o.row, o.option), o.reason.c_str());
-			NotifySystemMessage("Not applied", std::string(IP::RowLabel(o.row)) + " " + IP::OptionLabel(o.row, o.option) + ": " + IP::ReasonText(o.reason));
-		}
+	// The row can show an output that is not in use while the game's own upscaler runs: one of Kyty's starts with the one that is shown.
+	if (const int shown = RR::ReducedOutput(im.want.output); st.up && st.upscaler != UpscalerKind::Game && im.caps.output_apply && !st.out &&
+	    shown != CurrentSettings().output_h && V2Opt(im.plan, IP::RowKey::Output, im.plan.Row(IP::RowKey::Output).selected).ok) {
+		st.out    = true;
+		st.output = shown;
+	}
+	for (const auto& o: IP::LeaveOut(im.plan, &st)) { // (greyed; said on screen, not only in the log: G47 G3)
+		std::fprintf(stderr, "game menu: %s %s left out: %s\n", IP::RowName(o.row), IP::OptionValue(o.row, o.option), o.reason.c_str());
+		NotifySystemMessage("Not applied", std::string(IP::RowLabel(o.row)) + " " + IP::OptionLabel(o.row, o.option) + ": " + IP::ReasonText(o.reason));
 	}
 	if (st.Count() == 0) {
 		SetState(after);
@@ -2303,6 +1837,21 @@ void ApplyStaged(MenuState after) {
 		    MakoVariant::SetCurrent(to);
 		    std::fprintf(stderr, "game menu: MAKO FG variant %s applied\n", MakoVariant::Value(to));
 	    },
+	    .output = [&k](int to) { // (the upscaler starts again for it: Picture::Run::Changes::ApplyNow)
+		    k.before.output = CurrentSettings().output_h;
+		    {
+			    std::scoped_lock lock(g_next_mutex);
+			    k.output           = g_next.output;
+			    k.output_line      = g_next.output_line;
+			    g_next.output      = to == 0 ? "" : std::to_string(to);
+			    g_next.output_line = true;
+		    }
+		    g_fb_over.fetch_or(FallbackBit(IP::RowKey::Output));
+		    IP::ClearFallback("output");
+		    ApplySettings({.output_h = to});
+		    k.before.out = CurrentSettings().output_h == to;
+		    if (!k.before.out) OutputLineBack(k);
+	    },
 	});
 	if (!again.empty()) {
 		std::scoped_lock lock(g_stage_mutex);
@@ -2328,9 +1877,10 @@ void ApplyStaged(MenuState after) {
 		g_keep_timer = SDL_AddTimer(1000, KeepTick, nullptr);
 	}
 	g_plan_dirty.store(true); // (the plan file: at the next overlay frame)
-	std::fprintf(stderr, "game menu: applied%s%s%s%s; keep or revert within %llu s\n", k.before.up ? " upscaler" : "", st.fg ? " frame-generation" : "",
-	             st.rr ? " render-resolution" : "", st.mv ? " mako-variant" : "", static_cast<unsigned long long>(kKeepSeconds));
-	SetState({Page::ConfirmKeep, KeepKeep});
+	std::fprintf(stderr, "game menu: applied%s%s%s%s%s; keep or revert within %llu s\n", k.before.up ? " upscaler" : "", st.fg ? " frame-generation" : "",
+	             st.rr ? " render-resolution" : "", st.mv ? " mako-variant" : "", k.before.out ? " output" : "",
+	             static_cast<unsigned long long>(kKeepSeconds));
+	SetState({Page::ConfirmKeep, 0});
 }
 
 // The keep dialog's answer (Keep, Revert, Circle / PS, or the timer: Revert).
@@ -2364,6 +1914,10 @@ void KeepResolve(bool keep) {
 			    }
 			    MakoVariant::SetCurrent(to);
 		    },
+		    .output = [&k](int to) {
+			    OutputLineBack(k);
+			    ApplySettings({.output_h = to});
+		    },
 		});
 		g_user_set.store(k.user_set);
 		g_fb_over.store(k.fb_over);
@@ -2375,7 +1929,7 @@ void KeepResolve(bool keep) {
 
 // Leaving a page with staged rows asks first: Apply / Discard / Cancel, on Cancel. True when the prompt took over.
 bool LeavePrompt(const MenuState& from, MenuState to) {
-	if (!MenuV2() || StagedNow().Count() == 0) {
+	if (StagedNow().Count() == 0) {
 		return false;
 	}
 	g_leave_back = from;
@@ -2394,7 +1948,7 @@ void CloseMenu() {
 		SetState(g_join_back);
 		return;
 	}
-	if (MenuV2() && state.page == Page::ConfirmKeep) {
+	if (state.page == Page::ConfirmKeep) {
 		{
 			std::scoped_lock lock(g_stage_mutex);
 			g_keep.after = {};
@@ -2402,7 +1956,7 @@ void CloseMenu() {
 		KeepResolve(false);
 		return;
 	}
-	if (MenuV2() && state.page == Page::ConfirmLeave) {
+	if (state.page == Page::ConfirmLeave) {
 		{
 			std::scoped_lock lock(g_stage_mutex);
 			g_staged = {};
@@ -2410,7 +1964,7 @@ void CloseMenu() {
 		SetState({});
 		return;
 	}
-	if (MenuV2() && state.page == Page::AskRestart) {
+	if (state.page == Page::AskRestart) {
 		SetState({}); // (PS on the question: Later, and close)
 		return;
 	}
@@ -2439,8 +1993,10 @@ int NextStartChanges() {
 	// (a row the game's settings file pins keeps that value at the next start too, whatever the menu file holds)
 	const unsigned pinned = IP::EnvSetRows(std::getenv("KYTY_ENV_FILE_KEYS"));
 	const auto     count  = [&c, pinned](IP::RowKey k, int n_changed) { c += (pinned & FallbackBit(k)) != 0 ? 0 : n_changed; };
-	// (the Upscale to row is live where the engine takes the target itself)
-	count(IP::RowKey::Output, static_cast<int>(n.output != z.output && !Loader::RenderDrsBounds::State().target));
+	// (the Upscale to row is live where the engine takes the target itself, and applied where Kyty's upscaler runs)
+	const bool output_waits = OutputApplies() && CurrentSettings().upscaler != UpscalerKind::Game ? RR::ReducedOutput(std::atoi(n.output.c_str())) != CurrentSettings().output_h
+	                                                                                              : n.output != z.output && !Loader::RenderDrsBounds::State().target;
+	count(IP::RowKey::Output, static_cast<int>(output_waits));
 	count(IP::RowKey::HlxBackend, changed(n.hlx_backend, z.hlx_backend));
 	count(IP::RowKey::Source, changed(n.source, z.source));
 	count(IP::RowKey::RealDrawAhead, changed(n.framegen_rows[1], z.framegen_rows[1]));
@@ -2535,7 +2091,7 @@ void V2MenuOpened() {
 }
 
 bool V2AskRestart(MenuState then) {
-	if (!MenuV2() || RestartExitCode() == 0) {
+	if (RestartExitCode() == 0) {
 		return false;
 	}
 	const int n = NextStartChanges();
@@ -2949,7 +2505,15 @@ void V2GraphicsRows(V2Page& p, const MenuState& /*state*/) {
 		// (the height that is written, as the header has it, not the start's setting; not known while the upscaler waits)
 		const int  h     = im.plan_run.output_h;
 		const bool known = !im.caps.output_live && !running(RowKey::Upscaler, static_cast<int>(im.now.upscaler)).empty();
-		push_next(RowKey::Output, sel, known ? IP::OptionIndex(RowKey::Output, h >= 2160 ? "" : std::to_string(h)) : -1);
+		const int  runs  = known ? IP::OptionIndex(RowKey::Output, h >= 2160 ? "" : std::to_string(h)) : -1;
+		if (st.out) {
+			V2Row r  = cat_row(RowKey::Output, sel);
+			r.staged = true;
+			r.desc   = staged_text(RowKey::Output, runs >= 0 ? IP::OptionLabel(RowKey::Output, runs) : "", sel) + r.desc;
+			push(std::move(r));
+		} else {
+			push_next(RowKey::Output, sel, runs);
+		}
 	}
 
 	// -- Display --
@@ -3464,7 +3028,8 @@ void V2DeckyAsk(int what) {
 void SetMenuPauseRow(bool on) {
 	if (MenuPause::On() == on) return;
 	MenuPause::Set(on); // (the window marks the pad samples on this same input event)
-	if (!MenuEveryGame::Set(MenuEveryGame::FileFor(std::getenv("KYTY_MENU_SETTINGS")), "KYTY_MENU_PAUSE", on)) {
+	if (!MenuEveryGame::Set(MenuEveryGame::FileFor(std::getenv("KYTY_MENU_SETTINGS")), "KYTY_MENU_PAUSE", on,
+	                        MenuPause::kDefault)) {
 		Common::Live::Stat("[menu] pause row: env-default could not be written; the choice holds for this run only");
 	}
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
@@ -3475,7 +3040,7 @@ void SetHeadphonesRow(bool on) {
 	Libs::Audio::Headphones::Set(on);
 	Common::Live::Stat(on ? "[audio-api] headphones row: main-output ports now answer output 0x40 (headphones)"
 	                      : "[audio-api] headphones row: main-output ports now answer output 1 again");
-	if (!MenuEveryGame::Set(MenuEveryGame::FileFor(std::getenv("KYTY_MENU_SETTINGS")), "KYTY_AUDIO_HEADPHONES", on)) {
+	if (!MenuEveryGame::Set(MenuEveryGame::FileFor(std::getenv("KYTY_MENU_SETTINGS")), "KYTY_AUDIO_HEADPHONES", on, false)) {
 		Common::Live::Stat("[menu] headphones row: env-default could not be written; the choice holds for this run only");
 	}
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
@@ -3659,7 +3224,7 @@ void V2ConsoleRows(V2Page& p) {
 	              "this pauses itself.";
 	r.step      = [on](int d) { SetMenuPauseRow(d > 0 ? true : d < 0 ? false : !on); };
 	r.activate  = [on] { SetMenuPauseRow(!on); };
-	r.reset     = [] { SetMenuPauseRow(false); };
+	r.reset     = [] { SetMenuPauseRow(MenuPause::kDefault); };
 	overridden(r, "KYTY_MENU_PAUSE");
 	p.rows.push_back(std::move(r));
 	{
@@ -3835,7 +3400,12 @@ V2Page V2Build(const MenuState& state) {
 					r.submenu  = true;
 					r.desc     = DeckyBundle::Available() ? "Graphics, picture, in-game settings, controllers, patches, the Decky plugin."
 					                                      : "Graphics, picture, in-game settings, controllers, patches.";
-					r.activate = [] { SetState(V2SettingsState(g_v2_tab)); };
+					r.activate = [] {
+						// Scale on a mapped table: the game's graphics mode may have changed since the last probe.
+						if (RrWhich() == RrBackend::Table && RrLive(RrBackend::Table)) NativeUpscaler::RenderResolutionReprobe();
+						Loader::GraphicsSettings::RefreshReadbackNow(); // the In-game tab: read at the next flip
+						SetState(V2SettingsState(g_v2_tab));
+					};
 				} else if (m == V2Main::Trophies) {
 					const auto t = V2TrophiesNow();
 					r.label      = "Trophies";
@@ -4055,11 +3625,7 @@ V2Page V2Build(const MenuState& state) {
 			for (int i = 0; i < static_cast<int>(LeaveItemCount); i++) {
 				V2Row r;
 				r.label    = kLabels[i];
-				r.activate = [i] {
-					MenuState s = GetState();
-					s.selected  = i;
-					Activate(s); // (the leave prompt's Apply / Discard / Cancel)
-				};
+				r.activate = [i] { AnswerLeave(i); };
 				p.rows.push_back(std::move(r));
 			}
 			break;
@@ -4139,7 +3705,9 @@ void V2TabStep(int step) {
 	if (!LeavePrompt(state, next)) SetState(next);
 }
 
-bool V2Navigate(int up_down, int left_right, bool accept, bool back, bool repeat) {
+// Navigation shared by the gamepad and the keyboard. True when the menu took the input. `repeat`: a held direction's
+// repeat (timer, or a keyboard repeat), which does not wrap around.
+bool V2Navigate(int up_down, int left_right, bool accept, bool back, bool repeat = false) {
 	MenuState state = GetState();
 	if (state.page == Page::Closed) return false;
 	V2Page    p = V2Build(state);
@@ -4889,61 +4457,6 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	ImGui::End();
 }
 
-bool LeftRightRepeats(const MenuState& state) {
-	if (MenuV2()) return V2LeftRightRepeats(state);
-	return state.page == Page::Picture && state.selected >= PicSharpen && state.selected <= PicLut;
-}
-
-// Navigation shared by the gamepad and the keyboard. True when the menu took the input. `repeat`: a held direction's
-// repeat (menu V2 timer, or a keyboard repeat), which does not wrap around.
-bool Navigate(int up_down, int left_right, bool accept, bool back, bool repeat = false) {
-	if (MenuV2()) {
-		return V2Navigate(up_down, left_right, accept, back, repeat);
-	}
-	MenuState state = GetState();
-	if (state.page == Page::Closed) {
-		return false;
-	}
-	if (up_down != 0) {
-		const int count = ItemCount(state);
-		if (repeat && MenuV2() && (state.selected + up_down < 0 || state.selected + up_down >= count)) {
-			return true; // a held direction stops at the ends; a new press wraps
-		}
-		state.selected  = (state.selected + up_down + count) % count;
-		if (state.page == Page::Main && state.selected == ItemRestart && RestartExitCode() == 0) {
-			state.selected = (state.selected + up_down + count) % count; // hidden: no wrapper restart
-		}
-		SetState(state);
-	} else if (left_right != 0 && state.page == Page::Main && state.selected == ItemMonitoring) {
-		StepMonitoring(left_right);
-	} else if (left_right != 0 && state.page == Page::Upscaling) {
-		if (const int gfx_row = GraphicsRowAt(state.selected); gfx_row >= 0) {
-			ActivateGraphics(gfx_row, left_right);
-		} else {
-			StepUpscaling(UpscalingItemAt(state.selected), left_right);
-		}
-	} else if (left_right != 0 && state.page == Page::Picture) {
-		StepPicture(state.selected, left_right);
-	} else if (left_right != 0 && state.page == Page::Controllers) {
-		ActivateControllers(state.selected, left_right);
-	} else if (left_right != 0 && state.page == Page::Pad) {
-		const auto rows = PadPageRows(state.pad);
-		if (state.selected < static_cast<int>(rows.size())) {
-			StepPadRow(state, rows[static_cast<size_t>(state.selected)], left_right);
-		}
-	} else if (left_right != 0 && state.page == Page::PadMapping) {
-		const auto rows = MappingRows(state.pad);
-		if (state.selected < static_cast<int>(rows.size()) && rows[static_cast<size_t>(state.selected)] != kResetRow) {
-			StepMappingRow(state, rows[static_cast<size_t>(state.selected)], left_right);
-		}
-	} else if (accept) {
-		Activate(state);
-	} else if (back) {
-		Back(state);
-	}
-	return true;
-}
-
 } // namespace
 
 bool ProcessGameMenuInput(const SDL_Event& event) {
@@ -4973,10 +4486,10 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 			return true;
 		}
 		switch (static_cast<SDL_GamepadButton>(event.user.code - 1)) {
-			case SDL_GAMEPAD_BUTTON_DPAD_UP: return Navigate(-1, 0, false, false, true);
-			case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return Navigate(1, 0, false, false, true);
-			case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return LeftRightRepeats(GetState()) ? Navigate(0, -1, false, false, true) : true;
-			case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return LeftRightRepeats(GetState()) ? Navigate(0, 1, false, false, true) : true;
+			case SDL_GAMEPAD_BUTTON_DPAD_UP: return V2Navigate(-1, 0, false, false, true);
+			case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return V2Navigate(1, 0, false, false, true);
+			case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return V2LeftRightRepeats(GetState()) ? V2Navigate(0, -1, false, false, true) : true;
+			case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return V2LeftRightRepeats(GetState()) ? V2Navigate(0, 1, false, false, true) : true;
 			default: return true;
 		}
 	}
@@ -4999,7 +4512,7 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 	}
 	// menu V2: the touch pad and the motion sensors are the menu's too while it is open (the game had them at rest
 	// from the moment it opened: TakeGameMenuPadSync).
-	if (MenuV2() && GameMenuOpen() &&
+	if (GameMenuOpen() &&
 	    (event.type == SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN || event.type == SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION ||
 	     event.type == SDL_EVENT_GAMEPAD_TOUCHPAD_UP || event.type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE)) {
 		return true;
@@ -5027,7 +4540,7 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 		if (button == SDL_GAMEPAD_BUTTON_GUIDE || combination) {
 			const int pad = static_cast<int>(event.gbutton.which);
 			const MenuState now = GetState();
-			if (MenuV2() && now.page != Page::PadJoin && Libs::Controller::PadsJoin() && Libs::Controller::PadPlayer(pad) < 0) {
+			if (now.page != Page::PadJoin && Libs::Controller::PadsJoin() && Libs::Controller::PadPlayer(pad) < 0) {
 				if (now.page != Page::Closed && now.page != Page::Main && now.page != Page::Settings) {
 					return true; // (a question or a page of its own is open: not this pad's to close)
 				}
@@ -5041,18 +4554,18 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 			if (GameMenuOpen()) {
 				CloseMenu();
 			} else {
-				if (MenuV2()) V2MenuOpened();
-				SetState({Page::Main, ItemResume});
+				V2MenuOpened();
+				SetState({Page::Main, 0});
 			}
 			return true;
 		}
-		if (button == SDL_GAMEPAD_BUTTON_WEST && MenuV2() && GameMenuOpen()) { // Square: Apply the page's staged rows
+		if (button == SDL_GAMEPAD_BUTTON_WEST && GameMenuOpen()) { // Square: Apply the page's staged rows
 			if (const MenuState st = GetState(); st.page == Page::Settings && StagedNow().Count() > 0) {
 				ApplyStaged(st);
 			}
 			return true;
 		}
-		if (MenuV2() && GameMenuOpen()) { // L1 / R1: tabs; Triangle: hold to reset the row
+		if (GameMenuOpen()) { // L1 / R1: tabs; Triangle: hold to reset the row
 			if (button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER || button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) {
 				V2TabStep(button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ? -1 : 1);
 				return true;
@@ -5062,18 +4575,18 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 				return true;
 			}
 		}
-		if (MenuV2() && GameMenuOpen() &&
+		if (GameMenuOpen() &&
 		    (button == SDL_GAMEPAD_BUTTON_DPAD_UP || button == SDL_GAMEPAD_BUTTON_DPAD_DOWN ||
-		     ((button == SDL_GAMEPAD_BUTTON_DPAD_LEFT || button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) && LeftRightRepeats(GetState())))) {
+		     ((button == SDL_GAMEPAD_BUTTON_DPAD_LEFT || button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) && V2LeftRightRepeats(GetState())))) {
 			HoldStart(button); // (before the step: the step may leave the page, the repeat then checks the page again)
 		}
 		switch (button) {
-			case SDL_GAMEPAD_BUTTON_DPAD_UP: return Navigate(-1, 0, false, false);
-			case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return Navigate(1, 0, false, false);
-			case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return Navigate(0, -1, false, false);
-			case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return Navigate(0, 1, false, false);
-			case SDL_GAMEPAD_BUTTON_SOUTH: return Navigate(0, 0, true, false);
-			case SDL_GAMEPAD_BUTTON_EAST: return Navigate(0, 0, false, true);
+			case SDL_GAMEPAD_BUTTON_DPAD_UP: return V2Navigate(-1, 0, false, false);
+			case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return V2Navigate(1, 0, false, false);
+			case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return V2Navigate(0, -1, false, false);
+			case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return V2Navigate(0, 1, false, false);
+			case SDL_GAMEPAD_BUTTON_SOUTH: return V2Navigate(0, 0, true, false);
+			case SDL_GAMEPAD_BUTTON_EAST: return V2Navigate(0, 0, false, true);
 			default: return GameMenuOpen();
 		}
 	}
@@ -5099,40 +4612,40 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 			if (GameMenuOpen()) {
 				CloseMenu();
 			} else {
-				if (MenuV2()) V2MenuOpened();
-				SetState({Page::Main, ItemResume});
+				V2MenuOpened();
+				SetState({Page::Main, 0});
 			}
 		}
 		return true;
 	}
 	if (event.type == SDL_EVENT_KEY_DOWN && GameMenuOpen()) {
 		const bool repeat = event.key.repeat;
-		if (MenuV2() && repeat) { // a held key: no repeated confirm / back, no repeated step on a row that does not clamp
+		if (repeat) { // a held key: no repeated confirm / back, no repeated step on a row that does not clamp
 			const bool lr = event.key.key == SDLK_LEFT || event.key.key == SDLK_RIGHT;
-			if ((lr && !LeftRightRepeats(GetState())) || !(lr || event.key.key == SDLK_UP || event.key.key == SDLK_DOWN)) {
+			if ((lr && !V2LeftRightRepeats(GetState())) || !(lr || event.key.key == SDLK_UP || event.key.key == SDLK_DOWN)) {
 				return true;
 			}
 		}
 		switch (event.key.key) {
-			case SDLK_UP: return Navigate(-1, 0, false, false, repeat);
-			case SDLK_DOWN: return Navigate(1, 0, false, false, repeat);
-			case SDLK_LEFT: return Navigate(0, -1, false, false, repeat);
-			case SDLK_RIGHT: return Navigate(0, 1, false, false, repeat);
+			case SDLK_UP: return V2Navigate(-1, 0, false, false, repeat);
+			case SDLK_DOWN: return V2Navigate(1, 0, false, false, repeat);
+			case SDLK_LEFT: return V2Navigate(0, -1, false, false, repeat);
+			case SDLK_RIGHT: return V2Navigate(0, 1, false, false, repeat);
 			case SDLK_RETURN:
-			case SDLK_KP_ENTER: return Navigate(0, 0, true, false);
+			case SDLK_KP_ENTER: return V2Navigate(0, 0, true, false);
 			case SDLK_ESCAPE:
-			case SDLK_BACKSPACE: return Navigate(0, 0, false, true);
+			case SDLK_BACKSPACE: return V2Navigate(0, 0, false, true);
 			case SDLK_SPACE: // menu V2: Apply, as Square
-				if (const MenuState st = GetState(); MenuV2() && st.page == Page::Settings && StagedNow().Count() > 0) {
+				if (const MenuState st = GetState(); st.page == Page::Settings && StagedNow().Count() > 0) {
 					ApplyStaged(st);
 				}
 				return true;
 			case SDLK_Q: // menu V2: tabs, as L1 / R1; R held: reset, as Triangle
 			case SDLK_E:
-				if (MenuV2() && !repeat) V2TabStep(event.key.key == SDLK_Q ? -1 : 1);
+				if (!repeat) V2TabStep(event.key.key == SDLK_Q ? -1 : 1);
 				return true;
 			case SDLK_R:
-				if (MenuV2() && !repeat) V2ResetArm();
+				if (!repeat) V2ResetArm();
 				return true;
 			default: return true;
 		}
@@ -5287,7 +4800,6 @@ void FallbackNoticeTick() {
 		seen = rev;
 		g_plan_dirty.store(true);
 	}
-	if (!MenuV2()) return;
 	static std::vector<std::string>                      told;    // (bounded: 64)
 	static std::vector<std::pair<std::string, uint64_t>> waiting; // key, first seen
 	const auto key_of = [](const IP::Fallback& f) { return f.row + "|" + f.asked + "|" + f.running; };
@@ -5467,10 +4979,6 @@ bool GameMenuOpen() noexcept {
 	return g_open.load(std::memory_order_acquire);
 }
 
-bool GameMenuV2() noexcept {
-	return MenuV2();
-}
-
 void SetGameMenuFont(ImFont* font) noexcept {
 	g_menu_font = font;
 }
@@ -5633,699 +5141,11 @@ MessageCardResult DrawMessageCard(const MessageCard& message, vk::Extent2D exten
 
 void DrawGameMenu(vk::Extent2D extent) {
 	const MenuState state = GetState();
-	if (MenuV2()) V2IconHousekeep(state);
+	V2IconHousekeep(state);
 	if (state.page == Page::Closed) {
 		return;
 	}
-	if (MenuV2()) {
-		DrawGameMenuV2(extent, state);
-		return;
-	}
-	const ImVec2 display(static_cast<float>(extent.width), static_cast<float>(extent.height));
-	const float  scale = std::max(std::min(display.x / 1280.0f, display.y / 720.0f), 0.5f);
-	ImGui::GetBackgroundDrawList()->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 170));
-	ImGui::SetNextWindowPos({display.x * 0.5f, display.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
-    const Staged staged   = MenuV2() ? StagedNow() : Staged {};
-    const bool   can_apply = staged.Count() > 0 && (state.page == Page::Upscaling || state.page == Page::Picture);
-    const char*  hint = can_apply ? "Cross / Enter: select    Square / Space: apply    Circle / Esc: back    PS / F10: close"
-                                  : "Cross / Enter: select    Circle / Esc: back    PS / F10: close";
-    ImGui::PushFont(nullptr, 17.0f * scale);
-    const float hint_width = ImGui::CalcTextSize(hint).x + 2.0f * 24.0f * scale;
-    ImGui::PopFont();
-    const bool  graphics_rows = state.page == Page::Upscaling && Loader::GraphicsSettings::Snapshot().active;
-    const float base_width    = (graphics_rows ? 640.0f : 460.0f) * scale; // the graphics settings rows carry two values
-    ImGui::SetNextWindowSize(
-        {std::max(std::min(std::max(base_width, hint_width), display.x - 32.0f), 1.0f), 0.0f},
-        ImGuiCond_Always);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {24.0f * scale, 22.0f * scale});
-	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12.0f * scale, 12.0f * scale});
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * scale);
-	ImGui::PushFont(nullptr, 22.0f * scale);
-	constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-	                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize |
-	                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
-	ImGui::Begin("##KytyGameMenu", nullptr, flags);
-	ImGui::TextUnformatted("KytyPS5-Native");
-	ImGui::SameLine();
-	ImGui::TextDisabled("%s", "native PS5 GPU path");
-	ImGui::Separator();
-	float       row_height = 44.0f * scale; // the patch list uses smaller rows
-	bool        follow_selected = false;    // in a scrolled region (the Upscaling page with graphics settings)
-	// A label longer than the room left of its value is cut and ends in "...".
-	const auto fit = [](const char* text, float room) {
-		std::string s(text);
-		if (ImGui::CalcTextSize(s.c_str()).x <= room) {
-			return s;
-		}
-		while (!s.empty() && ImGui::CalcTextSize((s + "...").c_str()).x > room) {
-			s.pop_back();
-			while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0u) == 0x80u) {
-				s.pop_back(); // no half UTF-8 character
-			}
-		}
-		return s + "...";
-	};
-	// `detail`: a second, smaller line under the label (the Controllers page); the row grows for it.
-	auto row = [&](int index, const char* label, const char* value, const char* detail = nullptr) {
-        const bool   selected = state.selected == index;
-        const ImVec2 start    = ImGui::GetCursorScreenPos();
-        const float  width    = ImGui::GetContentRegionAvail().x;
-        const float  pad      = 12.0f * scale;
-        const float  detail_size = 16.0f * scale;
-        const float  height   = detail != nullptr ? row_height + detail_size : row_height;
-        auto*        draw     = ImGui::GetWindowDrawList();
-        if (selected) {
-            draw->AddRectFilled(start, {start.x + width, start.y + height}, IM_COL32(255, 255, 255, 40), 6.0f * scale);
-            if (follow_selected) {
-                ImGui::SetScrollHereY(0.5f); // keeps the selected row in view
-            }
-        }
-        const float value_width = value != nullptr ? ImGui::CalcTextSize(value).x : 0.0f;
-        const float room        = width - value_width - (value != nullptr ? 3.0f : 2.0f) * pad;
-        const float line        = ImGui::GetTextLineHeight();
-        const float label_y     = start.y + (height - line - (detail != nullptr ? detail_size : 0.0f)) * 0.5f;
-        draw->AddText({start.x + pad, label_y}, IM_COL32(240, 240, 245, 255), fit(label, room).c_str());
-        if (detail != nullptr) {
-            draw->AddText(ImGui::GetFont(), detail_size, {start.x + pad, label_y + line}, IM_COL32(150, 150, 160, 255),
-                          detail);
-        }
-        if (value != nullptr) {
-            draw->AddText({start.x + width - value_width - pad, start.y + (height - line) * 0.5f},
-                          IM_COL32(170, 200, 255, 255), value);
-        }
-        ImGui::Dummy({width, height});
-	};
-	if (state.page == Page::Main) {
-		row(ItemResume, "Resume", nullptr);
-		row(ItemMonitoring, "Monitoring", MonitoringLabel(PerformanceOverlayMode()));
-		{
-			const auto gfx = Loader::GraphicsSettings::Snapshot(); // only titles that have graphics settings
-			row(ItemUpscaling, "Graphics",
-			    gfx.active && gfx.any_pending_restart ? "restart pending"
-			    : NativeUpscaler::TitleSupported()    ? NativeUpscaler::UpscalerName(NativeUpscaler::CurrentSettings().upscaler)
-			    : UpscalingItems().size() > 1         ? "Resolution"
-			                                          : nullptr);
-		}
-        row(ItemCheats, "Cheats / Patches", nullptr);
-		{
-			char pads[32];
-			std::snprintf(pads, sizeof(pads), "%d connected", Libs::Controller::PadList(nullptr, 0));
-			row(ItemControllers, "Controllers", pads);
-		}
-		if (RestartExitCode() != 0) {
-			char waiting[32] = {};
-			if (const int n = MenuV2() ? NextStartChanges() : 0; n > 0) {
-				std::snprintf(waiting, sizeof(waiting), "applies %d %s", n, n == 1 ? "change" : "changes");
-			}
-			row(ItemRestart, "Restart game", waiting[0] != '\0' ? waiting : nullptr);
-		}
-		row(ItemExit, "Exit game", nullptr);
-    } else if (state.page == Page::Picture) {
-		using PostFx::Value;
-		ImGui::TextUnformatted(kPictureName);
-		row_height = 36.0f * scale; // ten rows
-		row(PicSharpen, "Sharpening (CAS)", PictureLabel(Value::Sharpen).c_str());
-		row(PicDeband, "Debanding", PictureLabel(Value::Deband).c_str());
-		row(PicSaturation, "Saturation", PictureLabel(Value::Saturation).c_str());
-		row(PicVibrance, "Vibrance", PictureLabel(Value::Vibrance).c_str());
-		row(PicContrast, "Contrast", PictureLabel(Value::Contrast).c_str());
-		row(PicGamma, "Gamma", PictureLabel(Value::Gamma).c_str());
-		row(PicBrightness, "Brightness", PictureLabel(Value::Brightness).c_str());
-		row(PicLut, "Colour LUT", PictureLabel(Value::LutMix).c_str());
-		row(PicReset, "Reset all", nullptr);
-		row(PicBack, "Back", nullptr);
-		ImGui::Separator();
-		ImGui::PushFont(nullptr, 16.0f * scale);
-		ImGui::TextWrapped("Applied to the game's frame on its way to the screen (not to this menu), at once; kept for this game's "
-		                   "next start.");
-		const std::string& lut = PostFx::LutPath();
-		if (lut.empty()) {
-			ImGui::TextWrapped("Colour LUT: a .cube file at ~/.config/KytyPS5-Native/lut/<title id>.cube is read when the game starts.");
-		} else {
-			ImGui::TextWrapped("Colour LUT: %s", lut.c_str());
-		}
-		ImGui::PopFont();
-    } else if (state.page == Page::Upscaling) {
-        using namespace NativeUpscaler;
-        namespace Gfx    = Loader::GraphicsSettings;
-        const auto gfx   = Gfx::Snapshot();
-        const auto items = UpscalingItems();
-        const auto at    = [&](UpscalingItem it) {
-            return static_cast<int>(std::find(items.begin(), items.end(), it) - items.begin());
-        };
-        // The upscaling rows, the Picture entry, the graphics settings rows, then Back. With graphics settings in a
-        // region that scrolls with the selection, the selected setting's notes under it.
-        const int pic_row    = static_cast<int>(items.size()) - 1;
-        const int gfx_first  = pic_row + 1;
-        const int gfx_n      = static_cast<int>(gfx.settings.size());
-        const int gfx_rows   = gfx.active ? gfx_n + static_cast<int>(GfxActionCount) : 0;
-        const int back_index = gfx_first + gfx_rows;
-        const int gfx_sel    = state.selected >= gfx_first && state.selected < back_index ? state.selected - gfx_first : -1;
-        ImGui::TextUnformatted("Graphics");
-        if (staged.Count() > 0) { // menu V2: staged rows (marked *) wait for Apply
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.28f, 1.0f)); // amber
-            ImGui::Text("  %d %s not applied (Square)", staged.Count(), staged.Count() == 1 ? "change" : "changes");
-            ImGui::PopStyleColor();
-        }
-        if (gfx.active) {
-            const float region = std::max(display.y * 0.92f - 260.0f * scale, 200.0f * scale); // title, notes, padding
-            ImGui::SetNextWindowSizeConstraints({0.0f, 0.0f}, {FLT_MAX, region});
-            ImGui::BeginChild("##UpscalingGraphics", {0.0f, 0.0f}, ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize,
-                              ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings);
-            follow_selected = true;
-        }
-        // Render resolution (Game / Scale / Fixed, its value and status), or render and output resolution (next start),
-        // then Back and the selected row's note.
-        const auto resolution_rows = [&] {
-            const NextStart next = NextStartChoice();
-            if (at(UpItemRenderMode) < static_cast<int>(items.size())) {
-                const RrView      rv   = RrViewNow();
-                const RrShown     rs   = RrDisplayChoice(rv);
-                const char*       mark = staged.rr ? " *" : "";
-                const std::string mode = rv.unavailable ? std::string("Not available for this version")
-                                                        : std::string("< ") + RR::KindName(rs.c.kind) + " >" + mark;
-                row(at(UpItemRenderMode), rv.live ? "Render resolution" : "Render resolution (next start)", mode.c_str());
-                if (at(UpItemRenderValue) < static_cast<int>(items.size())) {
-                    row(at(UpItemRenderValue), rs.c.kind == RR::Kind::Scale ? "Scale" : "Height", (RrValueText(rv, rs) + mark).c_str());
-                }
-                if (at(UpItemRenderFloor) < static_cast<int>(items.size())) {
-                    row(at(UpItemRenderFloor), "Lowest", (RrFloorText(rv, rs) + mark).c_str());
-                }
-                if (const std::string st = RrStatus(rv); !st.empty()) {
-                    ImGui::PushFont(nullptr, 16.0f * scale);
-                    ImGui::TextWrapped("%s", st.c_str());
-                    ImGui::PopFont();
-                }
-            }
-            if (at(UpItemRender) < static_cast<int>(items.size())) {
-                const std::string v = "< " + RenderChoiceName(next.preset) + " >";
-                row(at(UpItemRender), "Render resolution (next start)", v.c_str());
-            }
-            if (at(UpItemOutput) < static_cast<int>(items.size())) {
-                const std::string v = "< " + OutputChoiceName(next.output) + " >";
-                row(at(UpItemOutput), "Output (next start)", v.c_str()); // (the longer label was cut by its value)
-            }
-            if (at(UpItemHlxBackend) < static_cast<int>(items.size())) {
-                row(at(UpItemHlxBackend), "HLX DLSS backend (next start)",
-                    HlxBackendNext() == "vulkan" ? "< Vulkan >" : "< D3D12 (default, faster) >");
-            }
-            row(pic_row, kPictureName, PostFx::Active() ? "On" : "Off");
-            if (gfx_rows == 0) {
-                row(back_index, "Back", nullptr); // with graphics settings: after them
-            }
-            const UpscalingItem selected_item = state.selected >= pic_row ? UpItemBack : UpscalingItemAt(state.selected);
-            std::string         note          = UpscalingNote(selected_item);
-            // A row marked (next start): Restart game (Main page) is the way to it now. Text only.
-            const bool next_start = selected_item == UpItemRender || selected_item == UpItemOutput ||
-                                    selected_item == UpItemHlxBackend ||
-                                    ((selected_item == UpItemRenderMode || selected_item == UpItemRenderValue || selected_item == UpItemRenderFloor) &&
-                                     at(UpItemRenderMode) < static_cast<int>(items.size()) && !RrViewNow().live);
-            if (next_start && RestartExitCode() != 0) { // (Restart game is a Main page row)
-                note += note.empty() || note.back() == ' ' ? "To apply it now: Main page, Restart game." : " To apply it now: Main page, Restart game.";
-            }
-            // menu V2: a staged row says what is in use now and how to apply (its note's "changes from the next frame"
-            // then means: after Apply).
-            if (MenuV2() && (selected_item == UpItemUpscaler || selected_item == UpItemFrameGen ||
-                             ((selected_item == UpItemRenderMode || selected_item == UpItemRenderValue || selected_item == UpItemRenderFloor) && RrViewNow().live))) {
-                std::string now;
-                if (selected_item == UpItemUpscaler && staged.up) {
-                    now = NativeUpscaler::UpscalerName(NativeUpscaler::CurrentSettings().upscaler);
-                } else if (selected_item == UpItemFrameGen && staged.fg) {
-                    now = NativeUpscaler::FrameGenName(NativeUpscaler::FrameGen());
-                } else if (selected_item != UpItemUpscaler && selected_item != UpItemFrameGen && staged.rr) {
-                    const RrView rv = RrViewNow();
-                    now             = RrValueText(rv, RrShownChoice(rv));
-                    if (now.size() > 4 && now.rfind("< ", 0) == 0) now = now.substr(2, now.size() - 4); // (without "< " " >")
-                }
-                note = (now.empty() ? std::string("Left / Right choose; Square (Space) applies the changes on this page together, then "
-                                                  "asks to keep them (15 s, else they are undone). ")
-                                    : "Now: " + now + ". Square (Space) applies; Circle asks to apply or discard. ") + note;
-            }
-            if (!note.empty()) {
-                ImGui::PushFont(nullptr, 16.0f * scale);
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                ImGui::TextWrapped("%s", note.c_str());
-                ImGui::PopStyleColor();
-                ImGui::PopFont();
-            }
-        };
-        if (!TitleSupported()) {
-            ImGui::PushFont(nullptr, 16.0f * scale);
-            ImGui::TextWrapped("%s", Status().c_str());
-            ImGui::PopFont();
-            resolution_rows();
-            if (items.size() > 1) {
-                ImGui::PushFont(nullptr, 16.0f * scale);
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                ImGui::TextWrapped("Left / Right: render and output resolution for the next start (the game's own is the PS5's). "
-                                   "Below it the picture is softer than on a PS5.");
-                ImGui::PopStyleColor();
-                ImGui::PopFont();
-            }
-        } else {
-            const auto s      = CurrentSettings();
-            const int  level  = s.preset == Preset::Custom ? s.level : PresetLevel(s.preset);
-            const auto size   = LevelSize(level);
-            const auto output = OutputSize();
-            const auto target = TargetSize();
-            char       ratio[160];
-            const std::string up = staged.up ? std::string("< ") + UpscalerName(staged.upscaler) + " > *"
-                                             : std::string("< ") + UpscalerName(s.upscaler) + " >";
-            row(UpItemUpscaler, "Upscaler", up.c_str());
-            char sharp[64];
-            if (s.sharpness < 0) {
-                std::snprintf(sharp, sizeof(sharp), "< The game's >");
-            } else if (s.sharpness == 0) {
-                std::snprintf(sharp, sizeof(sharp), "< Off >");
-            } else {
-                std::snprintf(sharp, sizeof(sharp), "< %d.%d >", s.sharpness / 10, s.sharpness % 10);
-            }
-            row(UpItemSharpness, "FSR 3.1.4 sharpening", sharp);
-            const std::string fg = staged.fg ? std::string("< ") + FrameGenName(staged.framegen) + " > *"
-                                             : std::string("< ") + FrameGenName(FrameGen()) + " >";
-            row(UpItemFrameGen, "Frame generation", fg.c_str());
-            const std::string cap = "< " + IP::CapLabel(VideoOut::VideoOutFlipRateOverride(), DisplayNow()) + " >";
-            row(UpItemFlipRate, IP::RowLabel(IP::RowKey::FpsCap), cap.c_str());
-            resolution_rows();
-            ImGui::Separator();
-            ImGui::PushFont(nullptr, 16.0f * scale);
-            // What runs now, in one line: the upscaler with its input and output (Status), and the screen when the game
-            // scales its output further (PPSA38500's TAA outputs at the render size; the game's own pass fills the 4K
-            // screen). The preset's sizes only when HLX or FSR 3.1 runs with a fixed preset: with the game's own
-            // resolution the Status line already says it all (the old "Dynamic (game): resolution chosen by the game"
-            // line named a preset that was not in use with TAA).
-            std::string now = Status();
-            if (output.second != 0 && output.second != extent.height && now.find(" -> ") != std::string::npos) {
-                now += ", shown at " + std::to_string(extent.width) + "x" + std::to_string(extent.height);
-            }
-            ImGui::TextWrapped("%s", now.c_str());
-            if (s.upscaler != UpscalerKind::Game && level >= 0 && size.first != 0) {
-                const auto to = target.first != 0 ? target : output;
-                std::snprintf(ratio, sizeof(ratio), "Render preset %s: %u x %u -> %u x %u (%.2fx)", PresetName(s.preset), size.first,
-                              size.second, to.first, to.second, static_cast<double>(to.first) / size.first);
-                ImGui::TextUnformatted(ratio);
-            }
-            if (const std::string fg_status = FrameGenStatus(); !fg_status.empty()) {
-                ImGui::TextWrapped("%s", fg_status.c_str());
-            } else if (FrameGen() == FrameGenMode::Fsr3) {
-                ImGui::TextWrapped("Frame generation: one computed frame between two real ones (FSR 3.1.4 FG).");
-            } else if (FrameGen() == FrameGenMode::Fsr3Dynamic) {
-                ImGui::TextWrapped("Frame generation: computed frames (FSR 3.1.4 FG) only while the game is below 60 fps.");
-            } else if (FrameGen() == FrameGenMode::MakoDynamic) {
-                ImGui::TextWrapped("Frame generation: computed frames (MAKO FG by Eugenio Segala) only while the game is below 60 fps.");
-            } else if (FrameGen() == FrameGenMode::Mako) {
-                ImGui::TextWrapped("Frame generation: one computed frame between two real ones (MAKO FG by Eugenio Segala, its own program).");
-            }
-            if (level > 15) {
-                ImGui::TextWrapped("Below 1920 x 1080 (the game's lowest built-in level) is experimental.");
-            }
-            if (s.output_h != 0 && s.upscaler == UpscalerKind::Game) {
-                ImGui::TextWrapped("Output %dp applies to HLX; the game's own upscaler outputs at the game's resolution.", s.output_h);
-            } else if (s.output_h != 0 && level < 0) {
-                ImGui::TextWrapped("Output %dp needs a fixed preset; with the game's dynamic resolution HLX outputs at the game's resolution.",
-                                   s.output_h);
-            }
-            // Amber, only when it applies: a render size that waits for a restart, and the memory warning while the
-            // upscaler or frame generation row is selected (it ran off the bottom of the page when always shown).
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.28f, 1.0f)); // amber
-            const std::string next_preset = NextStartChoice().preset;
-            // (PPSA38500 with the live scale: the Render resolution rows set the size now, with every upscaler)
-            if (const int restart = RrWhich() == RrBackend::Live ? 0 : RenderSizeRestart(); restart == 1) {
-                ImGui::TextWrapped("This start began with HLX's %s render size; the game's own size comes back at the next start "
-                                   "(Main page: Restart game).",
-                                   PresetName(s.preset));
-            } else if (restart == 2 && !next_preset.empty() && next_preset != "dynamic") {
-                // (the next start's preset: "" and "dynamic" are the game's own size, which this start already has)
-                ImGui::TextWrapped("The %s render size applies from the next start (Main page: Restart game); this start began "
-                                   "with the game's own upscaler and size.",
-                                   RenderChoiceName(next_preset).c_str());
-            }
-            const UpscalingItem sel = state.selected >= pic_row ? UpItemBack : UpscalingItemAt(state.selected); // (as selected_item)
-            if (sel == UpItemUpscaler || sel == UpItemFrameGen) {
-                ImGui::TextWrapped("Switching during play restarts the upscaler; with frame generation and little free memory that "
-                                   "can take the BC-250 down. Safer: choose before the game starts.");
-            }
-            ImGui::PopStyleColor();
-            ImGui::PopFont();
-        }
-        if (gfx.active) {
-            // The title's graphics settings: a setting's row shows the chosen value; its second line the game's own
-            // value and what is in memory now.
-            ImGui::Separator();
-            ImGui::TextUnformatted(("Graphics settings: " + gfx.game_name).c_str());
-            row_height = 30.0f * scale;
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12.0f * scale, 4.0f * scale});
-            ImGui::PushFont(nullptr, 19.0f * scale);
-            static constexpr const char* kActions[GfxActionCount] = {"Apply (live settings now)", "Save to the settings file",
-                                                                     "Give all back to the game"};
-            for (int index = 0; index < gfx_rows; ++index) {
-                if (index >= gfx_n) {
-                    row(gfx_first + index, kActions[index - gfx_n], nullptr);
-                    continue;
-                }
-                const auto& v = gfx.settings[static_cast<size_t>(index)];
-                std::string value = "< " + v.formatted_staged + " >";
-                if (v.pending_restart) value += "  restart";
-                if (v.overwritten_by_game) value += "  game changed";
-                char line[192];
-                std::snprintf(line, sizeof(line), "%s%s  |  game's own: %s  |  now: %s",
-                              v.apply_mode == Gfx::ApplyMode::Live ? "live" : "at start",
-                              v.staged_has_override != v.has_override ? " (not applied)" : "",
-                              v.original_known ? v.formatted_original.c_str() : "?", v.formatted_effective.c_str());
-                row(gfx_first + index, v.label.c_str(), value.c_str(), line);
-            }
-            ImGui::PopFont();
-            ImGui::PopStyleVar();
-            row_height = 44.0f * scale;
-            row(back_index, "Back", nullptr);
-            ImGui::EndChild();
-            follow_selected = false;
-            if (gfx_sel >= 0) {
-                ImGui::Separator();
-                ImGui::PushFont(nullptr, 16.0f * scale);
-                if (!gfx.last_action_message.empty()) {
-                    ImGui::TextWrapped("%s", gfx.last_action_message.c_str());
-                }
-                if (gfx_sel < gfx_n) {
-                    ImGui::TextWrapped("%s", gfx.settings[static_cast<size_t>(gfx_sel)].description.c_str());
-                }
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                ImGui::TextWrapped("Left / Right: choose. Live settings take effect with Apply; 'at start' ones after Save and a "
-                                   "restart. Nothing is saved until Save.");
-                ImGui::PopStyleColor();
-                ImGui::PopFont();
-            }
-        }
-    } else if (state.page == Page::Cheats) {
-        ImGui::TextUnformatted("Cheats / Patches");
-        const auto cheats = Loader::GamePatch::ListCheats();
-        if (cheats.empty())
-            ImGui::TextDisabled("%s", Loader::GamePatch::CheatStatus().c_str());
-        // A patch file can hold more patches than fit on the screen (28 in one we use): only the rows that fit are
-        // drawn, the window follows the selection, and a bar on the right shows where it is in the list.
-        const int   total   = static_cast<int>(cheats.size()) + 1; // the patches and Back
-        row_height          = 34.0f * scale;
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12.0f * scale, 4.0f * scale});
-        ImGui::PushFont(nullptr, 19.0f * scale);
-        const float spacing = 4.0f * scale;
-        const float fixed   = 290.0f * scale;                       // title, header, hint lines, the note, padding
-        const int   fit     = std::max(3, static_cast<int>((display.y * 0.92f - fixed) / (row_height + spacing)));
-        const int   shown   = std::min(total, fit);
-        static int  first   = 0;
-        if (state.selected < first) first = state.selected;
-        if (state.selected >= first + shown) first = state.selected - shown + 1;
-        first = std::clamp(first, 0, total - shown);
-        ImGui::PushFont(nullptr, 16.0f * scale);
-        if (first > 0)
-            ImGui::TextDisabled("^ %d more above", first);
-        ImGui::PopFont();
-        const float list_top = ImGui::GetCursorScreenPos().y;
-        for (int index = first; index < first + shown; ++index) {
-            if (index == total - 1) {
-                row(index, "Back", nullptr);
-                continue;
-            }
-            const auto& c = cheats[static_cast<size_t>(index)];
-            // Applied is what is running; enabled is saved for the next launch.
-            std::string value;
-            if (c.enabled && !c.applied && !c.refused.empty()) {
-                value = "NOT APPLIED";
-            } else if (c.applied != c.enabled) {
-                value = c.enabled ? "ON (next)" : "OFF (next)";
-            } else if (c.live) {
-                value = c.enabled ? "ON  LIVE" : "OFF LIVE";
-            } else {
-                value = c.applied ? "ON  ACTIVE" : "OFF";
-            }
-            row(index, c.name.c_str(), value.c_str());
-        }
-        const float list_bottom = ImGui::GetCursorScreenPos().y - spacing;
-        if (shown < total) {
-            // the scroll bar, in the window's right padding
-            const float x     = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x - 12.0f * scale;
-            const float track = list_bottom - list_top;
-            const float thumb = std::max(track * static_cast<float>(shown) / static_cast<float>(total), 12.0f * scale);
-            const float y     = list_top + (track - thumb) * static_cast<float>(first) / static_cast<float>(total - shown);
-            auto*       draw  = ImGui::GetWindowDrawList();
-            draw->AddRectFilled({x - 2.0f * scale, list_top}, {x + 2.0f * scale, list_bottom}, IM_COL32(255, 255, 255, 30),
-                                2.0f * scale);
-            draw->AddRectFilled({x - 3.0f * scale, y}, {x + 3.0f * scale, y + thumb}, IM_COL32(170, 200, 255, 200), 3.0f * scale);
-        }
-        ImGui::PushFont(nullptr, 16.0f * scale);
-        if (first + shown < total)
-            ImGui::TextDisabled("v %d more below", total - first - shown);
-        ImGui::PopFont();
-        ImGui::PopFont();
-        ImGui::PopStyleVar();
-        ImGui::Separator();
-        ImGui::PushFont(nullptr, 16.0f * scale);
-        const auto message = CheatMessage();
-        if (!message.empty())
-            ImGui::TextWrapped("%s", message.c_str());
-        else
-            ImGui::TextWrapped("LIVE: safe one-byte patch only. Code hooks require game restart.");
-        ImGui::PopFont();
-	} else if (state.page == Page::Controllers) {
-		ImGui::TextUnformatted("Controllers");
-		const PadRows rows     = ReadPadRows();
-		const int     keyboard = Libs::Controller::KeyboardPlayerSetting();
-		for (int i = 0; i < rows.n; i++) {
-			const auto& e = rows.pads[static_cast<size_t>(i)];
-			char        detail[32];
-			char        value[24];
-			if (e.battery >= 0) {
-				std::snprintf(detail, sizeof(detail), "%s, %d%%", e.wireless ? "Wireless" : "USB", e.battery);
-			} else {
-				std::snprintf(detail, sizeof(detail), "%s", e.wireless ? "Wireless" : "USB");
-			}
-			if (e.player >= 0) {
-				std::snprintf(value, sizeof(value), "< Player %d >", e.player + 1);
-			} else {
-				std::snprintf(value, sizeof(value), "< None >");
-			}
-			row(i, e.name, value, detail);
-		}
-		char kb[48];
-		if (keyboard == 0) {
-			std::snprintf(kb, sizeof(kb), "< Shared with player 1 >");
-		} else {
-			std::snprintf(kb, sizeof(kb), "< Player %d >", keyboard);
-		}
-		row(rows.Keyboard(), "Keyboard", kb);
-		row(rows.Back(), "Back", nullptr);
-	} else if (state.page == Page::Pad) {
-		const PadRows rows = ReadPadRows();
-		const auto*   e    = FindPad(rows, state.pad);
-		ImGui::TextUnformatted(e != nullptr ? e->name : "Controller");
-		const auto kind = Profiles::PadKind(state.pad);
-		ImGui::PushFont(nullptr, 16.0f * scale);
-		if (e == nullptr) {
-			ImGui::TextDisabled("Disconnected.");
-		} else if (!kind.empty()) {
-			ImGui::TextDisabled("Strength and mapping apply to all %s and are kept.", Profiles::KindLabel(kind).c_str());
-		}
-		const bool title = !state.all_games && !Profiles::Title().empty();
-		ImGui::PopFont();
-		const auto page_rows = PadPageRows(state.pad);
-		const auto strength  = [&](PadRow r, Libs::Controller::Setting setting) {
-            // As on the mapping page: this scope's own line, else (this game) the line for every game, else Default.
-            const int   own     = Profiles::StrengthPercentIn(state.pad, StrengthOf(r), title);
-            const int   every   = title ? Profiles::StrengthPercentIn(state.pad, StrengthOf(r), false) : -1;
-            const int   percent = own >= 0 ? own : every;
-            const char* from    = own < 0 && every >= 0 ? "All games: " : "";
-            // A Steam Controller's haptics line is shown doubled (padProfiles.h kSteamVibrationShown); its Default,
-            // half the global setting, then shows as the global setting's percent like the other kinds' Default.
-            const int   shown   = r == PadRow::Vibration && kind == "steam" ? Profiles::kSteamVibrationShown : 1;
-            char        text[64];
-            if (percent < 0) {
-                std::snprintf(text, sizeof(text), "< Default (%d%%) >",
-                              r == PadRow::Click
-                                  ? 100
-                                  : static_cast<int>(std::lround(Libs::Controller::GetSettingScale(setting) * 100.0f)));
-            } else if (percent == 0) {
-                std::snprintf(text, sizeof(text), "< %sOff >", from);
-            } else {
-                std::snprintf(text, sizeof(text), "< %s%d%% >", from, percent * shown);
-            }
-            return std::string(text);
-		};
-		// A switch's value as on the mapping page: this scope's own line, else (this game) the line for every game.
-		const auto switch_value = [&](Profiles::Option option, int& from_all) {
-			const int own = Profiles::OptionValueIn(state.pad, option, title);
-			const int all = title ? Profiles::OptionValueIn(state.pad, option, false) : -1;
-			from_all      = own < 0 && all >= 0;
-			return own >= 0 ? own : all;
-		};
-		for (int i = 0; i < static_cast<int>(page_rows.size()); i++) {
-			switch (page_rows[static_cast<size_t>(i)]) {
-				case PadRow::Scope: {
-					char value[48];
-					if (title) {
-						std::snprintf(value, sizeof(value), "< This game (%s) >", Profiles::Title().c_str());
-					} else {
-						std::snprintf(value, sizeof(value), "< All games >");
-					}
-					row(i, "Applies to", value);
-					break;
-				}
-				case PadRow::Player: {
-					char value[24];
-					if (e != nullptr && e->player >= 0) {
-						std::snprintf(value, sizeof(value), "< Player %d >", e->player + 1);
-					} else {
-						std::snprintf(value, sizeof(value), "< None >");
-					}
-					row(i, "Player", value);
-					break;
-				}
-				case PadRow::Vibration:
-					row(i, kind == "steam" ? "Haptics strength" : "Vibration strength",
-					    strength(PadRow::Vibration, Libs::Controller::Setting::VibrationIntensity).c_str());
-					break;
-				case PadRow::Triggers:
-					row(i, "Adaptive trigger strength",
-					    strength(PadRow::Triggers, Libs::Controller::Setting::TriggerEffectIntensity).c_str());
-					break;
-				case PadRow::GripSpeaker: {
-					int        all   = 0;
-					const int  value = switch_value(Profiles::Option::GripSpeaker, all);
-					const bool on    = Libs::Controller::SteamGrip::SpeakerEnabled(state.pad);
-					row(i, "Speaker on grips", value < 0 ? (on ? "< Default (On) >" : "< Default (Off) >")
-					                         : value == 1 ? (all ? "< All games: On >" : "< On >")
-					                                      : (all ? "< All games: Off >" : "< Off >"));
-					break;
-				}
-				case PadRow::Receiver: {
-					int        all   = 0;
-					const int  value = switch_value(Profiles::Option::ReceiverMono, all);
-					const bool mono  = Libs::Controller::SteamGrip::ReceiverMono(state.pad);
-					row(i, "Receiver audio", value < 0 ? (mono ? "< Default (8 kHz mono) >" : "< Default (4 kHz stereo) >")
-					                       : value == 1 ? (all ? "< All games: 8 kHz mono >" : "< 8 kHz mono >")
-					                                    : (all ? "< All games: 4 kHz stereo >" : "< 4 kHz stereo >"));
-					break;
-				}
-				case PadRow::Speaker:
-					row(i, "Speaker volume", strength(PadRow::Speaker, Libs::Controller::Setting::SpeakerVolume).c_str());
-					break;
-				case PadRow::Click:
-					row(i, "Trackpad click feedback",
-					    strength(PadRow::Click, Libs::Controller::Setting::VibrationIntensity).c_str());
-					break;
-				case PadRow::Mapping: row(i, "Button mapping", Profiles::HasMapping(state.pad) ? "Changed  >" : ">"); break;
-				case PadRow::Back: row(i, "Back", nullptr); break;
-			}
-		}
-	} else if (state.page == Page::PadMapping) {
-		const PadRows rows = ReadPadRows();
-		const auto*   e    = FindPad(rows, state.pad);
-		ImGui::TextUnformatted("Button mapping");
-		ImGui::PushFont(nullptr, 16.0f * scale);
-		ImGui::TextDisabled("%s: every %s", e != nullptr ? e->name : "Controller",
-		                    Profiles::KindLabel(Profiles::PadKind(state.pad)).c_str());
-		ImGui::PopFont();
-		const auto  list    = MappingRows(state.pad);
-		const bool  title   = !state.all_games;
-		const int   total   = static_cast<int>(list.size());
-		row_height          = 34.0f * scale;
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12.0f * scale, 4.0f * scale});
-		ImGui::PushFont(nullptr, 19.0f * scale);
-		const float spacing = 4.0f * scale;
-		const float fixed   = 290.0f * scale;
-		const int   fit     = std::max(3, static_cast<int>((display.y * 0.92f - fixed) / (row_height + spacing)));
-		const int   shown   = std::min(total, fit);
-		static int  first   = 0;
-		if (state.selected < first) first = state.selected;
-		if (state.selected >= first + shown) first = state.selected - shown + 1;
-		first = std::clamp(first, 0, total - shown);
-		ImGui::PushFont(nullptr, 16.0f * scale);
-		if (first > 0)
-			ImGui::TextDisabled("^ %d more above", first);
-		ImGui::PopFont();
-		for (int index = first; index < first + shown; ++index) {
-			const int r = list[static_cast<size_t>(index)];
-			if (r == kScopeRow) {
-				char value[48];
-				if (title) {
-					std::snprintf(value, sizeof(value), "< This game (%s) >", Profiles::Title().c_str());
-				} else {
-					std::snprintf(value, sizeof(value), "< All games >");
-				}
-				row(index, "Applies to", value);
-			} else if (r == kResetRow) {
-				row(index, title ? "Reset this game's mapping" : "Reset the mapping for all games", nullptr);
-			} else if (r == kBackRow) {
-				row(index, "Back", nullptr);
-			} else {
-				const char* source = Profiles::kSources[r].name;
-				const auto  own    = Profiles::TargetIn(state.pad, source, title);
-				std::string value;
-				if (!own.empty()) {
-					value = "< " + TargetLabel(own) + " >";
-				} else if (const auto shipped = title ? Profiles::ShippedTarget(state.pad, source) : std::string {};
-				           !shipped.empty()) {
-					value = "< Game default: " + TargetLabel(shipped) + " >";
-				} else if (const auto every = title ? Profiles::TargetIn(state.pad, source, false) : std::string {};
-				           !every.empty()) {
-					value = "< All games: " + TargetLabel(every) + " >";
-				} else {
-					value = "< " + DefaultLabel(state.pad, source) + " >";
-				}
-				row(index, Profiles::kSources[r].label, value.c_str());
-			}
-		}
-		ImGui::PushFont(nullptr, 16.0f * scale);
-		if (first + shown < total)
-			ImGui::TextDisabled("v %d more below", total - first - shown);
-		ImGui::PopFont();
-		ImGui::PopFont();
-		ImGui::PopStyleVar();
-		ImGui::Separator();
-		ImGui::PushFont(nullptr, 16.0f * scale);
-		ImGui::TextWrapped("Left / Right: change. Default: the input settings' mapping. L2 / R2 at a percentage: a "
-		                   "button gives that pull, a trigger is scaled to it. Saved at once.");
-		ImGui::PopFont();
-	} else if (state.page == Page::ConfirmKeep) {
-		uint64_t deadline = 0;
-		{
-			std::scoped_lock lock(g_stage_mutex);
-			deadline = g_keep.deadline_ns;
-		}
-		const uint64_t now  = SDL_GetTicksNS();
-		const int      left = deadline > now ? static_cast<int>((deadline - now + 999999999ull) / 1000000000ull) : 0;
-		ImGui::TextUnformatted("Keep these settings?");
-		ImGui::TextDisabled("Reverting in %d s", left);
-		row(KeepKeep, "Keep", nullptr);
-		row(KeepRevert, "Revert", nullptr);
-	} else if (state.page == Page::ConfirmLeave) {
-		ImGui::TextUnformatted("Apply the changes on this page?");
-		ImGui::TextDisabled("%d %s not applied yet.", staged.Count(), staged.Count() == 1 ? "change is" : "changes are");
-		row(LeaveApply, "Apply", nullptr);
-		row(LeaveDiscard, "Discard", nullptr);
-		row(LeaveCancel, "Cancel", nullptr);
-	} else if (state.page == Page::ConfirmRestart) {
-		ImGui::TextUnformatted("Restart the game?");
-		ImGui::TextDisabled("Unsaved progress is lost.");
-		ImGui::PushFont(nullptr, 16.0f * scale);
-		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-		ImGui::TextWrapped("The game closes and starts again with the choices marked (next start).");
-		ImGui::PopStyleColor();
-		ImGui::PopFont();
-		row(ConfirmExitGame, "Restart game", nullptr);
-		row(ConfirmCancel, "Cancel", nullptr);
-	} else {
-		ImGui::TextUnformatted("Exit the game?");
-		ImGui::TextDisabled("Progress the game has not saved is lost.");
-		row(ConfirmExitGame, "Exit game", nullptr);
-		row(ConfirmCancel, "Cancel", nullptr);
-	}
-	ImGui::Separator();
-	ImGui::PushFont(nullptr, 17.0f * scale);
-	ImGui::TextDisabled("%s", hint);
-	ImGui::PopFont();
-	ImGui::End();
-	ImGui::PopFont();
-	ImGui::PopStyleVar(3);
+	DrawGameMenuV2(extent, state);
 }
 
 } // namespace Libs::Graphics

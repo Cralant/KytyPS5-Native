@@ -990,6 +990,13 @@ void PssrOnlyTitle() {
 	CHECK(p.Row(RowKey::Source).visible && p.Row(RowKey::Source).selected == 1);
 	CHECK(Why(p, RowKey::Source, "standard") == "no_hook" && Ok(p, RowKey::Source, "pssr"));
 	CHECK(Ok(p, RowKey::Upscaler, "game")); // (Standard is greyed: the game's own is the way back from the route)
+	auto open      = c; // the path is open in this start: another upscaler of Kyty's, or another output, with Apply
+	open.pssr_runs = open.output_apply = true;
+	const Plan  runs    = Resolve(open, s, DisplayState {}, MemBudget {});
+	const auto& options = runs.Row(RowKey::Upscaler).options;
+	CHECK(runs.Row(RowKey::Upscaler).when == When::Apply && options[static_cast<size_t>(UpscalerKind::Fsr3)].when == When::Apply);
+	CHECK(options[static_cast<size_t>(UpscalerKind::Game)].when == When::NextStart && runs.Row(RowKey::Output).when == When::Apply);
+	CHECK(runs.Row(RowKey::Source).when == When::NextStart);
 	CHECK(Ok(p, RowKey::Output, "1440") && p.source_mib == Catalog::kPssrMiB);
 	CHECK(StatusLine(p, c, s, DisplayState {}).find("\xc2\xb7 PSSR") != std::string::npos);
 	// MAKO FG's own program is not on the route, and Kyty's variants need a profile: only the game's own upscaler lets it run.

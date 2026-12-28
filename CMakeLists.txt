@@ -416,6 +416,15 @@ add_executable(direct_read_tests EXCLUDE_FROM_ALL
 target_link_libraries(direct_read_tests common)
 target_include_directories(direct_read_tests PRIVATE ${inc_headers})
 
+add_executable(notice_screen_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NoticeScreenTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/noticeScreen.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/qrCode.cpp"
+)
+target_link_libraries(notice_screen_tests SDL3::SDL3-static)
+target_include_directories(notice_screen_tests PRIVATE ${inc_headers})
+target_compile_definitions(notice_screen_tests PRIVATE KYTY_ASSETS="${CMAKE_CURRENT_SOURCE_DIR}/assets")
+
 add_executable(trophy_system_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/TrophySystemTests.cpp"
 )
@@ -562,7 +571,7 @@ target_link_libraries(pad_haptics_tests common fmt::fmt SDL3::SDL3-static opus)
 target_include_directories(pad_haptics_tests PRIVATE ${inc_headers})
 
 # The Home menu's and Decky's Render resolution choice (loader/renderResolution.h, header only).
-add_executable(render_resolution_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RenderResolutionTests.cpp")
+add_executable(render_resolution_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RenderResolutionTests.cpp" src/loader/renderModeTable.cpp)
 target_link_libraries(render_resolution_tests nlohmann_json::nlohmann_json)
 target_include_directories(render_resolution_tests PRIVATE ${inc_headers})
 target_compile_definitions(render_resolution_tests PRIVATE KYTY_TITLE_PROFILES="${CMAKE_CURRENT_SOURCE_DIR}/beta/title-profiles")
@@ -889,6 +898,7 @@ if(BUILD_TESTING)
 		add_test(NAME pkg_archive COMMAND $<TARGET_FILE:pkg_archive_tests>)
 	endif()
 	add_test(NAME direct_read COMMAND $<TARGET_FILE:direct_read_tests>)
+	add_test(NAME notice_screen COMMAND $<TARGET_FILE:notice_screen_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
 	add_test(NAME vdecsw COMMAND $<TARGET_FILE:vdecsw_tests>)
@@ -989,6 +999,7 @@ if(BUILD_TESTING)
 		long_wait_tests
 		archive_file_tests
 		direct_read_tests
+		notice_screen_tests
 		trophy_system_tests
 		avplayer_file_tests
 		vdecsw_tests
@@ -1158,6 +1169,15 @@ add_custom_target(kyty_pad_glyph_pictures
 	VERBATIM)
 add_dependencies(kyty_emulator kyty_pad_glyph_pictures)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/pad-glyphs" DESTINATION assets)
+
+# The cat of the screen that says why a game ended (presentation/noticeScreen.h; assets/end-screen/README.md)
+add_custom_target(kyty_end_screen_pictures
+	COMMAND ${CMAKE_COMMAND} -E copy_directory
+		"${CMAKE_CURRENT_SOURCE_DIR}/assets/end-screen"
+		"$<TARGET_FILE_DIR:kyty_emulator>/assets/end-screen"
+	VERBATIM)
+add_dependencies(kyty_emulator kyty_end_screen_pictures)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/end-screen" DESTINATION assets)
 
 set(KYTY_NOTO_SANS_FONTS
 	"${KYTY_NOTO_SANS_DIR}/NotoSans-Regular.ttf"

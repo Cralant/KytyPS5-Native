@@ -153,7 +153,6 @@ FG_PACE_MARK = b"KYTY_FRAMEGEN_PACE"  # (one that knows only the former names pa
 # builds carve the DCC buffers on any driver.
 PRESENT_DCC_IMPORT_MARK = b"the presenter's driver does not offer the DCC import modifier"
 STOP_SKIP_KFD_MARK = b"stop: KFD queues left to process exit"
-MENU_LEGACY_MARK = b"game menu: KYTY_MENU_LEGACY=1: "
 # Builds where fallbacks are ticked without an overlay unless KYTY_FALLBACK_TICK=0 (gameMenu.cpp GameMenuIdleTick).
 FALLBACK_TICK_MARK = b"game menu: KYTY_FALLBACK_TICK=0: "
 # A kyty_emulator with the controller-glyph switch (KYTY_PAD_GLYPHS, loader/padGlyphs.h) names it in a log line. It acts
@@ -2547,7 +2546,6 @@ def _flags(tid):
                      "present_dcc_import": _binary_has(_emulator(), PRESENT_DCC_IMPORT_MARK),
                      "present_import_gtt": _binary_has(_emulator(), PRESENT_IMPORT_GTT_MARK),
                      "stop_skip_kfd": _binary_has(_emulator(), STOP_SKIP_KFD_MARK),
-                     "menu_legacy": _binary_has(_emulator(), MENU_LEGACY_MARK),
                      "fallback_tick": _binary_has(_emulator(), FALLBACK_TICK_MARK),
                      "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK),
                      "hlx_skip_retry": _wrapper_has(HLX_SKIP_RETRY_MARK),

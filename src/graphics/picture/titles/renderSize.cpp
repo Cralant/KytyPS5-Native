@@ -93,13 +93,23 @@ WrittenLevels LevelsWritten(bool last_pass, bool start_plan, const Loader::Rende
 	return written;
 }
 
-WrittenSize::WrittenSize(const WrittenLevels& levels): levels_(levels), now_(levels.first >= 0 ? levels.first : levels.second) {}
+WrittenSize::WrittenSize(const WrittenLevels& levels): levels_(Packed(levels)), now_(levels.first >= 0 ? levels.first : levels.second) {}
 
+void WrittenSize::Rewrite(const WrittenLevels& levels) {
+	levels_.store(Packed(levels), std::memory_order_release);
+	now_.store(levels.first >= 0 ? levels.first : levels.second, std::memory_order_release); // (in the other mode the next frame says so: Follow)
+}
+WrittenLevels WrittenSize::Levels() const {
+	const uint32_t both = levels_.load(std::memory_order_acquire);
+	return {.first = static_cast<int>(both >> 16u) - 1, .second = static_cast<int>(both & 0xffffu) - 1};
+}
 bool WrittenSize::TwoModes() const {
-	return levels_.first >= 0 && levels_.second >= 0 && levels_.first != levels_.second;
+	const auto l = Levels();
+	return l.first >= 0 && l.second >= 0 && l.first != l.second;
 }
 bool WrittenSize::Follow(int seen) {
-	if (!TwoModes() || (seen != levels_.first && seen != levels_.second)) return false;
+	const auto l = Levels();
+	if (!TwoModes() || (seen != l.first && seen != l.second)) return false;
 	return now_.exchange(seen, std::memory_order_acq_rel) != seen;
 }
 

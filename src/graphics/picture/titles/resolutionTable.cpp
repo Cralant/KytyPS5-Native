@@ -50,7 +50,9 @@ int ResolutionTable::Look(const Place& place, int wanted, const OnBest& on_best)
 	look_lines_          = lines;
 	const bool steady    = look_same_ >= kSame;
 	if (!steady && look_frames_ < kGivesUp) return 0;
-	wanted   = on_best(Found(lines, *place.entry, steady));
+	auto best  = Found(lines, *place.entry, steady);
+	best.asked = true;
+	wanted     = on_best(best);
 	looking_ = false;
 	return wanted;
 }

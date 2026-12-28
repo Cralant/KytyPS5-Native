@@ -7,10 +7,11 @@
 // The "Pause in menu" row (BC250 gaps.md G93): while Kyty's Home menu is up the title is told the
 // system UI covers it (libSystemService) and that its controller was taken (window.cpp marks the pad samples), as a
 // console does while its own menu is up. A title that checks either pauses itself; nothing is frozen by Kyty.
-// Off unless KYTY_MENU_PAUSE=1 at start; the Home menu's row (Console tab) changes it while the game runs and keeps the
+// On unless KYTY_MENU_PAUSE=0 at start; the Home menu's row (Console tab) changes it while the game runs and keeps the
 // choice for every game (menuEveryGame.h). Header only: the libs and the window read it without a link dependency.
 namespace Libs::Graphics::MenuPause {
 
+inline constexpr bool    kDefault = true;
 inline std::atomic<int> g_on {-1}; // -1: the environment not read yet
 
 [[nodiscard]] inline bool On() noexcept {
@@ -18,7 +19,7 @@ inline std::atomic<int> g_on {-1}; // -1: the environment not read yet
 	if (v < 0) {
 		const char* e   = std::getenv("KYTY_MENU_PAUSE");
 		int         exp = -1;
-		g_on.compare_exchange_strong(exp, e != nullptr && e[0] == '1' && e[1] == '\0' ? 1 : 0);
+		g_on.compare_exchange_strong(exp, (e != nullptr && e[0] != '\0' ? !(e[0] == '0' && e[1] == '\0') : kDefault) ? 1 : 0);
 		v = g_on.load(std::memory_order_relaxed);
 	}
 	return v == 1;

@@ -1527,7 +1527,7 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMapping(ShaderRegister* regs, const Shader
 	return interpolant_mapping(regs, gs, ps, false, true);
 }
 
-// NOT CONFIRMED on a console (G348): assumed to be the Create of its version without the registers past the inputs.
+// The Create of its version without the registers past the inputs (a PS5 Pro 11.60, our own probe; without a pixel shader it crashes there).
 int KYTY_SYSV_ABI AgcUpdateInterpolantMapping(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
 	PRINT_NAME();
 
@@ -1544,8 +1544,8 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMappingFlat(ShaderRegister* regs, const Sh
 }
 
 // A PS5 12.40 answered 0 to this call with a pixel shader without inputs and left the first four registers alone (obSCEne,
-// 166-agc/update-interpolant-mapping), where the Create writes them. NOT CONFIRMED on a console (G348): with inputs it is
-// assumed to write the Create's values, and nothing past them.
+// 166-agc/update-interpolant-mapping), where the Create writes them. With inputs it writes the
+// Create's values, and nothing past them (a PS5 Pro 11.60, our own probe).
 int KYTY_SYSV_ABI AgcUpdateInterpolantMappingFlat(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
 	PRINT_NAME();
 
@@ -1667,7 +1667,7 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMapping2(ShaderRegister* regs, const Shade
 	return interpolant_mapping2(regs, gs, ps, true);
 }
 
-// NOT CONFIRMED on a console (G348): assumed to be the Create of its version without the registers past the inputs.
+// The Create of its version without the registers past the inputs (a PS5 Pro 11.60, our own probe; without a pixel shader it crashes there).
 int KYTY_SYSV_ABI AgcUpdateInterpolantMapping2(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
 	PRINT_NAME();
 
@@ -1957,7 +1957,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOp(CommandBuffer* buf, uint32_t operat
 	return agc_context_state_op(buf, operation, true);
 }
 
-// NOT CONFIRMED on a console (G348): assumed to write the packet with the mode cut to 4 bits.
+// The mode is cut to 4 bits (a PS5 Pro 11.60, our own probe).
 uint32_t* KYTY_SYSV_ABI AgcDcbClearState(CommandBuffer* buf, uint32_t mode) {
 	PRINT_NAME();
 
@@ -1970,8 +1970,8 @@ uint32_t* KYTY_SYSV_ABI AgcDcbClearState(CommandBuffer* buf, uint32_t mode) {
 	return cmd;
 }
 
-// The export without a version. NOT CONFIRMED on a console (G348): assumed to be the versioned one without the save
-// and restore piece, and above 3 a CLEAR_STATE alone with null as the answer.
+// The export without a version: the versioned one without the save and restore piece, and above 3 a CLEAR_STATE alone with
+// null as the answer (a PS5 Pro 11.60, our own probe).
 uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOpNoSave(CommandBuffer* buf, uint32_t operation) {
 	PRINT_NAME();
 
@@ -2870,7 +2870,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexBuffer(CommandBuffer* buf, uint64_t index_
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
 
 	cmd[0] = KYTY_PM4(3, Pm4::IT_INDEX_BASE, 0u);
-	cmd[1] = static_cast<uint32_t>(index_addr) & ~1u; // NOT CONFIRMED on a console (G348): assumed to clear bit 0
+	cmd[1] = static_cast<uint32_t>(index_addr) & ~1u; // bit 0 is cleared (a PS5 Pro 11.60, our own probe)
 	cmd[2] = static_cast<uint32_t>((index_addr >> 32u) & 0xffffffffu);
 
 	return cmd;
@@ -3598,7 +3598,7 @@ uint32_t KYTY_SYSV_ABI AgcAcbAcquireMemGetSize() {
 
 // A null address is no error: the packet is written with it (a PS5 12.40, obSCEne's 166-agc/dcb-cond-exec), and the title can fill it
 // in later.
-// NOT CONFIRMED on a console (G348): an unaligned address and a count above 0x3fff are assumed to be cut to the packet's fields.
+// An unaligned address and a count above 0x3fff are cut to the packet's fields (a PS5 Pro 11.60, our own probe).
 uint32_t* KYTY_SYSV_ABI AgcDcbCondExec(CommandBuffer* buf, const volatile uint32_t* address,
                                        uint32_t num_dwords) {
 	PRINT_NAME();
@@ -3684,7 +3684,7 @@ uint32_t* KYTY_SYSV_ABI AgcAcbWaitRegMem(CommandBuffer* buf, uint8_t size, uint8
 	return cmd;
 }
 
-// MEM_SEMAPHORE itself. NOT CONFIRMED on a console (G348): sceAgcCbMemSemaphore is assumed to write it alone, without markers.
+// MEM_SEMAPHORE itself. sceAgcCbMemSemaphore writes it alone, without markers (a PS5 Pro 11.60, our own probe).
 static void write_mem_semaphore(uint32_t* cmd, uint64_t address, uint8_t mailbox, uint8_t signal_type, uint8_t op) {
 	cmd[0] = KYTY_PM4(4, Pm4::IT_MEM_SEMAPHORE, 0u);
 	cmd[1] = static_cast<uint32_t>(address) & ~0x7u;
@@ -3704,8 +3704,9 @@ uint32_t* KYTY_SYSV_ABI AgcCbMemSemaphore(CommandBuffer* buf, const volatile voi
 }
 
 // The DCB and ACB forms: a begin marker, then for a signal
-// (6) a NOP of the end marker's size, the packet, and for a wait (7) the end marker. NOT CONFIRMED on a console (G348): the begin marker's
-// header bit 2 is assumed to be clear in a DCB too, and another operation to be written with neither.
+// (6) a NOP of the end marker's size, the packet, and for a wait (7) the end marker. The begin marker's
+// header bit 2 is clear in a DCB too, and another operation is written with neither (a PS5 Pro 11.60, our own probe). The end
+// marker has it set in a DCB and clear in an ACB.
 static uint32_t* agc_mem_semaphore(CommandBuffer* buf, const volatile void* address, uint8_t mailbox,
                                    uint8_t signal_type, uint8_t op, bool acb) {
 	const bool signal = (op == 6u);

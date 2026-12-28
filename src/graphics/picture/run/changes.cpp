@@ -50,7 +50,7 @@ void Changes::Apply(const Control::Change& asked) {
 // Nobody asks for memory here: an upscaler without room for it is chosen all the same, and its start waits (Upscaler::MakeRoom). The one that ran is stopped for it, and
 // does not come back though it might fit: the player has asked for another.
 void Changes::ApplyNow(const Control::Change& asked) {
-	if (!choices_.Offered()) return;
+	if (!CanChange()) return;
 	choices_.Automatic().UpscalerChosen(); // (by the player, or by the automatic start itself)
 	const auto seen = choices_.Now();
 	const auto in   = asked.Of(seen);
@@ -88,10 +88,6 @@ void Changes::ApplyNow(const Control::Change& asked) {
 		upscaler_.BeginHistory(); // the other network starts its own history
 	}
 	stop_old();
-	// (live: the next frame's) A sharpness other than the one in use is the former menu's FSR 3.1 row (KYTY_MENU_LEGACY).
-	if (asked.sharpness) {
-		emulator_.set_sharpen_step(in.sharpness >= 0 && in.sharpness <= 10 ? in.sharpness : -1, false);
-	}
 	choices_.PassSharpenOn();
 	LogJson("{\"event\":\"settings\",\"upscaler\":\"%s\",\"preset\":\"%s\",\"level\":%d,\"output_h\":%d,\"sharpness\":%d}",
 	        UpscalerName(in.upscaler), PresetName(in.preset), to.next.level, to.next.output_h, choices_.Now().sharpness);
@@ -139,7 +135,7 @@ void Changes::SetRenderSize(const RenderResolution::Choice& row, bool now) {
 		c.row       = row.kind;
 		c.row_value = row.value;
 	});
-	if (row.kind == RenderResolution::Kind::Scale) { // (Frames::BestSizeFound applies it)
+	if (row.kind == RenderResolution::Kind::Scale) { // (Frames::BestSizeFound applies it. Until then a frame can be larger than the images of an upscaler of Kyty's: it goes without)
 		title_.Table().FindBest();
 		LogJson("{\"event\":\"render_resolution\",\"choice\":\"%s\",\"applies\":\"now, after a probe\"}", key.c_str());
 		return;
@@ -148,8 +144,20 @@ void Changes::SetRenderSize(const RenderResolution::Choice& row, bool now) {
 	LogJson("{\"event\":\"render_resolution\",\"choice\":\"%s\",\"applies\":\"now\",\"level\":%d}", key.c_str(), s.level);
 	ApplyNow({.render = {{.preset = s.preset, .level = s.level}}});
 }
+// The upscaler starts again for the new size; until it is there the game's TAA stays (Frames::LastPassCanTake).
+void Changes::FollowModeSizes() {
+	std::lock_guard lock(mutex_);
+	if (!choices_.TakeWritten()) return;
+	upscaler_.BeginHistory();
+	if (Upscale::StopNeeded(upscaler_.Session().Now(), choices_.Now().upscaler != UpscalerKind::Game)) upscaler_.AskStop();
+}
+bool Changes::CanChange() {
+	return choices_.Offered() || title_.PssrSession();
+}
 void Changes::FindBestAgain() {
-	if (choices_.TableMapped() && choices_.Now().row == RenderResolution::Kind::Scale) title_.Table().FindBest();
+	const auto now = choices_.Now();
+	if (now.upscaler != UpscalerKind::Game) return; // (it would lose the picture for as long as is looked: SetRenderSize)
+	if (choices_.TableMapped() && now.row == RenderResolution::Kind::Scale) title_.Table().FindBest();
 }
 
 void Changes::SetSharpen(int step) {

@@ -40,6 +40,7 @@
 #include "libs/hmd2.h"
 #include "libs/libs.h"
 #include "loader/graphicsSettings.h"
+#include "loader/renderModeTable.h"
 #include "loader/systemContent.h"
 #include "loader/timeStep.h"
 
@@ -4212,6 +4213,8 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	if (ctx == nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_HANDLE;
 	}
+	// (a render size chosen in play is written here, by the game's own thread, before it looks at its display mode)
+	if (Loader::RenderModeTable::AtOutputStatus(reinterpret_cast<uint64_t>(__builtin_return_address(0)))) NativeUpscaler::ModeSizesChanged();
 
 	int32_t attribute  = 0x20000000; // Without a param file, HDR stays allowed.
 	int32_t attribute3 = 0;

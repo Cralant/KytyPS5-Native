@@ -113,6 +113,7 @@ EOF
 cat > "$T/bin/kyty_emulator" <<'EOF'
 #!/bin/bash
 echo "${GAMESCOPE_WAYLAND_DISPLAY:-} ${ENABLE_GAMESCOPE_WSI:-} $*" > "$T/hdr"
+if [ "${1:-}" = --progress-screen ]; then echo "notice ${KYTY_GAMESCOPE_APPID:-}" >> "$T/calls"; exit 0; fi
 echo "game ${KYTY_GAMESCOPE_APPID:-}" >> "$T/calls"
 case $(cat "$T/plan") in
 restart) echo 0 > "$T/plan"; exit 75 ;;
@@ -237,10 +238,11 @@ for plan in 0 139 overlay term killed restart; do
 	check "one guarded shutdown and one mangoapp stop" '
 		[ "$(grep -c "^shutdown" "$T/calls")" = 1 ] && grep -q "^guard " "$T/calls" &&
 		[ "$(grep -c "stop gamescope-mangoapp" "$T/calls")" = 1 ]'
-	order=$(grep -E "^steam |^decky |^game |start gamescope-mangoapp" "$T/calls" | uniq | tr '\n' ' ')
+	order=$(grep -E "^steam |^decky |^game |^notice |start gamescope-mangoapp" "$T/calls" | uniq | tr '\n' ' ')
 	check "Decky disabled for the game and enabled before Steam returns" '
-		[[ $order = "steam -gamepadui decky disable game 424242 decky enable "* ]] &&
+		[[ $order = "steam -gamepadui decky disable game 424242 "*"decky enable "* && $order != *"game "*"game "* ]] &&
 		[[ $order = *"steam -gamepadui "* && $order = *"start gamescope-mangoapp.service "* ]]'
+	[ "$plan" != 139 ] || check "a crash says so before Steam returns" '[[ $order = *" game 424242 notice 424243 decky enable steam "* ]]'
 	[ "$plan" != 139 ] || check "unanswered shutdown falls back to TERM" 'grep -q "^TERM" "$T/calls" && grep -q "^== exit=139" "$LOG"'
 	[ "$plan" != restart ] || check "Home restart keeps Steam down for both starts" '[ "$(grep -c "^game 424242" "$T/calls")" = 2 ]'
 	end_session
