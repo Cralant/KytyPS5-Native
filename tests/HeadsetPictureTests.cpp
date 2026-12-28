@@ -7,6 +7,7 @@
 #include "graphics/presentation/headsetLayout.h"
 #include "graphics/presentation/headsetLenses.h"
 #include "graphics/presentation/headsetMenuPad.h"
+#include "graphics/presentation/headsetPresses.h"
 #include "graphics/presentation/headsetShake.h"
 #include "graphics/presentation/overlayChange.h"
 #include "graphics/presentation/vrInput.h"
@@ -769,9 +770,54 @@ void MenuPad() {
 	CHECK(step(true).starts_with("+9 "));
 }
 
+// What was pressed while the app was away counts once it was let go, for the title and for the menu.
+void ComeBack() {
+	using namespace Libs::Vr;
+	HandsComeBack     come_back;
+	VrControllerInput hands[2];
+	const auto        state = [&](bool back, uint32_t left, uint32_t right, float trigger) {
+        hands[0] = hands[1] = {};
+        hands[0].connected = hands[1].connected = true;
+        hands[0].buttons     = left;
+        hands[0].secondary   = (left & VR_BUTTON_Y) != 0;
+        hands[0].stick_x     = 0.5f;
+        hands[1].buttons     = right;
+        hands[1].primary     = (right & VR_BUTTON_A) != 0;
+        hands[1].stick_click = (right & VR_BUTTON_STICK) != 0;
+        hands[1].trigger     = trigger;
+        come_back.Step(back, hands);
+	};
+	state(true, VR_BUTTON_Y, VR_BUTTON_A | VR_BUTTON_STICK, 1.0f);
+	CHECK(hands[0].connected && hands[0].buttons == 0 && !hands[0].secondary && hands[0].stick_x == 0.5f);
+	CHECK(hands[1].buttons == 0 && !hands[1].primary && !hands[1].stick_click && hands[1].trigger == 0.0f);
+	state(false, VR_BUTTON_Y | VR_BUTTON_UP, VR_BUTTON_A, 0.0f); // another one counts at once, the held ones wait on
+	CHECK(hands[0].buttons == VR_BUTTON_UP && !hands[0].secondary && hands[1].buttons == 0 && !hands[1].primary);
+	state(false, 0, VR_BUTTON_A, 0.8f); // the trigger and the stick were let go
+	CHECK(hands[1].trigger == 0.8f && !hands[1].primary);
+	state(false, VR_BUTTON_Y, 0, 0.0f);
+	CHECK(hands[0].buttons == VR_BUTTON_Y && hands[0].secondary);
+	state(false, 0, VR_BUTTON_A, 0.0f);
+	CHECK(hands[1].buttons == VR_BUTTON_A && hands[1].primary);
+	// The menu gets the same hands: nothing in them, nothing pressed there.
+	HeadsetMenuPad menu;
+	int            presses = 0;
+	const auto     look    = [&] { menu.Step(hands[0], hands[1], true, [&](HeadsetMenuPad::Button, bool down) { presses += down ? 1 : 0; }, [](float, float) {}); };
+	hands[0] = hands[1] = {};
+	look();
+	state(true, 0, VR_BUTTON_A, 0.0f);
+	look();
+	CHECK(presses == 0);
+	state(false, 0, 0, 0.0f);
+	look();
+	state(false, 0, VR_BUTTON_A, 0.0f);
+	look();
+	CHECK(presses == 1);
+}
+
 } // namespace
 
 int main() {
+	ComeBack();
 	Pictures();
 	Flips();
 	FlatRect();

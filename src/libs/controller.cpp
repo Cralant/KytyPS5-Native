@@ -1,4 +1,5 @@
 #include "libs/controller.h"
+#include "graphics/presentation/headsetPresses.h"
 #include "libs/headsetPad.h"
 
 #include <SDL3/SDL.h>
@@ -2245,15 +2246,6 @@ static std::atomic<uint32_t> g_headset_held {0}; // HoldHeadsetPads
 static std::mutex            g_headset_mutex;    // changes of g_headset_held, g_headset_waiting; nothing is waited for under it
 static uint32_t              g_headset_waiting[2] {}; // what was pressed under the menu and was not let go since
 
-// Everything that can be pressed on a controller of the headset, a bit each: its buttons and, above them, what a title gets by its place.
-constexpr float    HEADSET_PRESSED = 0.1f;
-constexpr uint32_t HEADSET_PRIMARY = 1u << 16u, HEADSET_SECONDARY = 1u << 17u, HEADSET_CLICK = 1u << 18u, HEADSET_MENU = 1u << 19u, HEADSET_TRIGGER = 1u << 20u,
-                   HEADSET_SQUEEZE = 1u << 21u;
-static uint32_t HeadsetPressed(const Vr::VrControllerInput& in) {
-	return in.buttons | (in.primary ? HEADSET_PRIMARY : 0u) | (in.secondary ? HEADSET_SECONDARY : 0u) | (in.stick_click ? HEADSET_CLICK : 0u) | (in.menu ? HEADSET_MENU : 0u) |
-	       (in.trigger > HEADSET_PRESSED ? HEADSET_TRIGGER : 0u) | (in.squeeze > HEADSET_PRESSED ? HEADSET_SQUEEZE : 0u);
-}
-
 void HoldHeadsetPads(uint32_t who, bool on) {
 	std::lock_guard lock(g_headset_mutex);
 	const uint32_t  before = g_headset_held;
@@ -2261,7 +2253,7 @@ void HoldHeadsetPads(uint32_t who, bool on) {
 	if (before != 0 && now == 0) {
 		// The press that closed the menu is still down, and the title may not have read the controllers since: what is down now is not for it.
 		for (int hand = 0; hand < 2; hand++) {
-			g_headset_waiting[hand] = HeadsetPressed(Vr::OpenXrGetController(hand));
+			g_headset_waiting[hand] = Vr::HandPressed(Vr::OpenXrGetController(hand));
 		}
 	}
 	g_headset_held = now;
@@ -2282,23 +2274,17 @@ bool HeadsetPadsInUse() {
 Vr::VrControllerInput HeadsetController(int hand) {
 	std::lock_guard lock(g_headset_mutex); // (also around the reading: one from before the menu closed must not count after it)
 	auto            in   = Vr::OpenXrGetController(hand);
-	const uint32_t  down = HeadsetPressed(in);
+	const uint32_t  down = Vr::HandPressed(in);
 	const bool      held = g_headset_held != 0;
 	if (down != 0 || std::abs(in.stick_x) > 0.4f || std::abs(in.stick_y) > 0.4f) {
 		g_headset_used = SDL_GetTicks();
 	}
 	const uint32_t off      = held ? down : g_headset_waiting[hand] & down;
 	g_headset_waiting[hand] = off;
+	Vr::HandWithout(in, off);
 	if (held) {
-		in.stick_x = in.stick_y = 0.0f;
+		in.stick_x = in.stick_y = in.trigger = in.squeeze = 0.0f;
 	}
-	in.buttons &= ~off;
-	in.primary     = in.primary && (off & HEADSET_PRIMARY) == 0;
-	in.secondary   = in.secondary && (off & HEADSET_SECONDARY) == 0;
-	in.stick_click = in.stick_click && (off & HEADSET_CLICK) == 0;
-	in.menu        = in.menu && (off & HEADSET_MENU) == 0;
-	in.trigger     = (off & HEADSET_TRIGGER) != 0 || held ? 0.0f : in.trigger;
-	in.squeeze     = (off & HEADSET_SQUEEZE) != 0 || held ? 0.0f : in.squeeze;
 	return in;
 }
 

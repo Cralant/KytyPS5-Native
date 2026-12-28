@@ -12,6 +12,7 @@
 #include "graphics/presentation/headsetLinkHost.h"
 #include "graphics/presentation/headsetMenuPad.h"
 #include "graphics/presentation/headsetOverlay.h"
+#include "graphics/presentation/headsetPresses.h"
 #include "graphics/presentation/headsetShake.h"
 #include "graphics/presentation/vrInput.h"
 #include "libs/audioHeadphones.h"
@@ -138,6 +139,8 @@ struct State {
 	uint64_t          state = 0; // The link's State::sequence of `head`.
 	uint64_t          state_ms = 0; // When the link's last State came (NowMs).
 	bool              worn  = false; // The link: as the app says.
+	bool              away  = true;  // The link: no State came since the last app went, or none ever.
+	HandsComeBack     come_back;
 	HeadsetShake      shake;
 	// GPU thread: the reading and the field of view the next picture was drawn for (OpenXrPictureHead).
 	std::optional<HeadReading>                picture_head;
@@ -733,6 +736,7 @@ void GotState(const Link::State& s) {
 	const float     left[4]  = {o.out, o.in, o.top, o.bottom};
 	const float     right[4] = {o.in, o.out, o.top, o.bottom};
 	std::lock_guard lock(g.input_mutex);
+	const bool      back = std::exchange(g.away, false); // (not after a gap in the link: a throttle held through it is still held)
 	g.state_ms        = NowMs();
 	g.head            = pose(s.head);
 	g.origin_in_stage = pose(s.origin_in_stage);
@@ -760,6 +764,7 @@ void GotState(const Link::State& s) {
 	g.input[1].primary   = down(Link::HAND_A);
 	g.input[1].secondary = down(Link::HAND_B);
 	g.input[0].menu      = down(Link::HAND_MENU);
+	g.come_back.Step(back, g.input);
 	Controller::g_headset_vibration_port.store(g.input[0].connected || g.input[1].connected, std::memory_order_relaxed);
 	(void)CombineEyes(left, right, o.eye_offset_m * 2.0f, g.optics);
 }
@@ -1091,6 +1096,7 @@ void LinkMain() {
 			std::scoped_lock lock(g.mutex, g.input_mutex);
 			g.running = false;
 			g.worn    = false;
+			g.away    = true;
 			g.input[0] = {};
 			g.input[1] = {};
 			Controller::g_headset_vibration_port.store(false, std::memory_order_relaxed);
