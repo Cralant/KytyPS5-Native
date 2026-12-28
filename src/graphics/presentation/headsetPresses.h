@@ -113,21 +113,35 @@ private:
 	uint64_t m_last = 0;
 };
 
-// What is down when the headset's app comes (back) was pressed while nobody saw it: it counts once it has been let go.
+// What is down on a controller when the headset's app comes (back) was pressed while nobody saw it: it counts once it has been let go. New for
+// each app. An app that starts sends states before it can read the controllers, and they may come one after the other.
 class HandsComeBack {
 public:
-	// `back`: the first state since the app was away.
-	void Step(bool back, VrControllerInput (&hands)[2]) {
+	// At every state, before SenseButtons: a press of one controller must not come through as the other's.
+	void Step(VrControllerInput (&hands)[2]) {
 		for (int i = 0; i < 2; i++) {
 			const uint32_t down = HandPressed(hands[i]);
-			m_waiting[i]        = back ? down : m_waiting[i] & down;
+			m_waiting[i]        = m_away[i] && hands[i].connected ? down : m_waiting[i] & down;
+			m_away[i]           = m_away[i] && !hands[i].connected;
 			HandWithout(hands[i], m_waiting[i]);
 		}
 	}
 
 private:
+	bool     m_away[2] {true, true}; // it was not connected since the app came
 	uint32_t m_waiting[2] {};
 };
+
+// What a title gets by its place, whichever controller has the button: a Sense controller has Square and Triangle on the left, Cross and
+// Circle on the right. Options is on the left here (MenuPresses).
+inline void SenseButtons(VrControllerInput (&hands)[2]) {
+	const auto down = [both = hands[0].buttons | hands[1].buttons](uint32_t mask) { return (both & mask) != 0; };
+	hands[0].primary   = down(VR_BUTTON_X | VR_BUTTON_LEFT);
+	hands[0].secondary = down(VR_BUTTON_Y | VR_BUTTON_UP);
+	hands[1].primary   = down(VR_BUTTON_A);
+	hands[1].secondary = down(VR_BUTTON_B);
+	hands[0].menu      = down(VR_BUTTON_MENU);
+}
 
 } // namespace Libs::Vr
 

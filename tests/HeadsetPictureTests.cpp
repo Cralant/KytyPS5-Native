@@ -776,29 +776,47 @@ void ComeBack() {
 	using namespace Libs::Vr;
 	HandsComeBack     come_back;
 	VrControllerInput hands[2];
-	const auto        state = [&](bool back, uint32_t left, uint32_t right, float trigger) {
+	const auto        state = [&](bool back, uint32_t left, uint32_t right, float trigger, bool left_on = true, bool right_on = true) {
+        if (back) {
+            come_back = {};
+        }
         hands[0] = hands[1] = {};
-        hands[0].connected = hands[1].connected = true;
+        hands[0].connected   = left_on;
+        hands[1].connected   = right_on;
         hands[0].buttons     = left;
-        hands[0].secondary   = (left & VR_BUTTON_Y) != 0;
         hands[0].stick_x     = 0.5f;
         hands[1].buttons     = right;
-        hands[1].primary     = (right & VR_BUTTON_A) != 0;
         hands[1].stick_click = (right & VR_BUTTON_STICK) != 0;
         hands[1].trigger     = trigger;
-        come_back.Step(back, hands);
+        come_back.Step(hands);
+        SenseButtons(hands);
 	};
 	state(true, VR_BUTTON_Y, VR_BUTTON_A | VR_BUTTON_STICK, 1.0f);
 	CHECK(hands[0].connected && hands[0].buttons == 0 && !hands[0].secondary && hands[0].stick_x == 0.5f);
 	CHECK(hands[1].buttons == 0 && !hands[1].primary && !hands[1].stick_click && hands[1].trigger == 0.0f);
 	state(false, VR_BUTTON_Y | VR_BUTTON_UP, VR_BUTTON_A, 0.0f); // another one counts at once, the held ones wait on
-	CHECK(hands[0].buttons == VR_BUTTON_UP && !hands[0].secondary && hands[1].buttons == 0 && !hands[1].primary);
+	CHECK(hands[0].buttons == VR_BUTTON_UP && hands[0].secondary && hands[1].buttons == 0 && !hands[1].primary);
 	state(false, 0, VR_BUTTON_A, 0.8f); // the trigger and the stick were let go
 	CHECK(hands[1].trigger == 0.8f && !hands[1].primary);
 	state(false, VR_BUTTON_Y, 0, 0.0f);
 	CHECK(hands[0].buttons == VR_BUTTON_Y && hands[0].secondary);
 	state(false, 0, VR_BUTTON_A, 0.0f);
 	CHECK(hands[1].buttons == VR_BUTTON_A && hands[1].primary);
+	// An app that starts: no controllers at first, then the left one, then the right one, whose Menu is Options on the left.
+	state(true, 0, 0, 0.0f, false, false);
+	state(false, 0, 0, 0.0f, false, false);
+	state(false, VR_BUTTON_Y, 0, 0.0f, true, false);
+	CHECK(hands[0].buttons == 0 && !hands[0].secondary);
+	state(false, VR_BUTTON_Y, VR_BUTTON_A | VR_BUTTON_MENU, 1.0f);
+	CHECK(hands[0].buttons == 0 && !hands[0].secondary && !hands[0].menu && hands[1].buttons == 0 && !hands[1].primary && hands[1].trigger == 0.0f);
+	state(false, VR_BUTTON_Y, 0, 0.0f);
+	state(false, VR_BUTTON_Y, VR_BUTTON_A | VR_BUTTON_MENU, 1.0f);
+	CHECK(hands[0].buttons == 0 && hands[0].menu && hands[1].buttons == (VR_BUTTON_A | VR_BUTTON_MENU) && hands[1].primary && hands[1].trigger == 1.0f);
+	// One that comes for the first time much later: the same.
+	state(true, VR_BUTTON_X, 0, 0.0f, true, false);
+	state(false, 0, 0, 0.0f, true, false);
+	state(false, VR_BUTTON_X, VR_BUTTON_A, 0.0f);
+	CHECK(hands[0].buttons == VR_BUTTON_X && hands[0].primary && hands[1].buttons == 0 && !hands[1].primary);
 	// The menu gets the same hands: nothing in them, nothing pressed there.
 	HeadsetMenuPad menu;
 	int            presses = 0;

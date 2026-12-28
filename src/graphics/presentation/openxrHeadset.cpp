@@ -140,8 +140,7 @@ struct State {
 	uint64_t          state = 0; // The link's State::sequence of `head`.
 	uint64_t          state_ms = 0; // When the link's last State came (NowMs).
 	bool              worn  = false; // The link: as the app says.
-	bool              away  = true;  // The link: no State came since the last app went, or none ever.
-	HandsComeBack     come_back;
+	HandsComeBack     come_back;     // The link: new when the app goes.
 	HeadsetClock      clock;
 	std::string       link_app;      // The name the connected app gave.
 	std::string       link_why;      // Why the link that was asked for is not open.
@@ -741,18 +740,16 @@ void GotState(const Link::State& s) {
 	const float     left[4]  = {o.out, o.in, o.top, o.bottom};
 	const float     right[4] = {o.in, o.out, o.top, o.bottom};
 	std::lock_guard lock(g.input_mutex);
-	const bool      back = std::exchange(g.away, false); // (not after a gap in the link: a throttle held through it is still held)
 	g.state_ms        = NowMs();
 	g.head            = pose(s.head);
 	g.origin_in_stage = pose(s.origin_in_stage);
 	g.gaze            = {s.gaze_valid != 0, {s.gaze[0], s.gaze[1], s.gaze[2]}};
 	g.state           = s.sequence;
 	g.worn            = s.worn != 0;
-	const uint32_t both = s.hands[0].buttons | s.hands[1].buttons;
-	const auto     down = [&](uint32_t mask) { return (both & mask) != 0; };
 	for (int i = 0; i < 2; i++) {
 		const auto& h = s.hands[i];
 		auto&       c = g.input[i];
+		c             = {};
 		c.connected   = h.connected != 0;
 		c.pose        = pose(h.pose);
 		c.trigger     = h.trigger;
@@ -763,13 +760,8 @@ void GotState(const Link::State& s) {
 		c.buttons     = h.buttons;
 		c.has         = h.has;
 	}
-	// A Sense controller has Square and Triangle on the left, Cross and Circle on the right, Options on the right.
-	g.input[0].primary   = down(Link::HAND_X | Link::HAND_LEFT);
-	g.input[0].secondary = down(Link::HAND_Y | Link::HAND_UP);
-	g.input[1].primary   = down(Link::HAND_A);
-	g.input[1].secondary = down(Link::HAND_B);
-	g.input[0].menu      = down(Link::HAND_MENU);
-	g.come_back.Step(back, g.input);
+	g.come_back.Step(g.input); // (it is not new after a gap in the link: a throttle held through it is still held)
+	SenseButtons(g.input);
 	g.input[0].at_ms = g.input[1].at_ms = g.clock.Step(g.state_ms);
 	Controller::g_headset_vibration_port.store(g.input[0].connected || g.input[1].connected, std::memory_order_relaxed);
 	(void)CombineEyes(left, right, o.eye_offset_m * 2.0f, g.optics);
@@ -1098,7 +1090,7 @@ void LinkMain() {
 			std::scoped_lock lock(g.mutex, g.input_mutex);
 			g.running = false;
 			g.worn    = false;
-			g.away    = true;
+			g.come_back = {};
 			g.input[0] = {};
 			g.input[1] = {};
 			Controller::g_headset_vibration_port.store(false, std::memory_order_relaxed);
