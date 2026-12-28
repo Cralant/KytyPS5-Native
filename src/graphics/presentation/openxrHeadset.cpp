@@ -732,6 +732,12 @@ bool WaitForTick(uint64_t tick) {
 	return false;
 }
 
+// The link's buttons are taken as they are (GotState).
+static_assert(std::array<uint32_t, 12> {VR_BUTTON_A, VR_BUTTON_B, VR_BUTTON_X, VR_BUTTON_Y, VR_BUTTON_UP, VR_BUTTON_DOWN, VR_BUTTON_LEFT, VR_BUTTON_RIGHT, VR_BUTTON_BUMPER, VR_BUTTON_MENU,
+                                        VR_BUTTON_VIEW, VR_BUTTON_STICK} ==
+              std::array<uint32_t, 12> {Link::HAND_A, Link::HAND_B, Link::HAND_X, Link::HAND_Y, Link::HAND_UP, Link::HAND_DOWN, Link::HAND_LEFT, Link::HAND_RIGHT, Link::HAND_BUMPER, Link::HAND_MENU,
+                                        Link::HAND_VIEW, Link::HAND_STICK});
+
 void GotState(const Link::State& s) {
 	const auto pose = [](const Link::Pose& p) {
 		return VrPose {p.valid != 0, {p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]}, {p.position[0], p.position[1], p.position[2]}};
