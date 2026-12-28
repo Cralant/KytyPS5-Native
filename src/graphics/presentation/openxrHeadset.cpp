@@ -769,19 +769,10 @@ void GotState(const Link::State& s) {
 	(void)CombineEyes(left, right, o.eye_offset_m * 2.0f, g.optics);
 }
 
-// KYTY_VR_OVERLAY=0: Kyty's menu stays on the TV, and with the pads of this machine.
-bool OverlayAllowed() {
-	static const bool on = [] {
-		const char* e = std::getenv("KYTY_VR_OVERLAY");
-		return e == nullptr || std::strcmp(e, "0") != 0;
-	}();
-	return on;
-}
-
 // The headset's controllers in Kyty's menu and dialogs: as the events of a pad of their own (window.cpp keeps them from the
 // title, which reads the controllers itself). At each State, and while none comes, so that nothing stays pressed.
 void FeedMenu() {
-	if (!OverlayAllowed()) {
+	if (!OpenXrOverlayAllowed()) {
 		return;
 	}
 	const auto which = static_cast<SDL_JoystickID>(Controller::HEADSET_PAD_ID);
@@ -1002,7 +993,7 @@ void LinkMain() {
 		uint64_t      sent = 0, number = 0;
 		std::optional<ShakeSender> shake;
 		shake.emplace();
-		if (OverlayAllowed()) {
+		if (OpenXrOverlayAllowed()) {
 			std::lock_guard lock(g.overlay_mutex);
 			g.overlay      = std::make_shared<HeadsetOverlay>(*g.graphics, *g.link);
 			g.overlay_open = true;
@@ -1120,6 +1111,15 @@ uint16_t LinkPort() {
 }
 
 } // namespace
+
+// KYTY_VR_OVERLAY=0: Kyty's menu stays on the TV, and with the pads of this machine.
+bool OpenXrOverlayAllowed() {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_VR_OVERLAY");
+		return e == nullptr || std::strcmp(e, "0") != 0;
+	}();
+	return on;
+}
 
 void OpenXrInit() {
 	if (!Config::VrEnabled() || LinkPort() != 0) {

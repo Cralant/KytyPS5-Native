@@ -158,6 +158,10 @@ HeadsetState headset_state = HeadsetState::Absent;
 HeadsetState OpenXrHeadsetState() {
 	return headset_state;
 }
+bool overlay_allowed = true;
+bool OpenXrOverlayAllowed() {
+	return overlay_allowed;
+}
 } // namespace Libs::Vr
 
 namespace Libs::Controller::DualSenseHaptics {
@@ -1808,6 +1812,13 @@ static void HeadsetControllersUnderTheMenu() {
 	right.buttons = Vr::VR_BUTTON_A;
 	HoldHeadsetPads(1, false);
 	Check(HeadsetPadFor(PAD_HANDLE).buttons == PAD_BUTTON_CROSS, "letting go of what was not held swallowed a press");
+	// KYTY_VR_OVERLAY=0: the menu cannot be answered in the headset, so a dialog that opens by itself does not take its controllers.
+	Vr::overlay_allowed = false;
+	HoldHeadsetPads(2, true);
+	Check(!HeadsetPadsHeld() && HeadsetPadFor(PAD_HANDLE).buttons == PAD_BUTTON_CROSS, "a dialog nobody can see in the headset took its controllers");
+	HoldHeadsetPads(2, false);
+	Check(HeadsetPadFor(PAD_HANDLE).buttons == PAD_BUTTON_CROSS, "the end of that dialog swallowed a press");
+	Vr::overlay_allowed = true;
 	// Vibration goes to what the player holds.
 	const auto shaken = [](uint8_t large, uint8_t small) {
 		const PadVibrationParam param {large, small};

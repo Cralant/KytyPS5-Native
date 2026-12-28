@@ -221,7 +221,7 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data);
 [[nodiscard]] bool PadVrPortsOpen();
 // Kyty's menu or a dialog of the system has the pads (`who`: a bit for each). The headset's controllers do not come as events that
 // can be kept from the title: they are read at rest then, and what is still pressed when the last one lets go counts once it has
-// been let go. Any thread.
+// been let go. Not with KYTY_VR_OVERLAY=0: they could not answer. Any thread.
 void HoldHeadsetPads(uint32_t who, bool on);
 [[nodiscard]] bool HeadsetPadsHeld();
 // Whether player 1 plays with the headset's controllers now and not with a pad of this machine: vibration goes there only. Never for

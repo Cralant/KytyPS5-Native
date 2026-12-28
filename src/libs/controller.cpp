@@ -2247,6 +2247,9 @@ static std::mutex            g_headset_mutex;    // changes of g_headset_held, g
 static uint32_t              g_headset_waiting[2] {}; // what was pressed under the menu and was not let go since
 
 void HoldHeadsetPads(uint32_t who, bool on) {
+	if (on && !Vr::OpenXrOverlayAllowed()) {
+		return; // the menu is for the pads of this machine: a dialog that opens by itself would leave the player in the headset without any
+	}
 	std::lock_guard lock(g_headset_mutex);
 	const uint32_t  before = g_headset_held;
 	const uint32_t  now    = on ? before | who : before & ~who;
