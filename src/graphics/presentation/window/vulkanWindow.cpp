@@ -18,6 +18,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/windowInternal.h"
+#include "graphics/native_gpu/renderNode.h"
 #include "graphics/picture/control/makoSwitches.h"
 #include "kernel/memory.h"
 #include "libs/controller.h"
@@ -311,8 +312,8 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 			continue;
 		}
 
-		if (best_device == nullptr ||
-		    device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+		// The PS5's APU, whatever other GPU is there: the presenter imports the display buffers the native path has on it.
+		if (best_device == nullptr || NativeGpu::IsPs5Apu(device_properties.vendorID, device_properties.deviceID)) {
 			best_device       = device;
 			best_queue_family = queue_family;
 		}
