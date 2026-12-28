@@ -722,9 +722,13 @@ int HoldLatest(uint64_t sent) {
 
 // Waits until the GPU has done everything up to `tick`. False when it does not get there: the title may be ending.
 bool WaitForTick(uint64_t tick) {
+	auto* semaphore = [] {
+		std::lock_guard lock(g.mutex);
+		return g.semaphore;
+	}();
 	for (int i = 0; i < 20000 && g.link_open; i++) {
-		g.semaphore->Refresh();
-		if (g.semaphore->IsFree(tick)) {
+		semaphore->Refresh();
+		if (semaphore->IsFree(tick)) {
 			return true;
 		}
 		std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -1024,10 +1028,23 @@ void LinkMain() {
 				std::lock_guard lock(g.mutex);
 				too_small = g.wanted.width != 0;
 			}
-			if (too_small && !LinkImages(slots)) {
-				Log::WriteToConsoleAndLog("headset link: nothing to code the title's pictures with, or no memory for them; tried again in 5 s\n");
-				pause = true;
-				break;
+			if (too_small) {
+				const bool  made = LinkImages(slots);
+				std::string was;
+				{
+					std::lock_guard lock(g.input_mutex);
+					was = std::exchange(g.link_why, made ? "" : "No GPU or memory for the pictures");
+				}
+				if (made != was.empty()) { // not as before
+					g_link_revision++;
+				}
+				if (!made) {
+					if (was.empty()) { // (once: the app comes again and again)
+						Log::WriteToConsoleAndLog("headset link: nothing to code the title's pictures with, or no memory for them; tried again every 5 s\n");
+					}
+					pause = true;
+					break;
+				}
 			}
 			if (sound) { // (a title that asks is told headphones)
 				const bool worn = OpenXrHeadsetState() == HeadsetState::Worn;
@@ -1438,7 +1455,7 @@ LinkStatus OpenXrLinkStatus() {
 		return {};
 	}
 	std::lock_guard lock(g.input_mutex);
-	if (g.link == nullptr) {
+	if (g.link == nullptr || !g.link_why.empty()) {
 		return {LinkStatus::Kind::NotRunning, g.link_why};
 	}
 	return g.running ? LinkStatus {LinkStatus::Kind::Connected, g.link_app} : LinkStatus {LinkStatus::Kind::Ready, {}};
