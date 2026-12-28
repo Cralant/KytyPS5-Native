@@ -8,6 +8,7 @@
 #include "graphics/presentation/headsetLenses.h"
 #include "graphics/presentation/headsetMenuPad.h"
 #include "graphics/presentation/headsetPresses.h"
+#include "graphics/presentation/linkStatus.h"
 #include "graphics/presentation/headsetShake.h"
 #include "graphics/presentation/overlayChange.h"
 #include "graphics/presentation/vrInput.h"
@@ -814,10 +815,28 @@ void ComeBack() {
 	CHECK(presses == 1);
 }
 
+void LinkWords() {
+	using namespace Libs::Vr;
+	const auto is = [](const char* env, bool asked, int port) {
+		const auto p = LinkPortFrom(env);
+		return p.asked == asked && p.port == port;
+	};
+	CHECK(is(nullptr, false, 0) && is("", false, 0) && is("0", false, 0));
+	CHECK(is("1", true, Link::DEFAULT_PORT) && is("1024", true, 1024) && is("41234", true, 41234) && is("65535", true, 65535));
+	// Asked for, and no port: not the same as not asked, or a title would be told of a headset nobody has.
+	CHECK(is("80", true, 0) && is("65536", true, 0) && is("-1", true, 0) && is("on", true, 0) && is("5290x", true, 0));
+	CHECK(LinkAppName("Steam Frame") == "Steam Frame" && LinkAppName("").empty());
+	CHECK(LinkAppName("a\nb\x1b[0m") == "ab[0m");
+	CHECK(LinkAppName(std::string(63, 'x').c_str()) == std::string(32, 'x'));
+	CHECK(LinkAppName((std::string(31, 'x') + "\xc3\xa4").c_str()) == std::string(31, 'x')); // (not half a letter)
+	CHECK(LinkAppName((std::string(30, 'x') + "\xc3\xa4y").c_str()) == std::string(30, 'x') + "\xc3\xa4");
+}
+
 } // namespace
 
 int main() {
 	ComeBack();
+	LinkWords();
 	Pictures();
 	Flips();
 	FlatRect();

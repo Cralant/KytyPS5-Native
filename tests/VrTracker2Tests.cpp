@@ -35,6 +35,10 @@ bool headset_there = false;
 bool OpenXrConnected() {
 	return headset_there;
 }
+HeadsetState headset_state = HeadsetState::Worn;
+HeadsetState OpenXrHeadsetState() {
+	return headset_state;
+}
 } // namespace Libs::Vr
 
 // The headset library's side: the head of each picture is kept under the flip argument the title asked with.
@@ -218,6 +222,47 @@ TEST(VrTracker2, AnUnregisteredDeviceIsNotConnectedUntilItIsRegisteredAgain) {
 	EXPECT_LT(answer(7), seen);
 	Libs::Vr::headset_there = false;
 	Libs::Vr::head_pose     = before;
+}
+
+// The headset and the Sense controllers are connected while there is one; the title registered them before it came.
+TEST(VrTracker2, DevicesComeWithTheHeadset) {
+	Loader::SymbolDatabase symbols;
+	Libs::InitVrTracker2_1(&symbols);
+	const auto find = [&](const char* nid) {
+		return symbols.FindByNid(nid, Loader::SymbolType::Func)->vaddr;
+	};
+	const auto initialize = reinterpret_cast<int(KYTY_SYSV_ABI*)(const void*)>(find("6Jy73SRfG-o"));
+	const auto add        = reinterpret_cast<int(KYTY_SYSV_ABI*)(int, int)>(find("Dog+g25QYjw"));
+	const auto get_result = reinterpret_cast<int(KYTY_SYSV_ABI*)(const void*, void*)>(find("J4Vh3VVX0iU"));
+	std::array<uint64_t, 9> param {};
+	param[4] = reinterpret_cast<uint64_t>(&param);
+	(void)initialize(param.data());
+	// (connected, status)
+	alignas(8) std::array<uint32_t, 0x1a8 / 4> result {};
+	const auto                                 answer = [&](int handle) {
+		std::array<uint64_t, 6>                    get {};
+		get[0] = sizeof(get) | uint64_t {static_cast<uint32_t>(handle)} << 32u;
+		EXPECT_EQ(get_result(get.data(), result.data()), 0);
+		return std::pair {result[1], result[6]};
+	};
+	using Answer = std::pair<uint32_t, uint32_t>;
+	ASSERT_EQ(add(0, 20), 0);
+	ASSERT_EQ(add(1, 21), 0);
+	ASSERT_EQ(add(2, 22), 0);
+	for (int round = 0; round < 2; round++) {
+		Libs::Vr::headset_state = Libs::Vr::HeadsetState::Absent;
+		for (const int handle: {20, 21, 22}) {
+			EXPECT_EQ(answer(handle), (Answer {0, 0})) << handle;
+			EXPECT_EQ(result[7] + result[8] + (result[21] & 0xffu), 0u) << "quality or motion data of a device that is not there";
+			EXPECT_NE(result[(0x60 + 0x1c) / 4], 0u) << "an orientation of all zeros"; // (w)
+		}
+		for (const auto there: {Libs::Vr::HeadsetState::NotWorn, Libs::Vr::HeadsetState::Worn}) {
+			Libs::Vr::headset_state = there;
+			for (const int handle: {20, 21, 22}) {
+				EXPECT_EQ(answer(handle), (Answer {1, 1})) << handle;
+			}
+		}
+	}
 }
 
 } // namespace

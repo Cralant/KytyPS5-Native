@@ -14,6 +14,7 @@
 #include "graphics/presentation/headsetOverlay.h"
 #include "graphics/presentation/headsetPresses.h"
 #include "graphics/presentation/headsetShake.h"
+#include "graphics/presentation/linkStatus.h"
 #include "graphics/presentation/vrInput.h"
 #include "libs/audioHeadphones.h"
 #include "libs/controller.h"
@@ -1103,11 +1104,17 @@ void LinkMain() {
 	}
 }
 
-// KYTY_VR_LINK=<port>, or 1 for the usual port. 0 without it.
-uint16_t LinkPort() {
-	const char* env  = std::getenv("KYTY_VR_LINK");
-	const int   port = env != nullptr ? std::atoi(env) : 0;
-	return port == 1 ? Link::DEFAULT_PORT : port >= 1024 && port <= 65535 ? static_cast<uint16_t>(port) : uint16_t {0};
+LinkPort AskedLink() {
+	return LinkPortFrom(std::getenv("KYTY_VR_LINK"));
+}
+
+// KYTY_VR_VIRTUAL=1 (test): --vr alone is a worn headset that nobody has, with player 1's pad as its controllers and the eyes in the window.
+bool VirtualHeadset() {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_VR_VIRTUAL");
+		return e != nullptr && std::strcmp(e, "1") == 0;
+	}();
+	return on;
 }
 
 } // namespace
@@ -1122,7 +1129,7 @@ bool OpenXrOverlayAllowed() {
 }
 
 void OpenXrInit() {
-	if (!Config::VrEnabled() || LinkPort() != 0) {
+	if (!Config::VrEnabled() || AskedLink().asked) {
 		return;
 	}
 	if (const char* env = std::getenv("KYTY_OPENXR");
@@ -1216,9 +1223,11 @@ bool OpenXrPhysicalDevice(vk::Instance instance, vk::PhysicalDevice& out) {
 }
 
 void OpenXrStartSession(GraphicContext& graphics) {
-	if (const auto port = LinkPort(); Config::VrEnabled() && port != 0) {
-		std::string why;
-		g.link = Link::Host::Open(graphics, port, why);
+	if (const auto [asked, port] = AskedLink(); Config::VrEnabled() && asked) {
+		std::string why = fmt::format("KYTY_VR_LINK={} is no port", std::getenv("KYTY_VR_LINK"));
+		if (port != 0) {
+			g.link = Link::Host::Open(graphics, port, why);
+		}
 		if (g.link == nullptr) {
 			Log::WriteToConsoleAndLog(fmt::format("headset link: off: {}\n", why));
 			return;
@@ -1386,8 +1395,8 @@ HeadsetState OpenXrHeadsetState() {
 		return HeadsetState::Absent;
 	}
 	if (g.link == nullptr) {
-		// The link was asked for and could not start: no app can come. Else a runtime here, or none: the virtual headset of --vr.
-		return LinkPort() != 0 ? HeadsetState::Absent : HeadsetState::Worn;
+		// A runtime here, which does not say whether its headset is worn. Without one, and with a link that could not start, nobody has a headset.
+		return g.running || (!AskedLink().asked && VirtualHeadset()) ? HeadsetState::Worn : HeadsetState::Absent;
 	}
 	if (!g.running) {
 		return HeadsetState::Absent;
@@ -1463,7 +1472,7 @@ void KeepLenses() {
 }
 
 VrOptics OpenXrGetOptics() {
-	if (LinkPort() != 0) {
+	if (AskedLink().asked) {
 		static std::once_flag once;
 		std::call_once(once, LoadLenses);
 	}

@@ -12,8 +12,9 @@
 #include <cstddef>
 #include <cstring>
 
-// Virtual headset only: the PS VR2 Sense controller ports. A headset runtime drives them when one
-// is running; otherwise each hand reads its half of the first player's keyboard or gamepad.
+// With --vr only: the PS VR2 Sense controller ports. The headset's controllers drive them; while the headset is there
+// and they are not, each hand reads its half of the first player's keyboard or gamepad. Without a headset they are not
+// connected, as on a PS5 (controller.cpp, SenseAbsent).
 namespace Libs::Controller {
 
 LIB_NAME("Pad", "Pad");
@@ -56,6 +57,9 @@ static_assert(offsetof(PadVrControllerData, timestamp) == 72);
 static_assert(sizeof(PadVrControllerDeviceInformation) == 32);
 
 static std::atomic<bool> g_open[2];
+// What a title was told last, and how often a controller came: by the count a title sees that it did.
+static std::atomic<bool>    g_told_connected[2];
+static std::atomic<uint8_t> g_arrivals[2];
 
 int PadVrPortHand(int type) {
 	const bool vr =
@@ -123,10 +127,9 @@ int KYTY_SYSV_ABI PadVrControllerReadState(int handle, PadVrControllerData* data
 	std::memcpy(data->angular_velocity, &pad.angular_velocity_x, sizeof(data->angular_velocity));
 	std::memcpy(data->orientation, &pad.orientation_x, sizeof(data->orientation));
 	data->connected       = pad.connected;
-	data->connected_count = pad.connected_count;
 	data->timestamp       = pad.timestamp;
 
-	if (const auto xr = HeadsetController(hand); xr.connected) {
+	if (const auto xr = HeadsetController(hand); xr.connected && Vr::OpenXrHeadsetState() != Vr::HeadsetState::Absent) {
 		// Touch controllers have no button left for the right Options, so the left Menu stands in.
 		const bool options = hand == 1 && HeadsetController(0).menu;
 		// Each mapping names both hands; HAND_BUTTONS keeps this hand's half.
@@ -143,10 +146,13 @@ int KYTY_SYSV_ABI PadVrControllerReadState(int handle, PadVrControllerData* data
 		if (xr.pose.valid) {
 			std::memcpy(data->orientation, xr.pose.orientation, sizeof(data->orientation));
 		}
-		data->connected       = true;
-		data->connected_count = std::max<uint8_t>(data->connected_count, 1);
-		data->timestamp       = LibKernel::KernelGetProcessTime();
+		data->connected = true;
+		data->timestamp = LibKernel::KernelGetProcessTime();
 	}
+	if (!g_told_connected[hand].exchange(data->connected) && data->connected) {
+		g_arrivals[hand]++;
+	}
+	data->connected_count = g_arrivals[hand];
 	return OK;
 }
 

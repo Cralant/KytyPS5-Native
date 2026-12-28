@@ -2291,9 +2291,15 @@ Vr::VrControllerInput HeadsetController(int hand) {
 	return in;
 }
 
-// The headset's controllers, for player 1's own pad port. Not connected for other ports and for a title that takes them as Sense controllers.
+// A Sense controller while there is no headset: it is not connected, and player 1's pad does not stand in for it.
+static bool SenseAbsent(int handle) {
+	return PadVrHand(handle) >= 0 && Vr::OpenXrHeadsetState() == Vr::HeadsetState::Absent;
+}
+
+// The headset's controllers, for player 1's own pad port. Not connected for other ports, for a title that takes them as Sense controllers, and
+// while the title sees no headset: the player's switch unplugs them with it.
 static HeadsetPad HeadsetPadFor(int handle) {
-	if (handle != PAD_HANDLE || PadVrPortsOpen()) {
+	if (handle != PAD_HANDLE || Vr::OpenXrHeadsetState() == Vr::HeadsetState::Absent || PadVrPortsOpen()) {
 		return {};
 	}
 	auto pad = HeadsetAsPad(HeadsetController(0), HeadsetController(1));
@@ -2314,6 +2320,9 @@ int KYTY_SYSV_ABI PadGetControllerInformation(int handle, PadControllerInformati
 	int  connected_count = 0;
 	bool connected       = false;
 	PlayerForHandle(handle)->GetConnectionInfo(&connected, &connected_count);
+	if (SenseAbsent(handle)) {
+		connected = false;
+	}
 	if (HeadsetPadFor(handle).connected) {
 		connected       = true;
 		connected_count = std::max(connected_count, 1);
@@ -2364,6 +2373,11 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	ControllerState state;
 
 	PlayerForHandle(handle)->ReadState(&state, &connected, &connected_count);
+	if (SenseAbsent(handle)) {
+		state      = {};
+		state.time = LibKernel::KernelGetProcessTime();
+		connected  = false;
+	}
 
 	pad_fill_data(data, state, connected, connected_count);
 	AddHeadsetPad(*data, HeadsetPadFor(handle));
@@ -2388,6 +2402,10 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 	bool            connected       = false;
 	ControllerState states[64]      = {};
 
+	if (SenseAbsent(handle)) {
+		const int error = PadReadState(handle, data);
+		return error == OK ? 1 : error;
+	}
 	const auto headset = HeadsetPadFor(handle);
 	auto* player  = PlayerForHandle(handle);
 	int   ret_num = player->ReadStates(states, num, &connected, &connected_count);
@@ -2426,6 +2444,9 @@ int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 	     "\t small_motor = %d\n",
 	     static_cast<int>(param->large_motor), static_cast<int>(param->small_motor));
 
+	if (SenseAbsent(handle)) {
+		return OK;
+	}
 	// A Sense controller of the headset shakes itself; without one player 1's pad stands in for the pair (padVr.cpp).
 	if (const int hand = PadVrHand(handle); hand >= 0 && Vr::OpenXrVibrates() && Vr::OpenXrGetController(hand).connected) {
 		Vr::OpenXrVibrateHand(hand, static_cast<float>(std::max(param->large_motor, param->small_motor)) / 255.0f);
@@ -2470,6 +2491,9 @@ int KYTY_SYSV_ABI PadSetLightBar(int handle, const PadLightBarParam* param) {
 		return PAD_ERROR_INVALID_ARG;
 	}
 
+	if (PadVrHand(handle) >= 0) {
+		return OK; // (as PadResetLightBar)
+	}
 	PlayerForHandle(handle)->SetLightBar(param->r, param->g, param->b);
 
 	return OK;
@@ -2486,6 +2510,9 @@ int KYTY_SYSV_ABI PadSetTriggerEffect(int handle, const PadTriggerEffectParam* p
 		return PAD_ERROR_INVALID_ARG;
 	}
 
+	if (SenseAbsent(handle)) {
+		return OK;
+	}
 	return PlayerForHandle(handle)->SetTriggerEffect(*param) ? OK : PAD_ERROR_INVALID_ARG;
 }
 
@@ -2501,6 +2528,10 @@ int KYTY_SYSV_ABI PadGetTriggerEffectState(int handle, PadTriggerEffectStateInfo
 		return PAD_ERROR_INVALID_ARG;
 	}
 
+	if (SenseAbsent(handle)) {
+		*info = {};
+		return OK;
+	}
 	PlayerForHandle(handle)->GetTriggerEffectState(info);
 
 	return OK;

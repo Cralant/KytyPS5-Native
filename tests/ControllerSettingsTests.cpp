@@ -207,6 +207,7 @@ void ActivePad(Pad) {}
 
 namespace {
 using namespace Libs::Controller;
+namespace Vr = Libs::Vr;
 
 struct Controller {
 	Controller() {
@@ -1327,6 +1328,7 @@ void TestVrControllerInformation() {
 	options.vr_enabled      = true;
 	options.keyboard_player = 2; // Only host pad 1 connects the first player.
 	Config::Load(options);
+	Vr::headset_state = Vr::HeadsetState::Worn; // Without controllers of its own: each reads the first player.
 	{
 		Controller controller;
 		const int  user = Config::GetUserId();
@@ -1380,6 +1382,89 @@ void TestVrControllerInformation() {
 		          PadClose(left) == OK,
 		      "a closed Sense controller port kept a usable handle");
 	}
+	Vr::headset_state = Vr::HeadsetState::Absent;
+	Config::Load(Config::ConfigOptions {});
+}
+
+// Sense controllers opened before a headset is there: not connected, and nothing of player 1's pad in them; they come and go with it.
+void TestSenseControllersComeWithTheHeadset() {
+	constexpr int         left = PAD_HANDLE_VR_LEFT;
+	Config::ConfigOptions options;
+	options.vr_enabled      = true;
+	options.keyboard_player = 2;
+	Config::Load(options);
+	{
+		Controller controller;
+		const int  user = Config::GetUserId();
+		Check(PadOpen(user, 3, 0, nullptr) == left && PadOpen(user, 4, 0, nullptr) == left + 1, "the ports did not open without a headset");
+		SetButton(1, PAD_BUTTON_CROSS, true);
+		SetButton(1, PAD_BUTTON_L1, true);
+		SetAxis(1, Axis::LeftX, 255);
+		struct Told {
+			uint8_t bytes[104];
+			[[nodiscard]] uint32_t Buttons() const {
+				uint32_t v = 0;
+				std::memcpy(&v, bytes, sizeof(v));
+				return v;
+			}
+			[[nodiscard]] int  StickX() const { return bytes[4]; }
+			[[nodiscard]] bool Connected() const { return bytes[64] != 0; }
+			[[nodiscard]] int  Count() const { return bytes[65]; }
+		};
+		const auto read = [](int handle) {
+			Told told {};
+			Check(PadVrControllerReadState(handle, reinterpret_cast<PadVrControllerData*>(&told)) == OK, "a Sense controller could not be read");
+			return told;
+		};
+		const auto absent = [&](int count) {
+			for (int handle = left; handle < left + 2; handle++) {
+				const auto                       told = read(handle);
+				PadVrControllerDeviceInformation info {};
+				PadControllerInformation         pad_info {};
+				PadData                          data {};
+				if (told.Connected() || told.Buttons() != 0 || told.StickX() != 128 || told.Count() != count) return false;
+				if (PadVrControllerGetDeviceInformation(handle, &info) != OK || info.connected || info.hand_type != 0) return false;
+				if (PadGetControllerInformation(handle, &pad_info) != OK || pad_info.connected) return false;
+				if (PadReadState(handle, &data) != OK || data.connected || data.buttons != 0) return false;
+				if (PadRead(handle, &data, 1) != 1 || data.connected || data.buttons != 0) return false;
+			}
+			return true;
+		};
+		const int before = read(left).Count(); // (an earlier test had them)
+		Check(absent(before), "without a headset the Sense controllers are connected, or player 1's pad stands in for them");
+		const PadVibrationParam shake {200, 200};
+		rumble.clear();
+		haptics.clear();
+		Check(PadSetVibration(left, &shake) == OK && rumble.empty() && haptics.empty(), "a Sense controller that is not there shook player 1's pad");
+		// Its light, its trigger effects and their state are nobody's either.
+		const PadLightBarParam light {200, 100, 50, 0};
+		PadTriggerEffectParam  effect {};
+		effect.trigger_mask       = 3;
+		effect.command[0].mode    = effect.command[1].mode = 1;
+		effect.command[0].data[1] = effect.command[1].data[1] = 8;
+		pad_colors[1] = {1, 2, 3};
+		effects.clear();
+		PadTriggerEffectStateInformation state {{-1, -1}};
+		Check(PadSetLightBar(left, &light) == OK && PadSetTriggerEffect(left, &effect) == OK && pad_colors[1] == std::array<Uint8, 3> {1, 2, 3} && effects.empty(),
+		      "a Sense controller that is not there changed player 1's light or triggers");
+		Check(PadGetTriggerEffectState(left, &state) == OK && state.state[0] == 0 && state.state[1] == 0, "a Sense controller that is not there has a trigger effect");
+		// The title's own pad is as it was.
+		PadData own {};
+		Check(PadReadState(1, &own) == OK && own.connected && own.buttons == (PAD_BUTTON_CROSS | PAD_BUTTON_L1) && own.left_stick_x == 255, "player 1's pad changed");
+		for (int round = 1; round <= 2; round++) {
+			Vr::headset_state              = Vr::HeadsetState::Worn;
+			Vr::headset_hands[0].connected = Vr::headset_hands[1].connected = true;
+			Vr::headset_hands[0].trigger = 1.0f;
+			Check(read(left).Connected() && read(left).Buttons() == PAD_BUTTON_L2 && read(left).Count() == before + round && read(left + 1).Connected(),
+			      "the Sense controllers did not come with the headset");
+			// The player's switch: the headset's app is still there, the title has to see nothing of it.
+			Vr::headset_state = Vr::HeadsetState::Absent;
+			Check(absent(before + round), "the Sense controllers stayed when the headset went");
+		}
+		Check(PadClose(left) == OK && PadClose(left + 1) == OK, "the ports did not close");
+	}
+	Vr::headset_hands[0] = Vr::headset_hands[1] = {};
+	Vr::headset_state    = Vr::HeadsetState::Absent;
 	Config::Load(Config::ConfigOptions {});
 }
 
@@ -1748,7 +1833,8 @@ static void HeadsetControllersUnderTheMenu() {
 	using namespace Libs;
 	using namespace Libs::Controller;
 	Config::ConfigOptions options;
-	options.vr_enabled = true;
+	options.vr_enabled      = true;
+	options.keyboard_player = 2; // (else player 1 is connected without a pad)
 	Config::Load(options);
 	::Controller controller; // pad 1 on player 1
 	g_headset_used = g_own_pad_used = 0;
@@ -1758,6 +1844,16 @@ static void HeadsetControllersUnderTheMenu() {
 	right.buttons  = Vr::VR_BUTTON_A;
 	right.trigger  = 1.0f;
 	left.stick_x   = 1.0f;
+	// The player has switched the headset off and laid its controllers down, one on its trigger: nothing of them reaches the title.
+	Vr::headset_state = Vr::HeadsetState::Absent;
+	PadData data {};
+	Check(PadReadState(PAD_HANDLE, &data) == OK && data.buttons == 0 && data.analog_buttons_r2 == 0 && data.left_stick_x == 128, "the controllers of a headset that is switched off play on");
+	Disconnect(1);
+	PadControllerInformation info {};
+	Check(PadGetControllerInformation(PAD_HANDLE, &info) == OK && !info.connected && PadReadState(PAD_HANDLE, &data) == OK && !data.connected,
+	      "the controllers of a headset that is switched off are a connected pad");
+	Connect(1);
+	Vr::headset_state = Vr::HeadsetState::Worn;
 	auto pad = HeadsetPadFor(PAD_HANDLE);
 	Check(pad.connected && pad.buttons == (PAD_BUTTON_CROSS | PAD_BUTTON_R2) && pad.r2 == 255 && pad.left_x == 255, "headset controllers reach the title");
 	Check(!HeadsetPadsHeld(), "the headset's controllers are held without a menu");
@@ -1906,6 +2002,7 @@ int main() {
 	TestMultiplayerRouting();
 	TestDedicatedKeyboardOutputs();
 	TestVrControllerInformation();
+	TestSenseControllersComeWithTheHeadset();
 	Config::Shutdown();
 	return 0;
 }

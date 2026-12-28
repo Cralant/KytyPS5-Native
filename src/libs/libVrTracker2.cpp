@@ -212,7 +212,8 @@ static int32_t KYTY_SYSV_ABI UnregisterDevice(int32_t handle) {
 	return found ? OK : ERROR_ARGUMENT_INVALID;
 }
 
-// Without a headset runtime every device reports the identity pose at the tracking origin.
+// Without a headset no device is connected, as the headset's and the pad library say. Its pose is then the tracking origin and not all
+// zeros, for a title that draws one more picture with it.
 static int32_t KYTY_SYSV_ABI GetResult(const SceVrTracker2GetResultParam* param,
                                        SceVrTracker2ResultData*           result) {
 	PRINT_NAME();
@@ -234,14 +235,17 @@ static int32_t KYTY_SYSV_ABI GetResult(const SceVrTracker2GetResultParam* param,
 	if (param->handle < 0 || type > DEVICE_TYPE_VR_CONTROLLER_LEFT) {
 		return OK; // Not registered: not connected, tracking not started.
 	}
-	result->connected                  = 1;
-	result->status                     = STATUS_TRACKING;
-	result->positionQuality            = QUALITY_FULL;
-	result->orientationQuality         = QUALITY_FULL;
-	result->motionSensorDataValidFlags = MOTION_SENSOR_DATA_VALID;
-	// A headset that is there and does not see the device: connected, without a place. (No headset: the virtual one is always seen.)
+	const bool there = Vr::OpenXrHeadsetState() != Vr::HeadsetState::Absent;
+	if (there) {
+		result->connected                  = 1;
+		result->status                     = STATUS_TRACKING;
+		result->positionQuality            = QUALITY_FULL;
+		result->orientationQuality         = QUALITY_FULL;
+		result->motionSensorDataValidFlags = MOTION_SENSOR_DATA_VALID;
+	}
+	// A headset that is there and does not see the device: connected, without a place. (KYTY_VR_VIRTUAL: the head stands at the origin.)
 	const auto unseen = [&](const Vr::VrPose& pose) {
-		if (!pose.valid && Vr::OpenXrConnected()) {
+		if (there && !pose.valid && Vr::OpenXrConnected()) {
 			result->status          = STATUS_NOT_TRACKING;
 			result->positionQuality = result->orientationQuality = 0;
 		}
@@ -263,7 +267,7 @@ static int32_t KYTY_SYSV_ABI GetResult(const SceVrTracker2GetResultParam* param,
 		return OK;
 	}
 	auto&      controller = result->vrControllerInfo;
-	const auto input      = Vr::OpenXrGetController(type == DEVICE_TYPE_VR_CONTROLLER_LEFT ? 0 : 1);
+	const auto input      = there ? Vr::OpenXrGetController(type == DEVICE_TYPE_VR_CONTROLLER_LEFT ? 0 : 1) : Vr::VrControllerInput {};
 	unseen(input.pose);
 	SetPose(controller.devicePose, Vr::Compose(origin, input.pose));
 	controller.lastValidVisionTimestamp = result->timestamp;
