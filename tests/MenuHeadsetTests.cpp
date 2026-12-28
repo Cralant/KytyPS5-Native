@@ -143,6 +143,42 @@ static void ButtonNames() {
 	Controller::g_used_last = false;
 	CHECK(text() == plain);
 }
+
+static bool g_hdr = false;
+bool        PresentationHdr() noexcept { return g_hdr; }
+
+// The headset's picture has the cards, but neither the sheet that darkens the game behind them nor the HDR page's pattern.
+static void ForTheTvOnly() {
+	ImGui::CreateContext();
+	auto& io       = ImGui::GetIO();
+	io.IniFilename = nullptr;
+	io.DisplaySize = {1920.0f, 1080.0f};
+	io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+	const auto frame = [](auto draw) {
+		ImGui::NewFrame();
+		TvOnly::NewFrame();
+		draw();
+		auto*      list  = ImGui::GetBackgroundDrawList();
+		const auto count = [list](auto which) { return std::count_if(list->VtxBuffer.begin(), list->VtxBuffer.end(), which); };
+		const auto seen  = [](const ImDrawVert& v) { return (v.col & IM_COL32_A_MASK) != 0; };
+		const auto edge  = [&seen](const ImDrawVert& v) { return seen(v) && (v.pos.x == 0.0f || v.pos.x == 1920.0f) && (v.pos.y == 0.0f || v.pos.y == 1080.0f); };
+		const auto code  = [&seen](const ImDrawVert& v) { return seen(v) && v.uv.x > 2.0f; };
+		std::array<long, 6> n {count(seen), count(edge), count(code)};
+		TvOnly::TakeOut(*list);
+		n[3] = count(seen), n[4] = count(edge), n[5] = count(code);
+		ImGui::EndFrame();
+		return n;
+	};
+	const auto card = frame([] { (void)DrawMessageCard({.text = "Save?", .buttons = {"Yes", "No"}}, {1920, 1080}); });
+	CHECK(card[1] == 4 && card[4] == 0 && card[3] == card[0] - 4 && card[3] > 100);
+	const auto saves = frame([] { (void)DrawSaveListCard("Saves", {{.title = "One"}}, 0, "", {1920, 1080}); });
+	CHECK(saves[1] == 4 && saves[4] == 0 && saves[3] == saves[0] - 4);
+	g_hdr              = true;
+	const auto pattern = frame([] { V2HdrPattern({1920.0f, 1080.0f}, 0); });
+	CHECK(pattern[2] == 7 * 4 && pattern[5] == 0 && pattern[3] == 0);
+	const auto none = frame([] { ImGui::GetBackgroundDrawList()->AddRectFilled({0.0f, 0.0f}, {1920.0f, 1080.0f}, IM_COL32(0, 0, 0, 150)); });
+	CHECK(none[1] == 4 && none[4] == 4); // (nothing is left of the frame before; what is not marked stays)
+}
 } // namespace Libs::Graphics
 
 int main() {
@@ -152,6 +188,7 @@ int main() {
 	Libs::Graphics::KytyLinkRow();
 	Libs::Graphics::HeadsetControllersPage();
 	Libs::Graphics::ButtonNames();
+	Libs::Graphics::ForTheTvOnly();
 	std::puts("menu headset tests passed");
 	std::fflush(stdout);
 	_exit(0);

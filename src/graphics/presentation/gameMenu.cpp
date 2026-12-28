@@ -22,6 +22,7 @@
 #include "graphics/picture/upscale/upscalers.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
+#include "graphics/presentation/tvOnly.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/deckyBundle.h"
 #include "graphics/presentation/makoModel.h"
@@ -3260,8 +3261,9 @@ void V2HdrRows(V2Page& p) {
 // bright. Black level: the symbol on black. The panel covers the left part, so the pattern sits in the right half.
 void V2HdrPattern(const ImVec2& display, int row) {
 	if (row < 0 || row > 2 || !PresentationHdr()) return;
-	auto*      bg  = ImGui::GetBackgroundDrawList();
-	const auto raw = [bg](ImVec2 a, ImVec2 b, int code) {
+	auto*        bg = ImGui::GetBackgroundDrawList();
+	const TvOnly mark(bg); // (the codes are for the TV)
+	const auto   raw = [bg](ImVec2 a, ImVec2 b, int code) {
 		bg->PrimReserve(6, 4);
 		bg->PrimRectUV(a, b, {8.0f, 8.0f}, {8.0f, 8.0f}, IM_COL32(code >> 2, code & 3, 0, 255));
 	};
@@ -4255,7 +4257,7 @@ V2CardResult V2DrawCard(ImFont* font, ImVec2 display, const V2Card& card) {
 	const float  scroll = std::clamp(card.scroll, 0.0f, result.max_scroll);
 	const float  ch     = rest + shown;
 	const ImVec2 c0((display.x - cw) * 0.5f, (display.y - ch) * 0.5f);
-	bg->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 150));
+	DimBehind(bg, display, 150);
 	V2PanelShadow(bg, c0, {c0.x + cw, c0.y + ch}, 28.0f * s, s);
 	bg->AddRectFilled(c0, {c0.x + cw, c0.y + ch}, IM_COL32(22, 25, 33, 248), 28.0f * s);
 	bg->AddRect(c0, {c0.x + cw, c0.y + ch}, IM_COL32(255, 255, 255, 28), 28.0f * s, 0, 2.0f * s);
@@ -4372,7 +4374,7 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 		const float ch    = cpad + f_head + 16.0f * s + f_desc + 40.0f * s + static_cast<float>(rows) * (cellh + gap) + 24.0f * s +
 		                 f_small + cpad;
 		const ImVec2 c0((display.x - cw) * 0.5f, (display.y - ch) * 0.5f);
-		bg->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 150));
+		DimBehind(bg, display, 150);
 		V2PanelShadow(bg, c0, {c0.x + cw, c0.y + ch}, 28.0f * s, s);
 		bg->AddRectFilled(c0, {c0.x + cw, c0.y + ch}, IM_COL32(22, 25, 33, 248), 28.0f * s);
 		bg->AddRect(c0, {c0.x + cw, c0.y + ch}, IM_COL32(255, 255, 255, 28), 28.0f * s, 0, 2.0f * s);
@@ -5292,7 +5294,7 @@ int DrawSaveListCard(const std::string& title, const std::vector<SaveCardRow>& r
 	const float dh   = 3.0f * f_small * 1.25f; // the details: three lines
 	const float ch   = cpad + f_head + 32.0f * s + static_cast<float>(shown) * (rh + gap) + 20.0f * s + dh + 24.0f * s + f_small + cpad;
 	const ImVec2 c0((display.x - cw) * 0.5f, (display.y - ch) * 0.5f);
-	bg->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 150));
+	DimBehind(bg, display, 150);
 	V2PanelShadow(bg, c0, {c0.x + cw, c0.y + ch}, 28.0f * s, s);
 	bg->AddRectFilled(c0, {c0.x + cw, c0.y + ch}, IM_COL32(22, 25, 33, 248), 28.0f * s);
 	bg->AddRect(c0, {c0.x + cw, c0.y + ch}, IM_COL32(255, 255, 255, 28), 28.0f * s, 0, 2.0f * s);

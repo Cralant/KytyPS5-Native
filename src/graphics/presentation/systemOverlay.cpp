@@ -13,6 +13,7 @@
 #include "graphics/presentation/gameMenu.h"
 #include "graphics/presentation/headsetOverlay.h"
 #include "graphics/presentation/performanceOverlay.h"
+#include "graphics/presentation/tvOnly.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
@@ -1508,8 +1509,7 @@ struct SystemOverlay::Impl {
 		}
 		const ImVec2 display(static_cast<float>(extent.width), static_cast<float>(extent.height));
 		const float  scale = std::max(std::min(display.x / 1280.0f, display.y / 720.0f), 0.5f);
-		ImGui::GetBackgroundDrawList()->AddRectFilled({0.0f, 0.0f}, display,
-		                                              IM_COL32(0, 0, 0, 160));
+		DimBehind(ImGui::GetBackgroundDrawList(), display, 160);
 		ImGui::SetNextWindowPos({display.x * 0.5f, display.y * 0.5f}, ImGuiCond_Always,
 		                        {0.5f, 0.5f});
 		ImGui::SetNextWindowSize(
@@ -1968,6 +1968,7 @@ struct SystemOverlay::Impl {
 		last_frame     = now;
 		ImGui_ImplVulkan_NewFrame();
 		ImGui::NewFrame();
+		TvOnly::NewFrame();
 		DrawSplash(frame_extent);
 		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
 		GetOverlaySnapshot(&snapshot);
@@ -2045,35 +2046,6 @@ struct SystemOverlay::Impl {
 		EXIT_IF(!ImGui_ImplVulkan_Init(&info));
 	}
 
-	// The menu's cards and the dialogs darken the whole frame behind them; in the room that is a black sheet in front of the
-	// title's picture, and the cards are solid without it. The HDR page's test pattern (colours as codes for the TV, marked
-	// by their place in the texture: gpu_video_out_overlay.frag) means nothing there. Both are in the background's list.
-	static void HideBackdrop(const ImDrawData& data) {
-		const auto* viewport = static_cast<const ImGuiViewportP*>(ImGui::GetMainViewport());
-		auto*       list     = viewport->BgFgDrawLists[0];
-		if (list == nullptr) {
-			return;
-		}
-		auto&        v   = list->VtxBuffer;
-		const ImVec2 end = data.DisplaySize;
-		const auto   at  = [&v](int i, float x, float y) { return v[i].pos.x == x && v[i].pos.y == y; };
-		for (int i = 0; i < v.Size; i++) {
-			if (v[i].uv.x > 2.0f) {
-				v[i].col = 0;
-				continue;
-			}
-			const ImU32 col = v[i].col;
-			if ((col & ~IM_COL32_A_MASK) != 0 || (col & IM_COL32_A_MASK) == IM_COL32_A_MASK || !at(i, 0.0f, 0.0f) || i + 3 >= v.Size) {
-				continue; // (solid black stays: the splash's, whose picture lies on it)
-			}
-			if (at(i + 1, end.x, 0.0f) && at(i + 2, end.x, end.y) && at(i + 3, 0.0f, end.y)) {
-				for (int k = 0; k < 4; k++) {
-					v[i + k].col = 0;
-				}
-			}
-		}
-	}
-
 	// What the frame draws, as one number: a menu that stands still is not drawn, read back and compared again.
 	static uint64_t DrawKey(const ImDrawData& data) {
 		uint64_t   key = XXH3_64bits(&data.DisplaySize, sizeof(data.DisplaySize));
@@ -2096,7 +2068,9 @@ struct SystemOverlay::Impl {
 		if (!target) {
 			return false;
 		}
-		HideBackdrop(*data); // (the TV's frame is recorded; nobody reads this draw data after us)
+		if (auto* background = static_cast<const ImGuiViewportP*>(ImGui::GetMainViewport())->BgFgDrawLists[0]; background != nullptr) {
+			TvOnly::TakeOut(*background); // (the TV's frame is recorded; nobody reads this draw data after us)
+		}
 		if (!headset.Fresh(DrawKey(*data), Libs::Controller::HeadsetPadsHeld())) {
 			return false;
 		}
