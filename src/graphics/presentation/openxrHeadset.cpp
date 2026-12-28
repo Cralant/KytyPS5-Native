@@ -1115,14 +1115,14 @@ void LinkMain() {
 			g.shake   = {}; // (an app that comes back must not shake with what the title set before)
 			g.wanted  = {};
 		}
+		g_link_revision++;
+		FeedMenu(); // (lets go of everything)
+		Log::WriteToConsoleAndLog(fmt::format("headset link: the app is gone after {} pictures\n", number));
 		// The codec and its images are only there for an app. (`running` is off: nothing is recorded into them.) When the GPU does not get through what was
 		// recorded they stay, for the next app or the end.
 		if (LinkImagesAtRest()) {
 			g.link->Close(slots);
 		}
-		g_link_revision++;
-		FeedMenu(); // (lets go of everything)
-		Log::WriteToConsoleAndLog(fmt::format("headset link: the app is gone after {} pictures\n", number));
 		for (int i = 0; i < 50 && pause && g.link_open; i++) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
 		}
