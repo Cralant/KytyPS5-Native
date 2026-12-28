@@ -151,6 +151,10 @@ float GetSettingScale(Setting setting);
 // setting above.
 float GetPadSettingScale(Setting setting, int pad_id);
 
+// A controller profile's light brightness changed (the menu): the pads of players show it at once. Dead zones need no
+// call, they are asked for with every event.
+void PadLightChanged();
+
 // A trackpad of pad `pad_id` was clicked (down) or let go: on a Steam Controller (2026) a haptic tick on that side,
 // as strong as the pad's profile says (trackpad_click, default 100 %, 0 off); a release ticks 6 dB softer.
 void TrackpadClickFeedback(int pad_id, bool right, bool down);

@@ -444,6 +444,42 @@ void TestShippedDefaults() {
 	      "the user's file got a shipped line, or lost one of its own");
 }
 
+// The profile's trigger start and end are ways of the trigger: before the mapping, and not for a button that gives L2.
+void TestTriggerStartAndEnd() {
+	namespace Profiles = Libs::Controller::PadProfiles;
+	using Profiles::Strength;
+	Inputs inputs;
+	steam_buttons  = 0;
+	steam_triggers = {};
+	const auto left = [](int value) {
+		HostInputPadTrigger(3, true, value);
+		return steam_triggers[0];
+	};
+	const auto circle = [](int value) { // (the keymap's: the right trigger is Circle)
+		HostInputPadTrigger(3, false, value);
+		return steam_buttons == PAD_BUTTON_CIRCLE;
+	};
+	Check(left(51) == 51 * 128 / 255 && left(204) == 204 * 128 / 255 && left(255) == 128 && left(0) == 0 && circle(104) && !circle(0),
+	      "a trigger changed without a start and an end");
+	Profiles::SetStrengthPercent(3, Strength::TriggerStart, 20);
+	Profiles::SetStrengthPercent(3, Strength::TriggerEnd, 80);
+	Check(left(51) == 0 && left(128) == 64 && left(204) == 128 && left(255) == 128 && left(0) == 0,
+	      "L2@128 is not half of the way between the start and the end");
+	Check(!circle(104) && circle(115) && circle(80) && !circle(51), "a trigger mapped to a button does not follow its start and end");
+	Profiles::SetTarget(3, "East", true, "L2@128");
+	HostInputPadButton(3, SDL_GAMEPAD_BUTTON_EAST, true);
+	Check(steam_triggers[0] == 128, "a button that gives half an L2 went through the trigger's end");
+	HostInputPadButton(3, SDL_GAMEPAD_BUTTON_EAST, false);
+	Profiles::SetTarget(3, "East", true, "");
+	Profiles::SetStrengthPercentIn(3, Strength::TriggerStart, true, 0);
+	Profiles::SetStrengthPercentIn(3, Strength::TriggerEnd, true, 100);
+	Check(left(51) == 51 * 128 / 255 && left(0) == 0, "this game's start and end did not win over every game's");
+	for (const bool title: {true, false}) {
+		Profiles::SetStrengthPercentIn(3, Strength::TriggerStart, title, -1);
+		Profiles::SetStrengthPercentIn(3, Strength::TriggerEnd, title, -1);
+	}
+}
+
 void TestProfileStore() {
 	namespace Profiles = Libs::Controller::PadProfiles;
 	Inputs inputs;
@@ -553,6 +589,7 @@ int main() {
 	TestDisabledMappingTabs();
 	TestProfileSoftAndFullPull();
 	TestShippedDefaults();
+	TestTriggerStartAndEnd();
 	TestProfileStore();
 	TestMenuLists();
 	TestViewButtonWithoutTouchPad();

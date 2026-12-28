@@ -49,6 +49,7 @@
 #include "common/emulatorConfig.h"
 #include "libs/controller.h"
 #include "libs/padProfiles.h"
+#include "libs/padShaping.h"
 #include "libs/steamGripHaptics.h"
 #include "libs/trophyList.h"
 #include "stb_image.h"
@@ -72,6 +73,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include <thread>
@@ -1068,12 +1070,20 @@ void ActivateControllers(int selected, int step) {
 // A pad's page (Cross on its row of the Controllers page): its player, its kind's strengths and button mapping. The
 // strengths and the mapping belong to the kind (every Steam Controller, every DualSense, ...) and are saved at once
 // (libs/padProfiles.h).
-namespace Profiles = Libs::Controller::PadProfiles;
-enum class PadRow : uint8_t { Player, Scope, Vibration, Triggers, GripSpeaker, Speaker, Receiver, Click, Mapping, Back };
+namespace Profiles   = Libs::Controller::PadProfiles;
+namespace PadShaping = Libs::Controller::PadShaping;
+enum class PadRow : uint8_t {
+	Player, Scope, Vibration, Triggers, GripSpeaker, Speaker, Receiver, Click, Light, StickZone, TriggerStart, TriggerEnd,
+	Mapping, Back
+};
 constexpr int kVibrationSteps[] = {-1, 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
 constexpr int kTriggerSteps[]   = {-1, 0, 25, 50, 75, 100};
 constexpr int kSpeakerSteps[]   = {-1, 0, 5, 12, 25, 42, 70, 100, 150, 200};
 constexpr int kClickSteps[]     = {-1, 0, 25, 50, 100, 150, 200};
+constexpr int kLightSteps[]     = {-1, PadShaping::kLightBright, PadShaping::kLightMedium, PadShaping::kLightDim};
+constexpr int kStickZoneSteps[] = {-1, 0, 5, 10, 15, 20, 25, 30};
+constexpr int kStartSteps[]     = {-1, 0, 5, 10, 15, 20, 30, 40, 50};
+constexpr int kEndSteps[]       = {-1, 100, 95, 90, 85, 80, 70, 60, 50};
 
 const Libs::Controller::PadEntry* FindPad(const PadRows& rows, int id) {
 	for (int i = 0; i < rows.n; i++) {
@@ -1082,6 +1092,29 @@ const Libs::Controller::PadEntry* FindPad(const PadRows& rows, int id) {
 		}
 	}
 	return nullptr;
+}
+
+// The settings of any kind of controller that has the part.
+void PadPartRows(int id, std::vector<PadRow>* rows) {
+	auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
+	if (pad == nullptr) return;
+	if (SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN, false)) {
+		rows->push_back(PadRow::Light);
+	}
+	if (SDL_GamepadHasAxis(pad, SDL_GAMEPAD_AXIS_LEFTX) || SDL_GamepadHasAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX)) {
+		rows->push_back(PadRow::StickZone);
+	}
+	switch (SDL_GetGamepadType(pad)) { // ZL and ZR are buttons that SDL gives as axes: no way to set
+		case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+		case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+		case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+		case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return;
+		default: break;
+	}
+	if (SDL_GamepadHasAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) || SDL_GamepadHasAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) {
+		rows->push_back(PadRow::TriggerStart);
+		rows->push_back(PadRow::TriggerEnd);
+	}
 }
 
 std::vector<PadRow> PadPageRows(int id) {
@@ -1110,6 +1143,7 @@ std::vector<PadRow> PadPageRows(int id) {
 		}
 		rows.push_back(PadRow::Click);
 	}
+	PadPartRows(id, &rows);
 	rows.push_back(PadRow::Mapping);
 	rows.push_back(PadRow::Back);
 	return rows;
@@ -1141,22 +1175,37 @@ std::vector<int> MappingRows(int id) {
 }
 
 
-Profiles::Strength StrengthOf(PadRow row) {
-	return row == PadRow::Vibration ? Profiles::Strength::Vibration
-	       : row == PadRow::Triggers ? Profiles::Strength::TriggerEffects
-	       : row == PadRow::Click    ? Profiles::Strength::TrackpadClick
-	                                 : Profiles::Strength::SpeakerVolume;
+// The rows that are a number in the profile, with the values Left / Right goes through (-1: no line).
+struct PadNumber {
+	PadRow               row;
+	Profiles::Strength   strength;
+	std::span<const int> steps;
+	const char*          label;
+};
+constexpr PadNumber kPadNumbers[] = {
+    {PadRow::Vibration, Profiles::Strength::Vibration, kVibrationSteps, "Vibration strength"},
+    {PadRow::Triggers, Profiles::Strength::TriggerEffects, kTriggerSteps, "Adaptive trigger strength"},
+    {PadRow::Speaker, Profiles::Strength::SpeakerVolume, kSpeakerSteps, "Speaker volume"},
+    {PadRow::Click, Profiles::Strength::TrackpadClick, kClickSteps, "Trackpad click feedback"},
+    {PadRow::Light, Profiles::Strength::LightBrightness, kLightSteps, "Light brightness"},
+    {PadRow::StickZone, Profiles::Strength::StickDeadZone, kStickZoneSteps, "Stick dead zone"},
+    {PadRow::TriggerStart, Profiles::Strength::TriggerStart, kStartSteps, "Trigger start"},
+    {PadRow::TriggerEnd, Profiles::Strength::TriggerEnd, kEndSteps, "Trigger end"},
+};
+const PadNumber* NumberOf(PadRow row) {
+	const auto* it = std::find_if(std::begin(kPadNumbers), std::end(kPadNumbers), [row](const PadNumber& n) { return n.row == row; });
+	return it != std::end(kPadNumbers) ? it : nullptr;
 }
 
-template <size_t N>
-int StepIn(const int (&steps)[N], int value, int step) {
+int StepIn(std::span<const int> steps, int value, int step) {
 	int at = 0;
-	for (size_t i = 0; i < N; i++) {
+	for (size_t i = 0; i < steps.size(); i++) {
 		if (steps[i] == value) {
 			at = static_cast<int>(i);
 		}
 	}
-	return steps[(at + step + static_cast<int>(N)) % static_cast<int>(N)];
+	const int n = static_cast<int>(steps.size());
+	return steps[static_cast<size_t>((at + step + n) % n)];
 }
 
 void StepPadRow(const MenuState& state, PadRow row, int step) {
@@ -1173,16 +1222,14 @@ void StepPadRow(const MenuState& state, PadRow row, int step) {
 		if (e != nullptr) {
 			PutPad(*e, step);
 		}
-	} else if (row == PadRow::Vibration || row == PadRow::Triggers || row == PadRow::Speaker || row == PadRow::Click) {
+	} else if (const auto* number = NumberOf(row); number != nullptr) {
 		// Steps from the value shown: in this game's scope without its own line, the line for every game.
-		const auto strength = StrengthOf(row);
+		const auto strength = number->strength;
 		const int  value    = title ? Profiles::StrengthPercent(id, strength) : Profiles::StrengthPercentIn(id, strength, false);
-		const int  s        = step == 0 ? 1 : step;
-		const int  next     = row == PadRow::Vibration ? StepIn(kVibrationSteps, value, s)
-		                      : row == PadRow::Triggers ? StepIn(kTriggerSteps, value, s)
-		                      : row == PadRow::Click    ? StepIn(kClickSteps, value, s)
-		                                                : StepIn(kSpeakerSteps, value, s);
-		Profiles::SetStrengthPercentIn(id, strength, title, next);
+		Profiles::SetStrengthPercentIn(id, strength, title, StepIn(number->steps, value, step == 0 ? 1 : step));
+		if (row == PadRow::Light) {
+			Libs::Controller::PadLightChanged();
+		}
 	} else if (row == PadRow::GripSpeaker || row == PadRow::Receiver) {
 		constexpr int kSwitchSteps[] = {-1, 0, 1}; // default (env), off, on
 		const auto option = row == PadRow::GripSpeaker ? Profiles::Option::GripSpeaker : Profiles::Option::ReceiverMono;
@@ -2137,9 +2184,8 @@ void V2Sides(V2Row& r, int at, int n) {
 	r.can_right = at < 0 || at < n - 1;
 }
 
-template <size_t N>
-int V2IndexIn(const int (&steps)[N], int value) {
-	for (size_t i = 0; i < N; i++) {
+int V2IndexIn(std::span<const int> steps, int value) {
+	for (size_t i = 0; i < steps.size(); i++) {
 		if (steps[i] == value) return static_cast<int>(i);
 	}
 	return -1;
@@ -2695,7 +2741,7 @@ void V2ControllerRows(V2Page& p, const MenuState& state) {
 		r.can_left  = true;
 		r.can_right = true;
 		r.submenu   = true;
-		r.desc      = "Left / Right: the player this controller is. Cross: its strengths and button mapping.";
+		r.desc      = "Left / Right: the player this controller is. Cross: its settings and button mapping.";
 		r.step      = [i](int d) { ActivateControllers(i, d); };
 		const int id  = e.id;
 		const int tab = state.tab;
@@ -2732,6 +2778,31 @@ void V2ControllerRows(V2Page& p, const MenuState& state) {
 	V2PadPromptsRow(p);
 }
 
+// A number row's value in words: `percent` as the profile has it, -1 without a line.
+std::string PadNumberText(PadRow row, const std::string& kind, int percent) {
+	if (percent < 0) {
+		switch (row) {
+			case PadRow::Click:
+			case PadRow::TriggerEnd: return "Default (100%)";
+			case PadRow::Light: return "Default (Bright)";
+			case PadRow::StickZone:
+			case PadRow::TriggerStart: return "Default (Off)";
+			default: break;
+		}
+		const auto setting = row == PadRow::Triggers  ? Libs::Controller::Setting::TriggerEffectIntensity
+		                     : row == PadRow::Speaker ? Libs::Controller::Setting::SpeakerVolume
+		                                              : Libs::Controller::Setting::VibrationIntensity;
+		return "Default (" + std::to_string(std::lround(Libs::Controller::GetSettingScale(setting) * 100.0f)) + "%)";
+	}
+	if (row == PadRow::Light) {
+		if (percent == PadShaping::kLightBright) return "Bright";
+		if (percent == PadShaping::kLightMedium) return "Medium";
+		if (percent == PadShaping::kLightDim) return "Dim";
+	}
+	if (percent == 0) return "Off";
+	return std::to_string(percent * (row == PadRow::Vibration && kind == "steam" ? Profiles::kSteamVibrationShown : 1)) + "%";
+}
+
 void V2PadRows(V2Page& p, const MenuState& state) {
 	const PadRows rows  = ReadPadRows();
 	const auto*   e     = FindPad(rows, state.pad);
@@ -2741,7 +2812,7 @@ void V2PadRows(V2Page& p, const MenuState& state) {
 	if (e == nullptr) {
 		p.header.emplace_back("Disconnected.");
 	} else if (!kind.empty()) {
-		p.header.push_back("Strength and mapping apply to all " + Profiles::KindLabel(kind) + " and are kept.");
+		p.header.push_back("Settings and mapping apply to all " + Profiles::KindLabel(kind) + " and are kept.");
 	}
 	for (const PadRow pr: PadPageRows(state.pad)) {
 		if (pr == PadRow::Back) continue;
@@ -2766,40 +2837,23 @@ void V2PadRows(V2Page& p, const MenuState& state) {
 			case PadRow::Vibration:
 			case PadRow::Triggers:
 			case PadRow::Speaker:
-			case PadRow::Click: {
-				const auto strength = StrengthOf(pr);
+			case PadRow::Click:
+			case PadRow::Light:
+			case PadRow::StickZone:
+			case PadRow::TriggerStart:
+			case PadRow::TriggerEnd: {
+				const auto* number   = NumberOf(pr);
+				const auto  strength = number->strength;
 				const int  own      = Profiles::StrengthPercentIn(state.pad, strength, title);
 				const int  every    = title ? Profiles::StrengthPercentIn(state.pad, strength, false) : -1;
 				const int  percent  = own >= 0 ? own : every;
 				const int  stepped  = title ? Profiles::StrengthPercent(state.pad, strength) : Profiles::StrengthPercentIn(state.pad, strength, false);
-				const auto setting  = pr == PadRow::Triggers ? Libs::Controller::Setting::TriggerEffectIntensity
-				                      : pr == PadRow::Speaker ? Libs::Controller::Setting::SpeakerVolume
-				                                              : Libs::Controller::Setting::VibrationIntensity;
-				const int  shown    = pr == PadRow::Vibration && kind == "steam" ? Profiles::kSteamVibrationShown : 1;
-				const char* from    = own < 0 && every >= 0 ? "All games: " : "";
-				char        text[64];
-				if (percent < 0) {
-					std::snprintf(text, sizeof(text), "Default (%d%%)",
-					              pr == PadRow::Click ? 100 : static_cast<int>(std::lround(Libs::Controller::GetSettingScale(setting) * 100.0f)));
-				} else if (percent == 0) {
-					std::snprintf(text, sizeof(text), "%sOff", from);
-				} else {
-					std::snprintf(text, sizeof(text), "%s%d%%", from, percent * shown);
-				}
-				r.label = pr == PadRow::Vibration ? (kind == "steam" ? "Haptics strength" : "Vibration strength")
-				          : pr == PadRow::Triggers ? "Adaptive trigger strength"
-				          : pr == PadRow::Speaker  ? "Speaker volume"
-				                                   : "Trackpad click feedback";
-				r.value = text;
-				const int at = pr == PadRow::Vibration ? V2IndexIn(kVibrationSteps, stepped)
-				               : pr == PadRow::Triggers ? V2IndexIn(kTriggerSteps, stepped)
-				               : pr == PadRow::Click    ? V2IndexIn(kClickSteps, stepped)
-				                                        : V2IndexIn(kSpeakerSteps, stepped);
-				const int n  = pr == PadRow::Vibration ? static_cast<int>(std::size(kVibrationSteps))
-				               : pr == PadRow::Triggers ? static_cast<int>(std::size(kTriggerSteps))
-				               : pr == PadRow::Click    ? static_cast<int>(std::size(kClickSteps))
-				                                        : static_cast<int>(std::size(kSpeakerSteps));
-				V2Sides(r, at, n);
+				r.label = pr == PadRow::Vibration && kind == "steam" ? "Haptics strength" : number->label;
+				r.value = (own < 0 && every >= 0 ? "All games: " : "") + PadNumberText(pr, kind, percent);
+				if (pr == PadRow::StickZone) r.desc = "How far a stick moves before the game sees it.";
+				if (pr == PadRow::TriggerStart) r.desc = "A pull up to here is none for the game.";
+				if (pr == PadRow::TriggerEnd) r.desc = "A pull from here on is a full one for the game.";
+				V2Sides(r, V2IndexIn(number->steps, stepped), static_cast<int>(number->steps.size()));
 				r.repeat = true;
 				break;
 			}

@@ -25,7 +25,8 @@ struct Rumble {
 Uint64                             now = 1000;
 std::vector<Rumble>                rumble;
 std::vector<Rumble>                haptics;
-std::vector<std::array<Uint8, 32>> effects;
+std::vector<std::array<Uint8, 43>> effects;
+int                                effect_size = 0; // of the last one
 bool                               haptics_handles_rumble = false;
 std::array<Rumble, 6>               pad_rumble {};
 std::vector<int>                    closed_pads;
@@ -59,9 +60,10 @@ bool RumbleGamepad(SDL_Gamepad* pad, Uint16 large, Uint16 small, Uint32 duration
 	return true;
 }
 bool SendGamepadEffect(SDL_Gamepad*, const void* data, int size) {
-	Check(size == 32, "unexpected DualSense effect size");
-	std::array<Uint8, 32> effect {};
-	std::memcpy(effect.data(), data, effect.size());
+	Check(size == 32 || size == 43, "unexpected DualSense effect size");
+	std::array<Uint8, 43> effect {};
+	std::memcpy(effect.data(), data, static_cast<size_t>(size));
+	effect_size = size;
 	effects.push_back(effect);
 	return true;
 }
@@ -1045,6 +1047,207 @@ void TestPerGameStrengths() {
 	(void)std::system(("rm -rf " + dir).c_str());
 }
 
+// A folder for controller profiles, gone at the end.
+struct ProfileFolder {
+	explicit ProfileFolder(const char* name): dir(std::string("/tmp/") + name + "." + std::to_string(getpid())) {
+		(void)std::system(("mkdir -p " + dir).c_str());
+		setenv("KYTY_PAD_PROFILES", dir.c_str(), 1);
+		PadProfiles::ResetForTests();
+	}
+	~ProfileFolder() {
+		unsetenv("KYTY_PAD_PROFILES");
+		unsetenv("KYTY_MENU_SETTINGS");
+		PadProfiles::ResetForTests();
+		(void)std::system(("rm -rf " + dir).c_str());
+	}
+	std::string dir;
+};
+
+PadData ReadPad() {
+	PadData data {};
+	Check(PadReadState(1, &data) == OK, "pad read failed");
+	return data;
+}
+
+// The profile's light, dead zone and trigger lines: bounds, layers, and a file from before them.
+void TestShapingLines() {
+	namespace Profiles = PadProfiles;
+	using S            = Profiles::Strength;
+	ProfileFolder     folder("controller_settings_shaping");
+	const std::string file = folder.dir + "/xbox";
+	const auto        read = [&] {
+		std::ifstream in(file);
+		return "\n" + std::string(std::istreambuf_iterator<char>(in), {});
+	};
+	const auto pad = [] {
+		Profiles::ResetForTests();
+		Profiles::NotePad(41, 0x045e, 0x028e, SDL_GAMEPAD_TYPE_XBOX360);
+	};
+	constexpr S keys[] = {S::LightBrightness, S::StickDeadZone, S::TriggerStart, S::TriggerEnd};
+	setenv("KYTY_MENU_SETTINGS", "/nonexistent/menu/PPSA07631", 1);
+
+	std::ofstream(file) << "vibration=50\nmap.South=Circle\n";
+	pad();
+	for (const S key: keys) {
+		Check(Profiles::StrengthPercent(41, key) == -1, "an old file gave a setting it does not have");
+	}
+	Profiles::SetStrengthPercent(41, S::Vibration, 60);
+	Check(read().find("_zone") == std::string::npos && read().find("trigger_") == std::string::npos && read().find("light_") == std::string::npos,
+	      "an old file got lines nobody set");
+
+	std::ofstream(file) << "light_brightness=9\nstick_dead_zone=31\ntrigger_start=51\ntrigger_end=49\n"
+	                       "PPSA07631.light_brightness=101\nPPSA07631.stick_dead_zone=-1\nPPSA07631.trigger_end=50x\n";
+	pad();
+	for (const S key: keys) {
+		Check(Profiles::StrengthPercent(41, key) == -1, "a line out of its bounds was taken");
+	}
+
+	std::ofstream(file) << "light_brightness=20\nstick_dead_zone=10\ntrigger_start=5\ntrigger_end=80\n"
+	                       "PPSA07631.stick_dead_zone=0\nPPSA07631.trigger_end=100\nPPSA99999.trigger_start=50\n";
+	pad();
+	Check(Profiles::StrengthPercent(41, S::LightBrightness) == 20 && Profiles::StrengthPercent(41, S::StickDeadZone) == 0 &&
+	          Profiles::StrengthPercent(41, S::TriggerStart) == 5 && Profiles::StrengthPercent(41, S::TriggerEnd) == 100 &&
+	          Profiles::StrengthPercentIn(41, S::StickDeadZone, false) == 10,
+	      "this game's lines did not win over the lines for every game");
+	Profiles::SetStrengthPercentIn(41, S::StickDeadZone, true, -1);
+	Profiles::SetStrengthPercentIn(41, S::TriggerEnd, true, 0);
+	Profiles::SetStrengthPercentIn(41, S::TriggerStart, true, 99);
+	Profiles::SetStrengthPercentIn(41, S::LightBrightness, false, 1);
+	Check(Profiles::StrengthPercent(41, S::StickDeadZone) == 10 && Profiles::StrengthPercent(41, S::TriggerEnd) == 50 &&
+	          Profiles::StrengthPercent(41, S::TriggerStart) == 50 && Profiles::StrengthPercent(41, S::LightBrightness) == 10,
+	      "a value was not kept in its bounds, or Default did not give the line for every game");
+	const auto text = read();
+	for (const char* line: {"light_brightness=10", "stick_dead_zone=10", "trigger_start=5", "trigger_end=80", "PPSA07631.trigger_end=50",
+	                        "PPSA07631.trigger_start=50", "PPSA99999.trigger_start=50"}) {
+		Check(text.find(std::string("\n") + line + "\n") != std::string::npos, "a line was not written");
+	}
+	Check(text.find("PPSA07631.stick_dead_zone") == std::string::npos, "a removed line was written");
+	pad();
+	Check(Profiles::StrengthPercent(41, S::TriggerEnd) == 50 && Profiles::StrengthPercent(41, S::StickDeadZone) == 10,
+	      "the written lines did not read back");
+}
+
+void TestStickDeadZone() {
+	namespace Profiles = PadProfiles;
+	ProfileFolder folder("controller_settings_stick");
+	Controller    controller;
+	const auto    left = [](int x, int y) {
+		const auto data = ReadPad();
+		return data.left_stick_x == x && data.left_stick_y == y;
+	};
+	const auto right = [](int x, int y) {
+		const auto data = ReadPad();
+		return data.right_stick_x == x && data.right_stick_y == y;
+	};
+	// Without a setting every value goes through.
+	for (int value = 0; value < 256; value++) {
+		SetAxis(1, Axis::LeftX, value);
+		SetAxis(1, Axis::RightY, 255 - value);
+		Check(left(value, 128) && right(128, 255 - value), "a stick value changed without a dead zone");
+	}
+	SetAxis(1, Axis::LeftX, 128);
+	SetAxis(1, Axis::RightY, 128);
+	Profiles::SetStrengthPercent(1, Profiles::Strength::StickDeadZone, 20);
+	SetAxis(1, Axis::LeftX, 145);
+	SetAxis(1, Axis::RightY, 110);
+	Check(left(128, 128) && right(128, 128), "a stick inside its dead zone moved");
+	std::array<PadData, 64> samples {};
+	const int               n = PadRead(1, samples.data(), 64);
+	Check(n > 0 && samples[static_cast<size_t>(n) - 1].left_stick_x == 128, "PadRead gave another value than PadReadState");
+	// Round: the other axis takes the stick out of the zone, and this one comes with it.
+	SetAxis(1, Axis::LeftY, 255);
+	Check(left(145, 255), "the rim was moved, or one axis was cut on its own");
+	SetAxis(1, Axis::LeftY, 128);
+	Check(left(128, 128), "a stick back inside its dead zone stayed out");
+	SetAxis(1, Axis::LeftX, 128 + 26);
+	Check(left(129, 128), "the movement does not begin at 0 behind the dead zone");
+	SetAxis(1, Axis::LeftX, 255);
+	Check(left(255, 128), "a full tilt is not full");
+	SetAxis(1, Axis::LeftX, 128);
+	// The keyboard and the mouse have none, and a pad at rest does not leak into them.
+	SetAxis(1, Axis::LeftX, 140);
+	SetAxis(HOST_INPUT_CONTROLLER_ID, Axis::LeftY, 120);
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 135, 128);
+	Check(left(128, 120) && right(135, 128), "host input went through the pad's dead zone");
+	SetAxis(HOST_INPUT_CONTROLLER_ID, Axis::LeftY, 128);
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 128, 128);
+	// The tilt is the whole stick; the dead zone is back after it.
+	SetAxis(1, Axis::RightX, 140);
+	ToggleGyroEmulation(1);
+	Check(right(128, 128) && ReadPad().orientation_z != 0.0f, "the dead zone cut the emulated tilt");
+	SetAxis(1, Axis::RightX, 145);
+	const float tilt = ReadPad().orientation_z;
+	ToggleGyroEmulation(1);
+	Check(tilt != 0.0f && right(128, 128), "the stick came back from the tilt without its dead zone");
+	SetAxis(1, Axis::RightX, 255);
+	Check(right(255, 128), "the right stick was lost after the tilt");
+	ResetInputState();
+	SetAxis(1, Axis::RightY, 129);
+	Check(right(128, 128), "a reset kept a stick");
+	Profiles::SetStrengthPercent(1, Profiles::Strength::StickDeadZone, -1);
+	SetAxis(1, Axis::RightY, 130);
+	Check(right(128, 130), "the dead zone stayed after it was taken away");
+}
+
+void TestLightBrightness() {
+	namespace Profiles = PadProfiles;
+	using Color        = std::array<Uint8, 3>;
+	ProfileFolder          folder("controller_settings_light");
+	const PadLightBarParam orange {200, 100, 0, 0};
+	const auto             set = [](int percent) { Profiles::SetStrengthPercent(1, Profiles::Strength::LightBrightness, percent); };
+	const auto             level = [] {
+		return effect_size == 43 && effects.back()[38] == 1 ? static_cast<int>(effects.back()[42]) : -1;
+	};
+	{
+		Controller            controller;
+		PadTriggerEffectParam param {};
+		param.trigger_mask       = 1;
+		param.command[0].mode    = 1;
+		param.command[0].data[1] = 8;
+		Check(PadSetLightBar(1, &orange) == OK && PadSetTriggerEffect(1, &param) == OK && pad_colors[1] == Color {200, 100, 0} &&
+		          effect_size == 32,
+		      "without a setting the light or the trigger report changed");
+		PadLightChanged();
+		Check(effects.size() == 1, "the light was sent again without a change");
+		set(20);
+		PadLightChanged();
+		Check(pad_colors[1] == Color {40, 20, 0} && level() == 2 && LastEffect().enable_bits == 0x0c && LastEffect().left_trigger[0] == 0x21 &&
+		          LastEffect().right_trigger[0] == 5,
+		      "Dim did not reach the light at once, or it changed a trigger");
+		// Changed without a call: the same color again is right all the same.
+		set(50);
+		Check(PadSetLightBar(1, &orange) == OK && pad_colors[1] == Color {100, 50, 0} && level() == 1, "the same color again kept the old brightness");
+		Check(PadResetLightBar(1) == OK && pad_colors[1] == Color {0, 0, 32}, "the player's own color is not at the set brightness");
+		Check(PadSetLightBar(1, &orange) == OK && PadSetTriggerEffect(1, &param) == OK && level() == 1, "a trigger report lost the level");
+		set(-1);
+		PadLightChanged();
+		Check(pad_colors[1] == Color {200, 100, 0} && level() == 0, "back to Bright is not the title's color");
+		Check(PadSetTriggerEffect(1, &param) == OK && level() == 0, "a trigger report could take the way back to Bright from the queue");
+		set(20);
+		// Another pad of the kind has it from the start; at the end it is left bright.
+		Connect(2);
+		Check(level() == 2 && pad_colors[2] == Color {13, 0, 0}, "a second pad does not start at the set brightness");
+		Disconnect(1);
+	}
+	Check(effect_size == 43 && effects.back()[38] == 1 && effects.back()[42] == 0, "a pad was left dim");
+	{
+		Controller controller; // connects a pad that no title has given a color
+		Check(pad_colors[1] == Color {0, 0, 13} && effects.empty(), "a new pad does not show its player's color at the set brightness");
+		haptics.clear();
+	}
+	fake_type = SDL_GAMEPAD_TYPE_PS4;
+	Profiles::ResetForTests();
+	{
+		Controller controller; // another kind: no line
+		Check(PadSetLightBar(1, &orange) == OK && pad_colors[1] == Color {200, 100, 0}, "another kind of controller was dimmed");
+		effects.clear();
+		set(50);
+		PadLightChanged();
+		Check(pad_colors[1] == Color {100, 50, 0} && effects.empty(), "a light bar without a DualSense's level was not dimmed");
+	}
+	fake_type = SDL_GAMEPAD_TYPE_PS5;
+}
+
 void TestSplitTrackpads() {
 	Controller controller;
 	PadData    data {};
@@ -1233,6 +1436,19 @@ void TestLightBarStaysThePlayers() {
 	Check(PadJoin(1, 1) && pad_colors[1] != want, "player 2 joined with player 1's light bar");
 }
 
+// The same with a brightness in the profile: the title's color comes with it to the next pad.
+void TestDimmedLightStaysThePlayers() {
+	ProfileFolder folder("pad_players_light");
+	Controller    controller;
+	PadProfiles::SetStrengthPercent(1, PadProfiles::Strength::LightBrightness, 20);
+	const PadLightBarParam blue {0, 0, 255, 0};
+	Check(PadSetLightBar(1, &blue) == OK && pad_colors[1] == std::array<Uint8, 3> {0, 0, 51}, "light bar request failed");
+	Disconnect(1);
+	Connect(3);
+	Check(GetActiveControllerId() == 3 && pad_colors[3] == std::array<Uint8, 3> {0, 0, 51} && effect_size == 43 && effects.back()[42] == 2,
+	      "the next pad is not at the set brightness");
+}
+
 // The game's reset gives the player's own color back, also to the pad that comes while the player has none.
 void TestLightBarReset() {
 	Controller controller;
@@ -1402,6 +1618,7 @@ int main() {
 	TestFirstPadUsedIsPlayerOne();
 	TestSteamOrder();
 	TestLightBarStaysThePlayers();
+	TestDimmedLightStaysThePlayers();
 	TestLightBarReset();
 	TestLightBarResetKeepsFixedColor();
 	TestPlaceOfAPadThatIsOff();
@@ -1437,6 +1654,9 @@ int main() {
 	TestSplitTrackpads();
 	TestTrackpadClickFeedback();
 	TestPerGameStrengths();
+	TestShapingLines();
+	TestStickDeadZone();
+	TestLightBrightness();
 	TestGripsBusyStopsRumble();
 	TestPadPortsFollowTheActivePad();
 	TestMultiplayerRouting();

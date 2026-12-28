@@ -383,7 +383,13 @@ export interface PadProfile {
   values: Record<string, string>;
   mappings: number;
 }
-export const getControllers = callable<[], { profiles: PadProfile[]; game_running: boolean }>("get_controllers");
+export interface PadProfiles {
+  profiles: PadProfile[];
+  game_running: boolean;
+  // The Kyty in use has the light brightness, the stick dead zone and the triggers' start and end.
+  shaping: boolean;
+}
+export const getControllers = callable<[], PadProfiles>("get_controllers");
 export const setController = callable<[kind: string, key: string, value: string | null], Result>("set_controller");
 // A game's mappings by kind: its own lines, the every-game lines and the shipped ones (title-defaults) under them.
 export interface GamePad {
@@ -400,6 +406,8 @@ export interface GamePads {
   game_running: boolean;
   // The Kyty in use reads strengths per game.
   game_strengths: boolean;
+  // As in PadProfiles.
+  shaping: boolean;
 }
 export const getGameControllers = callable<[titleId: string], GamePads | null>(
   "get_game_controllers",
