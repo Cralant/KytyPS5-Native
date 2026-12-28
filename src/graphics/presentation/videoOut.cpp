@@ -894,10 +894,15 @@ static Vrr::Timing VrrTimingNow() {
 }
 
 // With VRR the flip rate counts time, not vblanks, which then come with the frames
-// (Vrr::FlipDue). A tenth of a millisecond of slack covers the clock reads between the vblank thread's
-// wait and this check.
+// (Vrr::FlipDue): in vblanks of the port's own rate, where `timing` has the fastest port's.
+static double VrrFlipDue(const VideoOutConfig& cfg, Vrr::Timing timing) {
+	timing.period = 1.0 / static_cast<double>(PortVblankHz(cfg));
+	return Vrr::FlipDue(cfg.vrr_flip_time, FlipRateOf(cfg), timing);
+}
+
+// A tenth of a millisecond of slack covers the clock reads between the vblank thread's wait and this check.
 static bool IsFlipDueLocked(const VideoOutConfig& cfg, double now, const Vrr::Timing& timing) {
-	return now + 1e-4 >= Vrr::FlipDue(cfg.vrr_flip_time, FlipRateOf(cfg), timing);
+	return now + 1e-4 >= VrrFlipDue(cfg, timing);
 }
 
 static bool IsValidBufferIndex(int index) {
@@ -2635,7 +2640,7 @@ double FlipQueue::VrrShowableAt(const Vrr::Timing& timing, uint64_t& serial, boo
 	for (auto* cfg: cfgs) {
 		if (cfg != nullptr) {
 			Common::LockGuard lock(cfg->mutex);
-			due = std::min(due, Vrr::FlipDue(cfg->vrr_flip_time, FlipRateOf(*cfg), timing));
+			due = std::min(due, VrrFlipDue(*cfg, timing));
 		}
 	}
 	return due;

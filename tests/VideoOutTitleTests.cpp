@@ -836,6 +836,23 @@ void HeadsetPort() {
 	}
 	Config::g_vr = false;
 }
+
+// With VRR a port's flips are due by its own vblank rate, not by the fastest port's.
+void PortsOfTwoRates() {
+	g_case = "ports of two rates";
+	World w {.display_hz = 120};
+	g = &w;
+	VideoOutConfig fast, slow;
+	const auto     due = [](const VideoOutConfig& port, double ms) { return IsFlipDueLocked(port, ms / 1000.0, VrrTimingNow()); };
+	CHECK(!due(slow, 16.4) && due(slow, 16.7));
+	SetOutputModeLocked(fast, VIDEO_OUT_OUTPUT_MODE_DEFAULT + 1);
+	CHECK(!due(fast, 8.1) && due(fast, 8.4));
+	CHECK(!due(slow, 16.4) && due(slow, 16.7));
+	slow.title_flip_rate = 1;
+	CHECK(!due(slow, 33.1) && due(slow, 33.4));
+	SetOutputModeLocked(fast, VIDEO_OUT_OUTPUT_MODE_DEFAULT);
+	g = nullptr;
+}
 } // namespace
 
 int main() {
@@ -938,6 +955,7 @@ int main() {
 	Stamps();
 	FlipMaster();
 	HeadsetPort();
+	PortsOfTwoRates();
 	std::puts("VideoOutTitleTests: ok");
 	return 0;
 }
