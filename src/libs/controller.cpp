@@ -773,9 +773,6 @@ void GameController::SetDevices(int active_id, bool carry_output) {
 	if (active_id != HOST_INPUT_CONTROLLER_ID && active_id != -1) {
 		if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(active_id));
 		    pad != nullptr) {
-			if (const auto& color = Config::GetControllerColor()) {
-				SetHostPadLED(pad, *color, PadLightPercent(active_id));
-			}
 			for (auto sensor: {SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO}) {
 				if (SDL_GamepadHasSensor(pad, sensor) &&
 				    !SDL_SetGamepadSensorEnabled(pad, sensor, true)) {
@@ -815,22 +812,27 @@ void GameController::SetDevices(int active_id, bool carry_output) {
 
 	// The game set these for its player, not for a pad, and may never set them again.
 	if (carry_output) {
-		auto* pad = active_id != -1 && active_id != HOST_INPUT_CONTROLLER_ID
-		                ? SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(active_id))
-		                : nullptr;
 		m_last_lightbar  = lightbar;
 		m_lightbar_valid = lightbar_valid;
 		m_trigger_effect = trigger_effect;
-		if (pad == nullptr) {
-			return;
-		}
-		if (lightbar_valid) {
-			SetHostPadLED(pad, lightbar, PadLightPercent(active_id));
+	}
+	auto* pad = active_id != -1 && active_id != HOST_INPUT_CONTROLLER_ID
+	                ? SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(active_id))
+	                : nullptr;
+	if (pad == nullptr) {
+		return;
+	}
+	if (PadLightPercent(active_id) != m_light_percent) {
+		UpdateLight(); // the color and the trigger effects in one go
+	} else {
+		if (const auto& color = Config::GetControllerColor(); m_lightbar_valid || color) {
+			SetHostPadLED(pad, m_lightbar_valid ? m_last_lightbar : *color, m_light_percent);
 		}
 		if (m_trigger_effect.trigger_mask != 0) {
 			(void)SendTriggerEffect(m_trigger_effect);
 		}
-		UpdateLight(); // (before the vibration: a DualSense report without motor bits can end a rumble)
+	}
+	if (carry_output) { // (last: a DualSense report without motor bits can end a rumble)
 		m_vibration         = vibration;
 		m_vibration_until   = vibration_until;
 		m_vibration_nonzero = vibration_on;
@@ -838,7 +840,6 @@ void GameController::SetDevices(int active_id, bool carry_output) {
 			ApplyVibration();
 		}
 	}
-	UpdateLight();
 }
 
 void GameController::ForgetOutput() {

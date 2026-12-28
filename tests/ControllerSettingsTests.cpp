@@ -37,6 +37,7 @@ std::array<std::array<Uint16, 2>, 6> pad_ids {}; // vendor, product
 bool                                grip_supported = false;
 } // namespace
 
+int lights_sent = 0; // calls of SetGamepadLED
 namespace Fake {
 Uint64 GetTicks() {
 	return now;
@@ -69,6 +70,7 @@ bool SendGamepadEffect(SDL_Gamepad*, const void* data, int size) {
 }
 bool SetGamepadLED(SDL_Gamepad* pad, Uint8 r, Uint8 g, Uint8 b) {
 	pad_colors[reinterpret_cast<uintptr_t>(pad)] = {r, g, b};
+	lights_sent++;
 	return true;
 }
 bool GamepadHasSensor(SDL_Gamepad*, SDL_SensorType) {
@@ -1262,7 +1264,10 @@ void TestLightBrightness() {
 		Check(PadSetTriggerEffect(1, &param) == OK && level() == 0, "a trigger report could take the way back to Bright from the queue");
 		set(20);
 		// Another pad of the kind has it from the start; at the end it is left bright.
+		lights_sent = 0;
+		effects.clear();
 		Connect(2);
+		Check(lights_sent == 1 && effects.size() == 1, "a dimmed pad's light was not sent once to a new player");
 		Check(level() == 2 && pad_colors[2] == Color {13, 0, 0}, "a second pad does not start at the set brightness");
 		Disconnect(1);
 	}
@@ -1553,10 +1558,29 @@ void TestDimmedLightStaysThePlayers() {
 	PadProfiles::SetStrengthPercent(1, PadProfiles::Strength::LightBrightness, 20);
 	const PadLightBarParam blue {0, 0, 255, 0};
 	Check(PadSetLightBar(1, &blue) == OK && pad_colors[1] == std::array<Uint8, 3> {0, 0, 51}, "light bar request failed");
+	PadTriggerEffectParam param {};
+	param.trigger_mask       = 1;
+	param.command[0].mode    = 1;
+	param.command[0].data[1] = 8;
+	Check(PadSetTriggerEffect(1, &param) == OK, "trigger request failed");
 	Disconnect(1);
+	lights_sent = 0;
+	effects.clear();
 	Connect(3);
 	Check(GetActiveControllerId() == 3 && pad_colors[3] == std::array<Uint8, 3> {0, 0, 51} && effect_size == 43 && effects.back()[42] == 2,
 	      "the next pad is not at the set brightness");
+	Check(lights_sent == 1 && effects.size() == 1 && LastEffect().left_trigger[0] == 0x21, "a dimmed pad that takes a player over got its light twice, or lost the trigger effect");
+	// Bright: once as well, also with a color fixed in the settings.
+	PadProfiles::SetStrengthPercent(3, PadProfiles::Strength::LightBrightness, -1);
+	Disconnect(3);
+	Config::ConfigOptions options;
+	options.controller_color = Config::ControllerColor {30, 40, 50};
+	Config::Load(options);
+	lights_sent = 0;
+	effects.clear();
+	Connect(4);
+	Check(lights_sent == 1 && effects.size() == 1 && pad_colors[4] == std::array<Uint8, 3> {0, 0, 255}, "a bright pad that takes a player over did not get its light once");
+	Config::Load({});
 }
 
 // The game's reset gives the player's own color back, also to the pad that comes while the player has none.
