@@ -24,7 +24,7 @@ const char* Passes::Create(const Model& model) {
 	if (!MakeLayouts()) return "pipeline layouts";
 	if (!MakePipelines(model)) return "pipelines";
 	vk::DescriptorPoolCreateInfo          info {};
-	std::array<vk::DescriptorPoolSize, 3> sizes {{{vk::DescriptorType::eCombinedImageSampler, kRing * 7},
+	std::array<vk::DescriptorPoolSize, 3> sizes {{{vk::DescriptorType::eCombinedImageSampler, kRing * 8},
 	                                              {vk::DescriptorType::eStorageImage, kRing * 5},
 	                                              {vk::DescriptorType::eStorageBuffer, kRing * 8}}};
 	info.maxSets       = kRing * static_cast<uint32_t>(Pass::Count);
@@ -43,7 +43,7 @@ bool Passes::MakeLayouts() {
 	ok &= MakeLayout(Pass::Flow, {kBuffer, kBuffer}, sizeof(FlowConstants));
 	ok &= MakeLayout(Pass::Fill, {kImage, kSampled, kSampled, kBuffer}, 20);
 	ok &= MakeLayout(Pass::Transport, {kImage, kBuffer, kSampled, kSampled, kBuffer, kBuffer, kBuffer}, 36);
-	ok &= MakeLayout(Pass::Hudless, {kBuffer, kImage}, 20);
+	ok &= MakeLayout(Pass::Hudless, {kBuffer, kImage, kSampled}, 28);
 	ok &= MakeLayout(Pass::Paste, {kImage, kSampled, kSampled}, 16);
 	return ok;
 }
