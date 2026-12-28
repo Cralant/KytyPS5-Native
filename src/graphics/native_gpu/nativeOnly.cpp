@@ -37,7 +37,7 @@ void EndNativeStart(const std::string& why) {
 	const std::string& node = RenderNode();
 	const int          err  = ::access(node.c_str(), R_OK | W_OK) == 0 ? 0 : errno;
 	EndWithReason(kExitNativeStart, "Native GPU mode could not start", err != 0 ? "no access to " + node + ": " + std::strerror(err) : why,
-	              err == EACCES ? "Add your user to the group that owns it (usually render), then log in again."
+	              err == EACCES ? "Add your user to the render group, then log in again."
 	                            : "The log has the details.");
 }
 

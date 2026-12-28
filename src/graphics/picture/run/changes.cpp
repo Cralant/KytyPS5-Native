@@ -88,10 +88,6 @@ void Changes::ApplyNow(const Control::Change& asked) {
 		upscaler_.BeginHistory(); // the other network starts its own history
 	}
 	stop_old();
-	// (live: the next frame's) A sharpness other than the one in use is the former menu's FSR 3.1 row (KYTY_MENU_LEGACY).
-	if (asked.sharpness) {
-		emulator_.set_sharpen_step(in.sharpness >= 0 && in.sharpness <= 10 ? in.sharpness : -1, false);
-	}
 	choices_.PassSharpenOn();
 	LogJson("{\"event\":\"settings\",\"upscaler\":\"%s\",\"preset\":\"%s\",\"level\":%d,\"output_h\":%d,\"sharpness\":%d}",
 	        UpscalerName(in.upscaler), PresetName(in.preset), to.next.level, to.next.output_h, choices_.Now().sharpness);

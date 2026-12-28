@@ -33,7 +33,8 @@ T=$T C=$C S=$S
 EMU
 	cat >> "$T/bin/kyty_emulator" <<'EMU'
 if [ "${1:-}" = --play-video ]; then echo "video $(basename "$2")" >> "$T/calls"; exit 0; fi
-if [ "${1:-}" = --progress-screen ]; then echo "notice $(sed -n 's/^text=//p' "$2")" >> "$T/calls"; exit 0; fi
+if [ "${1:-}" = --progress-screen ]; then echo "notice $(sed -n 's/^text=//p' "$2")" >> "$T/calls"; cp "$2" "$T/notice-shown"; sed -n 's/^log=/log /p; s/^note=/why /p' "$2" >> "$T/calls"
+	n=$(grep -c '^notice ' "$T/calls"); exit "$(sed -n "${n}p" "$T/answers" 2>/dev/null || echo 0)"; fi
 [ "${1:-}" = --zar-cat ] && exit 1
 n=$(grep -c '^run ' "$T/calls")
 status=$(sed -n "$((n + 1))p" "$T/plan")
@@ -44,7 +45,9 @@ echo "run $((n + 1)) status=${status:-0} code=${KYTY_RESTART_EXIT_CODE:-} foo=${
 # Choices for the next start, as the menu's (next start) rows and an edit of the env file make them.
 echo "KYTY_UPSCALE_PRESET=balanced$((n + 1))" > "$C/menu/TEST00001"
 { echo "FOO=after$((n + 1))"; cat "$T/extra-env" 2> /dev/null; } > "$C/env/TEST00001"
+[ -f "$T/prints" ] && cat "$T/prints"
 [ -f "$T/notice" ] && [ "${status:-0}" = 72 ] && printf 'title=t\nstate=ended\ntext=%s\nnote=n\n' "$(cat "$T/notice")" > "$KYTY_END_NOTICE"
+[ -f "$T/leaves" ] && touch "$KYTY_EXIT_MARKER" && sleep 0.5
 [ -f "$T/sleep" ] && sleep "$(cat "$T/sleep")"
 exit "${status:-0}"
 EMU
@@ -83,7 +86,7 @@ check "menu file read anew (next start choice applied)" '[ "$(field 1 preset)" =
 check "lock held during both starts" '[ "$(field 1 lock)" = held ] && [ "$(field 2 lock)" = held ]'
 check "restart counted" '[ -z "$(field 1 restarts)" ] && [ -n "$(field 2 restarts)" ]'
 check "boot video once, not on the restart" '[ "$(grep -c "^video boot.webm" "$T/calls")" = 1 ]'
-check "log: restart line" 'grep -q "restart from the Home menu (exit 75): starting the game again (1 in the last 60 s)" "$L"'
+check "log: restart line" 'grep -q "restart from the Home menu or the end screen (status 75): starting the game again (1 in the last 60 s)" "$L"'
 check "log: exit=75 then exit=0" '[ "$(grep -o "^== exit=[0-9]*" "$L" | tr "\n" " ")" = "== exit=75 == exit=0 " ]'
 check "two start lines in the log" '[ "$(grep -c "^== .* $T/game$" "$L")" = 2 ]'
 check "lock free after the session" 'flock -n "$S/.running" true'
@@ -92,9 +95,15 @@ rm -rf "$T"
 echo "== Exit game (0), a crash (139), a fatal error (65): no restart"
 for status in 0 139 65; do
 	setup "$status" 0
+	[ "$status" = 65 ] && printf -- '--- Error ---\nsomething is wrong in /a/b/file.cpp:12\n' > "$T/prints" # (Kyty's own asserts: no line break)
 	start
 	finish
 	check "status $status: one start" '[ "$(runs)" = 1 ]'
+	case $status in 0) want= ;; 139) want='It crashed (SIGSEGV)' ;; 65) want='Kyty stopped: something is wrong' ;; esac
+	check "status $status: the reason on screen: ${want:-none}" '[ "$(sed -n "s/^notice //p" "$T/calls")" = "$want" ]'
+	check "status $status: log: not Kyty's own end" '[ -z "$want" ] || { grep -qF "ended unexpectedly: $want" "$L" && ! grep -q "ended by Kyty" "$L"; }'
+	check "status $status: the reason names the game and its log" '[ -z "$want" ] || { grep -qxF "log Log: $L" "$T/calls" && grep -qx "game_id=TEST00001" "$T/notice-shown" && grep -qx "game_version=01.000.000" "$T/notice-shown"; }'
+	check "status $status: the lock is free once the script has ended" 'flock -n "$S/.running" true'
 	check "status $status: no restart line" '! grep -q "restart from the Home menu\|restart not done\|restart failed" "$L"'
 	rm -rf "$T"
 done
@@ -113,6 +122,115 @@ setup 0
 start
 finish
 check "Exit game: no notice" '! grep -q "^notice" "$T/calls"'
+rm -rf "$T"
+
+echo "== no reason on screen: a hung GPU (70), a stop (143), a crash after the player left from the menu"
+for status in 70 143 139; do
+	setup "$status" 0
+	[ "$status" = 139 ] && touch "$T/leaves"
+	start
+	finish
+	check "status $status: no notice" '! grep -q "^notice" "$T/calls"'
+	check "status $status: one start" '[ "$(runs)" = 1 ]'
+	rm -rf "$T"
+done
+echo "== ended from outside (137) and an odd status (3): the reason on screen"
+for status in 137 3; do
+	setup "$status" 0
+	start
+	finish
+	check "status $status: a notice" '[ "$(grep -c "^notice " "$T/calls")" = 1 ]'
+	rm -rf "$T"
+done
+echo "== a game that never started (1): it is there, it is gone; a home the data lie in; logging off"
+setup 1 0
+printf 'Archive does not contain eboot.bin: /run/media/x/A Name T7/g.zar\nRelease, clang, ver = 1, git = 2, date = 3\nkyty_emulator --game <dir|elf|zar> [options]\n' > "$T/prints"
+start
+finish
+check "status 1, refused: why" 'grep -qx "notice Archive does not contain eboot.bin: .../g.zar" "$T/calls" && grep -q "^title=The game did not start" "$T/notice-shown" && grep -qx "report=Refused: Archive does not contain eboot.bin: .../g.zar" "$T/notice-shown" && grep -q "^why Its files look incomplete" "$T/calls"'
+rm -rf "$T"
+setup 65 0
+printf -- "--- Error ---\nCan't open /a/b c/eboot.bin\n in /a/elf.cpp:539\n" > "$T/prints"
+start
+finish
+check "a game without its program: did not start" 'grep -qx "notice Can.t open .../eboot.bin" "$T/calls" && grep -q "^title=The game did not start" "$T/notice-shown" && grep -q "^why Its files look incomplete" "$T/calls" && grep -q "^report=Error: Can.t open .../eboot.bin in elf.cpp:539" "$T/notice-shown"'
+rm -rf "$T"
+setup 65 0
+printf -- '--- Error ---\nGuest abort()\n in /a/libC.cpp:361\n' > "$T/prints"
+sed -i '1i Guest abort: called from 0x00000009033a78f9 (eboot.bin+0x33a78f9), thread 45' "$T/prints"
+start
+finish
+check "the game's own abort: not Kyty's" 'grep -qx "notice The game stopped itself at eboot+0x33a78f9" "$T/calls"'
+rm -rf "$T"
+setup 1 0
+echo "a game that ran" > "$T/prints"
+start
+finish
+check "status 1 of a game that ran" 'grep -qx "notice It ended with the error status 1" "$T/calls" && grep -q "^title=Your game" "$T/notice-shown"'
+rm -rf "$T"
+setup 1 0
+rm -rf "$T/game"
+start KYTYPS5_TITLE=TEST00001
+finish
+check "the game is gone: says so" 'grep -q "^why Is its drive connected" "$T/calls" && grep -qx "again=Try again" "$T/notice-shown" && grep -qx "face=missing" "$T/notice-shown" '
+rm -rf "$T"
+setup 139 0
+start XDG_DATA_HOME="$T/home/.local/share"
+finish
+check "a log under the home is shown with ~" 'grep -qx "log Log: ~/.local/share/KytyPS5-Native/logs/TEST00001.log" "$T/calls"'
+rm -rf "$T"
+setup 139 0
+echo "KYTYPS5_LOG=0" >> "$C/env/TEST00001"
+start
+finish
+check "logging off: says so instead" 'grep -q "^log Logging is off" "$T/calls"'
+rm -rf "$T"
+
+echo "== the end screen: Cross starts the game again, the same crash twice, the report"
+setup 65 65 0
+printf 'home=%s\nguest frames (rbp chain, 2):\n  [ 0] 000000090052ba64 eboot+0x52ba64\n  [ 1] 00000009001d4b83 eboot+0x1d4b83\n--- Error ---\nUnhandled host exception: type=1 code=11 pc=0x000000090052e709 (eboot+0x52e709) access=1 address=0x0\n in /a/runtimeLinker.cpp:1364\n' "$T/home" > "$T/prints"
+printf '10\n10\n' > "$T/answers"
+printf 'KYTY_USER_NAME=Somebody\nKYTY_PATH=%s/x\nKYTY_DRIVE=/run/media/some_body/Some Body T7/y\nKYTY_ONE=1\nKYTYPS5_PIN=KYTY_ONE\n' "$T/home" > "$T/extra-env"
+cat "$T/extra-env" >> "$C/env/TEST00001"
+printf '{"titleId": "TEST00001", "contentVersion": "01.000.000", "localizedParameters": {"defaultLanguage": "en-US", "en-US": {"titleName": "A Test: The Game"}}}\n' > "$T/game/sce_sys/param.json"
+start USER=somebody
+finish
+check "Cross: started again twice" '[ "$(runs)" = 3 ] && [ "$(field 3 script)" = "$PID" ]'
+check "the place of the crash" '[ "$(grep -c "^notice It crashed at eboot+0x52e709 (SIGSEGV)$" "$T/calls")" = 2 ]'
+check "the second time it asks for the report" '[ "$(grep "^why " "$T/calls" | sed -n 1p | grep -c "^why Anything you hadn")" = 1 ] && [ "$(grep "^why " "$T/calls" | sed -n 2p | grep -c "^why Same as last time")" = 1 ]'
+check "the game's name" 'grep -qx "game=A Test: The Game" "$T/notice-shown" && grep -q "^report=A Test: The Game, TEST00001, 01.000.000$" "$T/notice-shown"'
+check "where from, and the switches" 'grep -q "^report=Called from: 0x52ba64 0x1d4b83$" "$T/notice-shown" && grep -qx "flag=ONE=1" "$T/notice-shown" && grep -qx "flag=PATH=~/x" "$T/notice-shown" && grep -qx "flag=DRIVE=.../y" "$T/notice-shown"'
+check "no user name, no folder or drive" '! grep -qi "somebody\|some.body\|media" "$T/notice-shown" && ! grep -qF "$T/home" "$T/notice-shown"'
+check "the log has the report too" 'grep -q "^   Flags (without KYTY_): .*ONE=1" "$L"'
+rm -rf "$T"
+
+echo "== Cross is never refused; a clean end between two crashes; Kyty's own reason in the report"
+setup 1 1 1 1 1 0
+printf '10\n10\n10\n10\n10\n' > "$T/answers"
+start
+finish
+check "Cross five times: six starts" '[ "$(runs)" = 6 ] && ! grep -q "restart not done" "$L"'
+rm -rf "$T"
+setup 65 0 65
+printf -- '--- Error ---\nsomething is wrong in /a/b/file.cpp:12\n' > "$T/prints"
+start; finish; start; finish; start; finish
+check "a clean end in between: not the same as last time" '[ "$(runs)" = 3 ] && ! grep -q "^why Same as last time" "$T/calls"'
+rm -rf "$T"
+setup 72 0
+echo "no access to /dev/dri/renderD128: Permission denied" > "$T/notice"
+start; finish
+check "Kyty's reason is in the report" 'grep -qx "report=Reason: no access to .../renderD128: Permission denied" "$T/notice-shown"'
+rm -rf "$T"
+
+echo "== Cross on the end screen with Steam unloaded: a restart, not a first start"
+setup 139 0
+touch "$C/boot.webm"
+echo 10 > "$T/answers"
+start KYTYPS5_DETACHED=1
+finish
+check "started again, script status 0" '[ "$(runs)" = 2 ] && [ "$RC" = 0 ]'
+check "Steam unloaded and Decky plugins turned off once" '[ "$(grep -c "stop.*steam-launcher.service" "$T/stubs")" = 1 ] && [ "$(grep -c "^decky disable" "$T/stubs")" = 1 ]'
+check "boot video once" '[ "$(grep -c "^video boot.webm" "$T/calls")" = 1 ]'
 rm -rf "$T"
 
 echo "== loop guard: 4 restarts in a row"

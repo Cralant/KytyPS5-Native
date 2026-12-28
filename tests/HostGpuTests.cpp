@@ -4905,69 +4905,21 @@ void CheckDeviceCreation() {
       return extension == properties.extensionName.data();
     });
   };
-  const auto features = graphics.physical_device.getFeatures2<
-      vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceMaintenance8FeaturesKHR,
-      vk::PhysicalDeviceProvokingVertexFeaturesEXT,
-      vk::PhysicalDeviceConditionalRenderingFeaturesEXT,
-      vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT,
-      vk::PhysicalDeviceShaderClockFeaturesKHR, vk::PhysicalDeviceMeshShaderFeaturesEXT,
-      vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT,
-      vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT>();
-  const auto &mesh = features.get<vk::PhysicalDeviceMeshShaderFeaturesEXT>();
-  const bool feedback =
-      has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
-      has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
-  const auto properties = graphics.physical_device.getProperties2<
-      vk::PhysicalDeviceProperties2, vk::PhysicalDevicePushDescriptorProperties,
-      vk::PhysicalDeviceMeshShaderPropertiesEXT>();
+  const auto properties = graphics.physical_device.getProperties2();
   const auto command = [&](const char *function) {
     return graphics.device.getProcAddr(function) != nullptr;
   };
-  const auto matches = [&](bool enabled, const char *extension, vk::Bool32 feature) {
-    return enabled == (has(extension) && feature);
-  };
   Require(name, "extensions",
-          command("vkCmdBeginConditionalRenderingEXT") ==
-                  has(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME) &&
-              command("vkCmdDrawMeshTasksEXT") == has(VK_EXT_MESH_SHADER_EXTENSION_NAME) &&
-              command("vkCmdSetAttachmentFeedbackLoopEnableEXT") == feedback &&
-              graphics.memory_budget_ext_enabled == has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME),
-          "an optional extension the GPU has was not enabled");
-  Require(name, "features",
-          matches(graphics.maintenance8_enabled, VK_KHR_MAINTENANCE_8_EXTENSION_NAME,
-                  features.get<vk::PhysicalDeviceMaintenance8FeaturesKHR>().maintenance8) &&
-              matches(graphics.provoking_vertex_last_enabled, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,
-                      features.get<vk::PhysicalDeviceProvokingVertexFeaturesEXT>()
-                          .provokingVertexLast) &&
-              matches(graphics.conditional_rendering_enabled,
-                      VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
-                      features.get<vk::PhysicalDeviceConditionalRenderingFeaturesEXT>()
-                          .conditionalRendering) &&
-              matches(graphics.shader_image_int64_atomics_enabled,
-                      VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME,
-                      features.get<vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT>()
-                          .shaderImageInt64Atomics) &&
-              matches(graphics.device_clock_period_ps != 0u, VK_KHR_SHADER_CLOCK_EXTENSION_NAME,
-                      features.get<vk::PhysicalDeviceShaderClockFeaturesKHR>().shaderDeviceClock) &&
-              matches(graphics.mesh_shader_enabled, VK_EXT_MESH_SHADER_EXTENSION_NAME,
-                      mesh.meshShader && mesh.taskShader) &&
-              graphics.attachment_feedback_loop_enabled ==
-                  (feedback &&
-                   features.get<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>()
-                       .attachmentFeedbackLoopLayout &&
-                   features.get<vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT>()
-                       .attachmentFeedbackLoopDynamicState),
-          "an enabled feature disagrees with the GPU");
+          graphics.memory_budget_ext_enabled == has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) &&
+              command("vkCmdPushDescriptorSetKHR"),
+          "an extension the GPU has was not enabled");
+  // What only the game's own drawing needed: not asked for, so a driver without it is no reason to refuse.
+  Require(name, "no drawing extensions",
+          !command("vkCmdBeginConditionalRenderingEXT") && !command("vkCmdDrawMeshTasksEXT") &&
+              !command("vkCmdSetAttachmentFeedbackLoopEnableEXT") && !command("vkCmdSetDepthClipEnableEXT"),
+          "an extension nothing uses was enabled");
   Require(name, "limits",
-          graphics.max_push_descriptors ==
-                  properties.get<vk::PhysicalDevicePushDescriptorProperties>().maxPushDescriptors &&
-              graphics.physical_device_properties.deviceID ==
-                  properties.get<vk::PhysicalDeviceProperties2>().properties.deviceID &&
-              graphics.mesh_shader_properties.maxMeshOutputVertices ==
-                  (graphics.mesh_shader_enabled
-                       ? properties.get<vk::PhysicalDeviceMeshShaderPropertiesEXT>()
-                             .maxMeshOutputVertices
-                       : 0u),
+          graphics.physical_device_properties.deviceID == properties.properties.deviceID,
           "device properties were not recorded");
   std::printf("[host]    %-32s ok\n", name);
 }
@@ -5245,9 +5197,11 @@ void CheckFlipRate() {
 
   // At rate 1 a frame submitted after its slot flips at the next vblank, 3
   // vblanks after the last flip, and the frame after it waits 2 vblanks again.
-  // The first present of the port is slow, so the timed flips follow a warm-up
-  // and one idle vblank that settles its lateness count.
+  // The first two presents of the port can be slow (each builds pipelines when
+  // no blank frame came before the port was opened), so the timed flips follow
+  // two warm-ups and one idle vblank that settles their lateness count.
   Common::DebugCounters::SetEnabled(true);
+  flip();
   flip();
   std::this_thread::sleep_for(period);
   const auto late_vblanks = Common::DebugCounters::Get(Counter::LateVblanks);

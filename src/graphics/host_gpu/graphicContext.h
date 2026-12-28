@@ -32,25 +32,6 @@ struct GraphicContext {
 	bool                               external_semaphore_fd_enabled         = false; // KYTY_FRAMEGEN=mako, KYTY_FLIP_AHEAD_FENCE
 	// VK_EXT_image_drm_format_modifier, enabled only with KYTY_PRESENT_TILED_IMPORT=1 (swapchain.cpp)
 	bool                               drm_modifier_import_enabled           = false;
-	bool                               compute_subgroup_size_control_enabled = false;
-	bool                               shader_image_int64_atomics_enabled    = false;
-	bool                               attachment_feedback_loop_enabled      = false;
-	bool                               provoking_vertex_last_enabled         = false;
-	bool                               maintenance8_enabled                  = false;
-	bool                               robust_buffer_access_enabled          = false;
-	bool                               r8_srgb_views                         = false;
-	bool                               r8g8_srgb_views                       = false;
-	bool                               r4g4b4a4_render_targets               = false;
-	bool                               conditional_rendering_enabled         = false;
-	bool                               sampler_filter_minmax_enabled         = false;
-	bool                               supports_block_texel_view              = false;
-	bool                                      mesh_shader_enabled                   = false;
-	vk::PhysicalDeviceMeshShaderPropertiesEXT mesh_shader_properties                = {};
-	uint32_t                           subgroup_size                         = 0;
-	uint32_t                           min_subgroup_size                     = 0;
-	uint32_t                           max_subgroup_size                     = 0;
-	uint32_t                           max_push_descriptors                  = 0;
-	uint32_t                           device_clock_period_ps                = 0;
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
@@ -66,14 +47,6 @@ struct GraphicContext {
 			physical_device.getFormatProperties(format, &it->second);
 		}
 		return it->second;
-	}
-
-	// Sampled views of format filter linearly, as guest samplers may.
-	[[nodiscard]] bool SamplesFiltered(vk::Format format) const {
-		constexpr vk::FormatFeatureFlags features =
-		    vk::FormatFeatureFlagBits::eSampledImage |
-		    vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
-		return (GetFormatProperties(format).optimalTilingFeatures & features) == features;
 	}
 
 	[[nodiscard]] vk::Result GetImageFormatProperties(vk::Format format, vk::ImageType type,
@@ -94,10 +67,6 @@ struct GraphicContext {
 			*properties = it->second.second;
 		}
 		return it->second.first;
-	}
-
-	[[nodiscard]] bool SupportsComputeWave64() const noexcept {
-		return subgroup_size == 64u || compute_subgroup_size_control_enabled;
 	}
 
 	[[nodiscard]] vk::DeviceSize StorageMinAlignment() const {
