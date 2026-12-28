@@ -10,6 +10,7 @@
 # APPIMAGE_RUNTIME name local copies. UPDATE_INFO (optional) is embedded for AppImageUpdate / Gear Lever.
 # HLX_EXTRAS (optional) is the output of packaging/appimage/hlx-extras.sh: the HLX helper, the HelixSR release and
 # the PS Patch System files, as the kytyps5-native-git package ships them.
+# libpyrowave-shared.so.1 (KytyLink, docs/VR.md) is taken along when the install tree has it; without it Decky greys KytyLink.
 set -euo pipefail
 [ $# -eq 4 ] || { sed -n '2,10p' "$0"; exit 2; }
 install_dir=$(readlink -f "$1") version=$2 sync=$(readlink -f "$3") out=$(readlink -f "$4")
@@ -45,6 +46,7 @@ rm -f "$app/program/kyty-lodhw" "$app/program/install-helper.sh" "$app/program/k
 for f in kyty_launcher kyty_emulator kytyps5-run.sh kyl4conv; do
 	test -x "$app/program/$f" || { echo "missing $f in $install_dir" >&2; exit 1; }
 done
+[ -e "$app/program/libpyrowave-shared.so.1" ] || echo "without KytyLink: no libpyrowave-shared.so.1 in $install_dir"
 # kytyps5-run.sh looks for these next to itself: per-game defaults and tested upscaler profiles. The emulator reads
 # the controller defaults in title-defaults next to itself (libs/padProfiles.h).
 cp -r "$src/beta/title-defaults" "$src/beta/title-profiles" "$src/beta/astro-templates" "$app/program/"

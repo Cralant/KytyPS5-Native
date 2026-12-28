@@ -1240,6 +1240,14 @@ if(LINUX AND NOT KYTY_KEEP_SYMBOLS)
 endif()
 
 install(TARGETS kyty_emulator DESTINATION .)
+# KytyLink's codec, which this build does not make (docs/VR.md): taken along when it lies beside the emulator, as one file whatever the
+# name is a link to. The licence goes with every build, for the header is compiled in.
+install(CODE "
+	file(REAL_PATH \"$<TARGET_FILE_DIR:kyty_emulator>/libpyrowave-shared.so.1\" codec)
+	if(EXISTS \"\${codec}\")
+		file(INSTALL \"\${codec}\" DESTINATION \"\${CMAKE_INSTALL_PREFIX}\" RENAME libpyrowave-shared.so.1)
+	endif()")
+install(FILES "${KYTY_THIRD_PARTY_DIR}/pyrowave/LICENSE" DESTINATION licenses/pyrowave)
 if(KYTY_BUILD_LAUNCHER)
 	add_subdirectory("${KYTY_SOURCE_DIR}/launcher" "${CMAKE_CURRENT_BINARY_DIR}/launcher")
 

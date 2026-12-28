@@ -15,7 +15,7 @@ TID = "PPSA00001"
 
 
 class Vr(unittest.TestCase):
-    NAMES = ("_ids", "CONFIG_DIR", "VR_DIR", "KYTYLINK", "PAD_DIR", "ENV_DIR", "ENV_DEFAULT", "SETTINGS", "_emulator", "_games", "_executable_pieces")
+    NAMES = ("_ids", "CONFIG_DIR", "VR_DIR", "KYTYLINK", "PAD_DIR", "ENV_DIR", "ENV_DEFAULT", "SETTINGS", "_emulator", "_games", "_executable_pieces", "_kyty")
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(dir=TMP)
@@ -193,6 +193,36 @@ class Vr(unittest.TestCase):
         self.call(self.plugin.set_kytylink(True))
         g = self.call(self.plugin.get_game(TID))
         self.assertEqual((g["vr"], g["vr_title"], g["vr_link"]), ("automatic", True, True))
+
+    def test_the_codec_is_looked_for_where_kyty_looks(self):
+        program, copy, system = (os.path.join(self.dir, d) for d in ("program", "copy", "system"))
+        for d in (program, copy, system):
+            os.makedirs(d)
+        main._kyty = lambda: {"emulator": os.path.join(program, "kyty_emulator"), "dir": copy}
+        saved = main.shutil.which
+        ldconfig = os.path.join(system, "ldconfig")
+        try:
+            main.shutil.which = lambda *a, **k: None
+            self.assertIs(main._kytylink_library(), False)
+            for d in (program, copy):
+                path = os.path.join(d, main.KYTYLINK_LIBRARY)
+                with open(path, "w"):
+                    self.assertIs(main._kytylink_library(), True, d)
+                os.remove(path)
+            os.symlink("nowhere", os.path.join(program, main.KYTYLINK_LIBRARY))
+            self.assertIs(main._kytylink_library(), False)
+            main.shutil.which = lambda *a, **k: ldconfig
+            for name, there in ((main.KYTYLINK_LIBRARY, True), (main.KYTYLINK_LIBRARY + "0", False), ("libpyrowave-shared.so", False)):
+                with open(ldconfig, "w") as f:
+                    f.write("#!/bin/sh\necho '1 libs found in cache'\necho '\t%s (libc6,x86-64) => /usr/lib/%s'\n" % (name, name))
+                os.chmod(ldconfig, 0o755)
+                self.assertIs(main._kytylink_library(), there, name)
+        finally:
+            main.shutil.which = saved
+
+    def test_the_codec_has_the_emulators_name(self):
+        with open(os.path.join(HERE, "..", "..", "src", "graphics", "presentation", "headsetLinkHost.cpp"), encoding="utf-8") as f:
+            self.assertIn('LIBRARY = "%s"' % main.KYTYLINK_LIBRARY, f.read())
 
     def test_a_link_of_the_env_file_counts_without_kytylink(self):
         os.makedirs(main.ENV_DIR)

@@ -50,9 +50,16 @@ function Content() {
       <PanelSectionRow>
         <ToggleField
           label="KytyLink"
-          description={state.kytylink_supported ? "For Kyty's headset app" : "Needs a newer Kyty"}
+          description={
+            !state.kytylink_supported
+              ? "Needs a newer Kyty"
+              : state.kytylink_library
+                ? "For Kyty's headset app"
+                : "libpyrowave-shared.so.1 is missing"
+          }
           checked={state.kytylink}
-          disabled={!!busy || !state.kytylink_supported}
+          // Without the codec it can still be switched off.
+          disabled={!!busy || !state.kytylink_supported || (!state.kytylink_library && !state.kytylink)}
           onChange={(on) =>
             run("KytyLink", async () => {
               const r = await setKytyLink(on);

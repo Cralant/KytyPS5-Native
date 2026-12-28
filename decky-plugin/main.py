@@ -324,6 +324,7 @@ VR_MODES = ("off", "automatic")
 # KytyLink, for the whole system: "on", or no file for off. Until there is a service the wrapper opens the link with a game
 # whose VR headset row is not off.
 KYTYLINK = os.path.join(CONFIG_DIR, "kytylink")
+KYTYLINK_LIBRARY = "libpyrowave-shared.so.1"  # the codec of its pictures, not in every Kyty (docs/VR.md)
 # The in-game menu's choices, ~/.config/KytyPS5-Native/menu/<title id>: KYTY_UPSCALER, KYTY_FRAMEGEN and
 # KYTY_FLIP_RATE lines Kyty writes when they are switched on its Upscaling page; the launch wrapper reads
 # them at the next start, over the game's title-defaults and under its env file. The game page sets the
@@ -2289,6 +2290,18 @@ def _kytylink_on():
     return _word_read(KYTYLINK, ("on",)) is not None
 
 
+def _kytylink_library():
+    """Whether Kyty finds the codec: beside its program, else where the system's loader looks."""
+    k = _kyty()
+    if any(os.path.isfile(os.path.join(d, KYTYLINK_LIBRARY)) for d in (os.path.dirname(os.path.realpath(k["emulator"])), k["dir"])):
+        return True
+    ldconfig = shutil.which("ldconfig", path="/usr/sbin:/sbin:/usr/bin:/bin")
+    if ldconfig is None:
+        return False
+    listed = subprocess.run([ldconfig, "-p"], capture_output=True, text=True, errors="replace").stdout
+    return any(line.split(" ", 1)[0] == KYTYLINK_LIBRARY for line in map(str.strip, listed.splitlines()))
+
+
 def _vr_link(tid):
     """Whether the wrapper lets this game look for a headset: KytyLink, or a KYTY_VR_LINK of the env files, which wins over it."""
     return _kytylink_on() or any(_keys_read(p).get("KYTY_VR_LINK") for p in (os.path.join(ENV_DIR, tid), ENV_DEFAULT))
@@ -3556,6 +3569,7 @@ class Plugin:
             "language": _word_read(LANGUAGE_DEFAULT, TROPHY_LOCALES) or "steam",
             "kytylink": _kytylink_on(),
             "kytylink_supported": _wrapper_has('"$CONFIG/kytylink"'),
+            "kytylink_library": await asyncio.to_thread(_kytylink_library),
             "ps5_apu": _ps5_apu(),
             "kernel": _kernel_status(),
             "game_running": _game_running(),
