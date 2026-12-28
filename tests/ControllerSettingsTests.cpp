@@ -144,8 +144,11 @@ namespace Libs::Vr {
 // No headset runtime: each Sense controller reads the first player.
 VrControllerInput headset_hands[2];
 float             headset_shake[2] {};
+uint64_t          headset_stalls = 0; // the link stalls: when the last state came
 VrControllerInput OpenXrGetController(int hand) {
-	return headset_hands[hand];
+	auto in  = headset_hands[hand];
+	in.at_ms = headset_stalls != 0 ? headset_stalls : now;
+	return in;
 }
 void OpenXrVibrateHand(int hand, float strength) {
 	headset_shake[hand] = strength;
@@ -1988,6 +1991,18 @@ static void HeadsetControllersUnderTheMenu() {
 	Check(read(10) == 0 && read(200) == 0, "View came out when the menu closed");
 	left.buttons = 0;
 	Check(read(10) == 0, "View came out when it was let go");
+	// The link stalls between the two: no time passes for View, which is still not known to be alone.
+	left.buttons = Vr::VR_BUTTON_VIEW;
+	Check(read(10) == 0, "View waits, too");
+	Vr::headset_stalls = now;
+	Check(read(60) == 0 && read(60) == 0 && read(60) == 0, "View reached the title while the link stalled");
+	Vr::headset_stalls = 0;
+	right.buttons      = Vr::VR_BUTTON_MENU;
+	left.menu          = true;
+	Check(read(10) == 0, "Menu and View reached the title after the link stalled");
+	right.buttons = left.buttons = 0;
+	left.menu                    = false;
+	Check(read(10) == 0 && read(10) == 0, "Menu and View came out when they were let go");
 	// One that waits when a dialog opens by itself is not given after it.
 	left.buttons = Vr::VR_BUTTON_VIEW;
 	Check(read(10) == 0, "View waits");

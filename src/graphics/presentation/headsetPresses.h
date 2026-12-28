@@ -3,6 +3,7 @@
 
 #include "graphics/presentation/vrInput.h"
 
+#include <algorithm>
 #include <cstdint>
 
 namespace Libs::Vr {
@@ -36,9 +37,25 @@ inline void HandWithout(VrControllerInput& in, uint32_t off) {
 	return (both & VR_BUTTON_MENU) != 0 && ((both & VR_BUTTON_VIEW) != 0 || (no_view && left.stick_click));
 }
 
+// The time in the headset, as far as its states have come: it stands still while the link stalls. They do not carry a time, and those of a
+// stall come all at once after it, or one and then the rest; so none counts for more than MOST_MS, however long it took.
+class HeadsetClock {
+public:
+	static constexpr uint64_t MOST_MS = 20; // (a picture at 50 Hz; a slower headset's clock is slow)
+	// At every state; `now_ms` is this machine's time.
+	uint64_t Step(uint64_t now_ms) {
+		m_ms += std::min(now_ms - m_last, MOST_MS);
+		m_last = now_ms;
+		return m_ms;
+	}
+
+private:
+	uint64_t m_ms = 0, m_last = 0;
+};
+
 // Menu and View as a title gets them. Pressed together they are not meant for it, but one of them is always first: each waits for the other
-// before the title gets it. One that was let go meanwhile was meant alone: the title gets it then, in this reading at least and for as long
-// as it was held.
+// before the title gets it, by the headset's clock: while no state comes, nobody knows whether the other one is down. One that was let go
+// meanwhile was meant alone: the title gets it then, in this reading at least and for as long as it was held.
 class MenuPresses {
 public:
 	// Two thumbs that mean "together" are taken to be up to 50 ms apart (assumed, not measured); a state of the headset and a reading of the
@@ -47,16 +64,17 @@ public:
 	// Without a reading for so long (the title loads, the headset is away) what was before says nothing.
 	static constexpr uint64_t FORGET_MS = 500;
 
-	// At every reading of the title. The left hand has what it gets of either.
+	// At every reading of the title, `now_ms` by its clock. The left hand has what it gets of either.
 	void Step(uint64_t now_ms, VrControllerInput (&hands)[2]) {
 		if (now_ms - m_last > FORGET_MS || (!hands[0].connected && !hands[1].connected)) {
 			*this = {};
 		}
 		m_last                = now_ms;
+		const uint64_t at_ms  = std::max(hands[0].at_ms, hands[1].at_ms);
 		const uint32_t both   = hands[0].buttons | hands[1].buttons;
 		const bool     opens  = OpensMenu(hands[0], hands[1]);
-		const bool     menu   = m_menu.Step(now_ms, (both & VR_BUTTON_MENU) != 0 || hands[0].menu, opens);
-		const bool     view   = m_view.Step(now_ms, (both & VR_BUTTON_VIEW) != 0, opens);
+		const bool     menu   = m_menu.Step(now_ms, at_ms, (both & VR_BUTTON_MENU) != 0 || hands[0].menu, opens);
+		const bool     view   = m_view.Step(now_ms, at_ms, (both & VR_BUTTON_VIEW) != 0, opens);
 		for (auto& hand: hands) {
 			hand.buttons &= ~(VR_BUTTON_MENU | VR_BUTTON_VIEW);
 		}
@@ -67,20 +85,20 @@ public:
 private:
 	class Press {
 	public:
-		bool Step(uint64_t now, bool down, bool opens) {
+		bool Step(uint64_t now, uint64_t at, bool down, bool opens) {
 			if (!down) {
 				const bool alone = m_state == State::Waits;
 				if (alone) {
-					m_until = now + (now - m_since);
+					m_until = now + (at - m_since);
 				}
 				m_state = State::Up;
 				return alone || now < m_until;
 			}
 			if (m_state == State::Up) {
 				m_state = State::Waits;
-				m_since = now;
+				m_since = at;
 			}
-			if (m_state == State::Waits && (opens || now - m_since >= WAIT_MS)) {
+			if (m_state == State::Waits && (opens || at - m_since >= WAIT_MS)) {
 				m_state = opens ? State::Kept : State::Given;
 			}
 			return m_state == State::Given || (m_state == State::Waits && now < m_until);
@@ -89,7 +107,7 @@ private:
 	private:
 		enum class State { Up, Waits, Given, Kept }; // Kept: from the title, until it is let go
 		State    m_state = State::Up;
-		uint64_t m_since = 0, m_until = 0;
+		uint64_t m_since = 0, m_until = 0; // by the headset's clock; by the title's
 	};
 	Press    m_menu, m_view;
 	uint64_t m_last = 0;

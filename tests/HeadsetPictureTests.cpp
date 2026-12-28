@@ -820,10 +820,11 @@ void MenuAndView() {
 	using namespace Libs::Vr;
 	constexpr uint64_t WAIT = MenuPresses::WAIT_MS;
 	constexpr uint32_t MENU = VR_BUTTON_MENU, VIEW = VR_BUTTON_VIEW;
-	// What a title that reads at `at` gets, with these buttons down.
-	const auto read = [](MenuPresses& presses, uint64_t at, uint32_t left, uint32_t right, bool stick = false, uint32_t has = MENU | VIEW) {
+	// What a title that reads at `at` gets, with these buttons down. `state`: the headset's time of them, when the link is behind.
+	const auto read = [](MenuPresses& presses, uint64_t at, uint32_t left, uint32_t right, bool stick = false, uint32_t has = MENU | VIEW, uint64_t state = 0) {
 		VrControllerInput hands[2];
 		hands[0].connected   = true;
+		hands[0].at_ms = hands[1].at_ms = state != 0 ? state : at;
 		hands[0].buttons     = left;
 		hands[1].buttons     = right;
 		hands[0].menu        = ((left | right) & MENU) != 0;
@@ -860,6 +861,32 @@ void MenuAndView() {
 		VrControllerInput gone[2];
 		p.Step(3010, gone);
 		CHECK(gone[0].buttons == 0 && !gone[0].menu && read(p, 3020, 0, 0) == 0);
+	}
+	// The link stalls: the wait stands still. A press that was let go before it lasts as long as it was held, not as long as the stall.
+	const auto stalled = [&read](MenuPresses& presses, uint64_t at, uint64_t state, uint32_t left, uint32_t right) { return read(presses, at, left, right, false, MENU | VIEW, state); };
+	{
+		MenuPresses p;
+		CHECK(read(p, 1000, VIEW, 0) == 0 && stalled(p, 1100, 1000, VIEW, 0) == 0 && stalled(p, 1400, 1000, VIEW, 0) == 0);
+		CHECK(stalled(p, 1410, 1040, VIEW, MENU) == 0 && stalled(p, 1500, 1130, VIEW, 0) == 0 && stalled(p, 1510, 1140, 0, 0) == 0);
+		CHECK(stalled(p, 1600, 1200, VIEW, 0) == 0 && stalled(p, 1700, 1199 + WAIT, VIEW, 0) == 0 && stalled(p, 1710, 1200 + WAIT, VIEW, 0) == VIEW);
+		CHECK(stalled(p, 1800, 1300, 0, 0) == 0);
+		CHECK(stalled(p, 1900, 1400, VIEW, 0) == 0 && stalled(p, 1910, 1430, 0, 0) == VIEW && stalled(p, 1939, 1430, 0, 0) == VIEW && stalled(p, 1940, 1430, 0, 0) == 0);
+	}
+	// The headset's clock, at 72 states a second: it goes with this machine's, and a stall counts for one state, whether what was held up comes
+	// at once or one state first. View waits through that, and Menu, 50 ms after it, finds it waiting.
+	for (const uint64_t rest: {0, 10}) {
+		HeadsetClock clock;
+		(void)clock.Step(5000);
+		const uint64_t start = clock.Step(5014);
+		CHECK(clock.Step(5028) == start + 14 && clock.Step(5028) == start + 14);
+		MenuPresses p;
+		CHECK(stalled(p, 5030, start + 14, VIEW, 0) == 0);
+		CHECK(stalled(p, 5330, clock.Step(5328), VIEW, 0) == 0); // the first after 300 ms
+		uint64_t at = 0;
+		for (int i = 0; i < 3; i++) {
+			at = clock.Step(5328 + rest);
+		}
+		CHECK(at == start + 14 + HeadsetClock::MOST_MS + rest && stalled(p, 5340, at, VIEW, MENU) == 0);
 	}
 	// Without View the left stick stands for it, with View it does not.
 	MenuPresses p;

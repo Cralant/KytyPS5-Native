@@ -142,6 +142,7 @@ struct State {
 	bool              worn  = false; // The link: as the app says.
 	bool              away  = true;  // The link: no State came since the last app went, or none ever.
 	HandsComeBack     come_back;
+	HeadsetClock      clock;
 	std::string       link_app;      // The name the connected app gave.
 	std::string       link_why;      // Why the link that was asked for is not open.
 	HeadsetShake      shake;
@@ -518,6 +519,7 @@ void PollInput(XrTime time) {
 	g.gaze            = gaze;
 	g.input[0]        = input[0];
 	g.input[1]        = input[1];
+	g.input[0].at_ms = g.input[1].at_ms = g.clock.Step(NowMs());
 }
 
 void HandleEvents() {
@@ -768,6 +770,7 @@ void GotState(const Link::State& s) {
 	g.input[1].secondary = down(Link::HAND_B);
 	g.input[0].menu      = down(Link::HAND_MENU);
 	g.come_back.Step(back, g.input);
+	g.input[0].at_ms = g.input[1].at_ms = g.clock.Step(g.state_ms);
 	Controller::g_headset_vibration_port.store(g.input[0].connected || g.input[1].connected, std::memory_order_relaxed);
 	(void)CombineEyes(left, right, o.eye_offset_m * 2.0f, g.optics);
 }
