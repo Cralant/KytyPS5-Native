@@ -1964,6 +1964,35 @@ static void HeadsetControllersUnderTheMenu() {
 	Check(last(false, true), "a stick of the machine's own pad does not count");
 	PadUsed(HEADSET_PAD_ID);
 	Check(last(true, true), "a press in the menu does not count");
+	// One lies on its trigger, its stick against something: the player's own pad stays the one that is used, for vibration too.
+	left.stick_x  = 1.0f;
+	right.trigger = 1.0f;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	now += 10;
+	SetButton(1, PAD_BUTTON_CROSS, true);
+	SetButton(1, PAD_BUTTON_CROSS, false);
+	PadUsed(1);
+	Check(last(false, true), "a press of the machine's own pad does not count");
+	now += 10;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	Check(last(false, false) && g_headset_used < g_own_pad_used, "a controller that lies on its trigger counts as used");
+	HoldHeadsetPads(1, true);
+	right.buttons = Vr::VR_BUTTON_A; // (pressed before the own pad's press, read after it)
+	PadUsed(HEADSET_PAD_ID);
+	Check(last(true, true) && g_headset_used > g_own_pad_used, "a press in the menu does not count, or not for vibration");
+	PadUsed(1);
+	(void)HeadsetPadFor(PAD_HANDLE);
+	Check(last(false, true), "a reading under the menu counts as a press");
+	HoldHeadsetPads(1, false);
+	(void)HeadsetPadFor(PAD_HANDLE);
+	Check(last(false, false), "what was pressed under the menu counts after it");
+	right.buttons = Vr::VR_BUTTON_A | Vr::VR_BUTTON_B;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	Check(last(true, true), "a new press beside the trigger does not count");
+	left.stick_x  = 0.0f;
+	right.trigger = 0.0f;
+	right.buttons = 0;
+	(void)HeadsetPadFor(PAD_HANDLE);
 	Vr::headset_state = Vr::HeadsetState::Absent;
 	Check(!HeadsetPadsUsedLast(), "a headset that is gone still names the buttons");
 	Vr::headset_state = Vr::HeadsetState::Worn;

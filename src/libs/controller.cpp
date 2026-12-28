@@ -41,6 +41,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Libs::Controller {
@@ -246,7 +247,7 @@ private:
 };
 
 static std::array<std::unique_ptr<GameController>, Config::MAX_PLAYERS> g_players;
-// When player 1 last did something on the headset's controllers and on the machine's own pad (SDL_GetTicks; 0: never).
+// When player 1 last pressed something on the headset's controllers and on the machine's own pad (SDL_GetTicks; 0: never).
 static std::atomic<uint64_t> g_headset_used {0};
 static std::atomic<uint64_t> g_own_pad_used {0};
 // Each player's special port (wheels, guitars, ...); no host device feeds it.
@@ -1667,6 +1668,7 @@ static bool AxisUsed(int id, Axis axis, int value) {
 void PadUsed(int id) {
 	NoteLastPad(id == HEADSET_PAD_ID);
 	if (id == HEADSET_PAD_ID) {
+		g_headset_used = SDL_GetTicks();
 		return;
 	}
 	Common::LockGuard lock(g_router_mutex);
@@ -2256,7 +2258,8 @@ uint8_t StickDeadZone() {
 }
 
 static std::atomic<uint32_t> g_headset_held {0}; // HoldHeadsetPads
-static std::mutex            g_headset_mutex;    // changes of g_headset_held, g_headset_waiting, g_headset_menu; nothing is waited for under it
+static std::mutex            g_headset_mutex;    // changes of g_headset_held, _down, _waiting, _menu; nothing is waited for under it
+static uint32_t              g_headset_down[2] {};    // what was down at the last reading, HEADSET_STICK too
 static uint32_t              g_headset_waiting[2] {}; // what was pressed under the menu and was not let go since
 static Vr::MenuPresses       g_headset_menu;
 
@@ -2295,7 +2298,8 @@ bool HeadsetPadsUsedLast() {
 // Both controllers of the headset (left, right) as a title may see them: without what a menu holds back, and behind the settings of their
 // profile. Only for a reading of the title (MenuPresses).
 HeadsetHands HeadsetControllers() {
-	HeadsetHands hands;
+	constexpr uint32_t HEADSET_STICK = 1u << 31u; // pushed: beside HandPressed
+	HeadsetHands       hands;
 	{
 		std::lock_guard lock(g_headset_mutex); // (also around the reading: one from before the menu closed must not count after it)
 		const bool      held = g_headset_held != 0;
@@ -2303,7 +2307,10 @@ HeadsetHands HeadsetControllers() {
 			auto&          in   = hands.hand[i];
 			in                  = Vr::OpenXrGetController(i);
 			const uint32_t down = Vr::HandPressed(in);
-			if (down != 0 || std::abs(in.stick_x) > 0.4f || std::abs(in.stick_y) > 0.4f) {
+			const uint32_t all  = down | (std::abs(in.stick_x) > 0.4f || std::abs(in.stick_y) > 0.4f ? HEADSET_STICK : 0u);
+			const uint32_t was  = std::exchange(g_headset_down[i], all);
+			// Only what is new: one that lies on its trigger is not used. Under a menu its events say it (PadUsed), in their order.
+			if ((all & ~was) != 0 && !held) {
 				g_headset_used = SDL_GetTicks();
 				NoteLastPad(true);
 			}
