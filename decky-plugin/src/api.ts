@@ -111,7 +111,7 @@ export interface GameInfo {
   audio: string;
   // The game's own console language: "global" (the setting for every game) or one of Kyty's codes.
   language: string;
-  // The game finds a VR headset when one comes: "automatic" or "off". vr_title: the game uses one, only then the row is shown
+  // The game finds a VR headset when one comes: "automatic" or "off". vr_title: the game supports VR, only then the row is shown
   // (null: its executable was not looked at yet, findHeadset does). vr_supported: the launch wrapper in use knows the
   // setting. vr_link: KytyLink is on, or the env file has a KYTY_VR_LINK; without either no headset comes.
   vr: string;

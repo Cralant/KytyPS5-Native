@@ -193,10 +193,10 @@ grep -q headset "$f" && echo yes || echo no
     def test_get_game(self):
         self.eboot(b"headset")
         g = self.call(self.plugin.get_game(TID))
-        self.assertEqual((g["vr"], g["vr_title"]), ("off", None))
+        self.assertEqual((g["vr"], g["vr_title"]), ("automatic", None))
         self.call(self.plugin.find_headset(TID))
         g = self.call(self.plugin.get_game(TID))
-        self.assertEqual((g["vr"], g["vr_title"]), ("off", True))  # nothing is set
+        self.assertEqual((g["vr"], g["vr_title"]), ("automatic", True))  # nothing is set
         self.call(self.plugin.set_vr(TID, "off"))
         self.assertEqual(self.call(self.plugin.get_game(TID))["vr"], "off")
         self.call(self.plugin.set_vr(TID, "automatic"))

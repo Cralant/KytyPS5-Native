@@ -27,9 +27,15 @@ headset app, which shows them through OpenXR (SteamVR). Tried with one title, PP
 ## Turning it on
 
 1. Decky plugin, its side panel: **KytyLink** on. Off by default, for the whole system.
-2. The game's page in the plugin, or Kyty's menu, Console: **VR headset: Automatic**. Off by default; only titles that
-   support VR have the row. Automatic: in the headset when one comes, else on the TV. Both count from the next start.
-3. On the PC: the headset app.
+2. On the PC: the headset app.
+
+A title that supports VR then plays in the headset when one comes, else on the TV. **VR headset: Off**, on the title's page in
+the plugin or in Kyty's menu, Console, keeps it on the TV; the default is Automatic. Both switches count from the title's next
+start.
+
+A title supports VR when its executable names the headset's library, `libSceHmd2`, among the modules it needs
+(`kyty_emulator --supports-vr <title>` says so). Any other runs as with KytyLink off. One with the library only in a module
+of its own is not found: it has the row in the menu, on Off, and Automatic there makes it look for a headset.
 
 The menu's Console tab then says what the link does: "Ready", "Connected: ..." or "Not running", with the reason
 (the port is taken, or the library below is missing). There, too: "Headset connected", which unplugs the headset and its

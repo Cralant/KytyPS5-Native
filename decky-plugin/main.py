@@ -318,7 +318,8 @@ AUDIO_DIR = os.path.join(CONFIG_DIR, "audio")
 LANGUAGE_DIR = os.path.join(CONFIG_DIR, "language")
 LANGUAGE_DEFAULT = os.path.join(CONFIG_DIR, "language-default")
 # Whether a game finds a VR headset when one comes (the wrapper's --vr and KYTY_VR_LINK), vr/<title id>: "automatic" or
-# "off"; no file is off, "on" is what automatic was called before. The Home menu's "VR headset" row writes it too.
+# "off"; no file is automatic for a game that supports VR, "on" is what automatic was called before. The Home menu's
+# "VR headset" row writes it too.
 VR_DIR = os.path.join(CONFIG_DIR, "vr")
 VR_MODES = ("off", "automatic")
 # KytyLink, for the whole system: "on", or no file for off. Until there is a service the wrapper opens the link with a game
@@ -4009,10 +4010,10 @@ class Plugin:
             "audio": _audio_read(os.path.join(AUDIO_DIR, title_id)) or "global",
             "language": _word_read(os.path.join(LANGUAGE_DIR, title_id), TROPHY_LOCALES) or "global",
             # The VR headset row: shown for a game that supports VR (None: find_headset looks), with a wrapper that reads it.
-            "vr": _vr_mode(title_id) or "off",
+            "vr": _vr_mode(title_id) or "automatic",
             "vr_link": _vr_link(title_id),
             "vr_title": _vr_title(s, title_id, g["path"]),
-            "vr_supported": _wrapper_has('"$CONFIG/kytylink"'),
+            "vr_supported": _wrapper_has('--vr-auto'),
             **_launch_settings(title_id, param.get("contentVersion") or ""),
             "facts": _param_facts(param),
             "format": _dump_format(g["path"]),
