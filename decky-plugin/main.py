@@ -215,7 +215,9 @@ ENV_DEFAULT = os.path.join(CONFIG_DIR, "env-default")
 PAD_DIR = os.path.join(CONFIG_DIR, "controllers")
 PAD_KINDS = ("steam", "dualsense", "xbox")
 PAD_KIND = re.compile(r"steam|dualsense|xbox|usb-[0-9a-f]{4}-[0-9a-f]{4}")
-PAD_PERCENT = {"vibration": 100, "trigger_effects": 100, "speaker_volume": 200, "trackpad_click": 200}  # key: max
+PAD_PERCENT = {"vibration": (0, 100), "trigger_effects": (0, 100), "speaker_volume": (0, 200), "trackpad_click": (0, 200),
+               "light_brightness": (10, 100), "stick_dead_zone": (0, 30), "trigger_start": (0, 50),
+               "trigger_end": (50, 100)}  # key: least, most
 PAD_SWITCHES = ("grip_speaker", "receiver_mono")
 # Mappings (padProfiles.cpp kSources / kTargets): "map.<source>=<target>" for every game, "<title id>.map.<source>="
 # for one game, over the every-game line and over the shipped title-defaults' "controllers" block.
@@ -238,6 +240,23 @@ def _pad_kinds():
 
 # Kyty that reads "<title id>.<key>=" strength and switch lines (pad session, branch pad-game-strengths) logs this.
 PAD_GAME_STRENGTHS = b"per-game strengths and switches for"
+# Kyty that knows the light brightness and the dead zones has their keys; an older one would ignore the lines.
+PAD_SHAPING = b"stick_dead_zone"
+PAD_SHAPING_KEYS = ("light_brightness", "stick_dead_zone", "trigger_start", "trigger_end")
+
+
+def _pad_value_refused(key, value):
+    """Why a strength or switch cannot be set to this value (None: no line); "" when it can."""
+    if key in PAD_PERCENT:
+        least, most = PAD_PERCENT[key]
+        ok = value is None or (isinstance(value, str) and value.isdecimal() and least <= int(value) <= most)
+    else:
+        ok = key in PAD_SWITCHES and value in (None, "0", "1")
+    if not ok:
+        return "not a value for that setting"
+    if key in PAD_SHAPING_KEYS and not _binary_has(_emulator(), PAD_SHAPING):
+        return "the Kyty in use does not have this setting"
+    return ""
 
 
 def _pad_game_values(path, tid):
@@ -4254,7 +4273,8 @@ class Plugin:
                 out.append({"kind": kind, "values": {k: keys[k] for k in (*PAD_PERCENT, *PAD_SWITCHES) if k in keys},
                             "mappings": maps})
             return out
-        return {"profiles": await asyncio.to_thread(work), "game_running": await asyncio.to_thread(_game_running)}
+        return {"profiles": await asyncio.to_thread(work), "game_running": await asyncio.to_thread(_game_running),
+                "shaping": await asyncio.to_thread(_binary_has, _emulator(), PAD_SHAPING)}
 
     async def get_game_controllers(self, title_id):
         """A game's mappings by kind of controller: this game's lines, the every-game lines and the shipped ones
@@ -4277,7 +4297,8 @@ class Plugin:
             return out
         # Strengths per game are offered only when the Kyty in use reads them; an older one would ignore the lines.
         return {"profiles": await asyncio.to_thread(work), "game_running": await asyncio.to_thread(_game_running),
-                "game_strengths": await asyncio.to_thread(_binary_has, _emulator(), PAD_GAME_STRENGTHS)}
+                "game_strengths": await asyncio.to_thread(_binary_has, _emulator(), PAD_GAME_STRENGTHS),
+                "shaping": await asyncio.to_thread(_binary_has, _emulator(), PAD_SHAPING)}
 
     async def set_game_strength(self, title_id, kind, key, value):
         """A strength or switch for one game ("<title id>.<key>=<value>", over the kind's line for every game); None
@@ -4286,12 +4307,9 @@ class Plugin:
         if not isinstance(title_id, str) or not TITLE_ID.fullmatch(title_id) or \
                 not isinstance(kind, str) or not PAD_KIND.fullmatch(kind):
             return {"ok": False, "log": "not a game or not a kind of controller"}
-        if key in PAD_PERCENT:
-            ok = value is None or (isinstance(value, str) and value.isdigit() and int(value) <= PAD_PERCENT[key])
-        else:
-            ok = key in PAD_SWITCHES and value in (None, "0", "1")
-        if not ok:
-            return {"ok": False, "log": "not a value for that setting"}
+        refused = await asyncio.to_thread(_pad_value_refused, key, value)
+        if refused:
+            return {"ok": False, "log": refused}
         if not await asyncio.to_thread(_binary_has, _emulator(), PAD_GAME_STRENGTHS):
             return {"ok": False, "log": "the Kyty in use keeps these for all games only"}
         if await asyncio.to_thread(_game_running):
@@ -4332,16 +4350,13 @@ class Plugin:
         return {"ok": True}
 
     async def set_controller(self, kind, key, value):
-        """One strength (a percent, 0 to its maximum) or switch (0 or 1) of a kind's profile; None: no line, the
+        """One strength (a percent in its bounds) or switch (0 or 1) of a kind's profile; None: no line, the
         global setting or Kyty's default. Refused while a game runs: its Home menu rewrites the file."""
         if not isinstance(kind, str) or not PAD_KIND.fullmatch(kind):
             return {"ok": False, "log": "not a kind of controller"}
-        if key in PAD_PERCENT:
-            ok = value is None or (isinstance(value, str) and value.isdigit() and int(value) <= PAD_PERCENT[key])
-        else:
-            ok = key in PAD_SWITCHES and value in (None, "0", "1")
-        if not ok:
-            return {"ok": False, "log": "not a value for that setting"}
+        refused = await asyncio.to_thread(_pad_value_refused, key, value)
+        if refused:
+            return {"ok": False, "log": refused}
         if await asyncio.to_thread(_game_running):
             return {"ok": False, "log": "a game is running: change it in the game's Home menu, or after the game"}
         try:

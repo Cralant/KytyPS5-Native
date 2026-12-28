@@ -590,6 +590,10 @@ add_executable(hdr_calibration_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HdrCali
 target_link_libraries(hdr_calibration_tests kyty_test_gtest)
 target_include_directories(hdr_calibration_tests PRIVATE ${inc_headers})
 
+add_executable(pad_shaping_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PadShapingTests.cpp")
+target_link_libraries(pad_shaping_tests kyty_test_gtest)
+target_include_directories(pad_shaping_tests PRIVATE ${inc_headers})
+
 # controller_settings_tests' file again, without KYTY_PAD_PLAYERS=all: a second controller joins.
 add_executable(pad_players_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ControllerSettingsTests.cpp"
@@ -922,6 +926,7 @@ if(BUILD_TESTING)
 	add_test(NAME image_pipeline COMMAND $<TARGET_FILE:image_pipeline_tests>)
 	add_test(NAME picture_control COMMAND $<TARGET_FILE:picture_control_tests>)
 	add_test(NAME pad_players COMMAND $<TARGET_FILE:pad_players_tests>)
+	add_test(NAME pad_shaping COMMAND $<TARGET_FILE:pad_shaping_tests>)
 	add_test(NAME menu_user_name COMMAND $<TARGET_FILE:menu_user_name_tests>)
 	add_test(NAME menu_language COMMAND $<TARGET_FILE:menu_language_tests>)
 	add_test(NAME menu_vr COMMAND $<TARGET_FILE:menu_vr_tests>)
@@ -1011,6 +1016,7 @@ if(BUILD_TESTING)
 		image_pipeline_tests
 		picture_control_tests
 		pad_players_tests
+		pad_shaping_tests
 		menu_user_name_tests
 		menu_language_tests
 		menu_vr_tests

@@ -16,6 +16,13 @@
 //   trigger_effects=66               adaptive trigger strength in percent (DualSense)
 //   speaker_volume=12                controller speaker volume in percent (DualSense; 100 is the PS5 slider's middle)
 //   trackpad_click=50                trackpad click feedback in percent (Steam Controller; absent: 100, 0: off)
+//   light_brightness=50              light bar brightness in percent, 10-100 (100 Bright, 50 Medium, 20 Dim; absent:
+//                                    100); a DualSense's player lights take the nearest of their own three levels
+//   stick_dead_zone=10               both sticks: this percent of the way from the centre is rest, 0-30 (absent: 0,
+//                                    off); the way behind it is stretched
+//   trigger_start=10                 L2 and R2: up to this percent of its way a trigger is not pulled, 0-50 (absent: 0)
+//   trigger_end=80                   from this percent on it is fully pulled, 50-100 (absent: 100). Both before the
+//                                    mapping: LeftTrigger=L2@128 gives 128 from there on
 //   grip_speaker=1                   the pad speaker port plays on the grips (Steam Controller (2026)); 0: on the
 //                                    main output; absent: KYTY_STEAM_GRIP_SPEAKER decides (off unless 1)
 //   receiver_mono=1                  over the wireless receiver, 8 kHz mono to both grips instead of 4 kHz stereo
@@ -46,7 +53,17 @@
 
 namespace Libs::Controller::PadProfiles {
 
-enum class Strength { Vibration, TriggerEffects, SpeakerVolume, TrackpadClick, Count };
+enum class Strength {
+	Vibration,
+	TriggerEffects,
+	SpeakerVolume,
+	TrackpadClick,
+	LightBrightness,
+	StickDeadZone,
+	TriggerStart,
+	TriggerEnd,
+	Count
+};
 
 // Steam Controllers: the Home menu and the Decky plugin show the vibration line times this (a line of 50 shows as
 // 100%, 100 as 200%), and without a line their haptics and rumble play at the global setting divided by it, shown
@@ -71,7 +88,8 @@ const std::string& Title();
 // Percent for the pad's kind in this game (this game's line, else the line for every game), -1: the global setting.
 int  StrengthPercent(int id, Strength strength);
 // Sets the line for every game; -1 removes it. Values are bounded to the key's range (vibration, trigger_effects
-// 0-100; speaker_volume, trackpad_click 0-200).
+// 0-100; speaker_volume, trackpad_click 0-200; light_brightness 10-100; stick_dead_zone 0-30; trigger_start 0-50;
+// trigger_end 50-100).
 void SetStrengthPercent(int id, Strength strength, int percent);
 // One layer only (this game: title true), -1 when it has no line. Setting this game's layer needs a known title.
 int  StrengthPercentIn(int id, Strength strength, bool title);

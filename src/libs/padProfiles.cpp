@@ -57,8 +57,10 @@ const int kTargetCount = static_cast<int>(std::size(kTargets));
 namespace {
 
 constexpr std::array<const char*, static_cast<size_t>(Strength::Count)> kStrengthKeys = {
-    "vibration", "trigger_effects", "speaker_volume", "trackpad_click"};
-constexpr std::array<int, static_cast<size_t>(Strength::Count)> kStrengthMax = {100, 100, 200, 200};
+    "vibration",        "trigger_effects", "speaker_volume", "trackpad_click",
+    "light_brightness", "stick_dead_zone", "trigger_start",  "trigger_end"};
+constexpr std::array<int, static_cast<size_t>(Strength::Count)> kStrengthMin = {0, 0, 0, 0, 10, 0, 0, 50};
+constexpr std::array<int, static_cast<size_t>(Strength::Count)> kStrengthMax = {100, 100, 200, 200, 100, 30, 50, 100};
 constexpr std::array<const char*, static_cast<size_t>(Option::Count)> kOptionKeys = {"grip_speaker", "receiver_mono"};
 // Bounds: profiles kept (kinds seen in this run), mapping lines per layer, lines of other games kept per file.
 constexpr size_t kMaxProfiles   = 16;
@@ -194,10 +196,11 @@ Profile Load(const std::string& kind) {
 			if (setting == kStrengthKeys[i]) {
 				char*      end = nullptr;
 				const long v   = std::strtol(value.c_str(), &end, 10);
-				if (end != value.c_str() && *end == '\0' && v >= 0 && v <= kStrengthMax[i]) {
+				if (end != value.c_str() && *end == '\0' && v >= kStrengthMin[i] && v <= kStrengthMax[i]) {
 					strength[i] = static_cast<int>(v);
 				} else {
-					std::fprintf(stderr, "pad: %s: '%s' ignored (0-%d)\n", kind.c_str(), line.c_str(), kStrengthMax[i]);
+					std::fprintf(stderr, "pad: %s: '%s' ignored (%d-%d)\n", kind.c_str(), line.c_str(), kStrengthMin[i],
+					             kStrengthMax[i]);
 				}
 				used = true;
 			}
@@ -318,7 +321,7 @@ void SetStrengthLocked(int id, Profile& p, size_t i, bool title, int percent) {
 	if (title && TitleStore().empty()) {
 		return;
 	}
-	(title ? p.title_strength : p.strength)[i] = percent < 0 ? -1 : std::min(percent, kStrengthMax[i]);
+	(title ? p.title_strength : p.strength)[i] = percent < 0 ? -1 : std::clamp(percent, kStrengthMin[i], kStrengthMax[i]);
 	Changed(id, p);
 }
 
