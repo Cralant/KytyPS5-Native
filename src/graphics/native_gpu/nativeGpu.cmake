@@ -488,6 +488,29 @@ if(LINUX)
 		add_dependencies(kyty_tests video_out_title_tests)
 	endif()
 
+	# Who has the headset's controllers while Kyty's menu is open: the real gameMenu.cpp, linked in the same way.
+	add_executable(menu_headset_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MenuHeadsetTests.cpp")
+	target_include_directories(menu_headset_tests PRIVATE ${inc_headers} "${KYTY_THIRD_PARTY_DIR}/imgui")
+	target_compile_options(menu_headset_tests PRIVATE -fno-pie)
+	target_link_options(menu_headset_tests PRIVATE -no-pie LINKER:--unresolved-symbols=ignore-all)
+	target_link_libraries(menu_headset_tests PRIVATE common imgui fmt::fmt Vulkan::Headers SDL3::SDL3-static nlohmann_json::nlohmann_json Threads::Threads)
+	if(BUILD_TESTING)
+		add_test(NAME menu_headset COMMAND $<TARGET_FILE:menu_headset_tests>)
+		add_dependencies(kyty_tests menu_headset_tests)
+	endif()
+
+	# Which start has a headset, and what a title's second executable keeps of it: the real main.cpp, emulator.cpp and loadExec.cpp, linked in the same way.
+	add_executable(vr_start_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VrStartTests.cpp" "${KYTY_SOURCE_DIR}/emulator.cpp" "${KYTY_SOURCE_DIR}/loader/loadExec.cpp"
+		"${KYTY_SOURCE_DIR}/loader/elf.cpp" "${KYTY_SOURCE_DIR}/loader/vrSupport.cpp")
+	target_include_directories(vr_start_tests PRIVATE ${inc_headers} "${PROJECT_BINARY_DIR}")
+	target_compile_options(vr_start_tests PRIVATE -fno-pie)
+	target_link_options(vr_start_tests PRIVATE -no-pie LINKER:--unresolved-symbols=ignore-all)
+	target_link_libraries(vr_start_tests PRIVATE common fmt::fmt Vulkan::Headers nlohmann_json::nlohmann_json Threads::Threads)
+	if(BUILD_TESTING)
+		add_test(NAME vr_start COMMAND $<TARGET_FILE:vr_start_tests>)
+		add_dependencies(kyty_tests vr_start_tests)
+	endif()
+
 	# The frame rate that the performance overlay shows: the real performanceOverlay.cpp, linked in the same way.
 	add_executable(performance_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PerformanceOverlayTests.cpp")
 	target_include_directories(performance_overlay_tests PRIVATE ${inc_headers} "${KYTY_THIRD_PARTY_DIR}/imgui") # (its headers: the test catches the text itself)

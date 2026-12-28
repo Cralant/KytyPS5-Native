@@ -21,6 +21,7 @@
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/gameMenu.h"
+#include "graphics/presentation/headsetOverlay.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
@@ -96,6 +97,8 @@ public:
 		m_frame_index = slot.sync;
 	}
 	[[nodiscard]] bool   PrepareSystemOverlay();
+	// After RecordPresentCommands with the overlay: the same once more for a headset. True: it wants the tick (Submitted).
+	[[nodiscard]] bool   RecordHeadsetOverlay(CommandBuffer& command, Vr::HeadsetOverlay& headset);
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
 	// `again`: the image already carries a submitted pass (drawn ahead, then its layers changed), which this one
@@ -635,6 +638,10 @@ bool Swapchain::PrepareSystemOverlay() {
 		m_system_overlay = std::make_unique<SystemOverlay>(m_window.graphic_ctx);
 	}
 	return m_system_overlay->PrepareFrame(m_extent, m_format, ImageCount());
+}
+
+bool Swapchain::RecordHeadsetOverlay(CommandBuffer& command, Vr::HeadsetOverlay& headset) {
+	return m_system_overlay->RecordForHeadset(command.Handle(), headset);
 }
 
 static vk::Rect2D FitAspect(const vk::Extent3D& source, const vk::Extent2D& target) {
@@ -1858,7 +1865,8 @@ Presenter::~Presenter() {
 }
 
 Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo& info,
-                                          uint64_t video_out_format, bool headset) {
+                                          uint64_t video_out_format, HeadsetPicture picture) {
+	const bool headset = picture != HeadsetPicture::None;
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(buffer.IsInvalid());
 	auto frame_format = info.pixel_format;
@@ -1996,7 +2004,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 			if (headset) {
 				// The frame holds the raw display-encoded pixels the headset needs.
 				frame->Transit(buffer.Handle(), vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
-				Vr::OpenXrQueueEyeSource(buffer, frame->image);
+				Vr::OpenXrQueueEyeSource(buffer, frame->image, picture == HeadsetPicture::Flat);
 			}
 			return *frame;
 		}
@@ -2011,6 +2019,9 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	vk::ClearColorValue black {};
 	black.float32[3] = 1.0f;
 	frame->Clear(buffer, black);
+	if (headset) {
+		Vr::OpenXrQueueBlack(buffer);
+	}
 	return *frame;
 }
 
@@ -2421,9 +2432,14 @@ uint64_t Presenter::Impl::Draw(Frame* main, bool overlay_wanted, bool again) {
 	PresentGpuTimes::Get().Mark(command.Handle(), ts, 1);
 	PresentSig::Get().Record(window.graphic_ctx, command.Handle(), main); // (diagnostic, KYTY_PRESENT_SIG)
 	swapchain.RecordPresentCommands(command, main, layers[1], draw_system_overlay);
+	const auto headset     = draw_system_overlay ? Vr::OpenXrOverlay() : nullptr;
+	const bool for_headset = headset != nullptr && swapchain.RecordHeadsetOverlay(command, *headset);
 	PresentGpuTimes::Get().Mark(command.Handle(), ts, 2);
 	NativeGpu::ShadowYieldGfxRing();
 	const uint64_t tick = swapchain.Submit(present_scheduler, again);
+	if (for_headset) {
+		headset->Submitted(present_scheduler.GetMasterSemaphore(), tick);
+	}
 	PresentSig::Get().Submitted(tick);
 	return tick;
 }

@@ -37,6 +37,8 @@
 #include "libs/agcWords.h"
 #include "libs/dialog.h"
 #include "libs/errno.h"
+#include "libs/hmd2.h"
+#include "libs/hmd2Picture.h"
 #include "loader/symbolDatabase.h"
 
 #include <vulkan/vulkan_format_traits.hpp>
@@ -66,6 +68,7 @@
 
 namespace Libs {
 void InitAgcDriver_1(Loader::SymbolDatabase *symbols);
+void InitHmd2_1(Loader::SymbolDatabase *symbols);
 }
 
 namespace Libs::Graphics {
@@ -5152,6 +5155,144 @@ void CheckPm4Flip() {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+// Device information by handle checks the handle, then clears the output
+// before it checks that the library is initialized. No reprojection pass runs
+// on the host, so every status field is zero once reprojection is initialized.
+// Vibration checks the handle, then the frequency only while a headset is
+// connected.
+void CheckHmd2() {
+  constexpr const char *name = "Hmd2";
+  Loader::SymbolDatabase hmd2;
+  Libs::InitHmd2_1(&hmd2);
+  const auto func = [&](const char *nid) {
+    return hmd2.FindByNid(nid, Loader::SymbolType::Func)->vaddr;
+  };
+  const auto get_status =
+      reinterpret_cast<int(KYTY_SYSV_ABI *)(void *)>(func("8GkaY2B7opM"));
+  const auto initialize =
+      reinterpret_cast<int(KYTY_SYSV_ABI *)(const void *, void *)>(
+          func("C0rPwER-yxg"));
+  const auto device_info =
+      reinterpret_cast<int(KYTY_SYSV_ABI *)(int32_t, void *)>(
+          func("4BlE4IPXP0Q"));
+  std::array<uint8_t, 28> info;
+  info.fill(0xff);
+  const auto filled = info;
+  Require(name, "device information by handle",
+          device_info(0x0f000002, info.data()) == -1972240381 && // 0x8a720003
+              info == filled &&
+              device_info(0x0f000001, info.data()) == -1972240382 && // 0x8a720002
+              info == std::array<uint8_t, 28>{},
+          "the handle or the output was checked out of order");
+  const auto set_vibration =
+      reinterpret_cast<int(KYTY_SYSV_ABI *)(int32_t, int32_t)>(
+          func("Al4qjNREVQQ"));
+  const auto vibration_checked = [&](bool connected) {
+    Config::Load({.vr_enabled = connected});
+    const int out_of_range = connected ? -1972240375 : 0; // 0x8a720009
+    return set_vibration(0x0f000002, 26) == -1972240381 && // 0x8a720003
+           set_vibration(0x0f000001, 0) == 0 &&
+           set_vibration(0x0f000001, 25) == 0 &&
+           set_vibration(0x0f000001, 26) == out_of_range &&
+           set_vibration(0x0f000001, -1) == out_of_range;
+  };
+  Require(name, "vibration",
+          vibration_checked(false) && vibration_checked(true),
+          "the handle or the frequency was checked wrongly");
+  static Hmd2::ReprojectionState work;
+  // Work and display buffers, and no see-through buffer.
+  const std::array<void *, 9> param{&work, &work};
+  std::array<uint8_t, 0x68> status;
+  status.fill(0xff);
+  Require(name, "status",
+          get_status(status.data()) ==
+                  Hmd2::ERROR_REPROJECTION_NOT_INITIALIZED &&
+              initialize(param.data(), nullptr) == 0 &&
+              get_status(status.data()) == 0 &&
+              status == std::array<uint8_t, 0x68>{},
+          "the reprojection status is not that of none completed");
+  // The picture of a flip, given with its textures, comes back for that flip.
+  const auto set_picture =
+      reinterpret_cast<int(KYTY_SYSV_ABI *)(int32_t, int64_t, const void *,
+                                            const void *)>(func("QxBJF-G2v5k"));
+  struct {
+    uint32_t type = 0x12, reserved = 0;
+    std::array<uint32_t, 8> texture{0x1203c000, 0xc3200000, 0x021bc3bf,
+                                    0x91b00fac, 0,          0x00700000,
+                                    0x207b0000, 0x00120017};
+    std::array<uint32_t, 64> rest{};
+  } layer;
+  struct {
+    const void *layers;
+    int32_t count;
+    const void *option;
+  } picture{&layer, 1, nullptr};
+  Hmd2::ReprojectionPicture shown;
+  Require(name, "picture of a flip",
+          set_picture(2, 7, nullptr, nullptr) == -1972240376 && // 0x8a720008
+              set_picture(2, 7, &picture, nullptr) == 0 &&
+              !Hmd2::TakeFlipPicture(1, 7, shown) &&
+              Hmd2::TakeFlipPicture(2, 7, shown) && shown.count == 1 &&
+              shown.width == 3840 && shown.height == 2160 &&
+              shown.textures[0] == layer.texture &&
+              !Hmd2::TakeFlipPicture(2, 7, shown),
+          "the flip did not get the picture the title gave for it");
+  // Foveated eyes: their tables are read at the flip, unless the title has given the memory back meanwhile.
+  constexpr uint64_t table_bytes = 0x10000;
+  const uint64_t tables = LibKernel::Memory::AllocateRuntimeMemory(
+      0, table_bytes, Common::VirtualMemory::Mode::ReadWrite, "tables");
+  Require(name, "table memory", tables != 0, "no memory for the tables");
+  for (int i = 0; i < 64; i++) {
+    reinterpret_cast<float *>(tables)[i] = static_cast<float>(i) / 63.0f;
+  }
+  Hmd2::SceHmd2ReprojectionSettingVr3d eyes{};
+  eyes.head.layerType = 0x10;
+  eyes.foveated = 1;
+  for (size_t eye = 0; eye < 2; eye++) {
+    std::copy(layer.texture.begin(), layer.texture.end(), eyes.head.textures[eye]);
+    eyes.head.textures[eye][0] += static_cast<uint32_t>(eye) << 16u;
+    for (auto &table : eyes.spread[eye].textures) {
+      table[0] = static_cast<uint32_t>(tables >> 8u);
+      table[1] = static_cast<uint32_t>((tables >> 40u) & 0xffu) | (0x016u << 20u) | (3u << 30u);
+      table[2] = 63u >> 2u;
+      table[3] = 0x80000004u;
+    }
+  }
+  auto foveated = picture;
+  foveated.layers = &eyes;
+  Require(name, "foveation tables",
+          set_picture(2, 8, &foveated, nullptr) == 0 &&
+              Hmd2::TakeFlipPicture(2, 8, shown) && shown.count == 2 &&
+              shown.spread != nullptr && shown.spread->rows[1].size() == 64,
+          "the flip did not get its tables");
+  // Memory that only the GPU may read and the CPU write is readable for Kyty, as every title's buffers are.
+  void *gpu_tables = nullptr;
+  Require(name, "table memory of the GPU",
+          LibKernel::Memory::KernelMapNamedFlexibleMemory(&gpu_tables, table_bytes, 0x32, 0, "tables") == 0,
+          "no memory for the tables");
+  std::copy_n(reinterpret_cast<const float *>(tables), 64, static_cast<float *>(gpu_tables));
+  auto gpu_eyes = eyes;
+  for (auto &spread : gpu_eyes.spread) {
+    for (auto &table : spread.textures) {
+      table[0] = static_cast<uint32_t>(reinterpret_cast<uint64_t>(gpu_tables) >> 8u);
+      table[1] = static_cast<uint32_t>((reinterpret_cast<uint64_t>(gpu_tables) >> 40u) & 0xffu) | (0x016u << 20u) | (3u << 30u);
+    }
+  }
+  auto gpu_foveated = picture;
+  gpu_foveated.layers = &gpu_eyes;
+  Require(name, "foveation tables in the GPU's memory",
+          set_picture(2, 10, &gpu_foveated, nullptr) == 0 &&
+              Hmd2::TakeFlipPicture(2, 10, shown) && shown.spread != nullptr,
+          "tables in memory with protection 0x32 were not read");
+  Require(name, "foveation tables that are gone",
+          set_picture(2, 9, &foveated, nullptr) == 0 &&
+              LibKernel::Memory::FreeGuestMemory(tables, table_bytes) &&
+              Hmd2::TakeFlipPicture(2, 9, shown) && shown.count == 2 &&
+              shown.spread == nullptr,
+          "tables were read from memory that is not mapped");
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 // A flip rate is the shortest flip interval, counted from the last flip.
 void CheckFlipRate() {
   namespace EventQueue = LibKernel::EventQueue;
@@ -5541,6 +5682,8 @@ int main(int argc, char **argv) {
       CheckDeviceCreation();
     } else if (selector == "--flip-only") {
       CheckPm4Flip();
+    } else if (selector == "--hmd2-only") {
+      CheckHmd2();
     } else if (selector == "--flip-rate-only") {
       CheckFlipRate();
     } else {
@@ -5595,6 +5738,7 @@ int main(int argc, char **argv) {
     std::printf("HostGpuTests: window checks skipped, no video device: %s\n",
                 SDL_GetError());
   }
+  CheckHmd2(); // (changes the configuration: last)
   std::printf("HostGpuTests: all cases passed\n");
   return 0;
 }

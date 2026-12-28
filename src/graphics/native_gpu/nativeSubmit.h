@@ -297,8 +297,22 @@ public:
 	// the caches back. One at a time (the caller's lock).
 	static constexpr uint64_t kDisplayCopyIbOffset = 2304; // after the code (256 bytes) and 32 pairs of descriptors
 	static constexpr size_t   kDisplayCopyIbDwords = 256;
-	bool RunDisplayCopy(std::span<const uint32_t> ib, const std::vector<uint32_t>& bo_handles, double timeout_sec) {
-		if (ib.empty() || ib.size() > kDisplayCopyIbDwords || (ib.size() & 7u) != 0) {
+	// False while a copy that ran into its timeout is still on the GPU: its commands and descriptors must stay.
+	[[nodiscard]] bool DisplayCopyDone() {
+		if (m_display_copy_late != 0 && WaitDisplayCopy(m_display_copy_late, 0)) {
+			m_display_copy_late = 0;
+		}
+		return m_display_copy_late == 0;
+	}
+	// The headset picture's pass (Shadow::CopyEyes), behind that IB: its code, then two pairs of descriptors.
+	static constexpr uint64_t kEyeCopyCode   = 3328;
+	static constexpr uint64_t kEyeSpreadCode = 3584; // the pass for a foveated texture
+	static constexpr uint64_t kEyeCopyTables = 3840;
+	static constexpr uint64_t kEyeCopyTable  = 96; // bytes an eye
+	static_assert(kDisplayCopyIbOffset + 4 * kDisplayCopyIbDwords <= kEyeCopyCode && kEyeCopyTables + 2 * kEyeCopyTable <= kDisplayCopySize);
+	// `mem_sync`: the job starts with amdgpu's cache invalidate, for descriptors the CPU has rewritten.
+	bool RunDisplayCopy(std::span<const uint32_t> ib, const std::vector<uint32_t>& bo_handles, double timeout_sec, bool mem_sync = false) {
+		if (ib.empty() || ib.size() > kDisplayCopyIbDwords || (ib.size() & 7u) != 0 || !DisplayCopyDone()) {
 			return false;
 		}
 		auto* to = reinterpret_cast<volatile uint32_t*>(DisplayCopyCpu() + kDisplayCopyIbOffset);
@@ -313,6 +327,7 @@ public:
 		info.ip_type     = AMDGPU_HW_IP_COMPUTE;
 		info.ip_instance = 0;
 		info.ring        = 0;
+		info.flags       = mem_sync ? kIbFlagEmitMemSync : 0u;
 		std::vector<drm_amdgpu_bo_list_entry> entries;
 		entries.reserve(bo_handles.size() + m_gds_handles.size() + 1);
 		drm_amdgpu_bo_list_entry e;
@@ -360,13 +375,22 @@ public:
 		if (r != 0) {
 			return false;
 		}
-		union drm_amdgpu_wait_cs w;
-		std::memset(&w, 0, sizeof(w));
 		struct timespec ts;
 		clock_gettime(CLOCK_MONOTONIC, &ts);
-		w.in.handle  = cs.out.handle;
-		w.in.timeout = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec) +
-		               static_cast<uint64_t>(timeout_sec * 1e9);
+		const uint64_t until = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec) +
+		                       static_cast<uint64_t>(timeout_sec * 1e9);
+		if (WaitDisplayCopy(cs.out.handle, until)) {
+			return true;
+		}
+		m_display_copy_late = cs.out.handle;
+		return false;
+	}
+	// `until`: absolute CLOCK_MONOTONIC nanoseconds; 0 only asks.
+	[[nodiscard]] bool WaitDisplayCopy(uint64_t handle, uint64_t until) const {
+		union drm_amdgpu_wait_cs w;
+		std::memset(&w, 0, sizeof(w));
+		w.in.handle  = handle;
+		w.in.timeout = until;
 		w.in.ip_type = AMDGPU_HW_IP_COMPUTE;
 		w.in.ring    = 0;
 		w.in.ctx_id  = m_ctx;
@@ -1771,6 +1795,7 @@ private:
 
 	int      m_drm_fd    = -1;
 	uint32_t m_ctx       = 0;
+	uint64_t m_display_copy_late = 0; // a display copy that ran into its timeout (RunDisplayCopy)
 	int      m_flush_fd     = -1; // CreateFlushVm: a DRM file of its own for the GL2 flush job
 	uint32_t m_flush_ctx    = 0;
 	uint32_t m_flush_handle = 0;

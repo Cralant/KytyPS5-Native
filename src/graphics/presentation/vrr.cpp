@@ -24,6 +24,7 @@ std::atomic<uint32_t> g_display_hz {0};
 std::atomic<uint32_t> g_fps_limit {0};
 std::atomic<float>    g_window_hz {0};
 std::atomic<bool>     g_pegged {false};
+std::atomic<bool>     g_headset {false};
 std::once_flag        g_started;
 
 // KYTY_VRR: -1 unset (follow gamescope), 0 off, 1 on.
@@ -205,7 +206,7 @@ void Poll() {
 } // namespace
 
 bool Active() {
-	if (g_pegged.load(std::memory_order_relaxed)) {
+	if (g_pegged.load(std::memory_order_relaxed) || g_headset.load(std::memory_order_relaxed)) {
 		return false;
 	}
 	const int mode = Mode();
@@ -255,6 +256,10 @@ void SetPegged(bool pegged) {
 		std::fprintf(stderr, "video out: the title %s the output %s a fixed rate%s\n", pegged ? "pegs" : "unpegs", pegged ? "to" : "from",
 		             said.fetch_add(1, std::memory_order_relaxed) == 199 ? "; further changes are not logged" : "");
 	}
+}
+
+void SetHeadset(bool on) {
+	g_headset.store(on, std::memory_order_relaxed);
 }
 
 void Start() {

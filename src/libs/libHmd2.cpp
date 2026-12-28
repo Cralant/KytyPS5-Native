@@ -2,21 +2,37 @@
 #include "common/emulatorConfig.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
+#include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/vrInput.h"
 #include "graphics/shader/shaderBindings.h"
+#include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/agc.h"
 #include "libs/errno.h"
 #include "libs/hmd2.h"
+#include "libs/hmd2Picture.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 
+#include <fmt/format.h>
+
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <set>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <type_traits>
 
 namespace Libs {
 
@@ -34,10 +50,9 @@ constexpr int32_t ERROR_REPROJECTION_IN_VR_MODE = -1972240356; // 0x8a72001c
 
 // Any non-negative value is a valid headset handle.
 constexpr int32_t  HMD_HANDLE                    = 0x0f000001;
-constexpr uint32_t REPROJECTION_LAYER_TYPE_VR3D  = 0x10;
-constexpr uint32_t REPROJECTION_LAYER_TYPE_VR2D  = 0x12;
-constexpr uint32_t REPROJECTION_MAX_SOURCE_COUNT = 5;
 constexpr int32_t  GAZE_TRACKING_STATUS_DISABLE  = -1;
+constexpr int32_t  GAZE_TRACKING_STATUS_ENABLE   = 0; // (as Ekt0re has it in KytyPS5 PR 2646)
+constexpr uint32_t VIBRATION_FREQ_MAX            = 25;
 
 struct SceHmd2InitializeParam {
 	void*   reserved0;
@@ -83,12 +98,6 @@ struct SceHmd2ReprojectionInitializeParam {
 	uint32_t reserved[5];
 };
 
-struct SceHmd2ReprojectionSource {
-	uint32_t    layerType;
-	uint32_t    data[73]; // VR3D: srcL texture, srcR texture, ...; VR2D: src texture, ...
-	const void* option;
-};
-
 struct SceHmd2ReprojectionBuffer {
 	const SceHmd2ReprojectionSource* src;
 	uint32_t                         srcCount;
@@ -104,6 +113,21 @@ struct SceHmd2ReprojectionParam {
 	const void* settings;
 	int32_t     settingCount;
 	const void* option;
+};
+
+struct SceHmd2ReprojectionStatus {
+	int64_t  flipArg;
+	uint64_t ptcBeginFrame;
+	uint64_t ptcSetParam;
+	uint64_t ptcRequestFlipToReprojection;
+	uint64_t ptcAcceptFlipToReprojection;
+	uint64_t ptcReprojectionStart;
+	uint64_t ptcReprojectionEnd;
+	uint64_t ptcDisplayPredicted;
+	uint64_t ptcLastVblank;
+	uint64_t ptcLastFlip;
+	uint32_t reprojectionCount;
+	uint32_t reserved[5];
 };
 
 struct SceHmd2GazeGetResultParam {
@@ -150,8 +174,6 @@ static_assert(offsetof(SceHmd2ReprojectionInitializeParam, type) == 32);
 static_assert(offsetof(SceHmd2ReprojectionInitializeParam, pSeeThroughBuff) == 40);
 static_assert(offsetof(SceHmd2ReprojectionInitializeParam, reprojectionTiming) == 48);
 static_assert(offsetof(SceHmd2ReprojectionInitializeParam, reserved) == 52);
-static_assert(sizeof(SceHmd2ReprojectionSource) == 304);
-static_assert(offsetof(SceHmd2ReprojectionSource, option) == 296);
 static_assert(sizeof(SceHmd2ReprojectionBuffer) == 16);
 static_assert(sizeof(SceHmd2ReprojectionRenderConfig) == 16);
 static_assert(sizeof(SceHmd2ReprojectionParam) == 24);
@@ -163,6 +185,7 @@ static_assert(offsetof(SceHmd2GazeResult, gazeDirection) == 20);
 static_assert(offsetof(SceHmd2GazeResult, right) == 44);
 static_assert(sizeof(SceHmd2GazeResultForFoveatedRendering) == 24);
 static_assert(offsetof(SceHmd2GazeResultForFoveatedRendering, gazeDirection) == 8);
+static_assert(sizeof(SceHmd2ReprojectionStatus) == 104);
 
 static std::atomic<bool> g_initialized = false;
 static std::mutex g_reprojection_mutex;
@@ -170,6 +193,11 @@ static std::atomic<ReprojectionState*> g_reprojection_state {nullptr};
 
 ReprojectionState* GetReprojectionState() {
 	return g_reprojection_state.load(std::memory_order_acquire);
+}
+
+bool InVrMode() {
+	const auto* state = GetReprojectionState();
+	return state != nullptr && state->output_mode.load() != 0;
 }
 
 static Graphics::SizeAlign ReprojectionDisplaySize() {
@@ -196,17 +224,23 @@ static int32_t KYTY_SYSV_ABI Hmd2Initialize(const SceHmd2InitializeParam* param)
 
 static int32_t KYTY_SYSV_ABI Hmd2GetDeviceInformation(SceHmd2DeviceInformation* info) {
 	PRINT_NAME();
-	if (!g_initialized.load()) {
-		return ERROR_NOT_INITIALIZED;
-	}
 	if (info == nullptr) {
 		return ERROR_PARAMETER_NULL;
 	}
 	*info = {};
-	if (Config::VrEnabled()) {
-		// Virtual headset defaults: READY, MOUNT, 63 mm lens separation.
-		info->hmuMount               = 1;
-		info->lensSeparationDistance = LENS_SEPARATION_MM;
+	if (!g_initialized.load()) {
+		return ERROR_NOT_INITIALIZED;
+	}
+	const auto headset = Vr::OpenXrHeadsetState();
+	// Titles ask this all the time and change between the TV and the headset by it: said when the answer changes.
+	static std::atomic<int> told {-1};
+	if (told.exchange(static_cast<int>(headset)) != static_cast<int>(headset)) {
+		std::fprintf(stderr, "Hmd2: the title is told: %s\n", headset == Vr::HeadsetState::Worn ? "the headset is worn" : headset == Vr::HeadsetState::NotWorn ? "the headset is not worn" : "no headset");
+	}
+	if (headset != Vr::HeadsetState::Absent) {
+		// READY; the lens separation and the field of view are the headset's (vrInput.h).
+		info->hmuMount               = headset == Vr::HeadsetState::Worn ? 1 : 0;
+		info->lensSeparationDistance = static_cast<uint8_t>(std::lround(Vr::OpenXrGetOptics().eye_offset_m * 2000.0f));
 		// Headset characteristics: 4000x2040 panel and 2 m virtual image distance.
 		info->deviceInfo.panelResolution = {PANEL_WIDTH, PANEL_HEIGHT};
 		info->virtualImageDistance       = 2.0f;
@@ -220,6 +254,12 @@ static int32_t KYTY_SYSV_ABI Hmd2GetDeviceInformation(SceHmd2DeviceInformation* 
 	return OK;
 }
 
+static int32_t KYTY_SYSV_ABI Hmd2GetDeviceInformationByHandle(int32_t                   handle,
+                                                              SceHmd2DeviceInformation* info) {
+	PRINT_NAME();
+	return handle == HMD_HANDLE ? Hmd2GetDeviceInformation(info) : ERROR_HANDLE_INVALID;
+}
+
 static int32_t KYTY_SYSV_ABI Hmd2GetFieldOfViewWithoutHandle(SceHmd2FieldOfView* fov) {
 	PRINT_NAME();
 	if (!g_initialized.load()) {
@@ -228,7 +268,8 @@ static int32_t KYTY_SYSV_ABI Hmd2GetFieldOfViewWithoutHandle(SceHmd2FieldOfView*
 	if (fov == nullptr) {
 		return ERROR_PARAMETER_NULL;
 	}
-	*fov = {FOV_TAN_OUT, FOV_TAN_IN, FOV_TAN_TOP, FOV_TAN_BOTTOM};
+	const auto optics = Vr::OpenXrGetOptics();
+	*fov              = {optics.out, optics.in, optics.top, optics.bottom};
 	LOGF("Hmd2: FOV tangents out=%f in=%f top=%f bottom=%f\n", fov->tanOut, fov->tanIn,
 	     fov->tanTop, fov->tanBottom);
 	return OK;
@@ -278,14 +319,29 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionEnableVrMode(uint64_t output_mode) 
 	if (output_mode != OUTPUT_MODE_89_91HZ && output_mode != OUTPUT_MODE_119_88HZ) {
 		return VideoOut::VIDEO_OUT_ERROR_INVALID_VALUE;
 	}
-	if (!Config::VrEnabled()) {
+	if (Vr::OpenXrHeadsetState() == Vr::HeadsetState::Absent) { // (as sceHmd2GetDeviceInformation says)
 		return VideoOut::VIDEO_OUT_ERROR_NO_DEVICE;
 	}
 	uint64_t expected = 0;
 	if (!state->output_mode.compare_exchange_strong(expected, output_mode)) {
 		return ERROR_REPROJECTION_IN_VR_MODE;
 	}
-	LOGF("Hmd2: VR output mode=0x%" PRIx64 "\n", output_mode);
+	std::fprintf(stderr, "Hmd2: VR mode on, %s Hz\n", output_mode == OUTPUT_MODE_119_88HZ ? "119.88" : "89.91");
+	return OK;
+}
+
+// PPSA01317 calls it when the headset is taken off, and enables VR mode again when it is put on. Its answer outside VR
+// mode is not known: OK here.
+static int32_t KYTY_SYSV_ABI Hmd2ReprojectionDisableVrMode() {
+	PRINT_NAME();
+	auto* state = GetReprojectionState();
+	if (state == nullptr) {
+		return ERROR_REPROJECTION_NOT_INITIALIZED;
+	}
+	if (state->output_mode.exchange(0) != 0) {
+		std::fprintf(stderr, "Hmd2: VR mode off\n");
+		Vr::OpenXrShowNothing();
+	}
 	return OK;
 }
 
@@ -301,9 +357,34 @@ static int32_t KYTY_SYSV_ABI Hmd2Open(int32_t user_id, int32_t type, int32_t ind
 	return HMD_HANDLE;
 }
 
+// The one headset keeps its handle: a title that closes it opens it again.
+static int32_t KYTY_SYSV_ABI Hmd2Close(int32_t handle) {
+	PRINT_NAME();
+	if (!g_initialized.load()) {
+		return ERROR_NOT_INITIALIZED;
+	}
+	return handle == HMD_HANDLE ? OK : ERROR_HANDLE_INVALID;
+}
+
+static int32_t KYTY_SYSV_ABI Hmd2SetVibration(int32_t handle, int32_t frequency) {
+	PRINT_NAME();
+	if (handle != HMD_HANDLE) {
+		return ERROR_HANDLE_INVALID;
+	}
+	// A disconnected headset accepts any frequency.
+	return Config::VrEnabled() && static_cast<uint32_t>(frequency) > VIBRATION_FREQ_MAX
+	           ? ERROR_PARAMETER_INVALID
+	           : OK;
+}
+
+// The picture the title works on: from sceHmd2ReprojectionBeginFrame.
+static std::atomic<int64_t> g_open_picture {0};
+
 static int32_t KYTY_SYSV_ABI Hmd2ReprojectionBeginFrame(int64_t flip_arg) {
 	PRINT_NAME();
 	LOGF("\t flip_arg = %" PRId64 "\n", flip_arg);
+	g_open_picture.store(flip_arg, std::memory_order_relaxed);
+	TraceFrame("BeginFrame", flip_arg);
 	return OK;
 }
 
@@ -319,6 +400,7 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionGetPredictedDisplayTime(int64_t   f
 	const bool  fast  = state != nullptr && state->output_mode.load() == OUTPUT_MODE_119_88HZ;
 	*timestamp        = LibKernel::KernelGetProcessTime() + (fast ? 8342 : 11122);
 	LOGF("\t flip_arg = %" PRId64 ", time = %" PRIu64 "\n", flip_arg, *timestamp);
+	TraceFrame("DisplayTime", flip_arg, *timestamp);
 	return OK;
 }
 
@@ -332,6 +414,15 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetRenderConfig(SceHmd2Reprojection
 	return option != nullptr ? ERROR_PARAMETER_INVALID : OK;
 }
 
+static FlipPictures     g_flip_pictures;
+static Vr::HeadReadings g_heads;
+static std::atomic_bool g_stereo_seen {false};
+
+void KeepHead(int64_t flip_arg, const Vr::HeadReading& head) {
+	g_heads.Keep(PictureOfReading(flip_arg, g_open_picture.load(std::memory_order_relaxed)), head);
+}
+
+
 static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParam(int32_t index, int64_t flip_arg,
                                                       const SceHmd2ReprojectionParam* param,
                                                       const void*                     option) {
@@ -344,10 +435,169 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParam(int32_t index, int64_t fli
 	}
 	LOGF("\t index = %d, flip_arg = %" PRId64 ", layers = %d\n", index, flip_arg,
 	     param->settingCount);
+	// Without textures: the flip shows the registered ones, not what an earlier flip with this argument was given.
+	ReprojectionPicture dropped;
+	(void)g_flip_pictures.Take(index, flip_arg, dropped);
 	return option != nullptr ? ERROR_PARAMETER_INVALID : OK;
 }
 
-// No eye tracker: report DISABLE, which a PS5 also returns when the user turned eye tracking off.
+// What cannot be shown is said, each reason once a run.
+static void SayNotShown(const char* where, const char* why) {
+	static std::mutex                 mutex;
+	static std::set<std::string_view> said; // (all of them are literals)
+	std::scoped_lock                  lock {mutex};
+	if (said.insert(why).second) {
+		Log::WriteToConsoleAndLog(fmt::format("Hmd2: {}: not shown: {}\n", where, why));
+	}
+}
+
+// KYTY_VR_TRACE=1: the layers a title gives, as they lie in memory: at each change of the layer type and every 300th
+// call, at most 60 a run. 472 bytes are what PPSA01317 fills.
+static void TraceLayer(int32_t index, int64_t flip_arg, const void* layer) {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_VR_TRACE");
+		return e != nullptr && e[0] == '1';
+	}();
+	if (!on) {
+		return;
+	}
+	std::array<uint32_t, 118> w {};
+	std::memcpy(w.data(), layer, sizeof(w));
+	static std::mutex mutex;
+	static uint32_t   type = 0, calls = 0, lines = 0;
+	std::scoped_lock  lock {mutex};
+	if ((w[0] == type && ++calls % 300 != 0) || lines >= 60) {
+		return;
+	}
+	type = w[0];
+	lines++;
+	std::string text = fmt::format("vr trace: buffer {} flip_arg {}:", index, flip_arg);
+	for (size_t i = 0; i < w.size(); i++) {
+		if (w[i] != 0) {
+			const float f = std::bit_cast<float>(w[i]);
+			text += std::abs(f) > 1e-5f && std::abs(f) < 1e6f ? fmt::format(" +{:x}={:08x}({:.5g})", i * 4, w[i], f) : fmt::format(" +{:x}={:08x}", i * 4, w[i]);
+		}
+	}
+	std::fprintf(stderr, "%s\n", text.c_str());
+}
+
+// As SetParam, with the layers' textures: what the flip of buffer `index` with this argument shows. PPSA01317 gives
+// its film and menus this way, as one flat texture in the memory it registered as eye textures.
+static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetParamWithBuffer(int32_t index, int64_t flip_arg,
+                                                                const SceHmd2ReprojectionParam* param,
+                                                                const void*                     option) {
+	PRINT_NAME();
+	if (GetReprojectionState() == nullptr) {
+		return ERROR_REPROJECTION_NOT_INITIALIZED;
+	}
+	if (param == nullptr || param->settings == nullptr) {
+		return ERROR_PARAMETER_NULL;
+	}
+	LOGF("\t index = %d, flip_arg = %" PRId64 ", layers = %d\n", index, flip_arg, param->settingCount);
+	if (option != nullptr || param->settingCount < 1) {
+		return ERROR_PARAMETER_INVALID;
+	}
+	if (param->settingCount > 1) {
+		SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", "layers after the first one");
+	}
+	TraceLayer(index, flip_arg, param->settings);
+	SceHmd2ReprojectionSettingHead head {};
+	std::memcpy(&head, param->settings, sizeof(head));
+	ReprojectionPicture picture;
+	const char*         why = "";
+	if (!ReadReprojectionPicture(head.layerType, head.textures, picture, &why)) {
+		SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", why);
+	}
+	if (picture.count == 2) {
+		SceHmd2ReprojectionSettingVr3d layer {};
+		std::memcpy(&layer, param->settings, sizeof(layer));
+		const char* problem = nullptr;
+		picture.spread_from = FindSpreadTables(layer, &problem);
+		if (problem != nullptr) {
+			SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", problem);
+		}
+	}
+	picture.head  = g_heads.Find(flip_arg);
+	picture.drawn = DrawnFieldOfView(param->settings);
+	if (picture.drawn && picture.head) {
+		const auto&                  drawn = *picture.drawn;
+		const auto&                  given = picture.head->optics;
+		static std::atomic<uint32_t> told {0}; // (the width, as a mark of a change)
+		const auto                   mark = static_cast<uint32_t>((drawn.out + drawn.in) * 1000.0f) << 16u | static_cast<uint32_t>((given.out + given.in) * 1000.0f);
+		if (told.exchange(mark) != mark) {
+			std::fprintf(stderr, "Hmd2: the title draws for %.3f out, %.3f in, %.3f up, %.3f down; the headset has %.3f, %.3f, %.3f, %.3f; eyes %.1f mm apart\n", drawn.out, drawn.in,
+			             drawn.top, drawn.bottom, given.out, given.in, given.top, given.bottom, given.eye_offset_m * 2000.0f);
+		}
+	}
+	if (picture.stereo) {
+		g_stereo_seen = true;
+		if (!picture.head) {
+			SayNotShown("sceHmd2ReprojectionSetParamWithBuffer", "the head pose of this picture is not known: the last one is used");
+		}
+	}
+	TraceFrame("SetParam", flip_arg, picture.head ? picture.head->state : 0);
+	VideoOut::ReserveHeadsetPicture(index, picture);
+	g_flip_pictures.Set(index, flip_arg, picture); // (without textures when it cannot be shown: the flip is black)
+	return OK;
+}
+
+void DropFlipPictures() {
+	g_flip_pictures.Clear();
+}
+
+void TraceFrame(const char* what, int64_t flip_arg, uint64_t value) {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_VR_TRACE");
+		return e != nullptr && e[0] == '1';
+	}();
+	static std::atomic<uint32_t> lines {0};
+	if (on && g_stereo_seen && lines.fetch_add(1, std::memory_order_relaxed) < 400) {
+		std::fprintf(stderr, "vr frame [%" PRIu64 "] %s flip_arg %" PRId64 " value %" PRIu64 " thread %zx\n", LibKernel::KernelGetProcessTime(), what,
+		             flip_arg, value, std::hash<std::thread::id> {}(std::this_thread::get_id()) & 0xffffu);
+	}
+}
+
+bool TakeFlipPicture(int32_t index, int64_t flip_arg, ReprojectionPicture& out) {
+	TraceFrame("Flip", flip_arg);
+	if (!g_flip_pictures.Take(index, flip_arg, out)) {
+		return false;
+	}
+	if (out.spread_from) {
+		// The title gave their addresses some pictures ago; one that ends, or leaves the headset, may have given the memory back.
+		const char* problem = nullptr;
+		bool        there   = true;
+		for (const auto& eye: out.spread_from->at) {
+			for (const auto& table: eye) {
+				there = there && LibKernel::Memory::IsGuestReadable(reinterpret_cast<uint64_t>(table.data()), table.size_bytes());
+			}
+		}
+		if (there) {
+			out.spread = ReadSpreadTables(*out.spread_from, &problem);
+		} else {
+			problem = "foveation tables whose memory is gone: the picture stays as it was drawn";
+		}
+		if (problem != nullptr) {
+			SayNotShown("a headset flip", problem);
+		}
+	}
+	return true;
+}
+
+// No reprojection pass runs on the host, so every status field is zero.
+static int32_t KYTY_SYSV_ABI Hmd2ReprojectionGetStatus(SceHmd2ReprojectionStatus* status) {
+	PRINT_NAME();
+	if (GetReprojectionState() == nullptr) {
+		return ERROR_REPROJECTION_NOT_INITIALIZED;
+	}
+	if (status == nullptr) {
+		return ERROR_PARAMETER_NULL;
+	}
+	*status = {};
+	return OK;
+}
+
+// Where the eyes look, from the headset: a title places the sharp part of its foveated picture there. Without an eye
+// tracker DISABLE, which a PS5 also returns when the user turned eye tracking off, and the display's center.
 template <typename Result>
 static int32_t GazeResult(const SceHmd2GazeGetResultParam* param, Result* result) {
 	if (param == nullptr || result == nullptr) {
@@ -364,6 +614,13 @@ static int32_t GazeResult(const SceHmd2GazeGetResultParam* param, Result* result
 	result->status        = GAZE_TRACKING_STATUS_DISABLE;
 	result->gazeDirection = {0.0f, 0.0f,
 	                         -1.0f}; // The display center; +z points away from the lens.
+	if (const auto gaze = Vr::OpenXrGetGaze(); Config::VrEnabled() && gaze.valid) {
+		result->status        = GAZE_TRACKING_STATUS_ENABLE;
+		result->gazeDirection = {gaze.direction[0], gaze.direction[1], gaze.direction[2]};
+		if constexpr (std::is_same_v<Result, SceHmd2GazeResult>) {
+			result->isGazeValid = 1;
+		}
+	}
 	return OK;
 }
 
@@ -383,36 +640,17 @@ static int32_t KYTY_SYSV_ABI Hmd2GazeGetResultForFoveatedRendering(
 	return GazeResult(param, result);
 }
 
-bool GetReprojectionSurface(const void* reprojection_buffer, ReprojectionSurface& out) {
+bool GetRegisteredPicture(const void* reprojection_buffer, ReprojectionPicture& out) {
 	const auto* buffer = static_cast<const SceHmd2ReprojectionBuffer*>(reprojection_buffer);
 	if (buffer == nullptr || buffer->src == nullptr || buffer->srcCount == 0 ||
-	    buffer->srcCount > REPROJECTION_MAX_SOURCE_COUNT ||
-	    (buffer->src->layerType != REPROJECTION_LAYER_TYPE_VR3D &&
-	     buffer->src->layerType != REPROJECTION_LAYER_TYPE_VR2D)) {
+	    buffer->srcCount > REPROJECTION_MAX_SOURCE_COUNT) {
 		return false;
 	}
-	Graphics::ShaderTextureResource texture;
-	std::memcpy(texture.fields, buffer->src->data, sizeof(texture.fields));
-	// Eye textures are RGBA ordered render targets; flip them through the matching SDR format.
-	const auto& policies = Graphics::VIDEO_OUT_FORMAT_POLICIES;
-	const auto  policy   = std::find_if(policies.begin(), policies.end(), [&](const auto& p) {
-		return p.info.guest_format == texture.Format() &&
-		       (p.pixel_format & 0xff000000u) == 0x22000000u &&
-		       !Graphics::IsHdrVideoOutPixelFormat(p.pixel_format);
-	});
-	if (texture.IsNull() || texture.TileMode() != Graphics::Prospero::TileMode::kRenderTarget ||
-	    policy == policies.end()) {
-		LOGF("Hmd2: unsupported eye texture format=%u tile=%u\n",
-		     static_cast<uint32_t>(texture.Format()), static_cast<uint32_t>(texture.TileMode()));
+	const char* why = "";
+	if (!ReadReprojectionPicture(buffer->src->layerType, buffer->src->data, out, &why)) {
+		SayNotShown("a registered reprojection buffer", why);
 		return false;
 	}
-	if (buffer->src->layerType == REPROJECTION_LAYER_TYPE_VR3D &&
-	    std::memcmp(buffer->src->data, buffer->src->data + std::size(texture.fields),
-	                sizeof(texture.fields)) != 0) {
-		Log::WriteToConsoleAndLog(
-		    "Hmd2: separate eye textures are not supported; showing the left one\n");
-	}
-	out = {texture.Base40(), texture.Width5() + 1u, texture.Height5() + 1u, policy->pixel_format};
 	return true;
 }
 
@@ -433,17 +671,23 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetTiming(int32_t timing) {
 LIB_DEFINE(InitHmd2_1) {
 	LIB_FUNC("c812oYs7Vsc", Hmd2::Hmd2Initialize);
 	LIB_FUNC("bIi4YUfSRys", Hmd2::Hmd2GetDeviceInformation);
+	LIB_FUNC("4BlE4IPXP0Q", Hmd2::Hmd2GetDeviceInformationByHandle);
 	LIB_FUNC("gF8+lvc7GuQ", Hmd2::Hmd2GetFieldOfViewWithoutHandle);
 	LIB_FUNC("U-CnbmeyYaA", Hmd2::Hmd2ReprojectionQueryBufferSizeAlign);
 	LIB_FUNC("-C2nkoEYOnU", Hmd2::Hmd2ReprojectionQueryDisplayBufferSizeAlign);
 	LIB_FUNC("C0rPwER-yxg", Hmd2::Hmd2ReprojectionInitialize);
 	LIB_FUNC("VVvFh51o20s", Hmd2::Hmd2ReprojectionEnableVrMode);
+	LIB_FUNC("wj1kOyNF4vM", Hmd2::Hmd2ReprojectionDisableVrMode);
 	LIB_FUNC("FkQX7rjFomk", Hmd2::Hmd2ReprojectionSetTiming);
 	LIB_FUNC("f3kPeoTZnIE", Hmd2::Hmd2Open);
+	LIB_FUNC("oPhtjySuHa8", Hmd2::Hmd2Close);
+	LIB_FUNC("Al4qjNREVQQ", Hmd2::Hmd2SetVibration);
 	LIB_FUNC("Ocf081WpBpA", Hmd2::Hmd2ReprojectionBeginFrame);
 	LIB_FUNC("SVEG+1D7qHA", Hmd2::Hmd2ReprojectionGetPredictedDisplayTime);
 	LIB_FUNC("hA9LshbSkzw", Hmd2::Hmd2ReprojectionSetRenderConfig);
 	LIB_FUNC("xMo9ENEu2E0", Hmd2::Hmd2ReprojectionSetParam);
+	LIB_FUNC("QxBJF-G2v5k", Hmd2::Hmd2ReprojectionSetParamWithBuffer);
+	LIB_FUNC("8GkaY2B7opM", Hmd2::Hmd2ReprojectionGetStatus);
 	LIB_FUNC("lAoFUedcfqA", Hmd2::Hmd2GazeGetResult);
 	LIB_FUNC("retc+-uRMhk", Hmd2::Hmd2GazeGetResultForFoveatedRendering);
 }

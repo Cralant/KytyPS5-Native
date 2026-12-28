@@ -18,6 +18,10 @@ class RenderContext;
 struct ImageInfo;
 struct WindowContext;
 
+// What a flip of the headset port shows: one picture for both eyes, or the left eye's in the left half and the
+// right eye's in the right one. None: a flip of another port.
+enum class HeadsetPicture { None, Flat, SideBySide };
+
 class Presenter final {
 public:
 	struct Frame;
@@ -32,7 +36,7 @@ public:
 	KYTY_CLASS_NO_COPY(Presenter);
 
 	[[nodiscard]] Frame&         PrepareFrame(CommandBuffer& command, const ImageInfo& info,
-	                                          uint64_t video_out_format, bool headset);
+	                                          uint64_t video_out_format, HeadsetPicture headset);
 	[[nodiscard]] Frame&         PrepareBlankFrame(uint32_t width, uint32_t height, bool opaque,
 	                                               CommandBuffer* producer = nullptr);
 	[[nodiscard]] bool           PresentLastFrame();

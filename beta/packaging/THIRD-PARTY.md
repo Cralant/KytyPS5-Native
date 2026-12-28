@@ -41,6 +41,10 @@ console firmware, user saves or personal configuration are distributed here.
 The MIT HLX IPC helper source is included separately. Optional MAKO and LSFG
 components are imported from the tester's own installation, not bundled.
 
+PyroWave (Hans-Kristian Arntzen, MIT), the codec of KytyLink's pictures: its header is
+part of the emulator, `libpyrowave-shared.so.1` is shipped where it was built (docs/VR.md);
+the notice is in `licenses/pyrowave/`. https://github.com/Themaister/pyrowave
+
 NVIDIA NGX SDK headers are excluded from the public repository and source
 releases. They must be obtained separately under suitable NVIDIA terms to
 build any optional helper that depends on them.

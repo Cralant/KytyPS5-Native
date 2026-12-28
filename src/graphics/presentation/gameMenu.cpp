@@ -3,6 +3,8 @@
 #include "graphics/presentation/menuLanguage.h"
 #include "graphics/presentation/menuPause.h"
 #include "graphics/presentation/menuUserName.h"
+#include "graphics/presentation/linkStatus.h"
+#include "graphics/presentation/menuVr.h"
 
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/picture/control/cadenceSwitches.h"
@@ -20,6 +22,7 @@
 #include "graphics/picture/upscale/upscalers.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
+#include "graphics/presentation/tvOnly.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/deckyBundle.h"
 #include "graphics/presentation/makoModel.h"
@@ -27,7 +30,9 @@
 #include "loader/gamePatch.h"
 #include "loader/graphicsSettings.h"
 #include "graphics/presentation/menuEveryGame.h"
+#include "graphics/presentation/vrInput.h"
 #include "libs/audioHeadphones.h"
+#include "libs/audioTap.h"
 #include "libs/hdrCalibrationStore.h"
 #include "loader/padGlyphs.h"
 #include "loader/pssrUnlockFile.h"
@@ -37,6 +42,7 @@
 #include "loader/renderFixedTier.h"
 #include "loader/renderModeTable.h"
 #include "loader/renderStepTable.h"
+#include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 #include "loader/timeStep.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -49,6 +55,7 @@
 #include "common/emulatorConfig.h"
 #include "libs/controller.h"
 #include "libs/padProfiles.h"
+#include "libs/padShaping.h"
 #include "libs/steamGripHaptics.h"
 #include "libs/trophyList.h"
 #include "stb_image.h"
@@ -72,6 +79,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include <thread>
@@ -164,6 +172,11 @@ void SetState(MenuState state) {
 		std::scoped_lock lock(g_mutex);
 		was_open = g_state.page != Page::Closed;
 		g_state  = state;
+		if ((state.page != Page::Closed) != was_open) {
+			// Here and not at the next event (TakeGameMenuPadSync): a dialog that opens by itself has none, and without this none would come,
+			// for the headset's controllers give events only while they are held.
+			Libs::Controller::HoldHeadsetPads(1u, !was_open);
+		}
 		g_cheat_message.clear(); // (what a patch row answered: gone with the next move, the row's own text is back)
 	}
 	const bool open = state.page != Page::Closed;
@@ -1068,12 +1081,20 @@ void ActivateControllers(int selected, int step) {
 // A pad's page (Cross on its row of the Controllers page): its player, its kind's strengths and button mapping. The
 // strengths and the mapping belong to the kind (every Steam Controller, every DualSense, ...) and are saved at once
 // (libs/padProfiles.h).
-namespace Profiles = Libs::Controller::PadProfiles;
-enum class PadRow : uint8_t { Player, Scope, Vibration, Triggers, GripSpeaker, Speaker, Receiver, Click, Mapping, Back };
+namespace Profiles   = Libs::Controller::PadProfiles;
+namespace PadShaping = Libs::Controller::PadShaping;
+enum class PadRow : uint8_t {
+	Player, Scope, Vibration, Triggers, GripSpeaker, Speaker, Receiver, Click, Light, StickZone, TriggerStart, TriggerEnd,
+	Mapping, Back
+};
 constexpr int kVibrationSteps[] = {-1, 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
 constexpr int kTriggerSteps[]   = {-1, 0, 25, 50, 75, 100};
 constexpr int kSpeakerSteps[]   = {-1, 0, 5, 12, 25, 42, 70, 100, 150, 200};
 constexpr int kClickSteps[]     = {-1, 0, 25, 50, 100, 150, 200};
+constexpr int kLightSteps[]     = {-1, PadShaping::kLightBright, PadShaping::kLightMedium, PadShaping::kLightDim};
+constexpr int kStickZoneSteps[] = {-1, 0, 5, 10, 15, 20, 25, 30};
+constexpr int kStartSteps[]     = {-1, 0, 5, 10, 15, 20, 30, 40, 50};
+constexpr int kEndSteps[]       = {-1, 100, 95, 90, 85, 80, 70, 60, 50};
 
 const Libs::Controller::PadEntry* FindPad(const PadRows& rows, int id) {
 	for (int i = 0; i < rows.n; i++) {
@@ -1084,7 +1105,37 @@ const Libs::Controller::PadEntry* FindPad(const PadRows& rows, int id) {
 	return nullptr;
 }
 
+// The settings of any kind of controller that has the part.
+void PadPartRows(int id, std::vector<PadRow>* rows) {
+	auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
+	if (pad == nullptr) return;
+	if (SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN, false)) {
+		rows->push_back(PadRow::Light);
+	}
+	if (SDL_GamepadHasAxis(pad, SDL_GAMEPAD_AXIS_LEFTX) || SDL_GamepadHasAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX)) {
+		rows->push_back(PadRow::StickZone);
+	}
+	switch (SDL_GetGamepadType(pad)) { // ZL and ZR are buttons that SDL gives as axes: no way to set
+		case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+		case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+		case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+		case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return;
+		default: break;
+	}
+	if (SDL_GamepadHasAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) || SDL_GamepadHasAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) {
+		rows->push_back(PadRow::TriggerStart);
+		rows->push_back(PadRow::TriggerEnd);
+	}
+}
+
 std::vector<PadRow> PadPageRows(int id) {
+	if (id == Libs::Controller::HEADSET_PAD_ID) { // (always player 1, no mapping: libs/headsetPad.h)
+		std::vector<PadRow> rows {PadRow::StickZone, PadRow::TriggerStart, PadRow::TriggerEnd, PadRow::Back};
+		if (!Profiles::Title().empty()) {
+			rows.insert(rows.begin(), PadRow::Scope);
+		}
+		return rows;
+	}
 	if (FindPad(ReadPadRows(), id) == nullptr) {
 		return {PadRow::Back}; // disconnected
 	}
@@ -1110,6 +1161,7 @@ std::vector<PadRow> PadPageRows(int id) {
 		}
 		rows.push_back(PadRow::Click);
 	}
+	PadPartRows(id, &rows);
 	rows.push_back(PadRow::Mapping);
 	rows.push_back(PadRow::Back);
 	return rows;
@@ -1141,22 +1193,37 @@ std::vector<int> MappingRows(int id) {
 }
 
 
-Profiles::Strength StrengthOf(PadRow row) {
-	return row == PadRow::Vibration ? Profiles::Strength::Vibration
-	       : row == PadRow::Triggers ? Profiles::Strength::TriggerEffects
-	       : row == PadRow::Click    ? Profiles::Strength::TrackpadClick
-	                                 : Profiles::Strength::SpeakerVolume;
+// The rows that are a number in the profile, with the values Left / Right goes through (-1: no line).
+struct PadNumber {
+	PadRow               row;
+	Profiles::Strength   strength;
+	std::span<const int> steps;
+	const char*          label;
+};
+constexpr PadNumber kPadNumbers[] = {
+    {PadRow::Vibration, Profiles::Strength::Vibration, kVibrationSteps, "Vibration strength"},
+    {PadRow::Triggers, Profiles::Strength::TriggerEffects, kTriggerSteps, "Adaptive trigger strength"},
+    {PadRow::Speaker, Profiles::Strength::SpeakerVolume, kSpeakerSteps, "Speaker volume"},
+    {PadRow::Click, Profiles::Strength::TrackpadClick, kClickSteps, "Trackpad click feedback"},
+    {PadRow::Light, Profiles::Strength::LightBrightness, kLightSteps, "Light brightness"},
+    {PadRow::StickZone, Profiles::Strength::StickDeadZone, kStickZoneSteps, "Stick dead zone"},
+    {PadRow::TriggerStart, Profiles::Strength::TriggerStart, kStartSteps, "Trigger start"},
+    {PadRow::TriggerEnd, Profiles::Strength::TriggerEnd, kEndSteps, "Trigger end"},
+};
+const PadNumber* NumberOf(PadRow row) {
+	const auto* it = std::find_if(std::begin(kPadNumbers), std::end(kPadNumbers), [row](const PadNumber& n) { return n.row == row; });
+	return it != std::end(kPadNumbers) ? it : nullptr;
 }
 
-template <size_t N>
-int StepIn(const int (&steps)[N], int value, int step) {
+int StepIn(std::span<const int> steps, int value, int step) {
 	int at = 0;
-	for (size_t i = 0; i < N; i++) {
+	for (size_t i = 0; i < steps.size(); i++) {
 		if (steps[i] == value) {
 			at = static_cast<int>(i);
 		}
 	}
-	return steps[(at + step + static_cast<int>(N)) % static_cast<int>(N)];
+	const int n = static_cast<int>(steps.size());
+	return steps[static_cast<size_t>((at + step + n) % n)];
 }
 
 void StepPadRow(const MenuState& state, PadRow row, int step) {
@@ -1173,16 +1240,14 @@ void StepPadRow(const MenuState& state, PadRow row, int step) {
 		if (e != nullptr) {
 			PutPad(*e, step);
 		}
-	} else if (row == PadRow::Vibration || row == PadRow::Triggers || row == PadRow::Speaker || row == PadRow::Click) {
+	} else if (const auto* number = NumberOf(row); number != nullptr) {
 		// Steps from the value shown: in this game's scope without its own line, the line for every game.
-		const auto strength = StrengthOf(row);
+		const auto strength = number->strength;
 		const int  value    = title ? Profiles::StrengthPercent(id, strength) : Profiles::StrengthPercentIn(id, strength, false);
-		const int  s        = step == 0 ? 1 : step;
-		const int  next     = row == PadRow::Vibration ? StepIn(kVibrationSteps, value, s)
-		                      : row == PadRow::Triggers ? StepIn(kTriggerSteps, value, s)
-		                      : row == PadRow::Click    ? StepIn(kClickSteps, value, s)
-		                                                : StepIn(kSpeakerSteps, value, s);
-		Profiles::SetStrengthPercentIn(id, strength, title, next);
+		Profiles::SetStrengthPercentIn(id, strength, title, StepIn(number->steps, value, step == 0 ? 1 : step));
+		if (row == PadRow::Light) {
+			Libs::Controller::PadLightChanged();
+		}
 	} else if (row == PadRow::GripSpeaker || row == PadRow::Receiver) {
 		constexpr int kSwitchSteps[] = {-1, 0, 1}; // default (env), off, on
 		const auto option = row == PadRow::GripSpeaker ? Profiles::Option::GripSpeaker : Profiles::Option::ReceiverMono;
@@ -1977,6 +2042,14 @@ void CloseMenu() {
 	SetState({});
 }
 
+MenuVr::Start VrStart() {
+	return MenuVr::Started(Config::VrEnabled(), std::getenv("KYTY_VR_SETTING"), std::getenv("KYTY_VR_LINK"), std::getenv("KYTY_VR_LAUNCHER"));
+}
+
+MenuVr::State VrState(const std::filesystem::path& file) {
+	return MenuVr::Look(MenuVr::Read(file), VrStart(), Loader::TitleSupportsVr(), Vr::OpenXrSwitchedOn());
+}
+
 // Restart game's count (menu V2): choices made for the next start that differ from what this start began with. An empty
 // value is a row the player has not chosen (preset and output: the game's own size, 4K).
 int NextStartChanges() {
@@ -2014,6 +2087,9 @@ int NextStartChanges() {
 			c += s.pending_restart ? 1 : 0;
 		}
 	}
+	if (const auto file = MenuVr::FileFor(std::getenv("KYTY_MENU_SETTINGS")); !file.empty()) {
+		c += VrState(file).waits ? 1 : 0;
+	}
 	c += Loader::PadGlyphs::NeedsRestart() ? 1 : 0; // (Controller prompts chosen in a run that started without them)
 	return c;
 }
@@ -2048,7 +2124,7 @@ struct V2Row {
 	std::function<void()>    reset;    // Triangle held 0.5 s: back to the default
 };
 // The PlayStation button icons as the PS5 shows them: the bare symbol, outlined, in the text colour; L1 / R1 in a
-// rounded outline. Drawn (V2DrawIcon), no icon font. Inside running text the matching DejaVu Sans shape is used.
+// rounded outline. For a headset's controllers the letter in a circle (V2IconLetter). Drawn (V2DrawIcon), no icon font. Inside running text the matching DejaVu Sans shape is used.
 enum class V2Icon : uint8_t { Cross, Circle, Square, Triangle, L1, R1 };
 constexpr const char* kIconSquare = "\xe2\x96\xa1"; // U+25A1 (running text)
 
@@ -2056,6 +2132,17 @@ struct V2Prompt {
 	V2Icon      icon;
 	std::string label;
 };
+// The letter in a symbol's place while the headset's controllers are used, which have A, B, X and Y; null: the symbol.
+const char* V2IconLetter(V2Icon icon) {
+	if (!Libs::Controller::HeadsetPadsUsedLast()) return nullptr;
+	switch (icon) {
+		case V2Icon::Cross: return "A";
+		case V2Icon::Circle: return "B";
+		case V2Icon::Square: return "X";
+		case V2Icon::Triangle: return "Y";
+		default: return nullptr;
+	}
+}
 struct V2Page {
 	std::string              title;   // "" none (a Settings tab: the tab bar names it)
 	std::string              clock;   // "" none; the time, right of the title (the main page)
@@ -2137,9 +2224,8 @@ void V2Sides(V2Row& r, int at, int n) {
 	r.can_right = at < 0 || at < n - 1;
 }
 
-template <size_t N>
-int V2IndexIn(const int (&steps)[N], int value) {
-	for (size_t i = 0; i < N; i++) {
+int V2IndexIn(std::span<const int> steps, int value) {
+	for (size_t i = 0; i < steps.size(); i++) {
 		if (steps[i] == value) return static_cast<int>(i);
 	}
 	return -1;
@@ -2695,7 +2781,7 @@ void V2ControllerRows(V2Page& p, const MenuState& state) {
 		r.can_left  = true;
 		r.can_right = true;
 		r.submenu   = true;
-		r.desc      = "Left / Right: the player this controller is. Cross: its strengths and button mapping.";
+		r.desc      = "Left / Right: the player. Cross: its settings.";
 		r.step      = [i](int d) { ActivateControllers(i, d); };
 		const int id  = e.id;
 		const int tab = state.tab;
@@ -2706,6 +2792,27 @@ void V2ControllerRows(V2Page& p, const MenuState& state) {
             s.all_games = Profiles::Title().empty();
             s.tab       = tab;
             SetState(s);
+		};
+		p.rows.push_back(std::move(r));
+	}
+	if (Vr::OpenXrConnected()) {
+		const bool  left = Vr::OpenXrGetController(0).connected, right = Vr::OpenXrGetController(1).connected;
+		const bool  sense = Libs::Controller::PadVrPortsOpen();
+		V2Row       r;
+		r.label  = "VR controllers";
+		r.detail = left && right ? "Headset, left and right" : left ? "Headset, left only" : right ? "Headset, right only" : "Headset";
+		r.value  = left || right ? "Player 1" : "Switched off";
+		r.desc   = !left && !right ? "Controllers off."
+		           : sense          ? "As Sense controllers."
+		                            : "As a normal pad.";
+		r.submenu  = true;
+		r.activate = [tab = state.tab] {
+			MenuState s;
+			s.page      = Page::Pad;
+			s.pad       = Libs::Controller::HEADSET_PAD_ID;
+			s.all_games = Profiles::Title().empty();
+			s.tab       = tab;
+			SetState(s);
 		};
 		p.rows.push_back(std::move(r));
 	}
@@ -2732,16 +2839,44 @@ void V2ControllerRows(V2Page& p, const MenuState& state) {
 	V2PadPromptsRow(p);
 }
 
+// A number row's value in words: `percent` as the profile has it, -1 without a line.
+std::string PadNumberText(PadRow row, const std::string& kind, int percent) {
+	if (percent < 0) {
+		switch (row) {
+			case PadRow::Click:
+			case PadRow::TriggerEnd: return "Default (100%)";
+			case PadRow::Light: return "Default (Bright)";
+			case PadRow::StickZone:
+			case PadRow::TriggerStart: return "Default (Off)";
+			default: break;
+		}
+		const auto setting = row == PadRow::Triggers  ? Libs::Controller::Setting::TriggerEffectIntensity
+		                     : row == PadRow::Speaker ? Libs::Controller::Setting::SpeakerVolume
+		                                              : Libs::Controller::Setting::VibrationIntensity;
+		return "Default (" + std::to_string(std::lround(Libs::Controller::GetSettingScale(setting) * 100.0f)) + "%)";
+	}
+	if (row == PadRow::Light) {
+		if (percent == PadShaping::kLightBright) return "Bright";
+		if (percent == PadShaping::kLightMedium) return "Medium";
+		if (percent == PadShaping::kLightDim) return "Dim";
+	}
+	if (percent == 0) return "Off";
+	return std::to_string(percent * (row == PadRow::Vibration && kind == "steam" ? Profiles::kSteamVibrationShown : 1)) + "%";
+}
+
 void V2PadRows(V2Page& p, const MenuState& state) {
 	const PadRows rows  = ReadPadRows();
 	const auto*   e     = FindPad(rows, state.pad);
 	const auto    kind  = Profiles::PadKind(state.pad);
 	const bool    title = !state.all_games && !Profiles::Title().empty();
 	p.title = e != nullptr ? e->name : "Controller";
-	if (e == nullptr) {
+	if (state.pad == Libs::Controller::HEADSET_PAD_ID) {
+		p.title = "VR controllers";
+		p.header.push_back("Settings apply to all " + Profiles::KindLabel(kind) + " and are kept.");
+	} else if (e == nullptr) {
 		p.header.emplace_back("Disconnected.");
 	} else if (!kind.empty()) {
-		p.header.push_back("Strength and mapping apply to all " + Profiles::KindLabel(kind) + " and are kept.");
+		p.header.push_back("Settings and mapping apply to all " + Profiles::KindLabel(kind) + " and are kept.");
 	}
 	for (const PadRow pr: PadPageRows(state.pad)) {
 		if (pr == PadRow::Back) continue;
@@ -2766,40 +2901,23 @@ void V2PadRows(V2Page& p, const MenuState& state) {
 			case PadRow::Vibration:
 			case PadRow::Triggers:
 			case PadRow::Speaker:
-			case PadRow::Click: {
-				const auto strength = StrengthOf(pr);
+			case PadRow::Click:
+			case PadRow::Light:
+			case PadRow::StickZone:
+			case PadRow::TriggerStart:
+			case PadRow::TriggerEnd: {
+				const auto* number   = NumberOf(pr);
+				const auto  strength = number->strength;
 				const int  own      = Profiles::StrengthPercentIn(state.pad, strength, title);
 				const int  every    = title ? Profiles::StrengthPercentIn(state.pad, strength, false) : -1;
 				const int  percent  = own >= 0 ? own : every;
 				const int  stepped  = title ? Profiles::StrengthPercent(state.pad, strength) : Profiles::StrengthPercentIn(state.pad, strength, false);
-				const auto setting  = pr == PadRow::Triggers ? Libs::Controller::Setting::TriggerEffectIntensity
-				                      : pr == PadRow::Speaker ? Libs::Controller::Setting::SpeakerVolume
-				                                              : Libs::Controller::Setting::VibrationIntensity;
-				const int  shown    = pr == PadRow::Vibration && kind == "steam" ? Profiles::kSteamVibrationShown : 1;
-				const char* from    = own < 0 && every >= 0 ? "All games: " : "";
-				char        text[64];
-				if (percent < 0) {
-					std::snprintf(text, sizeof(text), "Default (%d%%)",
-					              pr == PadRow::Click ? 100 : static_cast<int>(std::lround(Libs::Controller::GetSettingScale(setting) * 100.0f)));
-				} else if (percent == 0) {
-					std::snprintf(text, sizeof(text), "%sOff", from);
-				} else {
-					std::snprintf(text, sizeof(text), "%s%d%%", from, percent * shown);
-				}
-				r.label = pr == PadRow::Vibration ? (kind == "steam" ? "Haptics strength" : "Vibration strength")
-				          : pr == PadRow::Triggers ? "Adaptive trigger strength"
-				          : pr == PadRow::Speaker  ? "Speaker volume"
-				                                   : "Trackpad click feedback";
-				r.value = text;
-				const int at = pr == PadRow::Vibration ? V2IndexIn(kVibrationSteps, stepped)
-				               : pr == PadRow::Triggers ? V2IndexIn(kTriggerSteps, stepped)
-				               : pr == PadRow::Click    ? V2IndexIn(kClickSteps, stepped)
-				                                        : V2IndexIn(kSpeakerSteps, stepped);
-				const int n  = pr == PadRow::Vibration ? static_cast<int>(std::size(kVibrationSteps))
-				               : pr == PadRow::Triggers ? static_cast<int>(std::size(kTriggerSteps))
-				               : pr == PadRow::Click    ? static_cast<int>(std::size(kClickSteps))
-				                                        : static_cast<int>(std::size(kSpeakerSteps));
-				V2Sides(r, at, n);
+				r.label = pr == PadRow::Vibration && kind == "steam" ? "Haptics strength" : number->label;
+				r.value = (own < 0 && every >= 0 ? "All games: " : "") + PadNumberText(pr, kind, percent);
+				if (pr == PadRow::StickZone) r.desc = "Ignored up to here.";
+				if (pr == PadRow::TriggerStart) r.desc = "Ignored up to here.";
+				if (pr == PadRow::TriggerEnd) r.desc = "Fully pulled from here.";
+				V2Sides(r, V2IndexIn(number->steps, stepped), static_cast<int>(number->steps.size()));
 				r.repeat = true;
 				break;
 			}
@@ -3151,8 +3269,9 @@ void V2HdrRows(V2Page& p) {
 // bright. Black level: the symbol on black. The panel covers the left part, so the pattern sits in the right half.
 void V2HdrPattern(const ImVec2& display, int row) {
 	if (row < 0 || row > 2 || !PresentationHdr()) return;
-	auto*      bg  = ImGui::GetBackgroundDrawList();
-	const auto raw = [bg](ImVec2 a, ImVec2 b, int code) {
+	auto*        bg = ImGui::GetBackgroundDrawList();
+	const TvOnly mark(bg); // (the codes are for the TV)
+	const auto   raw = [bg](ImVec2 a, ImVec2 b, int code) {
 		bg->PrimReserve(6, 4);
 		bg->PrimRectUV(a, b, {8.0f, 8.0f}, {8.0f, 8.0f}, IM_COL32(code >> 2, code & 3, 0, 255));
 	};
@@ -3172,6 +3291,51 @@ void V2HdrPattern(const ImVec2& display, int row) {
 	raw({c.x - u, c.y - u}, {c.x + u, c.y + u}, level);
 }
 
+// VR headset: whether this game finds one (menuVr.h). Only for a game that supports VR, has the headset's library in one
+// of its modules, was started for a headset or has the setting already.
+void V2VrHeadsetRow(V2Page& p) {
+	const auto file   = MenuVr::FileFor(std::getenv("KYTY_MENU_SETTINGS"));
+	const auto chosen = MenuVr::Read(file);
+	const bool live   = Config::VrEnabled();
+	if (!live && (file.empty() || (chosen == MenuVr::Choice::None && !Loader::TitleUsesHeadset()))) return;
+	const auto now = VrState(file);
+	const auto set = [file, live](bool automatic) {
+		if (live) Vr::OpenXrSwitch(automatic);
+		if (!file.empty() && !MenuVr::Write(file, automatic)) {
+			Common::Live::Stat("[menu] VR headset row: the file could not be written");
+		}
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+	};
+	V2Row v;
+	v.label     = "VR headset";
+	v.value     = now.automatic ? "Automatic" : "Off";
+	v.can_left  = now.automatic;
+	v.can_right = !now.automatic;
+	v.next      = !live && now.waits;
+	v.desc      = "In the headset if connected, else on the TV.";
+	if (live && now.waits) {
+		v.desc = now.automatic ? "From the next start: Off." : "From the next start: Automatic.";
+	} else if (!live && !VrStart().link) {
+		v.desc = "KytyLink is off.";
+	}
+	v.step     = [now, set](int d) { set(d > 0 ? true : d < 0 ? false : !now.automatic); };
+	v.activate = [now, set] { set(!now.automatic); };
+	v.reset    = [set] { set(MenuVr::IsAutomatic(MenuVr::Choice::None, Loader::TitleSupportsVr())); };
+	p.rows.push_back(std::move(v));
+}
+
+// KytyLink is switched in the Decky plugin, for the whole system: here only what became of it, when it was to be open.
+void V2KytyLinkRow(V2Page& p) {
+	if (const auto link = Vr::OpenXrLinkStatus(); link.kind != Vr::LinkStatus::Kind::NotAsked) {
+		V2Row k;
+		k.label   = "KytyLink";
+		k.enabled = link.kind != Vr::LinkStatus::Kind::NotRunning;
+		k.value   = !k.enabled ? "Not running" : link.kind != Vr::LinkStatus::Kind::Connected ? "Ready" : link.text.empty() ? "Connected" : "Connected: " + link.text;
+		k.desc    = link.kind == Vr::LinkStatus::Kind::Connected ? "" : k.enabled ? "Waiting for the app." : link.text;
+		p.rows.push_back(std::move(k));
+	}
+}
+
 // The Console tab mixes rows kept for this game with rows for every game: a heading over each group says which.
 void V2ConsoleRows(V2Page& p) {
 	const auto heading = [&p](const char* label) {
@@ -3188,9 +3352,12 @@ void V2ConsoleRows(V2Page& p) {
 		r.can_right = false;
 		r.desc      = "Set for this game in Decky, Flags. Change it there.";
 	};
-	// Language: the console language this game runs in (menuLanguage.h). The game reads it once: next start.
-	if (const auto file = MenuLanguage::FileFor(std::getenv("KYTY_MENU_SETTINGS")); !file.empty()) {
+	const auto file = MenuLanguage::FileFor(std::getenv("KYTY_MENU_SETTINGS"));
+	if (!file.empty() || Config::VrEnabled()) {
 		heading("This game");
+	}
+	// Language: the console language this game runs in (menuLanguage.h). The game reads it once: next start.
+	if (!file.empty()) {
 		const int n       = static_cast<int>(MenuLanguage::kLanguages.size());
 		const int chosen  = MenuLanguage::Read(file); // -1: Default
 		const int running = static_cast<int>(Config::GetConsoleLanguage());
@@ -3213,6 +3380,7 @@ void V2ConsoleRows(V2Page& p) {
 		l.reset     = [set] { set(-1); };
 		p.rows.push_back(std::move(l));
 	}
+	V2VrHeadsetRow(p);
 	heading("All games");
 	const bool on = MenuPause::On();
 	V2Row      r;
@@ -3241,6 +3409,24 @@ void V2ConsoleRows(V2Page& p) {
 		h.reset     = [] { SetHeadphonesRow(false); };
 		overridden(h, "KYTY_AUDIO_HEADPHONES");
 		p.rows.push_back(std::move(h));
+	}
+	V2KytyLinkRow(p);
+	if (Config::VrEnabled()) { // (a headset can only come to a game that was started for one)
+		const bool both  = Libs::Audio::Tap::PlaysHereToo();
+		const auto sound = [](bool on) {
+			Libs::Audio::Tap::PlayHereToo(on);
+			g_revision.fetch_add(1, std::memory_order_acq_rel);
+		};
+		V2Row t;
+		t.label     = "TV sound in VR";
+		t.value     = both ? "On" : "Off";
+		t.can_left  = both;
+		t.can_right = !both;
+		t.desc      = "Play sound on the TV, too.";
+		t.step      = [both, sound](int d) { sound(d > 0 ? true : d < 0 ? false : !both); };
+		t.activate  = [both, sound] { sound(!both); };
+		t.reset     = [sound] { sound(false); };
+		p.rows.push_back(std::move(t));
 	}
 	// User name: Kyty's own, the Steam name, or the name typed in the Decky plugin (menuUserName.h). Every game; the
 	// run script reads the choice at start.
@@ -3654,6 +3840,7 @@ void V2Back(const MenuState& state) {
 		case Page::Pad: {
 			const PadRows rows = ReadPadRows();
 			MenuState     s    = V2SettingsState(state.tab);
+			if (state.pad == Libs::Controller::HEADSET_PAD_ID && Vr::OpenXrConnected()) s.selected = rows.n; // (behind the pads)
 			for (int i = 0; i < rows.n; i++) {
 				if (rows.pads[static_cast<size_t>(i)].id == state.pad) s.selected = i;
 			}
@@ -3856,6 +4043,27 @@ std::string V2Fit(ImFont* font, float size, const std::string& text, float room)
 	return {};
 }
 
+// The same in the menu's own running text, which names Cross and shows the square.
+void V2NameButtons(std::string* text) {
+	const std::pair<std::string, const char*> names[] = {
+	    {"Cross: ", V2IconLetter(V2Icon::Cross)}, {"Cross on ", V2IconLetter(V2Icon::Cross)}, {std::string(kIconSquare) + " applies", V2IconLetter(V2Icon::Square)}};
+	for (const auto& [name, letter]: names) {
+		if (letter == nullptr) return;
+		const size_t length = name.find(' '); // the button; what follows it stays
+		const bool   colon  = name[length - 1] == ':';
+		for (size_t at = 0; (at = text->find(name, at)) != std::string::npos; at++) {
+			text->replace(at, length - (colon ? 1 : 0), letter);
+		}
+	}
+}
+V2Page V2Named(V2Page p) {
+	for (auto& r: p.rows) V2NameButtons(&r.desc);
+	for (auto* lines: {&p.header, &p.status, &p.warn}) {
+		for (auto& l: *lines) V2NameButtons(&l);
+	}
+	return p;
+}
+
 // One button icon on a text line of height `size` whose top is at `at`; returns its width.
 float V2DrawIcon(ImDrawList* draw, ImFont* font, V2Icon icon, ImVec2 at, float size, ImU32 col) {
 	const float  t = std::max(size * 0.085f, 1.5f); // stroke
@@ -3871,6 +4079,13 @@ float V2DrawIcon(ImDrawList* draw, ImFont* font, V2Icon icon, ImVec2 at, float s
 		return w + t;
 	}
 	const ImVec2 c(at.x + r + t, at.y + size * 0.52f);
+	if (const char* letter = V2IconLetter(icon); letter != nullptr) { // (as wide as the symbols)
+		const float  fs  = size * 0.55f;
+		const ImVec2 tsz = V2TextSize(font, fs, letter);
+		draw->AddCircle(c, r + t * 0.5f, col, 0, t);
+		draw->AddText(font, fs, {c.x - tsz.x * 0.5f, c.y - tsz.y * 0.5f}, col, letter);
+		return 2.0f * (r + t);
+	}
 	switch (icon) {
 		case V2Icon::Circle: draw->AddCircle(c, r, col, 0, t); break;
 		case V2Icon::Square: draw->AddRect({c.x - r * 0.86f, c.y - r * 0.86f}, {c.x + r * 0.86f, c.y + r * 0.86f}, col, 0.0f, 0, t); break;
@@ -4040,7 +4255,7 @@ V2CardResult V2DrawCard(ImFont* font, ImVec2 display, const V2Card& card) {
 	const float  scroll = std::clamp(card.scroll, 0.0f, result.max_scroll);
 	const float  ch     = rest + shown;
 	const ImVec2 c0((display.x - cw) * 0.5f, (display.y - ch) * 0.5f);
-	bg->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 150));
+	DimBehind(bg, display, 150);
 	V2PanelShadow(bg, c0, {c0.x + cw, c0.y + ch}, 28.0f * s, s);
 	bg->AddRectFilled(c0, {c0.x + cw, c0.y + ch}, IM_COL32(22, 25, 33, 248), 28.0f * s);
 	bg->AddRect(c0, {c0.x + cw, c0.y + ch}, IM_COL32(255, 255, 255, 28), 28.0f * s, 0, 2.0f * s);
@@ -4140,7 +4355,7 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	const ImU32  c_text = IM_COL32(236, 238, 244, 255), c_grey = IM_COL32(160, 166, 180, 255), c_dim = IM_COL32(110, 114, 126, 255);
 	const ImU32  c_value = IM_COL32(170, 205, 255, 255), c_amber = IM_COL32(255, 184, 72, 255), c_accent = IM_COL32(120, 170, 255, 255);
 
-	const V2Page p   = V2Build(state);
+	const V2Page p   = V2Named(V2Build(state));
 	const int    n   = static_cast<int>(p.rows.size());
 	const int    sel = V2FocusRow(p, state.selected);
 	if (state.page == Page::HdrAdjust) V2HdrPattern(display, sel);
@@ -4157,7 +4372,7 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 		const float ch    = cpad + f_head + 16.0f * s + f_desc + 40.0f * s + static_cast<float>(rows) * (cellh + gap) + 24.0f * s +
 		                 f_small + cpad;
 		const ImVec2 c0((display.x - cw) * 0.5f, (display.y - ch) * 0.5f);
-		bg->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 150));
+		DimBehind(bg, display, 150);
 		V2PanelShadow(bg, c0, {c0.x + cw, c0.y + ch}, 28.0f * s, s);
 		bg->AddRectFilled(c0, {c0.x + cw, c0.y + ch}, IM_COL32(22, 25, 33, 248), 28.0f * s);
 		bg->AddRect(c0, {c0.x + cw, c0.y + ch}, IM_COL32(255, 255, 255, 28), 28.0f * s, 0, 2.0f * s);
@@ -5036,7 +5251,7 @@ int TakeGameMenuPadSync() noexcept {
 uint64_t GameMenuRevision() noexcept {
 	return g_revision.load(std::memory_order_acquire) + Libs::Controller::PadRouterRevision() +
 	       Profiles::Revision() + Loader::GraphicsSettings::Revision() + DeckyBundle::Revision() +
-	       MakoModel::Revision() + NativeUpscaler::MenuBudgetChanges();
+	       MakoModel::Revision() + NativeUpscaler::MenuBudgetChanges() + Vr::g_link_revision.load(std::memory_order_relaxed);
 }
 
 // The menu's font has no Asian scripts; the overlay's own one carries the system's fonts for them (AddSystemFontFallbacks). The one
@@ -5077,7 +5292,7 @@ int DrawSaveListCard(const std::string& title, const std::vector<SaveCardRow>& r
 	const float dh   = 3.0f * f_small * 1.25f; // the details: three lines
 	const float ch   = cpad + f_head + 32.0f * s + static_cast<float>(shown) * (rh + gap) + 20.0f * s + dh + 24.0f * s + f_small + cpad;
 	const ImVec2 c0((display.x - cw) * 0.5f, (display.y - ch) * 0.5f);
-	bg->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 150));
+	DimBehind(bg, display, 150);
 	V2PanelShadow(bg, c0, {c0.x + cw, c0.y + ch}, 28.0f * s, s);
 	bg->AddRectFilled(c0, {c0.x + cw, c0.y + ch}, IM_COL32(22, 25, 33, 248), 28.0f * s);
 	bg->AddRect(c0, {c0.x + cw, c0.y + ch}, IM_COL32(255, 255, 255, 28), 28.0f * s, 0, 2.0f * s);

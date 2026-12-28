@@ -343,6 +343,7 @@ set(inc_headers
 	${KYTY_THIRD_PARTY_DIR}/xxHash
 	${KYTY_THIRD_PARTY_DIR}/renderdoc
 	${KYTY_THIRD_PARTY_DIR}/stb
+	${KYTY_THIRD_PARTY_DIR}
 )
 
 list(APPEND check_headers
@@ -500,6 +501,21 @@ add_executable(game_restart_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(game_restart_tests PRIVATE ${inc_headers})
 
+add_executable(headset_picture_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HeadsetPictureTests.cpp")
+target_link_libraries(headset_picture_tests common fmt::fmt Vulkan::Headers)
+target_include_directories(headset_picture_tests PRIVATE ${inc_headers})
+
+add_executable(overlay_code_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/OverlayCodeTests.cpp")
+target_include_directories(overlay_code_tests PRIVATE ${inc_headers})
+
+add_executable(headset_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HeadsetOverlayTests.cpp")
+target_link_libraries(headset_overlay_tests common fmt::fmt Vulkan::Headers Threads::Threads)
+target_include_directories(headset_overlay_tests PRIVATE ${inc_headers})
+
+add_executable(headset_link_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HeadsetLinkTests.cpp")
+target_link_libraries(headset_link_tests common fmt::fmt Vulkan::Headers Threads::Threads)
+target_include_directories(headset_link_tests PRIVATE ${inc_headers})
+
 add_executable(video_out_vrr_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/VideoOutVrrTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/presentation/displayVblank.cpp"
@@ -603,6 +619,7 @@ target_include_directories(picture_control_tests PRIVATE ${inc_headers} "${KYTY_
 
 add_executable(controller_settings_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ControllerSettingsTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/padVr.cpp"
 )
 target_link_libraries(controller_settings_tests common fmt::fmt SDL3::SDL3-static nlohmann_json::nlohmann_json)
 target_include_directories(controller_settings_tests PRIVATE ${inc_headers})
@@ -620,13 +637,22 @@ add_executable(menu_language_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MenuLangu
 target_link_libraries(menu_language_tests kyty_test_gtest)
 target_include_directories(menu_language_tests PRIVATE ${inc_headers})
 
+add_executable(menu_vr_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MenuVrTests.cpp")
+target_link_libraries(menu_vr_tests kyty_test_gtest)
+target_include_directories(menu_vr_tests PRIVATE ${inc_headers})
+
 add_executable(hdr_calibration_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HdrCalibrationTests.cpp")
 target_link_libraries(hdr_calibration_tests kyty_test_gtest)
 target_include_directories(hdr_calibration_tests PRIVATE ${inc_headers})
 
+add_executable(pad_shaping_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PadShapingTests.cpp")
+target_link_libraries(pad_shaping_tests kyty_test_gtest)
+target_include_directories(pad_shaping_tests PRIVATE ${inc_headers})
+
 # controller_settings_tests' file again, without KYTY_PAD_PLAYERS=all: a second controller joins.
 add_executable(pad_players_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ControllerSettingsTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/padVr.cpp"
 )
 target_compile_definitions(pad_players_tests PRIVATE KYTY_PAD_PLAYERS_TESTS)
 target_link_libraries(pad_players_tests common fmt::fmt SDL3::SDL3-static nlohmann_json::nlohmann_json)
@@ -738,6 +764,14 @@ target_link_libraries(font_tests common SDL3::SDL3-static FFmpeg::ffmpeg kyty_te
 target_include_directories(font_tests PRIVATE ${inc_headers})
 target_compile_definitions(font_tests PRIVATE KYTY_NOTO_SANS_DIR="${KYTY_NOTO_SANS_DIR}")
 
+add_executable(vr_tracker2_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/VrTracker2Tests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libVrTracker2.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(vr_tracker2_tests common kyty_test_gtest)
+target_include_directories(vr_tracker2_tests PRIVATE ${inc_headers})
+
 add_executable(event_queue_lifetime_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/EventQueueLifetimeTests.cpp"
 	"${KYTY_SOURCE_DIR}/kernel/eventQueue.cpp"
@@ -758,6 +792,14 @@ add_executable(game_patch_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
 target_link_libraries(game_patch_tests common fmt::fmt nlohmann_json::nlohmann_json Zydis::Zydis)
 target_include_directories(game_patch_tests PRIVATE ${inc_headers})
+
+# Which title supports VR, on made-up executables.
+add_executable(vr_support_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/VrSupportTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/elf.cpp"
+	"${KYTY_SOURCE_DIR}/loader/vrSupport.cpp")
+target_link_libraries(vr_support_tests common fmt::fmt kyty_test_gtest)
+target_include_directories(vr_support_tests PRIVATE ${inc_headers})
 
 # The smallest time step a game takes (loader/timeStep.h): the shipped entries, the search and who holds the number.
 add_executable(time_step_tests EXCLUDE_FROM_ALL
@@ -908,6 +950,10 @@ if(BUILD_TESTING)
 	add_test(NAME gfx_movie COMMAND $<TARGET_FILE:gfx_movie_tests>)
 	add_test(NAME pad_glyphs COMMAND $<TARGET_FILE:pad_glyphs_tests>)
 	add_test(NAME game_restart COMMAND $<TARGET_FILE:game_restart_tests>)
+	add_test(NAME headset_picture COMMAND $<TARGET_FILE:headset_picture_tests>)
+	add_test(NAME overlay_code COMMAND $<TARGET_FILE:overlay_code_tests>)
+	add_test(NAME headset_overlay COMMAND $<TARGET_FILE:headset_overlay_tests>)
+	add_test(NAME headset_link COMMAND $<TARGET_FILE:headset_link_tests>)
 	add_test(NAME video_out_vrr COMMAND $<TARGET_FILE:video_out_vrr_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
@@ -947,8 +993,11 @@ if(BUILD_TESTING)
 	add_test(NAME image_pipeline COMMAND $<TARGET_FILE:image_pipeline_tests>)
 	add_test(NAME picture_control COMMAND $<TARGET_FILE:picture_control_tests>)
 	add_test(NAME pad_players COMMAND $<TARGET_FILE:pad_players_tests>)
+	add_test(NAME pad_shaping COMMAND $<TARGET_FILE:pad_shaping_tests>)
 	add_test(NAME menu_user_name COMMAND $<TARGET_FILE:menu_user_name_tests>)
 	add_test(NAME menu_language COMMAND $<TARGET_FILE:menu_language_tests>)
+	add_test(NAME menu_vr COMMAND $<TARGET_FILE:menu_vr_tests>)
+	add_test(NAME vr_support COMMAND $<TARGET_FILE:vr_support_tests>)
 	add_test(NAME menu_every_game COMMAND $<TARGET_FILE:menu_every_game_tests>)
 	add_test(NAME hdr_calibration COMMAND $<TARGET_FILE:hdr_calibration_tests>)
 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
@@ -978,6 +1027,7 @@ if(BUILD_TESTING)
 		add_test(NAME console_answers COMMAND $<TARGET_FILE:console_answer_tests>)
 	endif()
 	add_test(NAME library_answers COMMAND $<TARGET_FILE:library_answers_tests>)
+	add_test(NAME vr_tracker2 COMMAND $<TARGET_FILE:vr_tracker2_tests>)
 	add_test(NAME virtual_memory_allocation
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
 	add_test(NAME host_gpu COMMAND $<TARGET_FILE:host_gpu_tests>)
@@ -1009,6 +1059,10 @@ if(BUILD_TESTING)
 		gfx_movie_tests
 		pad_glyphs_tests
 		game_restart_tests
+		headset_picture_tests
+		overlay_code_tests
+		headset_overlay_tests
+		headset_link_tests
 		video_out_vrr_tests
 		common_tests
 		event_queue_lifetime_tests
@@ -1031,8 +1085,11 @@ if(BUILD_TESTING)
 		image_pipeline_tests
 		picture_control_tests
 		pad_players_tests
+		pad_shaping_tests
 		menu_user_name_tests
 		menu_language_tests
+		menu_vr_tests
+		vr_support_tests
 		menu_every_game_tests
 		hdr_calibration_tests
 		host_input_tests
@@ -1054,6 +1111,7 @@ if(BUILD_TESTING)
 		psml_tests
 		user_service_tests
 		library_answers_tests
+		vr_tracker2_tests
 	)
 	if(TARGET save_data_transaction_tests)
 		add_dependencies(kyty_tests save_data_transaction_tests)
@@ -1255,6 +1313,14 @@ if(LINUX AND NOT KYTY_KEEP_SYMBOLS)
 endif()
 
 install(TARGETS kyty_emulator DESTINATION .)
+# KytyLink's codec, which this build does not make (docs/VR.md): taken along when it lies beside the emulator, as one file whatever the
+# name is a link to. The licence goes with every build, for the header is compiled in.
+install(CODE "
+	file(REAL_PATH \"$<TARGET_FILE_DIR:kyty_emulator>/libpyrowave-shared.so.1\" codec)
+	if(EXISTS \"\${codec}\")
+		file(INSTALL \"\${codec}\" DESTINATION \"\${CMAKE_INSTALL_PREFIX}\" RENAME libpyrowave-shared.so.1)
+	endif()")
+install(FILES "${KYTY_THIRD_PARTY_DIR}/pyrowave/LICENSE" DESTINATION licenses/pyrowave)
 if(KYTY_BUILD_LAUNCHER)
 	add_subdirectory("${KYTY_SOURCE_DIR}/launcher" "${CMAKE_CURRENT_BINARY_DIR}/launcher")
 

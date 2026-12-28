@@ -197,6 +197,13 @@ uint64_t KYTY_SYSV_ABI KernelGetProcessTime() {
 }
 uint64_t KYTY_SYSV_ABI KernelGetProcessTimeCounter() { return static_cast<uint64_t>(g_now.load()); }
 uint64_t KYTY_SYSV_ABI KernelGetProcessTimeCounterFrequency() { return 1000000000; }
+namespace Memory {
+std::vector<uint64_t> g_plain; // the sizes of what was asked for
+uint64_t              AllocateRuntimeMemory(uint64_t, uint64_t size, Common::VirtualMemory::Mode, const char*, bool) {
+	g_plain.push_back(size);
+	return uint64_t {g_plain.size()} << 32u;
+}
+} // namespace Memory
 namespace EventQueue {
 int KYTY_SYSV_ABI KernelTriggerEvent(KernelEqueue eq, uintptr_t ident, int16_t, void* data) {
 	Game::Say(fmt::format("event {} of queue {}: {}", ident, eq, reinterpret_cast<uintptr_t>(data)));
@@ -214,6 +221,8 @@ namespace Config {
 uint32_t           GetVblankFrequency() { return 60; }
 bool               VblankFrequencyAuto() { return true; }
 bool               GraphicsDebugDumpEnabled() { return false; }
+bool               g_vr = false;
+bool               VrEnabled() { return g_vr; }
 LogDirection       GetPrintfDirection() { return LogDirection::Silent; }
 } // namespace Config
 namespace Picture::Control {
@@ -249,13 +258,19 @@ uint32_t DisplayHz() { return g->display_hz; }
 bool     ByDisplay() { return g->by_display; }
 double   PictureHz() { return PictureHz(g->display_hz, ByDisplay() ? g->limit : 0, InUseOnDisplay()); } // (vrr.cpp: VideoOutGamescopeTests)
 void     SetPegged(bool) {}
+bool     g_headset = false; // vblanks are a headset's
+void     SetHeadset(bool on) { g_headset = on; }
 } // namespace Vrr
 namespace DisplayVblank {
 Settings Chosen() { return {.follow = false}; }
 bool     Read(Reading*) { return false; }
 } // namespace DisplayVblank
 } // namespace Libs::VideoOut
+namespace Libs::Vr {
+vk::Extent2D OpenXrEyeSize() { return {}; }
+} // namespace Libs::Vr
 namespace Libs::Graphics {
+void TileGetTextureTotalSize(Prospero::BufferFormat, uint32_t width, uint32_t height, uint32_t, uint32_t, Prospero::TileMode, bool, TileSizeAlign& total) { total.size = width * height * 4; }
 bool PerformanceOverlayEnabled() noexcept { return false; }
 void PerformanceOverlayRecordFlip(uint32_t, uint32_t) noexcept {}
 void RenderDocOnGuestFlip(RenderContext&) {}
@@ -287,7 +302,7 @@ struct Presenter::Frame {
 struct Presenter::Impl {};
 Presenter::Presenter(WindowContext&): m_impl(std::make_unique<Impl>()) {}
 Presenter::~Presenter() = default;
-Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo&, uint64_t, bool) { return *new Frame {g->made++}; }
+Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo&, uint64_t, HeadsetPicture) { return *new Frame {g->made++}; }
 Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t, uint32_t, bool, CommandBuffer*) { return *new Frame {-1}; }
 void              Presenter::SetFrameGuides(Frame&, uint64_t) {}
 void              Presenter::Discard(Frame& f) {
@@ -817,6 +832,62 @@ void FlipMaster() {
 	(void)Play(w, PaceMode::Midway);
 	CHECK(asked == 1);
 }
+
+// A title that opens the headset's port while nobody has a headset does not end the TV's VRR.
+void HeadsetPort() {
+	g_case = "the headset's port";
+	VideoOutConfig port;
+	port.bus = VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
+	for (const bool vr : {false, true}) {
+		Config::g_vr = vr;
+		SetOutputModeLocked(port, VIDEO_OUT_OUTPUT_MODE_DEFAULT + 1);
+		CHECK(Vrr::g_headset == vr && g_high_rate_ports == 1);
+		SetOutputModeLocked(port, VIDEO_OUT_OUTPUT_MODE_DEFAULT);
+		CHECK(!Vrr::g_headset && g_high_rate_ports == 0);
+	}
+	Config::g_vr = false;
+}
+
+// The plain copy of a headset buffer: registered for its eyes it also holds them foveated, with the map; what is outgrown stays bounded.
+void HeadsetPlainCopies() {
+	g_case = "the plain copies";
+	auto&                     asked = LibKernel::Memory::g_plain;
+	Hmd2::ReprojectionPicture eyes;
+	eyes.count        = 2;
+	eyes.stereo       = true;
+	eyes.width        = 2400;
+	eyes.height       = 2040;
+	eyes.pixel_format = Graphics::VIDEO_OUT_FORMAT_POLICIES[0].pixel_format;
+	ReserveHeadsetPlain(3, eyes);
+	CHECK(asked.size() == 1 && asked[0] >= 2 * 2400 * 2040 * 4);
+	eyes.spread_from.emplace();
+	ReserveHeadsetPlain(3, eyes);
+	eyes.spread = std::make_shared<Hmd2::SpreadTables>();
+	CHECK(asked.size() == 1 && g_headset_plains[3].size >= HeadsetPixelsSize(eyes) + HeadsetMapSize(eyes) && HeadsetMapSize(eyes) == 2 * 4440 * sizeof(float));
+	// A title that wants a little more at every flip.
+	eyes.spread = nullptr;
+	for (; eyes.height < 4096; eyes.height += 8) ReserveHeadsetPlain(3, eyes);
+	uint64_t outgrown = 0;
+	for (size_t i = 0; i + 1 < asked.size(); i++) outgrown += asked[i];
+	CHECK(asked.size() == 3 && outgrown < 2 * asked.back());
+}
+
+// With VRR a port's flips are due by its own vblank rate, not by the fastest port's.
+void PortsOfTwoRates() {
+	g_case = "ports of two rates";
+	World w {.display_hz = 120};
+	g = &w;
+	VideoOutConfig fast, slow;
+	const auto     due = [](const VideoOutConfig& port, double ms) { return IsFlipDueLocked(port, ms / 1000.0, VrrTimingNow()); };
+	CHECK(!due(slow, 16.4) && due(slow, 16.7));
+	SetOutputModeLocked(fast, VIDEO_OUT_OUTPUT_MODE_DEFAULT + 1);
+	CHECK(!due(fast, 8.1) && due(fast, 8.4));
+	CHECK(!due(slow, 16.4) && due(slow, 16.7));
+	slow.title_flip_rate = 1;
+	CHECK(!due(slow, 33.1) && due(slow, 33.4));
+	SetOutputModeLocked(fast, VIDEO_OUT_OUTPUT_MODE_DEFAULT);
+	g = nullptr;
+}
 } // namespace
 
 int main() {
@@ -918,6 +989,9 @@ int main() {
 	Answers();
 	Stamps();
 	FlipMaster();
+	HeadsetPort();
+	PortsOfTwoRates();
+	HeadsetPlainCopies();
 	std::puts("VideoOutTitleTests: ok");
 	return 0;
 }

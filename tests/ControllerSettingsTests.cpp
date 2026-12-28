@@ -25,7 +25,8 @@ struct Rumble {
 Uint64                             now = 1000;
 std::vector<Rumble>                rumble;
 std::vector<Rumble>                haptics;
-std::vector<std::array<Uint8, 32>> effects;
+std::vector<std::array<Uint8, 43>> effects;
+int                                effect_size = 0; // of the last one
 bool                               haptics_handles_rumble = false;
 std::array<Rumble, 6>               pad_rumble {};
 std::vector<int>                    closed_pads;
@@ -36,6 +37,7 @@ std::array<std::array<Uint16, 2>, 6> pad_ids {}; // vendor, product
 bool                                grip_supported = false;
 } // namespace
 
+int lights_sent = 0; // calls of SetGamepadLED
 namespace Fake {
 Uint64 GetTicks() {
 	return now;
@@ -59,14 +61,16 @@ bool RumbleGamepad(SDL_Gamepad* pad, Uint16 large, Uint16 small, Uint32 duration
 	return true;
 }
 bool SendGamepadEffect(SDL_Gamepad*, const void* data, int size) {
-	Check(size == 32, "unexpected DualSense effect size");
-	std::array<Uint8, 32> effect {};
-	std::memcpy(effect.data(), data, effect.size());
+	Check(size == 32 || size == 43, "unexpected DualSense effect size");
+	std::array<Uint8, 43> effect {};
+	std::memcpy(effect.data(), data, static_cast<size_t>(size));
+	effect_size = size;
 	effects.push_back(effect);
 	return true;
 }
 bool SetGamepadLED(SDL_Gamepad* pad, Uint8 r, Uint8 g, Uint8 b) {
 	pad_colors[reinterpret_cast<uintptr_t>(pad)] = {r, g, b};
+	lights_sent++;
 	return true;
 }
 bool GamepadHasSensor(SDL_Gamepad*, SDL_SensorType) {
@@ -134,13 +138,34 @@ bool GetBooleanProperty(SDL_PropertiesID pad, const char* name, bool) {
 #undef SDL_GetGamepadConnectionState
 #undef SDL_GetGamepadPowerInfo
 
-namespace Libs::Controller {
-// No virtual headset in these tests (padVr.cpp is not linked here).
-int PadVrPortHand(int) { return -1; }
-int PadVrPort(int, int, int, bool) { return PAD_ERROR_INVALID_ARG; }
-int PadVrCheckHandle(int) { return PAD_ERROR_INVALID_HANDLE; }
-int PadVrClose(int) { return PAD_ERROR_INVALID_HANDLE; }
-} // namespace Libs::Controller
+#include "graphics/presentation/vrInput.h"
+
+namespace Libs::Vr {
+// No headset runtime: each Sense controller reads the first player.
+VrControllerInput headset_hands[2];
+float             headset_shake[2] {};
+uint64_t          headset_stalls = 0; // the link stalls: when the last state came
+VrControllerInput OpenXrGetController(int hand) {
+	auto in  = headset_hands[hand];
+	in.at_ms = headset_stalls != 0 ? headset_stalls : now;
+	return in;
+}
+void OpenXrVibrateHand(int hand, float strength) {
+	headset_shake[hand] = strength;
+}
+bool headset_vibrates = false;
+bool OpenXrVibrates() {
+	return headset_vibrates;
+}
+HeadsetState headset_state = HeadsetState::Absent;
+HeadsetState OpenXrHeadsetState() {
+	return headset_state;
+}
+bool overlay_allowed = true;
+bool OpenXrOverlayAllowed() {
+	return overlay_allowed;
+}
+} // namespace Libs::Vr
 
 namespace Libs::Controller::DualSenseHaptics {
 bool SetVibration(int, uint8_t large_motor, uint8_t small_motor, uint32_t duration_ms) {
@@ -185,6 +210,7 @@ void ActivePad(Pad) {}
 
 namespace {
 using namespace Libs::Controller;
+namespace Vr = Libs::Vr;
 
 struct Controller {
 	Controller() {
@@ -1072,6 +1098,233 @@ void TestPerGameStrengths() {
 	(void)std::system(("rm -rf " + dir).c_str());
 }
 
+// A folder for controller profiles, gone at the end.
+struct ProfileFolder {
+	explicit ProfileFolder(const char* name): dir(std::string("/tmp/") + name + "." + std::to_string(getpid())) {
+		(void)std::system(("mkdir -p " + dir).c_str());
+		setenv("KYTY_PAD_PROFILES", dir.c_str(), 1);
+		PadProfiles::ResetForTests();
+	}
+	~ProfileFolder() {
+		unsetenv("KYTY_PAD_PROFILES");
+		unsetenv("KYTY_MENU_SETTINGS");
+		PadProfiles::ResetForTests();
+		(void)std::system(("rm -rf " + dir).c_str());
+	}
+	std::string dir;
+};
+
+PadData ReadPad() {
+	PadData data {};
+	Check(PadReadState(1, &data) == OK, "pad read failed");
+	return data;
+}
+
+// The profile's light, dead zone and trigger lines: bounds, layers, and a file from before them.
+void TestShapingLines() {
+	namespace Profiles = PadProfiles;
+	using S            = Profiles::Strength;
+	ProfileFolder     folder("controller_settings_shaping");
+	const std::string file = folder.dir + "/xbox";
+	const auto        read = [&] {
+		std::ifstream in(file);
+		return "\n" + std::string(std::istreambuf_iterator<char>(in), {});
+	};
+	const auto pad = [] {
+		Profiles::ResetForTests();
+		Profiles::NotePad(41, 0x045e, 0x028e, SDL_GAMEPAD_TYPE_XBOX360);
+	};
+	constexpr S keys[] = {S::LightBrightness, S::StickDeadZone, S::TriggerStart, S::TriggerEnd};
+	setenv("KYTY_MENU_SETTINGS", "/nonexistent/menu/PPSA07631", 1);
+
+	std::ofstream(file) << "vibration=50\nmap.South=Circle\n";
+	pad();
+	for (const S key: keys) {
+		Check(Profiles::StrengthPercent(41, key) == -1, "an old file gave a setting it does not have");
+	}
+	Profiles::SetStrengthPercent(41, S::Vibration, 60);
+	Check(read().find("_zone") == std::string::npos && read().find("trigger_") == std::string::npos && read().find("light_") == std::string::npos,
+	      "an old file got lines nobody set");
+
+	std::ofstream(file) << "light_brightness=9\nstick_dead_zone=31\ntrigger_start=51\ntrigger_end=49\n"
+	                       "PPSA07631.light_brightness=101\nPPSA07631.stick_dead_zone=-1\nPPSA07631.trigger_end=50x\n";
+	pad();
+	for (const S key: keys) {
+		Check(Profiles::StrengthPercent(41, key) == -1, "a line out of its bounds was taken");
+	}
+
+	std::ofstream(file) << "light_brightness=20\nstick_dead_zone=10\ntrigger_start=5\ntrigger_end=80\n"
+	                       "PPSA07631.stick_dead_zone=0\nPPSA07631.trigger_end=100\nPPSA99999.trigger_start=50\n";
+	pad();
+	Check(Profiles::StrengthPercent(41, S::LightBrightness) == 20 && Profiles::StrengthPercent(41, S::StickDeadZone) == 0 &&
+	          Profiles::StrengthPercent(41, S::TriggerStart) == 5 && Profiles::StrengthPercent(41, S::TriggerEnd) == 100 &&
+	          Profiles::StrengthPercentIn(41, S::StickDeadZone, false) == 10,
+	      "this game's lines did not win over the lines for every game");
+	Profiles::SetStrengthPercentIn(41, S::StickDeadZone, true, -1);
+	Profiles::SetStrengthPercentIn(41, S::TriggerEnd, true, 0);
+	Profiles::SetStrengthPercentIn(41, S::TriggerStart, true, 99);
+	Profiles::SetStrengthPercentIn(41, S::LightBrightness, false, 1);
+	Check(Profiles::StrengthPercent(41, S::StickDeadZone) == 10 && Profiles::StrengthPercent(41, S::TriggerEnd) == 50 &&
+	          Profiles::StrengthPercent(41, S::TriggerStart) == 50 && Profiles::StrengthPercent(41, S::LightBrightness) == 10,
+	      "a value was not kept in its bounds, or Default did not give the line for every game");
+	const auto text = read();
+	for (const char* line: {"light_brightness=10", "stick_dead_zone=10", "trigger_start=5", "trigger_end=80", "PPSA07631.trigger_end=50",
+	                        "PPSA07631.trigger_start=50", "PPSA99999.trigger_start=50"}) {
+		Check(text.find(std::string("\n") + line + "\n") != std::string::npos, "a line was not written");
+	}
+	Check(text.find("PPSA07631.stick_dead_zone") == std::string::npos, "a removed line was written");
+	pad();
+	Check(Profiles::StrengthPercent(41, S::TriggerEnd) == 50 && Profiles::StrengthPercent(41, S::StickDeadZone) == 10,
+	      "the written lines did not read back");
+}
+
+void TestStickDeadZone() {
+	namespace Profiles = PadProfiles;
+	ProfileFolder folder("controller_settings_stick");
+	Controller    controller;
+	const auto    left = [](int x, int y) {
+		const auto data = ReadPad();
+		return data.left_stick_x == x && data.left_stick_y == y;
+	};
+	const auto right = [](int x, int y) {
+		const auto data = ReadPad();
+		return data.right_stick_x == x && data.right_stick_y == y;
+	};
+	// Without a setting every value goes through.
+	for (int value = 0; value < 256; value++) {
+		SetAxis(1, Axis::LeftX, value);
+		SetAxis(1, Axis::RightY, 255 - value);
+		Check(left(value, 128) && right(128, 255 - value), "a stick value changed without a dead zone");
+	}
+	SetAxis(1, Axis::LeftX, 128);
+	SetAxis(1, Axis::RightY, 128);
+	Profiles::SetStrengthPercent(1, Profiles::Strength::StickDeadZone, 20);
+	SetAxis(1, Axis::LeftX, 145);
+	SetAxis(1, Axis::RightY, 110);
+	Check(left(128, 128) && right(128, 128), "a stick inside its dead zone moved");
+	std::array<PadData, 64> samples {};
+	const int               n = PadRead(1, samples.data(), 64);
+	Check(n > 0 && samples[static_cast<size_t>(n) - 1].left_stick_x == 128, "PadRead gave another value than PadReadState");
+	// Round: the other axis takes the stick out of the zone, and this one comes with it.
+	SetAxis(1, Axis::LeftY, 255);
+	Check(left(145, 255), "the rim was moved, or one axis was cut on its own");
+	SetAxis(1, Axis::LeftY, 128);
+	Check(left(128, 128), "a stick back inside its dead zone stayed out");
+	SetAxis(1, Axis::LeftX, 128 + 26);
+	Check(left(129, 128), "the movement does not begin at 0 behind the dead zone");
+	SetAxis(1, Axis::LeftX, 255);
+	Check(left(255, 128), "a full tilt is not full");
+	SetAxis(1, Axis::LeftX, 128);
+	// The keyboard and the mouse have none, and a pad at rest does not leak into them.
+	SetAxis(1, Axis::LeftX, 140);
+	SetAxis(HOST_INPUT_CONTROLLER_ID, Axis::LeftY, 120);
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 135, 128);
+	Check(left(128, 120) && right(135, 128), "host input went through the pad's dead zone");
+	SetAxis(HOST_INPUT_CONTROLLER_ID, Axis::LeftY, 128);
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 128, 128);
+	// A pad at rest reports its noise all the time: the mouse keeps what it gave, on both axes.
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 220, 60);
+	for (const int noise: {130, 126, 140, 128}) {
+		SetAxis(1, Axis::RightX, noise);
+		SetAxis(1, Axis::RightY, 256 - noise);
+		Check(right(220, 60), "a pad at rest cut the stick the mouse gave");
+	}
+	// Moved out of its zone the pad has the stick, and lets go of it at rest.
+	SetAxis(1, Axis::RightX, 0);
+	Check(right(0, 60), "a pad that is moved did not take the stick from the mouse");
+	SetAxis(1, Axis::RightX, 128);
+	Check(right(128, 60), "a pad back at rest did not let go of the stick");
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 128, 128);
+	// The tilt taken over from the mouse goes back to it as it was.
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 140, 128);
+	ToggleGyroEmulation(1);
+	ToggleGyroEmulation(1);
+	Check(right(140, 128), "the pad's dead zone cut the mouse after the tilt");
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 128, 128);
+	// The tilt is the whole stick; the dead zone is back after it.
+	SetAxis(1, Axis::RightX, 140);
+	ToggleGyroEmulation(1);
+	Check(right(128, 128) && ReadPad().orientation_z != 0.0f, "the dead zone cut the emulated tilt");
+	SetAxis(1, Axis::RightX, 145);
+	const float tilt = ReadPad().orientation_z;
+	ToggleGyroEmulation(1);
+	Check(tilt != 0.0f && right(128, 128), "the stick came back from the tilt without its dead zone");
+	SetAxis(1, Axis::RightX, 255);
+	Check(right(255, 128), "the right stick was lost after the tilt");
+	ResetInputState();
+	SetAxis(1, Axis::RightY, 129);
+	Check(right(128, 128), "a reset kept a stick");
+	Profiles::SetStrengthPercent(1, Profiles::Strength::StickDeadZone, -1);
+	SetAxis(1, Axis::RightY, 130);
+	Check(right(128, 130), "the dead zone stayed after it was taken away");
+	// Without a dead zone the noise of one axis leaves the mouse's other one alone, as it did.
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 220, 60);
+	SetAxis(1, Axis::RightY, 131);
+	Check(right(220, 131), "without a dead zone a pad's axis moved the other one");
+}
+
+void TestLightBrightness() {
+	namespace Profiles = PadProfiles;
+	using Color        = std::array<Uint8, 3>;
+	ProfileFolder          folder("controller_settings_light");
+	const PadLightBarParam orange {200, 100, 0, 0};
+	const auto             set = [](int percent) { Profiles::SetStrengthPercent(1, Profiles::Strength::LightBrightness, percent); };
+	const auto             level = [] {
+		return effect_size == 43 && effects.back()[38] == 1 ? static_cast<int>(effects.back()[42]) : -1;
+	};
+	{
+		Controller            controller;
+		PadTriggerEffectParam param {};
+		param.trigger_mask       = 1;
+		param.command[0].mode    = 1;
+		param.command[0].data[1] = 8;
+		Check(PadSetLightBar(1, &orange) == OK && PadSetTriggerEffect(1, &param) == OK && pad_colors[1] == Color {200, 100, 0} &&
+		          effect_size == 32,
+		      "without a setting the light or the trigger report changed");
+		PadLightChanged();
+		Check(effects.size() == 1, "the light was sent again without a change");
+		set(20);
+		PadLightChanged();
+		Check(pad_colors[1] == Color {40, 20, 0} && level() == 2 && LastEffect().enable_bits == 0x0c && LastEffect().left_trigger[0] == 0x21 &&
+		          LastEffect().right_trigger[0] == 5,
+		      "Dim did not reach the light at once, or it changed a trigger");
+		// Changed without a call: the same color again is right all the same.
+		set(50);
+		Check(PadSetLightBar(1, &orange) == OK && pad_colors[1] == Color {100, 50, 0} && level() == 1, "the same color again kept the old brightness");
+		Check(PadResetLightBar(1) == OK && pad_colors[1] == Color {0, 0, 32}, "the player's own color is not at the set brightness");
+		Check(PadSetLightBar(1, &orange) == OK && PadSetTriggerEffect(1, &param) == OK && level() == 1, "a trigger report lost the level");
+		set(-1);
+		PadLightChanged();
+		Check(pad_colors[1] == Color {200, 100, 0} && level() == 0, "back to Bright is not the title's color");
+		Check(PadSetTriggerEffect(1, &param) == OK && level() == 0, "a trigger report could take the way back to Bright from the queue");
+		set(20);
+		// Another pad of the kind has it from the start; at the end it is left bright.
+		lights_sent = 0;
+		effects.clear();
+		Connect(2);
+		Check(lights_sent == 1 && effects.size() == 1, "a dimmed pad's light was not sent once to a new player");
+		Check(level() == 2 && pad_colors[2] == Color {13, 0, 0}, "a second pad does not start at the set brightness");
+		Disconnect(1);
+	}
+	Check(effect_size == 43 && effects.back()[38] == 1 && effects.back()[42] == 0, "a pad was left dim");
+	{
+		Controller controller; // connects a pad that no title has given a color
+		Check(pad_colors[1] == Color {0, 0, 13} && effects.empty(), "a new pad does not show its player's color at the set brightness");
+		haptics.clear();
+	}
+	fake_type = SDL_GAMEPAD_TYPE_PS4;
+	Profiles::ResetForTests();
+	{
+		Controller controller; // another kind: no line
+		Check(PadSetLightBar(1, &orange) == OK && pad_colors[1] == Color {200, 100, 0}, "another kind of controller was dimmed");
+		effects.clear();
+		set(50);
+		PadLightChanged();
+		Check(pad_colors[1] == Color {100, 50, 0} && effects.empty(), "a light bar without a DualSense's level was not dimmed");
+	}
+	fake_type = SDL_GAMEPAD_TYPE_PS5;
+}
+
 void TestSplitTrackpads() {
 	Controller controller;
 	PadData    data {};
@@ -1089,6 +1342,179 @@ void TestSplitTrackpads() {
 	SetGamepadTouchPad(1, 1, 0, 1, true, 0.5f, 0.5f);
 	Check(PadReadState(1, &data) == 0 && data.touch_data.touch_num == 1 && data.touch_data.touch[0].x == 960,
 	      "a DualSense touch was moved by the trackpad split");
+}
+
+void TestVrControllerInformation() {
+	constexpr int                    left  = PAD_HANDLE_VR_LEFT;
+	constexpr int                    right = PAD_HANDLE_VR_LEFT + 1;
+	PadVrControllerDeviceInformation info {};
+	PadTriggerEffectStateInformation triggers {};
+	Check(PadVrControllerGetDeviceInformation(left, nullptr) == PAD_ERROR_NOT_INITIALIZED &&
+	          PadVrControllerGetTriggerEffectStates(left, right, nullptr) ==
+	              PAD_ERROR_NOT_INITIALIZED &&
+	          PadVrControllerSetVibrationMode(left, 0) == PAD_ERROR_NOT_INITIALIZED,
+	      "an uninitialized library checked a Sense controller call's argument first");
+	Config::ConfigOptions options;
+	options.vr_enabled      = true;
+	options.keyboard_player = 2; // Only host pad 1 connects the first player.
+	Config::Load(options);
+	Vr::headset_state = Vr::HeadsetState::Worn; // Without controllers of its own: each reads the first player.
+	{
+		Controller controller;
+		const int  user = Config::GetUserId();
+		Check(PadOpen(user, 3, 0, nullptr) == left && PadOpen(user, 4, 0, nullptr) == right,
+		      "the Sense controller ports did not open");
+		// The output starts filled, so every byte, reserve included, must be written.
+		const auto info_is = [&](int handle, uint32_t hand_type, uint8_t dead_zone) {
+			PadVrControllerDeviceInformation expected {};
+			expected.hand_type       = hand_type;
+			expected.stick_dead_zone = dead_zone;
+			expected.connected_count = 1;
+			expected.connected       = hand_type != 0;
+			std::memset(&info, 0xff, sizeof(info));
+			return PadVrControllerGetDeviceInformation(handle, &info) == OK &&
+			       std::memcmp(&info, &expected, sizeof(info)) == 0;
+		};
+		// A rejected handle leaves the output untouched.
+		const auto info_rejected = [&](int handle) {
+			std::memset(&info, 0xff, sizeof(info));
+			const auto filled = info;
+			return PadVrControllerGetDeviceInformation(handle, &info) == PAD_ERROR_INVALID_HANDLE &&
+			       std::memcmp(&info, &filled, sizeof(info)) == 0;
+		};
+		const auto triggers_off = [&] {
+			triggers = {{-1, -1}};
+			return PadVrControllerGetTriggerEffectStates(left, right, &triggers) == OK &&
+			       triggers.state[0] == 0 && triggers.state[1] == 0;
+		};
+		Check(info_is(left, 1, 13) && info_is(right, 2, 13) && triggers_off(),
+		      "connected Sense controllers reported the wrong information");
+		Check(PadVrControllerGetDeviceInformation(1, nullptr) == PAD_ERROR_INVALID_ARG &&
+		          info_rejected(1) &&
+		          PadVrControllerGetTriggerEffectStates(right, left, nullptr) ==
+		              PAD_ERROR_INVALID_ARG &&
+		          PadVrControllerGetTriggerEffectStates(right, left, &triggers) ==
+		              PAD_ERROR_INVALID_HANDLE,
+		      "a Sense controller query accepted a null output or a wrong handle");
+		Check(PadVrControllerSetVibrationMode(left, 1) == OK &&
+		          PadVrControllerSetVibrationMode(right, 5) == OK &&
+		          PadVrControllerSetVibrationMode(1, 0) == PAD_ERROR_INVALID_ARG &&
+		          PadVrControllerSetVibrationMode(1, 6) == PAD_ERROR_INVALID_ARG &&
+		          PadVrControllerSetVibrationMode(1, 1) == PAD_ERROR_INVALID_HANDLE,
+		      "a Sense controller vibration mode or handle was checked wrongly");
+		Disconnect(1);
+		Check(info_is(left, 0, 0) && info_is(right, 0, 0) && triggers_off(),
+		      "disconnected Sense controllers reported the wrong information");
+		Check(PadClose(right) == OK && info_rejected(right) &&
+		          PadVrControllerSetVibrationMode(right, 1) == PAD_ERROR_INVALID_HANDLE &&
+		          PadVrControllerGetTriggerEffectStates(left, right, &triggers) ==
+		              PAD_ERROR_INVALID_HANDLE &&
+		          PadClose(left) == OK,
+		      "a closed Sense controller port kept a usable handle");
+	}
+	Vr::headset_state = Vr::HeadsetState::Absent;
+	Config::Load(Config::ConfigOptions {});
+}
+
+// Sense controllers opened before a headset is there: not connected, and nothing of player 1's pad in them; they come and go with it.
+void TestSenseControllersComeWithTheHeadset() {
+	constexpr int         left = PAD_HANDLE_VR_LEFT;
+	Config::ConfigOptions options;
+	options.vr_enabled      = true;
+	options.keyboard_player = 2;
+	Config::Load(options);
+	{
+		Controller controller;
+		const int  user = Config::GetUserId();
+		Check(PadOpen(user, 3, 0, nullptr) == left && PadOpen(user, 4, 0, nullptr) == left + 1, "the ports did not open without a headset");
+		SetButton(1, PAD_BUTTON_CROSS, true);
+		SetButton(1, PAD_BUTTON_L1, true);
+		SetAxis(1, Axis::LeftX, 255);
+		struct Told {
+			uint8_t bytes[104];
+			[[nodiscard]] uint32_t Buttons() const {
+				uint32_t v = 0;
+				std::memcpy(&v, bytes, sizeof(v));
+				return v;
+			}
+			[[nodiscard]] int  StickX() const { return bytes[4]; }
+			[[nodiscard]] bool Connected() const { return bytes[64] != 0; }
+			[[nodiscard]] int  Count() const { return bytes[65]; }
+		};
+		const auto read = [](int handle) {
+			Told told {};
+			Check(PadVrControllerReadState(handle, reinterpret_cast<PadVrControllerData*>(&told)) == OK, "a Sense controller could not be read");
+			return told;
+		};
+		const auto absent = [&](int count) {
+			for (int handle = left; handle < left + 2; handle++) {
+				const auto                       told = read(handle);
+				PadVrControllerDeviceInformation info {};
+				PadControllerInformation         pad_info {};
+				PadData                          data {};
+				if (told.Connected() || told.Buttons() != 0 || told.StickX() != 128 || told.Count() != count) return false;
+				if (PadVrControllerGetDeviceInformation(handle, &info) != OK || info.connected || info.hand_type != 0) return false;
+				if (PadGetControllerInformation(handle, &pad_info) != OK || pad_info.connected) return false;
+				if (PadReadState(handle, &data) != OK || data.connected || data.buttons != 0) return false;
+				if (PadRead(handle, &data, 1) != 1 || data.connected || data.buttons != 0) return false;
+			}
+			return true;
+		};
+		const int before = read(left).Count(); // (an earlier test had them)
+		Check(absent(before), "without a headset the Sense controllers are connected, or player 1's pad stands in for them");
+		const PadVibrationParam shake {200, 200};
+		rumble.clear();
+		haptics.clear();
+		Check(PadSetVibration(left, &shake) == OK && rumble.empty() && haptics.empty(), "a Sense controller that is not there shook player 1's pad");
+		// Its light, its trigger effects and their state are nobody's either.
+		const PadLightBarParam light {200, 100, 50, 0};
+		PadTriggerEffectParam  effect {};
+		effect.trigger_mask       = 3;
+		effect.command[0].mode    = effect.command[1].mode = 1;
+		effect.command[0].data[1] = effect.command[1].data[1] = 8;
+		PadTriggerEffectStateInformation state {{-1, -1}};
+		Check(PadSetTriggerEffect(1, &effect) == OK && PadGetTriggerEffectState(1, &state) == OK && state.state[0] != 0 && state.state[1] != 0, "player 1's pad has no trigger effect");
+		pad_colors[1] = {1, 2, 3};
+		effects.clear();
+		Check(PadSetLightBar(left, &light) == OK && PadSetTriggerEffect(left, &effect) == OK && pad_colors[1] == std::array<Uint8, 3> {1, 2, 3} && effects.empty(),
+		      "a Sense controller that is not there changed player 1's light or triggers");
+		Check(PadGetTriggerEffectState(left, &state) == OK && state.state[0] == 0 && state.state[1] == 0, "a Sense controller that is not there has a trigger effect");
+		// The title's own pad is as it was.
+		PadData own {};
+		Check(PadReadState(1, &own) == OK && own.connected && own.buttons == (PAD_BUTTON_CROSS | PAD_BUTTON_L1) && own.left_stick_x == 255, "player 1's pad changed");
+		for (int round = 1; round <= 2; round++) {
+			Vr::headset_state              = Vr::HeadsetState::Worn;
+			Vr::headset_hands[0].connected = Vr::headset_hands[1].connected = true;
+			Vr::headset_hands[0].trigger = 1.0f;
+			Check(read(left).Connected() && read(left).Buttons() == PAD_BUTTON_L2 && read(left).Count() == before + round && read(left + 1).Connected(),
+			      "the Sense controllers did not come with the headset");
+			// The player's switch: the headset's app is still there, the title has to see nothing of it.
+			Vr::headset_state = Vr::HeadsetState::Absent;
+			Check(absent(before + round), "the Sense controllers stayed when the headset went");
+		}
+		// The dead zone and the triggers' ends of their own kind.
+		namespace Profiles = PadProfiles;
+		Vr::headset_state  = Vr::HeadsetState::Worn;
+		auto& hand         = Vr::headset_hands[0];
+		hand.trigger       = 0.6f;
+		hand.stick_x       = 0.1f;
+		const auto plain   = read(left);
+		Check(Profiles::PadKind(HEADSET_PAD_ID) == "headset" && plain.StickX() == 140 && plain.bytes[8] == 153, "the headset's controllers have no kind, or are changed without a setting");
+		{
+			ProfileFolder folder("controller_settings_headset");
+			Profiles::NoteHeadset(HEADSET_PAD_ID);
+			Profiles::SetStrengthPercent(HEADSET_PAD_ID, Profiles::Strength::StickDeadZone, 20);
+			Profiles::SetStrengthPercent(HEADSET_PAD_ID, Profiles::Strength::TriggerEnd, 50);
+			Check(read(left).StickX() == 128 && read(left).bytes[8] == 255, "the headset's controllers do not have the settings of their kind");
+			Profiles::SetStrengthPercent(HEADSET_PAD_ID, Profiles::Strength::TriggerStart, 50);
+			hand.trigger = 0.4f;
+			Check(read(left).bytes[8] == 0 && read(left).Buttons() == 0, "a pull before the start reached the title");
+		}
+		Check(PadClose(left) == OK && PadClose(left + 1) == OK, "the ports did not close");
+	}
+	Vr::headset_hands[0] = Vr::headset_hands[1] = {};
+	Vr::headset_state    = Vr::HeadsetState::Absent;
+	Config::Load(Config::ConfigOptions {});
 }
 
 } // namespace
@@ -1111,6 +1537,9 @@ void TestSparePadIsNoPlayer() {
 	Check(OpenPort2() == 2, "player 2's port did not open");
 	Connect(2);
 	Check(PadPlayer(1) == 0 && PadPlayer(2) == -1 && PadPlayer(9) == -1 && Joined(false), "a second pad became a player by being there");
+	// The headset's controllers open the menu as player 1's: no question who they are, and no pad loses its place to them.
+	PadUsed(HEADSET_PAD_ID);
+	Check(PadPlayer(HEADSET_PAD_ID) == 0 && PadPlayer(1) == 0 && PadPlayer(2) == -1 && Joined(false), "the headset's controllers in the menu changed the players");
 	SetButton(1, PAD_BUTTON_CROSS, true);
 	SetButton(2, PAD_BUTTON_CIRCLE, true);
 	Check(Buttons(1) == PAD_BUTTON_CROSS && Buttons(2) == 0, "a pad without a player reached the game");
@@ -1258,6 +1687,38 @@ void TestLightBarStaysThePlayers() {
 	Connect(3);
 	Check(GetActiveControllerId() == 3 && pad_colors[3] == want, "the light bar was lost while player 1 had no pad");
 	Check(PadJoin(1, 1) && pad_colors[1] != want, "player 2 joined with player 1's light bar");
+}
+
+// The same with a brightness in the profile: the title's color comes with it to the next pad.
+void TestDimmedLightStaysThePlayers() {
+	ProfileFolder folder("pad_players_light");
+	Controller    controller;
+	PadProfiles::SetStrengthPercent(1, PadProfiles::Strength::LightBrightness, 20);
+	const PadLightBarParam blue {0, 0, 255, 0};
+	Check(PadSetLightBar(1, &blue) == OK && pad_colors[1] == std::array<Uint8, 3> {0, 0, 51}, "light bar request failed");
+	PadTriggerEffectParam param {};
+	param.trigger_mask       = 1;
+	param.command[0].mode    = 1;
+	param.command[0].data[1] = 8;
+	Check(PadSetTriggerEffect(1, &param) == OK, "trigger request failed");
+	Disconnect(1);
+	lights_sent = 0;
+	effects.clear();
+	Connect(3);
+	Check(GetActiveControllerId() == 3 && pad_colors[3] == std::array<Uint8, 3> {0, 0, 51} && effect_size == 43 && effects.back()[42] == 2,
+	      "the next pad is not at the set brightness");
+	Check(lights_sent == 1 && effects.size() == 1 && LastEffect().left_trigger[0] == 0x21, "a dimmed pad that takes a player over got its light twice, or lost the trigger effect");
+	// Bright: once as well, also with a color fixed in the settings.
+	PadProfiles::SetStrengthPercent(3, PadProfiles::Strength::LightBrightness, -1);
+	Disconnect(3);
+	Config::ConfigOptions options;
+	options.controller_color = Config::ControllerColor {30, 40, 50};
+	Config::Load(options);
+	lights_sent = 0;
+	effects.clear();
+	Connect(4);
+	Check(lights_sent == 1 && effects.size() == 1 && pad_colors[4] == std::array<Uint8, 3> {0, 0, 255}, "a bright pad that takes a player over did not get its light once");
+	Config::Load({});
 }
 
 // The game's reset gives the player's own color back, also to the pad that comes while the player has none.
@@ -1416,6 +1877,249 @@ static void TestLightBarRecorded(const char* path) {
 	Check(sets == 4 && resets == 3, "a light bar change was not recorded once, as an L line");
 }
 
+// The headset's controllers as player 1's pad: at rest while the menu has the pads, and what was held through it counts once let go.
+static void HeadsetControllersUnderTheMenu() {
+	using namespace Libs;
+	using namespace Libs::Controller;
+	Config::ConfigOptions options;
+	options.vr_enabled      = true;
+	options.keyboard_player = 2; // (else player 1 is connected without a pad)
+	Config::Load(options);
+	::Controller controller; // pad 1 on player 1
+	g_headset_used = g_own_pad_used = 0;
+	auto& left = Vr::headset_hands[0];
+	auto& right = Vr::headset_hands[1];
+	left.connected = right.connected = true;
+	right.buttons  = Vr::VR_BUTTON_A;
+	right.trigger  = 1.0f;
+	left.stick_x   = 1.0f;
+	// The player has switched the headset off and laid its controllers down, one on its trigger: nothing of them reaches the title.
+	Vr::headset_state = Vr::HeadsetState::Absent;
+	PadData data {};
+	Check(PadReadState(PAD_HANDLE, &data) == OK && data.buttons == 0 && data.analog_buttons_r2 == 0 && data.left_stick_x == 128, "the controllers of a headset that is switched off play on");
+	Disconnect(1);
+	PadControllerInformation info {};
+	Check(PadGetControllerInformation(PAD_HANDLE, &info) == OK && !info.connected && PadReadState(PAD_HANDLE, &data) == OK && !data.connected,
+	      "the controllers of a headset that is switched off are a connected pad");
+	Connect(1);
+	Vr::headset_state = Vr::HeadsetState::Worn;
+	auto pad = HeadsetPadFor(PAD_HANDLE);
+	Check(pad.connected && pad.buttons == (PAD_BUTTON_CROSS | PAD_BUTTON_R2) && pad.r2 == 255 && pad.left_x == 255, "headset controllers reach the title");
+	Check(!HeadsetPadsHeld(), "the headset's controllers are held without a menu");
+	HoldHeadsetPads(1, true);
+	HoldHeadsetPads(2, true);
+	pad = HeadsetPadFor(PAD_HANDLE);
+	Check(pad.connected && pad.buttons == 0 && pad.r2 == 0 && pad.left_x == 128, "headset controllers are at rest under the menu");
+	HoldHeadsetPads(1, false);
+	Check(HeadsetPadsHeld(), "a dialog under the menu lost the headset's controllers");
+	Check(HeadsetPadFor(PAD_HANDLE).buttons == 0, "a dialog still has them");
+	HoldHeadsetPads(2, false);
+	Check(!HeadsetPadsHeld(), "the headset's controllers stayed held");
+	pad = HeadsetPadFor(PAD_HANDLE);
+	Check(pad.buttons == 0 && pad.r2 == 0 && pad.left_x == 255, "what was held through the menu waits, the stick is back");
+	right.buttons = 0;
+	right.trigger = 0.0f;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	right.buttons = Vr::VR_BUTTON_A;
+	Check(HeadsetPadFor(PAD_HANDLE).buttons == PAD_BUTTON_CROSS, "pressed again it counts");
+	Check(!HeadsetPadFor(PAD_HANDLE + 1).connected, "other players' pads are their own");
+	// The press that closes the menu does so before the title reads the controllers again: it is not the title's either.
+	right.buttons = 0;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	HoldHeadsetPads(1, true);
+	(void)HeadsetPadFor(PAD_HANDLE);
+	right.buttons = Vr::VR_BUTTON_B;
+	right.trigger = 1.0f;
+	HoldHeadsetPads(1, false);
+	pad = HeadsetPadFor(PAD_HANDLE);
+	Check(pad.buttons == 0 && pad.r2 == 0, "the press that closed the menu reached the title");
+	right.buttons = Vr::VR_BUTTON_B | Vr::VR_BUTTON_A; // (still down; another one comes)
+	Check(HeadsetPadFor(PAD_HANDLE).buttons == PAD_BUTTON_CROSS, "a press after the menu closed counts at once");
+	right.buttons = 0;
+	right.trigger = 0.0f;
+	Check(HeadsetPadFor(PAD_HANDLE).buttons == 0, "let go");
+	right.buttons = Vr::VR_BUTTON_B;
+	Check(HeadsetPadFor(PAD_HANDLE).buttons == PAD_BUTTON_CIRCLE, "pressed again it counts, too");
+	// Pressed while the title does not read at all, and closed by it: the same. With two that hold, the last one counts.
+	right.buttons = 0;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	HoldHeadsetPads(1, true);
+	HoldHeadsetPads(2, true);
+	HoldHeadsetPads(1, false);
+	right.buttons = Vr::VR_BUTTON_MENU;
+	right.menu    = true;
+	HoldHeadsetPads(2, false);
+	Check(HeadsetPadFor(PAD_HANDLE).buttons == 0, "the press that closed the last dialog reached the title");
+	right.buttons = 0;
+	right.menu    = false;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	HoldHeadsetPads(1, false); // (nobody held them: nothing waits)
+	right.buttons = Vr::VR_BUTTON_A;
+	HoldHeadsetPads(1, false);
+	Check(HeadsetPadFor(PAD_HANDLE).buttons == PAD_BUTTON_CROSS, "letting go of what was not held swallowed a press");
+	// KYTY_VR_OVERLAY=0: the menu cannot be answered in the headset, so a dialog that opens by itself does not take its controllers.
+	Vr::overlay_allowed = false;
+	HoldHeadsetPads(2, true);
+	Check(!HeadsetPadsHeld() && HeadsetPadFor(PAD_HANDLE).buttons == PAD_BUTTON_CROSS, "a dialog nobody can see in the headset took its controllers");
+	HoldHeadsetPads(2, false);
+	Check(HeadsetPadFor(PAD_HANDLE).buttons == PAD_BUTTON_CROSS, "the end of that dialog swallowed a press");
+	Vr::overlay_allowed = true;
+	// Which pad was used last, for the names of the buttons in Kyty's menu.
+	auto last = [revision = PadRouterRevision()](bool headset, bool changed) mutable {
+		const bool ok = HeadsetPadsUsedLast() == headset && (PadRouterRevision() != revision) == changed;
+		revision      = PadRouterRevision();
+		return ok;
+	};
+	right.buttons = 0;
+	left.stick_x  = 0.0f;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	PadUsed(1);
+	(void)last(false, true);
+	(void)HeadsetPadFor(PAD_HANDLE);
+	Check(last(false, false), "controllers that lie still count as used");
+	right.buttons = Vr::VR_BUTTON_A;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	Check(last(true, true), "a press in the title does not count");
+	SetAxis(1, Axis::LeftX, 130);
+	SetAxis(HOST_INPUT_CONTROLLER_ID, Axis::LeftX, 255);
+	SetButton(HOST_INPUT_CONTROLLER_ID, PAD_BUTTON_CROSS, true);
+	SetButton(HOST_INPUT_CONTROLLER_ID, PAD_BUTTON_CROSS, false);
+	SetAxis(HOST_INPUT_CONTROLLER_ID, Axis::LeftX, 128);
+	Check(last(true, false), "a pad at rest or the keyboard counts as a pad that was used");
+	right.buttons = 0;
+	SetAxis(1, Axis::LeftX, 255);
+	SetAxis(1, Axis::LeftX, 128);
+	Check(last(false, true), "a stick of the machine's own pad does not count");
+	PadUsed(HEADSET_PAD_ID);
+	Check(last(true, true), "a press in the menu does not count");
+	// One lies on its trigger, its stick against something: the player's own pad stays the one that is used, for vibration too.
+	left.stick_x  = 1.0f;
+	right.trigger = 1.0f;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	now += 10;
+	SetButton(1, PAD_BUTTON_CROSS, true);
+	SetButton(1, PAD_BUTTON_CROSS, false);
+	PadUsed(1);
+	Check(last(false, true), "a press of the machine's own pad does not count");
+	now += 10;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	Check(last(false, false) && g_headset_used < g_own_pad_used, "a controller that lies on its trigger counts as used");
+	HoldHeadsetPads(1, true);
+	right.buttons = Vr::VR_BUTTON_A; // (pressed before the own pad's press, read after it)
+	PadUsed(HEADSET_PAD_ID);
+	Check(last(true, true) && g_headset_used > g_own_pad_used, "a press in the menu does not count, or not for vibration");
+	PadUsed(1);
+	(void)HeadsetPadFor(PAD_HANDLE);
+	Check(last(false, true), "a reading under the menu counts as a press");
+	HoldHeadsetPads(1, false);
+	(void)HeadsetPadFor(PAD_HANDLE);
+	Check(last(false, false), "what was pressed under the menu counts after it");
+	right.buttons = Vr::VR_BUTTON_A | Vr::VR_BUTTON_B;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	Check(last(true, true), "a new press beside the trigger does not count");
+	left.stick_x  = 0.0f;
+	right.trigger = 0.0f;
+	right.buttons = 0;
+	(void)HeadsetPadFor(PAD_HANDLE);
+	Vr::headset_state = Vr::HeadsetState::Absent;
+	Check(!HeadsetPadsUsedLast(), "a headset that is gone still names the buttons");
+	Vr::headset_state = Vr::HeadsetState::Worn;
+	PadUsed(2);
+	Check(last(false, true), "another player's pad does not count");
+	// View first, Menu a moment later: Kyty's menu, and the title gets neither, also when the menu closes with one still down.
+	const auto read = [](uint64_t after) {
+		now += after;
+		PadData  got {};
+		Check(PadReadState(PAD_HANDLE, &got) == OK, "player 1's pad could not be read");
+		return got.buttons;
+	};
+	right.buttons = 0;
+	Check(read(10) == 0, "let go");
+	left.buttons = Vr::VR_BUTTON_VIEW;
+	Check(read(10) == 0, "View reached the title before it was known to be alone");
+	right.buttons = Vr::VR_BUTTON_MENU;
+	left.menu     = true;
+	Check(read(30) == 0, "Menu and View together reached the title");
+	HoldHeadsetPads(1, true);
+	right.buttons = 0;
+	left.menu     = false;
+	Check(read(200) == 0, "under the menu");
+	HoldHeadsetPads(1, false);
+	Check(read(10) == 0 && read(200) == 0, "View came out when the menu closed");
+	left.buttons = 0;
+	Check(read(10) == 0, "View came out when it was let go");
+	// The link stalls between the two: no time passes for View, which is still not known to be alone.
+	left.buttons = Vr::VR_BUTTON_VIEW;
+	Check(read(10) == 0, "View waits, too");
+	Vr::headset_stalls = now;
+	Check(read(60) == 0 && read(60) == 0 && read(60) == 0, "View reached the title while the link stalled");
+	Vr::headset_stalls = 0;
+	right.buttons      = Vr::VR_BUTTON_MENU;
+	left.menu          = true;
+	Check(read(10) == 0, "Menu and View reached the title after the link stalled");
+	right.buttons = left.buttons = 0;
+	left.menu                    = false;
+	Check(read(10) == 0 && read(10) == 0, "Menu and View came out when they were let go");
+	// View held is one press, though the title does not read for a while, and though a dialog that never had the pads ends.
+	left.buttons = Vr::VR_BUTTON_VIEW;
+	Check(read(10) == 0 && (read(100) & PAD_BUTTON_TOUCH_PAD) != 0 && (read(600) & PAD_BUTTON_TOUCH_PAD) != 0, "View was let go while the title did not read");
+	HoldHeadsetPads(2, false);
+	Check((read(10) & PAD_BUTTON_TOUCH_PAD) != 0, "the end of a dialog without the pads let go of View");
+	left.buttons = 0;
+	Check(read(10) == 0, "View stayed");
+	// One that waits when a dialog opens by itself is not given after it.
+	left.buttons = Vr::VR_BUTTON_VIEW;
+	Check(read(10) == 0, "View waits");
+	HoldHeadsetPads(2, true);
+	left.buttons = 0;
+	HoldHeadsetPads(2, false);
+	Check(read(10) == 0, "a press from before the dialog came out after it");
+	// A short press of one alone: once, although the title asks about the pad in between. A pad of this machine is not late.
+	left.menu = true;
+	right.buttons = Vr::VR_BUTTON_MENU;
+	Check(read(10) == 0, "Menu reached the title before it was known to be alone");
+	left.menu     = false;
+	right.buttons = 0;
+	Check(PadGetControllerInformation(PAD_HANDLE, &info) == OK && info.connected && read(16) == PAD_BUTTON_OPTIONS && read(16) == 0, "a short press of Menu did not reach the title once");
+	SetButton(1, PAD_BUTTON_OPTIONS, true);
+	Check(read(1) == PAD_BUTTON_OPTIONS, "Options of the machine's own pad is late");
+	SetButton(1, PAD_BUTTON_OPTIONS, false);
+	// With KYTY_VR_OVERLAY=0 the two open nothing: at once, as before.
+	Vr::overlay_allowed = false;
+	left.buttons        = Vr::VR_BUTTON_VIEW;
+	Check((read(1) & PAD_BUTTON_TOUCH_PAD) != 0, "View waits for a menu that does not open");
+	Vr::overlay_allowed = true;
+	left.buttons        = 0;
+	(void)read(600);
+	// Vibration goes to what the player holds.
+	const auto shaken = [](uint8_t large, uint8_t small) {
+		const PadVibrationParam param {large, small};
+		Vr::headset_shake[0] = Vr::headset_shake[1] = -1.0f;
+		rumble.clear();
+		Check(PadSetVibration(PAD_HANDLE, &param) == OK, "vibration was refused");
+	};
+	Vr::headset_state = Vr::HeadsetState::Worn;
+	Check(!HeadsetPadsInUse(), "a headset on this machine whose controllers cannot be shaken took the vibration");
+	shaken(255, 51);
+	Check(!rumble.empty() && rumble.back().large != 0 && Vr::headset_shake[0] == -1.0f, "the machine's pad lost its vibration to a headset that has none");
+	Vr::headset_state    = Vr::HeadsetState::NotWorn;
+	Vr::headset_vibrates = true;
+	Check(!HeadsetPadsInUse(), "not worn: the machine's pad");
+	Vr::headset_state = Vr::HeadsetState::Worn;
+	Check(HeadsetPadsInUse(), "worn: the headset's controllers");
+	shaken(255, 51);
+	Check(Vr::headset_shake[0] == 1.0f && Vr::headset_shake[1] == 0.2f && (rumble.empty() || rumble.back().large == 0), "worn: the vibration did not go to the headset's controllers alone");
+	g_own_pad_used = g_headset_used + 1;
+	Check(!HeadsetPadsInUse(), "the machine's pad was used after them");
+	shaken(255, 51);
+	Check(Vr::headset_shake[0] == 0.0f && Vr::headset_shake[1] == 0.0f && !rumble.empty() && rumble.back().large != 0, "the vibration did not follow the player to the machine's pad");
+	g_own_pad_used       = 0;
+	Vr::headset_state    = Vr::HeadsetState::Absent;
+	Vr::headset_vibrates = false;
+	Vr::headset_hands[0] = Vr::headset_hands[1] = {};
+	g_headset_used       = 0;
+}
+
 int main() {
 	const std::string record = "/tmp/pad_players_tests_record." + std::to_string(getpid());
 	unsetenv("KYTY_PAD_PLAYERS");
@@ -1429,6 +2133,7 @@ int main() {
 	TestFirstPadUsedIsPlayerOne();
 	TestSteamOrder();
 	TestLightBarStaysThePlayers();
+	TestDimmedLightStaysThePlayers();
 	TestLightBarReset();
 	TestLightBarResetKeepsFixedColor();
 	TestPlaceOfAPadThatIsOff();
@@ -1439,6 +2144,7 @@ int main() {
 	TestSingleTrackpad();
 	TestTriggerEffectRecorded(record.c_str());
 	TestLightBarRecorded(record.c_str());
+	HeadsetControllersUnderTheMenu();
 	Config::Shutdown();
 	std::remove(record.c_str());
 	return 0;
@@ -1465,10 +2171,15 @@ int main() {
 	TestSplitTrackpads();
 	TestTrackpadClickFeedback();
 	TestPerGameStrengths();
+	TestShapingLines();
+	TestStickDeadZone();
+	TestLightBrightness();
 	TestGripsBusyStopsRumble();
 	TestPadPortsFollowTheActivePad();
 	TestMultiplayerRouting();
 	TestDedicatedKeyboardOutputs();
+	TestVrControllerInformation();
+	TestSenseControllersComeWithTheHeadset();
 	Config::Shutdown();
 	return 0;
 }

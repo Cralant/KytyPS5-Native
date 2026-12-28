@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "libs/controller.h"
 #include "libs/padProfiles.h"
+#include "libs/padShaping.h"
 
 #include <algorithm>
 #include <array>
@@ -368,7 +369,8 @@ const InputMap& GetInputMap() {
 // Controller profiles (libs/padProfiles.h): a pad's kind can map a source to another control, over the keymap's Pad:
 // entries for that pad only. Targets are keymap control names, "Disabled", or L2 / R2 with @<0-255>: a button sends
 // that value while held, an analog trigger is scaled to 0..value (Saros on a Steam Controller (2026), whose triggers
-// have no resistance to stop a soft pull at: LeftTrigger=L2@128, LeftPaddle1=L2). L2 and R2 of a pad with a mapping
+// have no resistance to stop a soft pull at: LeftTrigger=L2@128, LeftPaddle1=L2). The profile's trigger start and end
+// come first, they are ways of the trigger itself (PadTriggerPull). L2 and R2 of a pad with a mapping
 // are the largest value any of its sources gives. Per connected pad: its resolved mapping and, with a mapping, each
 // source's trigger value; both are removed when the pad disconnects or a profile changes.
 struct PadBind {
@@ -468,6 +470,14 @@ const PadMap* PadMapFor(int id) {
 		it = g_pad_maps.emplace(id, map).first;
 	}
 	return it->second.any ? &it->second : nullptr;
+}
+
+// A trigger's way (0-255) behind the start and end of the pad's profile.
+int PadTriggerPull(int id, int value) {
+	using Controller::PadProfiles::Strength;
+	const int start = Controller::PadProfiles::StrengthPercent(id, Strength::TriggerStart);
+	const int end   = Controller::PadProfiles::StrengthPercent(id, Strength::TriggerEnd);
+	return Controller::PadShaping::Trigger(value, start < 0 ? 0 : start, end < 0 ? 100 : end);
 }
 
 // L2 (left) or R2 as one source drives it. A pad with a mapping gets the largest value of all its sources.
@@ -883,6 +893,7 @@ void HostInputPadTrigger(int id, bool left, int value) {
 	if (control == INVALID_CONTROL) {
 		return;
 	}
+	value            = PadTriggerPull(id, value); // (after PadMapFor, which notes the pad's kind)
 	const auto& info = CONTROL_INFO[control];
 	if (info.button == Controller::PAD_BUTTON_L2 || info.button == Controller::PAD_BUTTON_R2) {
 		SetPadTrigger(id, info.button == Controller::PAD_BUTTON_L2, source, value * scale / 255);

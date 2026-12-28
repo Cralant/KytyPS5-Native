@@ -21,16 +21,20 @@ namespace VrTracker2 {
 constexpr int32_t ERROR_NOT_INIT            = -1972109311; // 0x8a740001
 constexpr int32_t ERROR_ALREADY_INITIALIZED = -1972109310; // 0x8a740002
 constexpr int32_t ERROR_ARGUMENT_INVALID    = -1972109306; // 0x8a740006
+constexpr int32_t ERROR_NOT_AVAILABLE_IN_CURRENT_PLAY_AREA_MODE = -1972109279; // 0x8a740021
 
 constexpr uint32_t MEMORY_SIZE      = 32u << 20u;
 constexpr uint32_t MEMORY_ALIGNMENT = 0x10000;
 // Device types: the headset, then the right and the left controller.
 constexpr int32_t  DEVICE_TYPE_HMD                = 0;
 constexpr int32_t  DEVICE_TYPE_VR_CONTROLLER_LEFT = 2;
+constexpr uint32_t STATUS_NOT_TRACKING            = 0; // (inferred: what a device that is not registered gets)
 constexpr uint32_t STATUS_TRACKING                = 1;
 constexpr uint32_t QUALITY_FULL                   = 9;
 constexpr uint8_t  MOTION_SENSOR_DATA_VALID       = 3; // Velocity and acceleration.
-constexpr uint32_t COORDINATE_SYSTEM_COUNT        = 3; // Local floor, local and stage.
+constexpr uint32_t COORDINATE_SYSTEM_LOCAL_FLOOR  = 0;
+constexpr uint32_t COORDINATE_SYSTEM_LOCAL        = 1;
+constexpr uint32_t COORDINATE_SYSTEM_STAGE        = 2;
 
 struct SceFQuaternion {
 	float x;
@@ -108,6 +112,12 @@ struct SceVrTracker2ResultData {
 	uint32_t reserved02;
 };
 
+struct SceVrTracker2PlayAreaBoundaryGeometryData {
+	uint32_t          sizeOfThis;
+	uint32_t          numPoints;
+	Hmd2::SceFVector3 point[256];
+};
+
 static_assert(sizeof(SceVrTracker2QueryMemoryResult) == 0x20);
 static_assert(sizeof(SceVrTracker2InitializeParam) == 0x48);
 static_assert(offsetof(SceVrTracker2InitializeParam, memoryPointer) == 0x20);
@@ -121,19 +131,34 @@ static_assert(offsetof(SceVrTracker2ResultData, flipArg) == 0x58);
 static_assert(offsetof(SceVrTracker2ResultData, hmdInfo.devicePose) == 0x60);
 static_assert(offsetof(SceVrTracker2ResultData, hmdInfo.gazeOriginPose) == 0x160);
 static_assert(offsetof(SceVrTracker2ResultData, vrControllerInfo.lastValidVisionTimestamp) == 0xa0);
+static_assert(sizeof(SceVrTracker2PlayAreaBoundaryGeometryData) == 0xc08);
 
 static std::atomic<bool> g_initialized = false;
 // Handle registered for each device type.
-static std::atomic<int32_t> g_devices[DEVICE_TYPE_VR_CONTROLLER_LEFT + 1] = {-1, -1, -1};
+static std::atomic<int32_t>  g_devices[DEVICE_TYPE_VR_CONTROLLER_LEFT + 1] = {-1, -1, -1};
+static std::atomic<uint32_t> g_coordinate_system = COORDINATE_SYSTEM_LOCAL_FLOOR;
 
-// Writes a tracking-space pose moved along its own x axis by shift metres. w stays non-negative so
-// that a rotation always has one representation, whatever sign the runtime reports.
+// The tracking origin in the coordinate system: the local floor has its origin on the stage floor
+// below it, and without a stage every system is the local one.
+static Vr::VrPose OriginInCoordinateSystem() {
+	const auto system = g_coordinate_system.load();
+	const auto stage  = Vr::OpenXrGetOriginInStage();
+	if (!stage.valid || system == COORDINATE_SYSTEM_LOCAL) {
+		return {true};
+	}
+	if (system == COORDINATE_SYSTEM_LOCAL_FLOOR) {
+		return {true, {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, stage.position[1], 0.0f}};
+	}
+	return stage;
+}
+
+// Writes a pose moved along its own x axis by shift metres. w stays non-negative so that a
+// rotation always has one representation, whatever sign the runtime reports.
 static void SetPose(SceVrTracker2PoseData& out, const Vr::VrPose& pose, float shift = 0.0f) {
-	const auto [x, y, z, w] = pose.orientation;
+	const auto moved = Vr::Compose(pose, {true, {0.0f, 0.0f, 0.0f, 1.0f}, {shift, 0.0f, 0.0f}});
+	const auto [x, y, z, w] = moved.orientation;
 	const float s           = w < 0.0f ? -1.0f : 1.0f;
-	out.position            = {pose.position[0] + shift * (1.0f - 2.0f * (y * y + z * z)),
-	                           pose.position[1] + shift * 2.0f * (x * y + w * z),
-	                           pose.position[2] + shift * 2.0f * (x * z - w * y)};
+	out.position            = {moved.position[0], moved.position[1], moved.position[2]};
 	out.orientation         = {s * x, s * y, s * z, s * w};
 }
 
@@ -172,7 +197,23 @@ static int32_t KYTY_SYSV_ABI RegisterDevice(int32_t device_type, int32_t handle)
 	return OK;
 }
 
-// Without a headset runtime every device reports the identity pose at the tracking origin.
+// By handle, as sceVrTrackerUnregisterDevice of the first tracker. The device is then answered as not connected.
+static int32_t KYTY_SYSV_ABI UnregisterDevice(int32_t handle) {
+	PRINT_NAME();
+	LOGF("\t handle      = %d\n", handle);
+	if (!g_initialized.load()) {
+		return ERROR_NOT_INIT;
+	}
+	bool found = false;
+	for (auto& device: g_devices) {
+		int32_t expected = handle;
+		found            = (handle >= 0 && device.compare_exchange_strong(expected, -1)) || found;
+	}
+	return found ? OK : ERROR_ARGUMENT_INVALID;
+}
+
+// Without a headset no device is connected, as the headset's and the pad library say. Its pose is then the tracking origin and not all
+// zeros, for a title that draws one more picture with it.
 static int32_t KYTY_SYSV_ABI GetResult(const SceVrTracker2GetResultParam* param,
                                        SceVrTracker2ResultData*           result) {
 	PRINT_NAME();
@@ -194,39 +235,70 @@ static int32_t KYTY_SYSV_ABI GetResult(const SceVrTracker2GetResultParam* param,
 	if (param->handle < 0 || type > DEVICE_TYPE_VR_CONTROLLER_LEFT) {
 		return OK; // Not registered: not connected, tracking not started.
 	}
-	result->connected                  = 1;
-	result->status                     = STATUS_TRACKING;
-	result->positionQuality            = QUALITY_FULL;
-	result->orientationQuality         = QUALITY_FULL;
-	result->motionSensorDataValidFlags = MOTION_SENSOR_DATA_VALID;
+	const bool there = Vr::OpenXrHeadsetState() != Vr::HeadsetState::Absent;
+	if (there) {
+		result->connected                  = 1;
+		result->status                     = STATUS_TRACKING;
+		result->positionQuality            = QUALITY_FULL;
+		result->orientationQuality         = QUALITY_FULL;
+		result->motionSensorDataValidFlags = MOTION_SENSOR_DATA_VALID;
+	}
+	// A headset that is there and does not see the device: connected, without a place. (KYTY_VR_VIRTUAL: the head stands at the origin.)
+	const auto unseen = [&](const Vr::VrPose& pose) {
+		if (there && !pose.valid && Vr::OpenXrConnected()) {
+			result->status          = STATUS_NOT_TRACKING;
+			result->positionQuality = result->orientationQuality = 0;
+		}
+	};
+	const auto origin                  = OriginInCoordinateSystem();
 	if (type == DEVICE_TYPE_HMD) {
-		const auto pose = Vr::OpenXrGetHeadPose();
+		const auto head = Vr::OpenXrReadHead();
+		const auto pose = Vr::Compose(origin, head.pose);
+		unseen(head.pose);
+		Hmd2::KeepHead(param->flipArg, head);
+		Hmd2::TraceFrame("Head", param->flipArg, head.state);
 		auto&      hmd  = result->hmdInfo;
 		SetPose(hmd.devicePose, pose);
-		SetPose(hmd.leftEyePose, pose, -Hmd2::EYE_OFFSET_M);
-		SetPose(hmd.rightEyePose, pose, Hmd2::EYE_OFFSET_M);
+		const float eye = head.optics.eye_offset_m;
+		SetPose(hmd.leftEyePose, pose, -eye);
+		SetPose(hmd.rightEyePose, pose, eye);
 		hmd.headPose       = hmd.devicePose;
 		hmd.gazeOriginPose = hmd.devicePose;
 		return OK;
 	}
-	auto& controller = result->vrControllerInfo;
-	SetPose(controller.devicePose,
-	        Vr::OpenXrGetController(type == DEVICE_TYPE_VR_CONTROLLER_LEFT ? 0 : 1).pose);
+	auto&      controller = result->vrControllerInfo;
+	const auto input      = there ? Vr::OpenXrGetController(type == DEVICE_TYPE_VR_CONTROLLER_LEFT ? 0 : 1) : Vr::VrControllerInput {};
+	unseen(input.pose);
+	SetPose(controller.devicePose, Vr::Compose(origin, input.pose));
 	controller.lastValidVisionTimestamp = result->timestamp;
 	controller.lastValidSensorTimestamp = result->timestamp;
 	return OK;
 }
 
-// Every coordinate system shares the tracking origin, so the choice leaves each pose unchanged. Before Initialize this
-// returns OK, not upstream's ERROR_NOT_INIT: until now the NID was unresolved and its stub returned 0, and GT7 calls it
-// while booting.
+// Before Initialize this returns OK, not upstream's ERROR_NOT_INIT, and keeps the choice: until now the NID was
+// unresolved and its stub returned 0, and PPSA01317 calls it while booting.
 static int32_t KYTY_SYSV_ABI SetCoordinateSystem(int32_t type) {
 	PRINT_NAME();
 	LOGF("\t type = %d\n", type);
-	if (!g_initialized.load()) {
-		return OK;
+	if (static_cast<uint32_t>(type) > COORDINATE_SYSTEM_STAGE) {
+		return g_initialized.load() ? ERROR_ARGUMENT_INVALID : OK;
 	}
-	return static_cast<uint32_t>(type) < COORDINATE_SYSTEM_COUNT ? OK : ERROR_ARGUMENT_INVALID;
+	g_coordinate_system.store(type);
+	return OK;
+}
+
+// There is no room-scale play area, and a stationary one has no boundary geometry.
+static int32_t KYTY_SYSV_ABI
+GetPlayAreaBoundaryGeometry(SceVrTracker2PlayAreaBoundaryGeometryData* geometry) {
+	PRINT_NAME();
+	if (!g_initialized.load()) {
+		return ERROR_NOT_INIT;
+	}
+	if (geometry == nullptr || geometry->sizeOfThis != sizeof(*geometry)) {
+		return ERROR_ARGUMENT_INVALID;
+	}
+	*geometry = {sizeof(*geometry)};
+	return ERROR_NOT_AVAILABLE_IN_CURRENT_PLAY_AREA_MODE;
 }
 
 } // namespace VrTracker2
@@ -235,8 +307,10 @@ LIB_DEFINE(InitVrTracker2_1) {
 	LIB_FUNC("TwqZnaIjWv4", VrTracker2::QueryMemory);
 	LIB_FUNC("6Jy73SRfG-o", VrTracker2::Initialize);
 	LIB_FUNC("Dog+g25QYjw", VrTracker2::RegisterDevice);
+	LIB_FUNC("kFt4MB3SUEk", VrTracker2::UnregisterDevice);
 	LIB_FUNC("J4Vh3VVX0iU", VrTracker2::GetResult);
 	LIB_FUNC("UVCMLmS-Eas", VrTracker2::SetCoordinateSystem);
+	LIB_FUNC("SCph4ZbkqzU", VrTracker2::GetPlayAreaBoundaryGeometry);
 }
 
 } // namespace Libs
