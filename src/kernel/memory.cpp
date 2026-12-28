@@ -4909,6 +4909,14 @@ bool ProtectGuestMemory(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode,
 	return true;
 }
 
+bool IsGuestReadable(uint64_t vaddr, uint64_t size) {
+	std::vector<VirtualRanges::Range> ranges;
+	std::shared_lock                  state(g_memory_state_mutex);
+	return g_virtual_ranges->QuerySpan(vaddr, size, &ranges) && std::all_of(ranges.begin(), ranges.end(), [](const auto& range) {
+		       return IsCommittedRangeType(range.type) && (range.protection & PROT_CPU_READ) != 0;
+	       });
+}
+
 bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
 	return g_guest_address_space->ProtectTransient(vaddr, size, mode);
 }

@@ -5,6 +5,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/vrInput.h"
 #include "graphics/shader/shaderBindings.h"
+#include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/agc.h"
 #include "libs/errno.h"
@@ -562,8 +563,19 @@ bool TakeFlipPicture(int32_t index, int64_t flip_arg, ReprojectionPicture& out) 
 		return false;
 	}
 	if (out.spread_from) {
+		// The title gave their addresses some pictures ago; one that ends, or leaves the headset, may have given the memory back.
 		const char* problem = nullptr;
-		out.spread          = ReadSpreadTables(*out.spread_from, &problem);
+		bool        there   = true;
+		for (const auto& eye: out.spread_from->at) {
+			for (const auto& table: eye) {
+				there = there && LibKernel::Memory::IsGuestReadable(reinterpret_cast<uint64_t>(table.data()), table.size_bytes());
+			}
+		}
+		if (there) {
+			out.spread = ReadSpreadTables(*out.spread_from, &problem);
+		} else {
+			problem = "foveation tables whose memory is gone: the picture stays as it was drawn";
+		}
 		if (problem != nullptr) {
 			SayNotShown("a headset flip", problem);
 		}

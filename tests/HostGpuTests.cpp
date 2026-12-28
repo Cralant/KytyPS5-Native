@@ -5222,7 +5222,7 @@ void CheckHmd2() {
                                     0x207b0000, 0x00120017};
     std::array<uint32_t, 64> rest{};
   } layer;
-  const struct {
+  struct {
     const void *layers;
     int32_t count;
     const void *option;
@@ -5237,6 +5237,40 @@ void CheckHmd2() {
               shown.textures[0] == layer.texture &&
               !Hmd2::TakeFlipPicture(2, 7, shown),
           "the flip did not get the picture the title gave for it");
+  // Foveated eyes: their tables are read at the flip, unless the title has given the memory back meanwhile.
+  constexpr uint64_t table_bytes = 0x10000;
+  const uint64_t tables = LibKernel::Memory::AllocateRuntimeMemory(
+      0, table_bytes, Common::VirtualMemory::Mode::ReadWrite, "tables");
+  Require(name, "table memory", tables != 0, "no memory for the tables");
+  for (int i = 0; i < 64; i++) {
+    reinterpret_cast<float *>(tables)[i] = static_cast<float>(i) / 63.0f;
+  }
+  Hmd2::SceHmd2ReprojectionSettingVr3d eyes{};
+  eyes.head.layerType = 0x10;
+  eyes.foveated = 1;
+  for (size_t eye = 0; eye < 2; eye++) {
+    std::copy(layer.texture.begin(), layer.texture.end(), eyes.head.textures[eye]);
+    eyes.head.textures[eye][0] += static_cast<uint32_t>(eye) << 16u;
+    for (auto &table : eyes.spread[eye].textures) {
+      table[0] = static_cast<uint32_t>(tables >> 8u);
+      table[1] = static_cast<uint32_t>((tables >> 40u) & 0xffu) | (0x016u << 20u) | (3u << 30u);
+      table[2] = 63u >> 2u;
+      table[3] = 0x80000004u;
+    }
+  }
+  auto foveated = picture;
+  foveated.layers = &eyes;
+  Require(name, "foveation tables",
+          set_picture(2, 8, &foveated, nullptr) == 0 &&
+              Hmd2::TakeFlipPicture(2, 8, shown) && shown.count == 2 &&
+              shown.spread != nullptr && shown.spread->rows[1].size() == 64,
+          "the flip did not get its tables");
+  Require(name, "foveation tables that are gone",
+          set_picture(2, 9, &foveated, nullptr) == 0 &&
+              LibKernel::Memory::FreeGuestMemory(tables, table_bytes) &&
+              Hmd2::TakeFlipPicture(2, 9, shown) && shown.count == 2 &&
+              shown.spread == nullptr,
+          "tables were read from memory that is not mapped");
   std::printf("[host]    %-32s ok\n", name);
 }
 
