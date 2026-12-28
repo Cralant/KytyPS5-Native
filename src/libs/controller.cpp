@@ -2246,8 +2246,9 @@ uint8_t StickDeadZone() {
 }
 
 static std::atomic<uint32_t> g_headset_held {0}; // HoldHeadsetPads
-static std::mutex            g_headset_mutex;    // changes of g_headset_held, g_headset_waiting; nothing is waited for under it
+static std::mutex            g_headset_mutex;    // changes of g_headset_held, g_headset_waiting, g_headset_menu; nothing is waited for under it
 static uint32_t              g_headset_waiting[2] {}; // what was pressed under the menu and was not let go since
+static Vr::MenuPresses       g_headset_menu;
 
 void HoldHeadsetPads(uint32_t who, bool on) {
 	if (on && !Vr::OpenXrOverlayAllowed()) {
@@ -2263,6 +2264,7 @@ void HoldHeadsetPads(uint32_t who, bool on) {
 		}
 	}
 	g_headset_held = now;
+	g_headset_menu = {}; // (the press that opened the menu must not come out when it closes)
 }
 
 bool HeadsetPadsHeld() {
@@ -2276,33 +2278,39 @@ bool HeadsetPadsInUse() {
 	       g_headset_used.load() >= g_own_pad_used.load();
 }
 
-// Controller `hand` of the headset without what a menu holds back.
-static Vr::VrControllerInput FreeHeadsetController(int hand) {
-	std::lock_guard lock(g_headset_mutex); // (also around the reading: one from before the menu closed must not count after it)
-	auto            in   = Vr::OpenXrGetController(hand);
-	const uint32_t  down = Vr::HandPressed(in);
-	const bool      held = g_headset_held != 0;
-	if (down != 0 || std::abs(in.stick_x) > 0.4f || std::abs(in.stick_y) > 0.4f) {
-		g_headset_used = SDL_GetTicks();
+// Both controllers of the headset (left, right) as a title may see them: without what a menu holds back, and behind the settings of their
+// profile. Only for a reading of the title (MenuPresses).
+HeadsetHands HeadsetControllers() {
+	HeadsetHands hands;
+	{
+		std::lock_guard lock(g_headset_mutex); // (also around the reading: one from before the menu closed must not count after it)
+		const bool      held = g_headset_held != 0;
+		for (int i = 0; i < 2; i++) {
+			auto&          in   = hands.hand[i];
+			in                  = Vr::OpenXrGetController(i);
+			const uint32_t down = Vr::HandPressed(in);
+			if (down != 0 || std::abs(in.stick_x) > 0.4f || std::abs(in.stick_y) > 0.4f) {
+				g_headset_used = SDL_GetTicks();
+			}
+			const uint32_t off   = held ? down : g_headset_waiting[i] & down;
+			g_headset_waiting[i] = off;
+			Vr::HandWithout(in, off);
+			if (held) {
+				in.stick_x = in.stick_y = in.trigger = in.squeeze = 0.0f;
+			}
+		}
+		if (!held && Vr::OpenXrOverlayAllowed()) { // (else the two open nothing)
+			g_headset_menu.Step(SDL_GetTicks(), hands.hand);
+		}
 	}
-	const uint32_t off      = held ? down : g_headset_waiting[hand] & down;
-	g_headset_waiting[hand] = off;
-	Vr::HandWithout(in, off);
-	if (held) {
-		in.stick_x = in.stick_y = in.trigger = in.squeeze = 0.0f;
-	}
-	return in;
-}
-
-// Controller `hand` of the headset (0 left, 1 right) as a title may see it: behind the settings of its profile, too.
-Vr::VrControllerInput HeadsetController(int hand) {
 	using PadProfiles::Strength;
-	auto       in      = FreeHeadsetController(hand);
 	const auto percent = [](Strength what) { return PadProfiles::StrengthPercent(HEADSET_PAD_ID, what); };
-	if (in.connected) {
-		ShapeHand(in, percent(Strength::StickDeadZone), percent(Strength::TriggerStart), percent(Strength::TriggerEnd));
+	for (auto& in: hands.hand) {
+		if (in.connected) {
+			ShapeHand(in, percent(Strength::StickDeadZone), percent(Strength::TriggerStart), percent(Strength::TriggerEnd));
+		}
 	}
-	return in;
+	return hands;
 }
 
 // A Sense controller while there is no headset: it is not connected, and player 1's pad does not stand in for it.
@@ -2310,13 +2318,19 @@ static bool SenseAbsent(int handle) {
 	return PadVrHand(handle) >= 0 && Vr::OpenXrHeadsetState() == Vr::HeadsetState::Absent;
 }
 
-// The headset's controllers, for player 1's own pad port. Not connected for other ports, for a title that takes them as Sense controllers, and
-// while the title sees no headset: the player's switch unplugs them with it.
+// Whether the port is player 1's own and gets the headset's controllers: not for a title that takes them as Sense controllers, and not while
+// the title sees no headset: the player's switch unplugs them with it.
+static bool HeadsetPadOn(int handle) {
+	return handle == PAD_HANDLE && Vr::OpenXrHeadsetState() != Vr::HeadsetState::Absent && !PadVrPortsOpen();
+}
+
+// The headset's controllers for a reading of the port; not connected where it does not get them.
 static HeadsetPad HeadsetPadFor(int handle) {
-	if (handle != PAD_HANDLE || Vr::OpenXrHeadsetState() == Vr::HeadsetState::Absent || PadVrPortsOpen()) {
+	if (!HeadsetPadOn(handle)) {
 		return {};
 	}
-	auto pad = HeadsetAsPad(HeadsetController(0), HeadsetController(1));
+	const auto hands = HeadsetControllers();
+	auto       pad   = HeadsetAsPad(hands.hand[0], hands.hand[1]);
 	pad.time = LibKernel::KernelGetProcessTime();
 	return pad;
 }
@@ -2337,7 +2351,7 @@ int KYTY_SYSV_ABI PadGetControllerInformation(int handle, PadControllerInformati
 	if (SenseAbsent(handle)) {
 		connected = false;
 	}
-	if (HeadsetPadFor(handle).connected) {
+	if (HeadsetPadOn(handle) && (Vr::OpenXrGetController(0).connected || Vr::OpenXrGetController(1).connected)) {
 		connected       = true;
 		connected_count = std::max(connected_count, 1);
 	}

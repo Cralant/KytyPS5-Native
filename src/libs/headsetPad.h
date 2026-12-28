@@ -33,6 +33,12 @@ inline void ShapeHand(Vr::VrControllerInput& hand, int zone, int start, int end)
 	}
 }
 
+// The left and the right one (controller.cpp).
+struct HeadsetHands {
+	Vr::VrControllerInput hand[2];
+};
+[[nodiscard]] HeadsetHands HeadsetControllers();
+
 struct HeadsetPad {
 	bool     connected = false;
 	uint32_t buttons   = 0;

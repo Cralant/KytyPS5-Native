@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_HEADSETMENUPAD_H_
 #define EMULATOR_SRC_GRAPHICS_PRESENTATION_HEADSETMENUPAD_H_
 
+#include "graphics/presentation/headsetPresses.h"
 #include "graphics/presentation/vrInput.h"
 
 #include <cmath>
@@ -11,7 +12,7 @@ namespace Libs::Vr {
 
 // A headset's controllers as a pad for Kyty's menu, a title's dialogs and its keyboard, which take a pad's presses one by
 // one, where a title reads its state (libs/headsetPad.h). Menu and View together are Options and Share together, which opens
-// the menu from every pad; controllers without View have a press of the left stick for it while Menu is down.
+// the menu from every pad (OpensMenu).
 class HeadsetMenuPad {
 public:
 	enum Button : uint32_t { SOUTH, EAST, WEST, NORTH, BACK, START, LEFT_SHOULDER, RIGHT_SHOULDER, UP, DOWN, LEFT, RIGHT, BUTTON_COUNT };
@@ -52,8 +53,7 @@ private:
 		put((both & VR_BUTTON_X) != 0, WEST);
 		put((both & VR_BUTTON_Y) != 0, NORTH);
 		put((both & VR_BUTTON_MENU) != 0, START);
-		const bool no_view = ((left.has | right.has) & VR_BUTTON_VIEW) == 0; // (with one, a player who runs with the stick pressed only wants Options)
-		put((both & VR_BUTTON_VIEW) != 0 || (no_view && (both & VR_BUTTON_MENU) != 0 && left.stick_click), BACK);
+		put((both & VR_BUTTON_VIEW) != 0 || OpensMenu(left, right), BACK);
 		put((left.buttons & VR_BUTTON_BUMPER) != 0, LEFT_SHOULDER);
 		put((right.buttons & VR_BUTTON_BUMPER) != 0, RIGHT_SHOULDER);
 		// The left stick steps like the arrows, which not every controller has.

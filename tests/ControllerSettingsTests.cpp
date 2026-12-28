@@ -1933,6 +1933,52 @@ static void HeadsetControllersUnderTheMenu() {
 	HoldHeadsetPads(2, false);
 	Check(HeadsetPadFor(PAD_HANDLE).buttons == PAD_BUTTON_CROSS, "the end of that dialog swallowed a press");
 	Vr::overlay_allowed = true;
+	// View first, Menu a moment later: Kyty's menu, and the title gets neither, also when the menu closes with one still down.
+	const auto read = [](uint64_t after) {
+		now += after;
+		PadData  got {};
+		Check(PadReadState(PAD_HANDLE, &got) == OK, "player 1's pad could not be read");
+		return got.buttons;
+	};
+	right.buttons = 0;
+	Check(read(10) == 0, "let go");
+	left.buttons = Vr::VR_BUTTON_VIEW;
+	Check(read(10) == 0, "View reached the title before it was known to be alone");
+	right.buttons = Vr::VR_BUTTON_MENU;
+	left.menu     = true;
+	Check(read(30) == 0, "Menu and View together reached the title");
+	HoldHeadsetPads(1, true);
+	right.buttons = 0;
+	left.menu     = false;
+	Check(read(200) == 0, "under the menu");
+	HoldHeadsetPads(1, false);
+	Check(read(10) == 0 && read(200) == 0, "View came out when the menu closed");
+	left.buttons = 0;
+	Check(read(10) == 0, "View came out when it was let go");
+	// One that waits when a dialog opens by itself is not given after it.
+	left.buttons = Vr::VR_BUTTON_VIEW;
+	Check(read(10) == 0, "View waits");
+	HoldHeadsetPads(2, true);
+	left.buttons = 0;
+	HoldHeadsetPads(2, false);
+	Check(read(10) == 0, "a press from before the dialog came out after it");
+	// A short press of one alone: once, although the title asks about the pad in between. A pad of this machine is not late.
+	left.menu = true;
+	right.buttons = Vr::VR_BUTTON_MENU;
+	Check(read(10) == 0, "Menu reached the title before it was known to be alone");
+	left.menu     = false;
+	right.buttons = 0;
+	Check(PadGetControllerInformation(PAD_HANDLE, &info) == OK && info.connected && read(16) == PAD_BUTTON_OPTIONS && read(16) == 0, "a short press of Menu did not reach the title once");
+	SetButton(1, PAD_BUTTON_OPTIONS, true);
+	Check(read(1) == PAD_BUTTON_OPTIONS, "Options of the machine's own pad is late");
+	SetButton(1, PAD_BUTTON_OPTIONS, false);
+	// With KYTY_VR_OVERLAY=0 the two open nothing: at once, as before.
+	Vr::overlay_allowed = false;
+	left.buttons        = Vr::VR_BUTTON_VIEW;
+	Check((read(1) & PAD_BUTTON_TOUCH_PAD) != 0, "View waits for a menu that does not open");
+	Vr::overlay_allowed = true;
+	left.buttons        = 0;
+	(void)read(600);
 	// Vibration goes to what the player holds.
 	const auto shaken = [](uint8_t large, uint8_t small) {
 		const PadVibrationParam param {large, small};

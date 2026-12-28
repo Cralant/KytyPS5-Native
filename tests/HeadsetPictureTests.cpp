@@ -815,6 +815,59 @@ void ComeBack() {
 	CHECK(presses == 1);
 }
 
+// Menu and View: together they are Kyty's, alone the title's, a little later.
+void MenuAndView() {
+	using namespace Libs::Vr;
+	constexpr uint64_t WAIT = MenuPresses::WAIT_MS;
+	constexpr uint32_t MENU = VR_BUTTON_MENU, VIEW = VR_BUTTON_VIEW;
+	// What a title that reads at `at` gets, with these buttons down.
+	const auto read = [](MenuPresses& presses, uint64_t at, uint32_t left, uint32_t right, bool stick = false, uint32_t has = MENU | VIEW) {
+		VrControllerInput hands[2];
+		hands[0].connected   = true;
+		hands[0].buttons     = left;
+		hands[1].buttons     = right;
+		hands[0].menu        = ((left | right) & MENU) != 0;
+		hands[0].stick_click = stick;
+		hands[0].has         = has;
+		presses.Step(at, hands);
+		CHECK(hands[0].menu == ((hands[0].buttons & MENU) != 0) && (hands[1].buttons & (MENU | VIEW)) == 0 && hands[0].stick_click == stick);
+		return hands[0].buttons | hands[1].buttons;
+	};
+	for (const uint32_t first: {MENU, VIEW}) {
+		const uint32_t second = first ^ (MENU | VIEW);
+		// The other one follows within the wait, also when the title sees both only after it: neither, until both were let go.
+		for (const uint64_t after: {uint64_t {1}, WAIT - 1, WAIT + 40}) {
+			MenuPresses p;
+			CHECK(read(p, 1000, first, VR_BUTTON_A) == VR_BUTTON_A); // (the others at once)
+			CHECK(read(p, 1000 + after, first, second) == 0);
+			CHECK(read(p, 1300, first, second) == 0 && read(p, 1310, 0, second) == 0 && read(p, 1500, 0, second) == 0 && read(p, 1510, 0, 0) == 0);
+			CHECK(read(p, 1600, first, 0) == 0 && read(p, 1600 + WAIT, first, 0) == first); // the next press counts
+		}
+		// Alone and held: after the wait, until it is let go. The other one much later opens the menu and is not the title's.
+		MenuPresses p;
+		CHECK(read(p, 1000, 0, first) == 0 && read(p, 1000 + WAIT - 1, 0, first) == 0 && read(p, 1000 + WAIT, 0, first) == first);
+		CHECK(read(p, 1200, second, first) == first && read(p, 1210, 0, 0) == 0);
+		// Alone and shorter than the wait: as soon as it was let go, for as long as it was held, and in one reading at least.
+		CHECK(read(p, 1300, 0, first) == 0 && read(p, 1330, 0, 0) == first && read(p, 1359, 0, 0) == first && read(p, 1360, 0, 0) == 0);
+		CHECK(read(p, 1400, 0, first) == 0 && read(p, 1410, 0, 0) == first && read(p, 1450, 0, 0) == 0);
+		CHECK(read(p, 1500, 0, first) == 0 && read(p, 1500, 0, 0) == first && read(p, 1500, 0, 0) == 0);
+		// One after the other is not together.
+		CHECK(read(p, 1600, 0, first) == 0 && read(p, 1620, 0, 0) == first && read(p, 1630, second, 0) == first && read(p, 1650, 0, 0) == second);
+		// The title did not read for a while: nothing comes out late.
+		CHECK(read(p, 2000, 0, first) == 0 && read(p, 2001 + MenuPresses::FORGET_MS, 0, 0) == 0);
+		// The headset goes while one waits.
+		CHECK(read(p, 3000, 0, first) == 0);
+		VrControllerInput gone[2];
+		p.Step(3010, gone);
+		CHECK(gone[0].buttons == 0 && !gone[0].menu && read(p, 3020, 0, 0) == 0);
+	}
+	// Without View the left stick stands for it, with View it does not.
+	MenuPresses p;
+	CHECK(read(p, 1000, MENU, 0, false, MENU) == 0 && read(p, 1040, MENU, 0, true, MENU) == 0 && read(p, 1200, MENU, 0, true, MENU) == 0);
+	CHECK(read(p, 1300, 0, 0) == 0);
+	CHECK(read(p, 1400, MENU, 0, true) == 0 && read(p, 1400 + WAIT, MENU, 0, true) == MENU);
+}
+
 // The dead zone and the triggers' ends of the headset's controllers.
 void HandShape() {
 	using Libs::Controller::ShapeHand;
@@ -867,6 +920,7 @@ void LinkWords() {
 
 int main() {
 	ComeBack();
+	MenuAndView();
 	HandShape();
 	LinkWords();
 	Pictures();

@@ -4,6 +4,7 @@
 #include "kernel/pthread.h"
 #include "libs/controller.h"
 #include "libs/errno.h"
+#include "libs/headsetPad.h"
 #include "libs/libs.h"
 #include "libs/padData.h"
 
@@ -81,9 +82,6 @@ int PadVrPort(int user_id, int hand, int index, bool open) {
 	return g_open[hand].exchange(true) ? PAD_ERROR_ALREADY_OPENED : handle;
 }
 
-// controller.cpp
-[[nodiscard]] Vr::VrControllerInput HeadsetController(int hand);
-
 bool PadVrPortsOpen() {
 	return g_open[0].load() || g_open[1].load();
 }
@@ -129,9 +127,10 @@ int KYTY_SYSV_ABI PadVrControllerReadState(int handle, PadVrControllerData* data
 	data->connected       = pad.connected;
 	data->timestamp       = pad.timestamp;
 
-	if (const auto xr = HeadsetController(hand); xr.connected && Vr::OpenXrHeadsetState() != Vr::HeadsetState::Absent) {
+	const auto hands = Vr::OpenXrHeadsetState() != Vr::HeadsetState::Absent ? HeadsetControllers() : HeadsetHands {};
+	if (const auto& xr = hands.hand[hand]; xr.connected) {
 		// Touch controllers have no button left for the right Options, so the left Menu stands in.
-		const bool options = hand == 1 && HeadsetController(0).menu;
+		const bool options = hand == 1 && hands.hand[0].menu;
 		// Each mapping names both hands; HAND_BUTTONS keeps this hand's half.
 		const uint32_t buttons = (xr.trigger > 0.5f ? PAD_BUTTON_L2 | PAD_BUTTON_R2 : 0u) |
 		                         (xr.squeeze > 0.5f ? PAD_BUTTON_L1 | PAD_BUTTON_R1 : 0u) |
