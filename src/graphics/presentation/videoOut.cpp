@@ -834,7 +834,7 @@ static void SetOutputModeLocked(VideoOutConfig& cfg, uint64_t mode) {
 	cfg.output_mode = mode;
 	if (was != is) {
 		g_high_rate_ports.fetch_add(is ? 1 : -1, std::memory_order_relaxed);
-		if (cfg.bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN) {
+		if (cfg.bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN && Config::VrEnabled()) { // (else nobody has a headset, and the TV keeps its VRR)
 			Vrr::SetHeadset(is);
 		}
 		std::fprintf(stderr, "video out: the port of bus %d %s the high-rate output mode\n", cfg.bus, is ? "takes" : "leaves");

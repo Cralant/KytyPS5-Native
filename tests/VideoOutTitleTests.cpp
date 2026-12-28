@@ -214,6 +214,8 @@ namespace Config {
 uint32_t           GetVblankFrequency() { return 60; }
 bool               VblankFrequencyAuto() { return true; }
 bool               GraphicsDebugDumpEnabled() { return false; }
+bool               g_vr = false;
+bool               VrEnabled() { return g_vr; }
 LogDirection       GetPrintfDirection() { return LogDirection::Silent; }
 } // namespace Config
 namespace Picture::Control {
@@ -249,6 +251,8 @@ uint32_t DisplayHz() { return g->display_hz; }
 bool     ByDisplay() { return g->by_display; }
 double   PictureHz() { return PictureHz(g->display_hz, ByDisplay() ? g->limit : 0, InUseOnDisplay()); } // (vrr.cpp: VideoOutGamescopeTests)
 void     SetPegged(bool) {}
+bool     g_headset = false; // vblanks are a headset's
+void     SetHeadset(bool on) { g_headset = on; }
 } // namespace Vrr
 namespace DisplayVblank {
 Settings Chosen() { return {.follow = false}; }
@@ -817,6 +821,21 @@ void FlipMaster() {
 	(void)Play(w, PaceMode::Midway);
 	CHECK(asked == 1);
 }
+
+// A title that opens the headset's port while nobody has a headset does not end the TV's VRR.
+void HeadsetPort() {
+	g_case = "the headset's port";
+	VideoOutConfig port;
+	port.bus = VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
+	for (const bool vr : {false, true}) {
+		Config::g_vr = vr;
+		SetOutputModeLocked(port, VIDEO_OUT_OUTPUT_MODE_DEFAULT + 1);
+		CHECK(Vrr::g_headset == vr && g_high_rate_ports == 1);
+		SetOutputModeLocked(port, VIDEO_OUT_OUTPUT_MODE_DEFAULT);
+		CHECK(!Vrr::g_headset && g_high_rate_ports == 0);
+	}
+	Config::g_vr = false;
+}
 } // namespace
 
 int main() {
@@ -918,6 +937,7 @@ int main() {
 	Answers();
 	Stamps();
 	FlipMaster();
+	HeadsetPort();
 	std::puts("VideoOutTitleTests: ok");
 	return 0;
 }
