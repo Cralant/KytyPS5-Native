@@ -84,6 +84,57 @@ bool ReadAll(int fd, void* to, size_t size) {
 	return true;
 }
 
+// A quaternion of the length 1, or no pose: the title turns its world by it.
+void Tidy(Pose& p) {
+	auto&       o      = p.orientation;
+	const float square = o[0] * o[0] + o[1] * o[1] + o[2] * o[2] + o[3] * o[3];
+	if (p.valid == 0 || !(square > 0.9f && square < 1.1f)) {
+		p = {};
+		return;
+	}
+	if (std::abs(square - 1.0f) > 1e-6f) { // (else as it came)
+		for (float& v: o) {
+			v /= std::sqrt(square);
+		}
+	}
+}
+
+// What an app says, as a title can have it: it gets these values as they are. False: not to be used at all.
+bool Tidy(State& s) {
+	const auto sane = [](const auto&... v) {
+		const auto one = [](float f) { return std::isfinite(f) && std::abs(f) < 1000.0f; };
+		return (std::all_of(std::begin(v), std::end(v), one) && ...);
+	};
+	const auto& o         = s.optics;
+	const float optics[5] = {o.out, o.in, o.top, o.bottom, o.eye_offset_m};
+	if (!sane(s.head.orientation, s.head.position, s.origin_in_stage.orientation, s.origin_in_stage.position, s.gaze, optics)) {
+		return false;
+	}
+	for (auto& h: s.hands) {
+		const float moved[4] = {h.trigger, h.squeeze, h.stick_x, h.stick_y};
+		if (!sane(h.pose.orientation, h.pose.position, moved)) {
+			return false;
+		}
+		if (h.connected == 0) {
+			h = {};
+		}
+		Tidy(h.pose);
+		h.trigger = std::clamp(h.trigger, 0.0f, 1.0f);
+		h.squeeze = std::clamp(h.squeeze, 0.0f, 1.0f);
+		h.stick_x = std::clamp(h.stick_x, -1.0f, 1.0f);
+		h.stick_y = std::clamp(h.stick_y, -1.0f, 1.0f);
+	}
+	Tidy(s.head);
+	Tidy(s.origin_in_stage);
+	const float square = s.gaze[0] * s.gaze[0] + s.gaze[1] * s.gaze[1] + s.gaze[2] * s.gaze[2];
+	if (s.gaze_valid == 0 || !(square > 0.9f && square < 1.1f)) {
+		s.gaze_valid = 0;
+		s.gaze[0] = s.gaze[1] = 0.0f;
+		s.gaze[2]             = -1.0f;
+	}
+	return true;
+}
+
 class HostImpl final: public Host {
 public:
 	explicit HostImpl(Graphics::GraphicContext& graphics): m_graphics(graphics) {}
@@ -278,20 +329,7 @@ public:
 			if (header.kind != Kind::State || header.size != sizeof(State) || !ReadAll(fd, &state, sizeof(state))) {
 				break;
 			}
-			const auto sane = [](const auto&... v) {
-				const auto one = [](float f) { return std::isfinite(f) && std::abs(f) < 1000.0f; };
-				return (std::all_of(std::begin(v), std::end(v), one) && ...);
-			};
-			const auto& o         = state.optics;
-			const float optics[5] = {o.out, o.in, o.top, o.bottom, o.eye_offset_m};
-			float       hands[22];
-			for (size_t i = 0; i < 2; i++) {
-				const auto& h = state.hands[i];
-				const float v[11] = {h.pose.orientation[0], h.pose.orientation[1], h.pose.orientation[2], h.pose.orientation[3], h.pose.position[0], h.pose.position[1],
-				                     h.pose.position[2], h.trigger, h.squeeze, h.stick_x, h.stick_y};
-				std::copy(std::begin(v), std::end(v), hands + i * 11);
-			}
-			if (sane(state.head.orientation, state.head.position, state.origin_in_stage.orientation, state.origin_in_stage.position, state.gaze, optics, hands)) {
+			if (Tidy(state)) {
 				got(state);
 			}
 		}

@@ -33,7 +33,8 @@ public:
 	// Makes the images for pictures up to this size, which the codec shares, in `slots`. The caller has made sure that the
 	// ones there are not in use any more.
 	virtual bool MakeImages(uint32_t width, uint32_t height, Graphics::VulkanImage* const (&slots)[SLOTS]) = 0;
-	// Hands on every State the app sends, until the connection ends. On a thread of its own.
+	// Hands on every State the app sends, until the connection ends: poses are poses then, triggers and sticks within their range. On a thread
+	// of its own.
 	virtual void Listen(const std::function<void(const State&)>& got) = 0;
 	// Waits a while for the app to have picture `number`; true when it has. Without this pictures would queue on the way.
 	virtual bool WaitReceived(uint64_t number) = 0;

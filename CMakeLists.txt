@@ -461,6 +461,10 @@ add_executable(headset_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/Headset
 target_link_libraries(headset_overlay_tests common fmt::fmt Vulkan::Headers Threads::Threads)
 target_include_directories(headset_overlay_tests PRIVATE ${inc_headers})
 
+add_executable(headset_link_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HeadsetLinkTests.cpp")
+target_link_libraries(headset_link_tests common fmt::fmt Vulkan::Headers Threads::Threads)
+target_include_directories(headset_link_tests PRIVATE ${inc_headers})
+
 add_executable(video_out_vrr_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/VideoOutVrrTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/presentation/displayVblank.cpp"
@@ -887,6 +891,7 @@ if(BUILD_TESTING)
 	add_test(NAME headset_picture COMMAND $<TARGET_FILE:headset_picture_tests>)
 	add_test(NAME overlay_code COMMAND $<TARGET_FILE:overlay_code_tests>)
 	add_test(NAME headset_overlay COMMAND $<TARGET_FILE:headset_overlay_tests>)
+	add_test(NAME headset_link COMMAND $<TARGET_FILE:headset_link_tests>)
 	add_test(NAME video_out_vrr COMMAND $<TARGET_FILE:video_out_vrr_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
@@ -994,6 +999,7 @@ if(BUILD_TESTING)
 		headset_picture_tests
 		overlay_code_tests
 		headset_overlay_tests
+		headset_link_tests
 		video_out_vrr_tests
 		common_tests
 		event_queue_lifetime_tests
