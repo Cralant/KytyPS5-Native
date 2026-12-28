@@ -13,6 +13,17 @@ headset app, which shows them through OpenXR (SteamVR). Tried with one title, PP
 - Kyty's menu, messages, and a title's dialogs and keyboard in the headset, worked with its controllers. Menu and View
   together open the menu (without View: Menu and a press of the left stick).
 
+### What of it was seen, and where
+
+- **In a headset** (Steam Frame, PPSA01317, on builds before this one): the picture in 3D and flat, the controllers in races,
+  the sound and the haptics.
+- **On the BC-250 with the headset app, but without a headset:** the head and the buttons were made up. Kyty's menu, opened,
+  moved through and closed over a flat picture and in a race, one run each; the headset taken off and put on again; the app
+  ended and started again. The menu, too, was on a build before this one.
+- **In tests only:** a title's dialogs and keyboard, messages, "Headset connected", and what the title gets of a button that is
+  held while the menu closes, the app starts or the link stalls.
+- **Not at all:** a title that opens Sense controllers, a second title, a second kind of headset.
+
 ## Turning it on
 
 1. Decky plugin, its side panel: **KytyLink** on. Off by default, for the whole system.
