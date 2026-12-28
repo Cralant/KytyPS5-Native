@@ -660,6 +660,12 @@ static thread_local uint64_t t_unresolved_stub_calls = 0;
 
 void (*g_reference_fault_hook)(uint64_t pc, uint64_t address) = nullptr;
 
+static std::atomic<bool> g_title_uses_headset {false};
+
+bool TitleUsesHeadset() {
+	return g_title_uses_headset.load(std::memory_order_relaxed);
+}
+
 uint64_t UnresolvedImportStubCalls() {
 	return t_unresolved_stub_calls;
 }
@@ -2986,6 +2992,9 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 	              DT_OS_NEEDED_MODULE);
 	GetDynModules(elf, &program->dynamic_info->import_modules, program->dynamic_info->str_table,
 	              DT_OS_NEEDED_MODULE_1);
+	if (std::ranges::any_of(program->dynamic_info->import_modules, [](const ModuleId& m) { return m.name == "libSceHmd2"; })) {
+		g_title_uses_headset.store(true, std::memory_order_relaxed);
+	}
 	GetDynModules(elf, &program->dynamic_info->export_modules, program->dynamic_info->str_table,
 	              DT_OS_MODULE_INFO);
 	GetDynModules(elf, &program->dynamic_info->export_modules, program->dynamic_info->str_table,

@@ -42,6 +42,9 @@
 # the global one, and both over Steam's language (--console-language in the shortcut). The plugin writes them.
 # ~/.config/KytyPS5-Native/hdr/<title id> holds on or off: the game's HDR, over the plugin's switch for all
 # games ($CONFIG/sdr). The plugin's game page writes it.
+# ~/.config/KytyPS5-Native/vr/<title id> holds on or off: with "on" the game starts with the headset (--vr) and the link
+# Kyty's headset app connects to (KYTY_VR_LINK=1, on 127.0.0.1 only). No file: off. The plugin's game page and the Home
+# menu ("VR headset") write it.
 # ~/.config/KytyPS5-Native/user-name holds the PS5 user name games see (its first line, 1 to 16 bytes); without it,
 # ~/.config/KytyPS5-Native/user-name-steam (an empty file) takes the Steam name of the account last signed in.
 # Neither: Kyty's own name, "Kyty". The plugin's "PS5 user name" row writes them.
@@ -1500,6 +1503,19 @@ oom_adj() {
 	if [ "${KYTYPS5_TRINITY:-0}" = 1 ]; then
 		EXTRA_ARGS+=(--trinity)
 		echo "PS5 Pro mode requested (KYTYPS5_TRINITY=1)"
+	fi
+	# The game's VR headset setting. A KYTY_VR_LINK of the env file stays: another port, or 0 for a headset on this PC.
+	if [ -f "$CONFIG/vr/$TITLE" ]; then
+		vr_word=$(head -1 "$CONFIG/vr/$TITLE" | tr -d '[:space:]')
+		case $vr_word in
+		on)
+			EXTRA_ARGS+=(--vr)
+			export KYTY_VR_LINK=${KYTY_VR_LINK:-1} KYTY_VR_SETTING=on # (the second for the menu: what this start was given)
+			echo "VR headset on (from $CONFIG/vr/$TITLE, KYTY_VR_LINK=$KYTY_VR_LINK)"
+			;;
+		off) ;;
+		*) echo "VR headset in $CONFIG/vr/$TITLE is '$vr_word', not on or off: left out" ;;
+		esac
 	fi
 	if [ "${KYTYPS5_LOG:-1}" = 0 ]; then
 		EXTRA_ARGS+=(--printf-direction Silent)
