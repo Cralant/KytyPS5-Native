@@ -84,6 +84,28 @@ bool ReadAll(int fd, void* to, size_t size) {
 	return true;
 }
 
+// All of `size` bytes, by `until` at the latest and only while `run` holds: an app that says a byte now and then keeps neither the next one nor the
+// emulator's end waiting.
+bool ReadBy(int fd, void* to, size_t size, std::chrono::steady_clock::time_point until, const std::atomic_bool& run) {
+	for (auto* p = static_cast<uint8_t*>(to); size != 0;) {
+		const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+		if (left <= 0 || !run) {
+			return false;
+		}
+		pollfd ready {fd, POLLIN, 0};
+		if (poll(&ready, 1, static_cast<int>(std::min<int64_t>(left, 200))) <= 0) {
+			continue;
+		}
+		const auto n = recv(fd, p, size, MSG_DONTWAIT);
+		if (n <= 0) {
+			return false;
+		}
+		p += n;
+		size -= static_cast<size_t>(n);
+	}
+	return true;
+}
+
 // A quaternion of the length 1, or no pose: the title turns its world by it.
 void Tidy(Pose& p) {
 	auto&       o      = p.orientation;
@@ -194,10 +216,11 @@ public:
 			setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer));
 			setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &patience, sizeof(patience));
 			setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
-			Header header;
+			const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(patience.tv_sec); // for all of the greeting
+			Header     header;
 			header.magic = 0;
-			if (ReadAll(fd, &header, sizeof(header)) && header.magic == MAGIC && header.version == VERSION && header.kind == Kind::Hello &&
-			    header.size == sizeof(Hello) && ReadAll(fd, &hello, sizeof(hello)) && hello.bits_per_pixel >= 0.1f && hello.bits_per_pixel <= 8.0f &&
+			if (ReadBy(fd, &header, sizeof(header), until, run) && header.magic == MAGIC && header.version == VERSION && header.kind == Kind::Hello &&
+			    header.size == sizeof(Hello) && ReadBy(fd, &hello, sizeof(hello), until, run) && hello.bits_per_pixel >= 0.1f && hello.bits_per_pixel <= 8.0f &&
 			    hello.picture_bytes >= 16384 && hello.picture_bytes <= MAX_MESSAGE / 2) {
 				hello.name[sizeof(hello.name) - 1] = '\0';
 				std::lock_guard lock(m_mutex);

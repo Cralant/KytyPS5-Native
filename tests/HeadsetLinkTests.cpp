@@ -269,10 +269,41 @@ void Greetings() {
 	CHECK(app.Say(Kind::Hello, &hello, sizeof(hello)));
 	const auto got = wait.get();
 	CHECK(got.ok && std::strlen(got.hello.name) == 63 && got.hello.eye_width == 2000 && got.hello.picture_bytes == 1u << 20u);
-	// The emulator ends while it waits.
+	app.Go();
+	// A byte now and then: it is turned away after 2 s, and the next app is taken.
+	const auto right = with([](Header&, Hello&) {});
+	const auto drip  = [&right](const App& to, const std::atomic_bool& go) {
+		for (size_t i = 0; i < sizeof(right) && go && to.Say(reinterpret_cast<const uint8_t*>(&right) + i, 1); i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
+	};
+	wait = Waiting(*b.host, b.run);
+	{
+		App              slow;
+		std::atomic_bool go {true};
+		const auto       since = Clock::now();
+		std::thread      drops([&] { drip(slow, go); });
+		CHECK(slow.Refused() && Seconds(since) > 1.5 && Seconds(since) < 3.0);
+		go = false;
+		drops.join();
+	}
+	App next;
+	CHECK(next.Say(&right, sizeof(right)) && wait.get().ok);
+	// The emulator ends while it waits for an app, and while one drips.
 	wait  = Waiting(*b.host, b.run);
 	b.run = false;
 	CHECK(!wait.get().ok);
+	b.run = true;
+	wait  = Waiting(*b.host, b.run);
+	App              slow;
+	std::atomic_bool go {true};
+	std::thread      drops([&] { drip(slow, go); });
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	const auto since = Clock::now();
+	b.run            = false;
+	CHECK(!wait.get().ok && Seconds(since) < 0.5);
+	go = false;
+	drops.join();
 }
 
 State g_state; // the last one that came

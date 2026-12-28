@@ -973,12 +973,13 @@ void LinkMain() {
 			g.blank   = false;
 			g.running = true;
 		}
+		const std::string name = LinkAppName(hello.name); // (it goes into the log and the menu)
 		{
 			std::lock_guard lock(g.input_mutex);
-			g.link_app = LinkAppName(hello.name);
+			g.link_app = name;
 		}
 		g_link_revision++;
-		Log::WriteToConsoleAndLog(fmt::format("headset link: '{}' connected, shows {}x{} an eye, {:.2f} bits a pixel and at most {} bytes a picture\n", hello.name, hello.eye_width,
+		Log::WriteToConsoleAndLog(fmt::format("headset link: '{}' connected, shows {}x{} an eye, {:.2f} bits a pixel and at most {} bytes a picture\n", name, hello.eye_width,
 		                                      hello.eye_height, hello.bits_per_pixel, hello.picture_bytes));
 		std::atomic_bool there {true};
 		bool             pause = false;
