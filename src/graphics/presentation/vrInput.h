@@ -81,7 +81,7 @@ enum class HeadsetState { Absent, NotWorn, Worn };
 [[nodiscard]] HeadsetState OpenXrHeadsetState();
 // A headset is there, whatever the switch below says: its app is connected, or a runtime runs here.
 [[nodiscard]] bool OpenXrConnected();
-// The player's switch (Kyty's menu): off, the title sees no headset, as when it is unplugged.
+// The player's switch (the menu's "VR headset" row): off, the title sees no headset, as when it is unplugged.
 void               OpenXrSwitch(bool on);
 // The title has left the headset: an app shows nothing until the next picture.
 void               OpenXrShowNothing();

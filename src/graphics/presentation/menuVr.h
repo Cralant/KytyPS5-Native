@@ -7,13 +7,23 @@
 #include <string_view>
 #include <system_error>
 
-// The Home menu's "VR headset" row (Console tab): whether this game may find a headset, kept in the same file the run
+// The Home menu's "VR headset" row (Console tab): whether this game finds a headset, kept in the same file the run
 // script reads and the Decky plugin writes, ~/.config/KytyPS5-Native/vr/<title id> (one line, automatic or off; "on" is
 // what automatic was called before). The file is found from the menu file's path (KYTY_MENU_SETTINGS =
-// .../menu/<title id>). Header only, no emulator state: tested alone.
+// .../menu/<title id>). In a game that was started with VR the row plugs the headset in and out as well. Header only, no
+// emulator state: tested alone.
 namespace Libs::Graphics::MenuVr {
 
-enum class Choice { None, Off, Automatic }; // None: no file, or a word that is neither. The game starts as with Off.
+enum class Choice { None, Off, Automatic }; // None: no file, or a word that is neither.
+
+// Without a choice a title that supports VR (loader/vrSupport.h) is on Automatic, any other on Off.
+[[nodiscard]] inline bool IsAutomatic(Choice choice, bool supports_vr) {
+	return choice == Choice::Automatic || (choice == Choice::None && supports_vr);
+}
+
+[[nodiscard]] inline Choice FromWord(std::string_view word) {
+	return word == "automatic" || word == "on" ? Choice::Automatic : word == "off" ? Choice::Off : Choice::None;
+}
 
 // The game's file for a menu file path; empty when the path is not .../menu/<title id>.
 [[nodiscard]] inline std::filesystem::path FileFor(const char* menu_settings) {
@@ -30,25 +40,30 @@ enum class Choice { None, Off, Automatic }; // None: no file, or a word that is 
 	char   line[16] {};
 	size_t n = std::fread(line, 1, sizeof(line) - 1, f);
 	std::fclose(f);
-	std::string word(line, n);
-	if (const auto end = word.find_first_of(" \t\r\n"); end != std::string::npos) word.resize(end);
-	return word == "automatic" || word == "on" ? Choice::Automatic : word == "off" ? Choice::Off : Choice::None;
+	const std::string_view word(line, n);
+	return FromWord(word.substr(0, word.find_first_of(" \t\r\n")));
 }
 
-// Whether this start had the setting on Automatic: KYTY_VR_SETTING, which the run script sets then only. Not whether --vr
-// is on: with KytyLink off it is not, and the arguments of a start from the launcher may have it whatever the setting says.
-[[nodiscard]] inline bool StartedAutomatic(const char* vr_setting) {
-	return vr_setting != nullptr && std::string_view(vr_setting) == "automatic";
+// What this start was given: KYTY_VR_SETTING, the run script's. Not whether there is VR in it: with KytyLink off there is
+// none, and the arguments of a start from the launcher may have --vr whatever the setting says.
+[[nodiscard]] inline Choice Started(const char* vr_setting) {
+	return FromWord(vr_setting != nullptr ? vr_setting : "");
 }
 
-// Whether the next start differs from this one by the setting. Against what the start was given, not against the first
-// look at the file: the Decky plugin may have changed it since.
-[[nodiscard]] inline bool ChangesNextStart(Choice chosen, bool started_automatic) {
-	return (chosen == Choice::Automatic) != started_automatic;
+struct State {
+	bool automatic; // the row's value: in a start with VR whether the headset is plugged in, else the choice
+	bool waits;     // the next start will be another one
+};
+
+// `chosen` is read anew each time: the Decky plugin may have changed it since the start. plugged_in: OpenXrSwitchedOn.
+[[nodiscard]] inline State Look(Choice chosen, Choice started, bool supports_vr, bool vr_start, bool plugged_in) {
+	const bool next = IsAutomatic(chosen, supports_vr);
+	const bool was  = IsAutomatic(started, supports_vr);
+	if (!vr_start) return {next, next != was};
+	return {plugged_in, was && next != plugged_in}; // (else the launcher's --vr brought it, and does again)
 }
 
-// "off" is written too, not only the file removed: it tells the Decky plugin that the game has the setting. False on
-// failure.
+// False on failure.
 inline bool Write(const std::filesystem::path& file, bool automatic) {
 	if (file.empty()) return false;
 	std::error_code ec;

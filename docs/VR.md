@@ -20,7 +20,7 @@ headset app, which shows them through OpenXR (SteamVR). Tried with one title, PP
 - **On the BC-250 with the headset app, but without a headset:** the head and the buttons were made up. Kyty's menu, opened,
   moved through and closed over a flat picture and in a race, one run each; the headset taken off and put on again; the app
   ended and started again. The menu, too, was on a build before this one.
-- **In tests only:** a title's dialogs and keyboard, messages, "Headset connected", and what the title gets of a button that is
+- **In tests only:** a title's dialogs and keyboard, messages, headset and controllers unplugged in the menu, and what the title gets of a button that is
   held while the menu closes, the app starts or the link stalls.
 - **Not at all:** a title that opens Sense controllers, a second title, a second kind of headset.
 
@@ -31,15 +31,16 @@ headset app, which shows them through OpenXR (SteamVR). Tried with one title, PP
 
 A title that supports VR then plays in the headset when one comes, else on the TV. **VR headset: Off**, on the title's page in
 the plugin or in Kyty's menu, Console, keeps it on the TV; the default is Automatic. Both switches count from the title's next
-start.
+start, but in the menu of a title that was started for a headset the row does it at once: Off unplugs the headset and
+its controllers, Automatic plugs them in again.
 
 A title supports VR when its executable names the headset's library, `libSceHmd2`, among the modules it needs
 (`kyty_emulator --supports-vr <title>` says so). Any other runs as with KytyLink off. One with the library only in a module
 of its own is not found: it has the row in the menu, on Off, and Automatic there makes it look for a headset.
 
 The menu's Console tab then says what the link does: "Ready", "Connected: ..." or "Not running", with the reason
-(the port is taken, or the library below is missing). There, too: "Headset connected", which unplugs the headset and its
-controllers for this run, and in Controllers the stick dead zone and the triggers of the headset's controllers.
+(the port is taken, or the library below is missing). In Controllers there are the stick dead zone and the triggers of the
+headset's controllers.
 
 ## The library
 
