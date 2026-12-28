@@ -29,6 +29,7 @@
 #include "loader/additionalContent.h"
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
+#include "loader/vrSupport.h"
 #include "profileCounts.h"
 
 #include <cstdio>
@@ -165,7 +166,7 @@ static void MountAppOverlay(const std::filesystem::path& app0_dir, const std::fi
 	}
 }
 
-static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,
+static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& executable, const std::filesystem::path& param_json,
                  const std::filesystem::path& sce_sys, const std::filesystem::path& overlay,
                  Common::Subsystems& subsystems) {
 	EXIT_IF(!Common::Thread::IsMainThread());
@@ -173,6 +174,8 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	subsystems.Initialize<Config::Lifecycle>();
 	Config::Load(cfg);
 	subsystems.Initialize<Log::Lifecycle>();
+	// (here: the controllers and the window ask below, long before the title is loaded)
+	Config::SetVrEnabled(Loader::VrForStart(cfg, executable));
 
 	if (Common::File::IsFileExisting(param_json)) {
 		Loader::SystemContentLoadParamSfo(param_json);
@@ -242,7 +245,9 @@ void Run(const RunOptions& options) {
 		param_json = over;
 	}
 	Common::Subsystems subsystems(true);
-	Init(options.config, param_json, sce_sys, overlay, subsystems);
+	const auto elf        = Common::PathToGenericString(options.elf);
+	const auto executable = elf.starts_with("/app0/") ? Common::AppFile(options.app0_dir, elf.substr(6)) : options.elf;
+	Init(options.config, executable, param_json, sce_sys, overlay, subsystems);
 	if (!overlay.empty()) {
 		const auto over = Common::AppOverlayFile(overlay, "sce_sys/icon0.png");
 		Loader::SystemContentSetIconPath(over.empty() ? sce_sys / "icon0.png" : over);
