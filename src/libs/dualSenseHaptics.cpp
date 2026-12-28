@@ -17,6 +17,15 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#ifdef __linux__
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <sound/asound.h>
+#include <string>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
 
 namespace Libs::Controller::DualSenseHaptics {
 
@@ -117,8 +126,88 @@ int                g_controller      = -1;
 int                g_haptics_streams = 0;
 uint8_t            g_large_motor = 0, g_small_motor = 0;
 uint64_t           g_rumble_until = 0, g_haptics_until = 0;
+constexpr uint64_t HEADPHONE_CHECK_MS   = 2000;
 int                g_speaker_controller = -1;
+bool               g_speaker_headphones = false;
+uint64_t           g_speaker_headphone_check = 0;
 std::map<int, int> g_speaker_streams;
+
+#ifdef KYTY_TEST_HEADPHONES_CONNECTED
+bool HeadphonesConnected(int controller) {
+	return KYTY_TEST_HEADPHONES_CONNECTED(controller);
+}
+#else
+bool HeadphonesConnected(int controller) {
+	// Must be called without holding g_mutex or SDL_LockJoysticks().
+#ifdef __linux__
+	std::string hid_path;
+	SDL_LockJoysticks();
+	if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(controller)); pad != nullptr) {
+		if (const char* path = SDL_GetGamepadPath(pad); path != nullptr) {
+			hid_path = path;
+		}
+	}
+	SDL_UnlockJoysticks();
+	if (hid_path.empty()) {
+		return false;
+	}
+	const auto pos      = hid_path.find_last_of('/');
+	const auto hid_name = pos == std::string::npos ? hid_path : hid_path.substr(pos + 1);
+	if (hid_name.size() <= 6 || hid_name.compare(0, 6, "hidraw") != 0 ||
+	    !std::all_of(hid_name.begin() + 6, hid_name.end(), [](unsigned char c) { return c >= '0' && c <= '9'; })) {
+		return false;
+	}
+	std::error_code ec;
+	auto            dev = std::filesystem::canonical("/sys/class/hidraw/" + hid_name + "/device", ec);
+	if (ec) {
+		return false;
+	}
+	std::filesystem::path usb_dir;
+	for (auto cur = dev; cur != cur.parent_path(); cur = cur.parent_path()) {
+		if (cur == "/sys/devices") {
+			break;
+		}
+		if (std::filesystem::exists(cur / "idVendor", ec) && !ec) {
+			usb_dir = cur;
+			break;
+		}
+	}
+	if (usb_dir.empty()) {
+		return false;
+	}
+	const std::string usb_prefix = usb_dir.string() + "/";
+	for (const auto& entry: std::filesystem::directory_iterator("/sys/class/sound", ec)) {
+		if (ec) {
+			break;
+		}
+		const auto card_name = entry.path().filename().string();
+		if (card_name.size() <= 4 || card_name.compare(0, 4, "card") != 0 ||
+		    !std::all_of(card_name.begin() + 4, card_name.end(), [](unsigned char c) { return c >= '0' && c <= '9'; })) {
+			continue;
+		}
+		std::error_code card_ec;
+		const auto      card_dev = std::filesystem::canonical(entry.path() / "device", card_ec);
+		if (card_ec || card_dev.string().compare(0, usb_prefix.size(), usb_prefix) != 0) {
+			continue;
+		}
+		const std::string ctl_path = "/dev/snd/controlC" + card_name.substr(4);
+		const int         fd       = ::open(ctl_path.c_str(), O_RDONLY | O_CLOEXEC);
+		if (fd < 0) {
+			return false;
+		}
+		snd_ctl_elem_value val {};
+		val.id.iface = SNDRV_CTL_ELEM_IFACE_CARD;
+		std::strncpy(reinterpret_cast<char*>(val.id.name), "Headphone Jack", sizeof(val.id.name) - 1);
+		const int rc = ::ioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &val);
+		::close(fd);
+		return rc == 0 && val.value.integer.value[0] != 0;
+	}
+#else
+	(void)controller;
+#endif
+	return false;
+}
+#endif
 
 void ApplyRumble(bool force = false) { // Caller holds g_mutex; no calls into Audio or Controller.
 	SDL_LockJoysticks();
@@ -148,8 +237,9 @@ void SelectController(int controller) {
 }
 
 bool RouteSpeaker(int controller, bool speaker) { // Caller holds g_mutex.
-	// Route the right channel to the speaker and mute the headphones with the values Linux uses
-	// without headphones (output report 0x02). Plugged-in headphones are not checked.
+	// When speaker is true (no 3.5 mm headphones plugged in), route the right channel to the
+	// internal speaker and mute the headphones with the values Linux uses (output report 0x02).
+	// When false, leave the headphones unmuted without the internal speaker preamp.
 	std::array<uint8_t, 38> report {};
 	report[0] = 0x80; // Audio control valid
 	if (speaker) {
@@ -171,18 +261,32 @@ bool RouteSpeaker(int controller, bool speaker) { // Caller holds g_mutex.
 	return routed;
 }
 
-bool SelectSpeaker(int controller) { // Caller holds g_mutex; -1 restores headphone routing.
-	if (g_speaker_controller == controller) {
+bool SelectSpeaker(int controller, bool headphones = false) { // Caller holds g_mutex; -1 restores headphone routing.
+	if (controller == -1) {
+		if (g_speaker_controller != -1) {
+			RouteSpeaker(g_speaker_controller, false);
+		}
+		g_speaker_controller      = -1;
+		g_speaker_headphones      = false;
+		g_speaker_headphone_check = 0;
 		return true;
 	}
-	if (g_speaker_controller != -1) {
+	if (g_speaker_controller == controller && g_speaker_headphones == headphones) {
+		g_speaker_headphone_check = SDL_GetTicks() + HEADPHONE_CHECK_MS;
+		return true;
+	}
+	if (g_speaker_controller != -1 && g_speaker_controller != controller) {
 		RouteSpeaker(g_speaker_controller, false);
 	}
-	g_speaker_controller = -1;
-	if (controller != -1 && !RouteSpeaker(controller, true)) {
+	if (!RouteSpeaker(controller, !headphones)) {
+		g_speaker_controller      = -1;
+		g_speaker_headphones      = false;
+		g_speaker_headphone_check = 0;
 		return false;
 	}
-	g_speaker_controller = controller;
+	g_speaker_controller      = controller;
+	g_speaker_headphones      = headphones;
+	g_speaker_headphone_check = SDL_GetTicks() + HEADPHONE_CHECK_MS;
 	return true;
 }
 
@@ -339,9 +443,10 @@ void RefreshDevice(Stream* stream, int controller, bool wireless) {
 		        actual.channels == 4 && SDL_ResumeAudioStreamDevice(sdl);
 	}
 	if (ready) {
+		const bool headphones = stream->speaker && !wireless && HeadphonesConnected(controller);
 		Common::LockGuard lock(g_mutex);
 		if (stream->speaker) {
-			ready = SelectSpeaker(controller);
+			ready = SelectSpeaker(controller, headphones);
 			if (ready) {
 				g_speaker_streams[controller]++;
 			}
@@ -573,10 +678,16 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 		return 0;
 	}
 	if (stream->speaker) {
-		bool routed;
+		bool need_check = false;
 		{
 			Common::LockGuard lock(g_mutex);
-			routed = SelectSpeaker(controller);
+			need_check = g_speaker_controller != controller || SDL_GetTicks() >= g_speaker_headphone_check;
+		}
+		bool routed = true;
+		if (need_check) {
+			const bool headphones = !wireless && HeadphonesConnected(controller);
+			Common::LockGuard lock(g_mutex);
+			routed = SelectSpeaker(controller, headphones);
 		}
 		if (!routed) {
 			CloseDevice(stream);
