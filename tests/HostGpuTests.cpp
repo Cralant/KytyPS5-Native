@@ -5197,9 +5197,11 @@ void CheckFlipRate() {
 
   // At rate 1 a frame submitted after its slot flips at the next vblank, 3
   // vblanks after the last flip, and the frame after it waits 2 vblanks again.
-  // The first present of the port is slow, so the timed flips follow a warm-up
-  // and one idle vblank that settles its lateness count.
+  // The first two presents of the port can be slow (each builds pipelines when
+  // no blank frame came before the port was opened), so the timed flips follow
+  // two warm-ups and one idle vblank that settles their lateness count.
   Common::DebugCounters::SetEnabled(true);
+  flip();
   flip();
   std::this_thread::sleep_for(period);
   const auto late_vblanks = Common::DebugCounters::Get(Counter::LateVblanks);
