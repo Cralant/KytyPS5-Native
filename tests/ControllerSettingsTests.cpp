@@ -1445,9 +1445,10 @@ void TestSenseControllersComeWithTheHeadset() {
 		effect.trigger_mask       = 3;
 		effect.command[0].mode    = effect.command[1].mode = 1;
 		effect.command[0].data[1] = effect.command[1].data[1] = 8;
+		PadTriggerEffectStateInformation state {{-1, -1}};
+		Check(PadSetTriggerEffect(1, &effect) == OK && PadGetTriggerEffectState(1, &state) == OK && state.state[0] != 0 && state.state[1] != 0, "player 1's pad has no trigger effect");
 		pad_colors[1] = {1, 2, 3};
 		effects.clear();
-		PadTriggerEffectStateInformation state {{-1, -1}};
 		Check(PadSetLightBar(left, &light) == OK && PadSetTriggerEffect(left, &effect) == OK && pad_colors[1] == std::array<Uint8, 3> {1, 2, 3} && effects.empty(),
 		      "a Sense controller that is not there changed player 1's light or triggers");
 		Check(PadGetTriggerEffectState(left, &state) == OK && state.state[0] == 0 && state.state[1] == 0, "a Sense controller that is not there has a trigger effect");
