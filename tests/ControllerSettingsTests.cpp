@@ -608,6 +608,12 @@ void TestResetLightBar() {
 		Check(pad_colors[2] == Color {64, 0, 0} && pad_colors[1] == Color {0, 0, 64}, "player 2's reset gave the wrong color or pad");
 		Check(PadResetLightBar(77) != OK, "a handle that is none was reset");
 	}
+	{
+		Controller controller;
+		Check(PadSetLightBar(1, &police) == OK, "light bar request failed");
+		EmergencyShutdown();
+		Check(pad_colors[1] == Color {0, 0, 64}, "closing the game left the light bar dark or in the title's color");
+	}
 	Config::ConfigOptions options;
 	options.controller_color = Config::ControllerColor {30, 40, 50};
 	Config::Load(options);

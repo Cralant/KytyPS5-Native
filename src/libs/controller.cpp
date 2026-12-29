@@ -360,7 +360,7 @@ static void RefreshPlayers(bool carry_output = false, int switched_on = NO_PAD);
 static std::pair<int, int> g_pushed_out {NO_PAD, 0};
 // Caller holds g_router_mutex.
 static void PublishPadPorts();
-static void StopHostPad(SDL_Gamepad* pad, int id);
+static void StopHostPad(SDL_Gamepad* pad, int id, const std::array<uint8_t, 3>& light = {});
 
 // The light brightness in the pad's profile, in percent.
 static int PadLightPercent(int id) {
@@ -744,7 +744,8 @@ void EmergencyShutdown() {
 	std::vector<SDL_Gamepad*> pads;
 	for (const auto& [id, player]: g_pad_players) {
 		if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id))) {
-			StopHostPad(pad, id);
+			// The host does not light the pad again by itself: it keeps its player's colour, not a dark bar (#93).
+			StopHostPad(pad, id, player >= 0 ? PLAYER_LIGHT_BARS[static_cast<size_t>(player)] : std::array<uint8_t, 3> {});
 			pads.push_back(pad);
 		}
 	}
@@ -1230,7 +1231,8 @@ void GameController::ResetInputState() {
 	AddState();
 }
 
-static void StopHostPad(SDL_Gamepad* pad, int id) {
+// `light`: the colour the pad is left with; dark when another player's port takes it over right away.
+static void StopHostPad(SDL_Gamepad* pad, int id, const std::array<uint8_t, 3>& light) {
 	if (SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5) {
 		DualSenseEffects effect {};
 		effect.enable_bits     = 0x0c;
@@ -1241,7 +1243,7 @@ static void StopHostPad(SDL_Gamepad* pad, int id) {
 		(void)SDL_SendGamepadEffect(pad, &effect, dimmed ? static_cast<int>(sizeof(effect)) : DUALSENSE_TRIGGERS_SIZE);
 	}
 	(void)SDL_RumbleGamepad(pad, 0, 0, 0);
-	SetHostPadLED(pad, {0, 0, 0}, PadShaping::kLightBright);
+	SetHostPadLED(pad, light, PadShaping::kLightBright);
 }
 
 void GameController::SetVibration(uint8_t large_motor, uint8_t small_motor) {
