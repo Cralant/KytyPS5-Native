@@ -355,7 +355,7 @@ bool Runtime::MakeFlow(vk::CommandBuffer command, const Passes::Sets& sets, cons
 
 // The real frame to image 2, its picture without HUD in its place in the history. False: it came without one.
 bool Runtime::TakeHudless(vk::CommandBuffer command, const Passes::Sets& sets, const GuideFrame& f) {
-	if (!f.hudless_ok || f.hudless.width != m_extent.width || f.hudless.height != m_extent.height) {
+	if (!f.hudless_ok || f.hudless.width > m_extent.width || f.hudless.height > m_extent.height) { // (a smaller one is scaled)
 		m_not_hudless++;
 		return false;
 	}
@@ -368,11 +368,13 @@ bool Runtime::TakeHudless(vk::CommandBuffer command, const Passes::Sets& sets, c
 	command.copyImage(m_images.Image(image), vk::ImageLayout::eGeneral, m_images.Image(2), vk::ImageLayout::eGeneral, whole);
 	PassBarrier(command);
 	const struct {
-		ScreenSize size;
+		ScreenSize size, hudless;
 		uint32_t   offset, pitch; // in 4-byte words
 		uint32_t   packed10;
-	} constants {Screen(), static_cast<uint32_t>(f.hudless.offset / 4), f.hudless.pitch, Hdr() ? 1u : 0u};
-	m_passes.Record(command, sets, Pass::Hudless, {Passes::Whole(m_guides.Buffer()), Passes::Storage(m_images.View(image))}, constants, ScreenGroups());
+	} constants {Screen(), {static_cast<int32_t>(f.hudless.width), static_cast<int32_t>(f.hudless.height)}, static_cast<uint32_t>(f.hudless.offset / 4),
+	             f.hudless.pitch, Hdr() ? 1u : 0u};
+	m_passes.Record(command, sets, Pass::Hudless,
+	                {Passes::Whole(m_guides.Buffer()), Passes::Storage(m_images.View(image)), m_passes.Sampled(m_images.View(2))}, constants, ScreenGroups());
 	m_hudless++;
 	return true;
 }
