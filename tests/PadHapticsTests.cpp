@@ -55,6 +55,7 @@ std::binary_semaphore                 encode_started {0}, allow_encode {0};
 std::binary_semaphore                 write_started {0}, allow_write {0};
 SDL_AudioStream*                      default_stream      = nullptr;
 bool                                  fail_default_resume = false;
+bool                                  headphones_connected = false;
 int                                   active_controller   = 1;
 float                                 speaker_scale = 1.0f, vibration_scale = 1.0f;
 } // namespace
@@ -162,6 +163,12 @@ Uint16 GetGamepadProduct(SDL_Gamepad*) {
 }
 const char* GetGamepadSerial(SDL_Gamepad* pad) {
 	return reinterpret_cast<uintptr_t>(pad) == 3 ? "aa-bb-cc-dd-ee-03" : "aa-bb-cc-dd-ee-01";
+}
+const char* GetGamepadPath(SDL_Gamepad*) {
+	return nullptr;
+}
+bool HeadphonesConnected(int) {
+	return headphones_connected;
 }
 Uint64 GetTicksNS() {
 	return now * 1000000;
@@ -290,7 +297,9 @@ void OpenXrVibrateSound(const HandTouch& left, const HandTouch& right) {
 #define SDL_GetGamepadType          Fake::GetGamepadType
 #define SDL_GetGamepadVendor        Fake::GetGamepadVendor
 #define SDL_GetGamepadProduct       Fake::GetGamepadProduct
-#define SDL_GetGamepadSerial        Fake::GetGamepadSerial
+#define SDL_GetGamepadSerial           Fake::GetGamepadSerial
+#define SDL_GetGamepadPath             Fake::GetGamepadPath
+#define KYTY_TEST_HEADPHONES_CONNECTED Fake::HeadphonesConnected
 #define SDL_GetTicksNS              Fake::GetTicksNS
 #undef SDL_CreateThread
 #define SDL_CreateThread              Fake::CreateThread
@@ -413,7 +422,8 @@ struct Fixture {
 		opened_hid_pad                 = 0;
 		hid_reports.clear();
 		default_stream      = nullptr;
-		fail_default_resume = false;
+		fail_default_resume  = false;
+		headphones_connected = false;
 		active_controller   = 1;
 		speaker_scale = vibration_scale = 1.0f;
 		now                 = 1000;
@@ -651,6 +661,34 @@ void TestSpeaker() {
 	Check(effects[3] == routed, "reopened speaker port was not routed");
 	Haptics::Shutdown();
 	Check(effects[3][0] == 0x80 && effects[3][7] == 0, "shutdown left the speaker routed");
+}
+
+void TestSpeakerWithHeadphones() {
+	Fixture f;
+	headphones_connected = true;
+	auto speaker         = Open(true);
+	Check(Haptics::Queue(speaker.get(), 1, pcm.data(), 2, 2, true, unity.data()) != 0,
+	      "speaker port did not open with headphones connected");
+	Check(effects[1][0] == 0x80 && effects[1][1] == 0x00 && effects[1][7] == 0x00 && effects[1][37] == 0x00,
+	      "headphones were muted when plugged in");
+	// Unplug mid-stream: after the check interval, switch to the internal speaker with +6 dB preamp.
+	headphones_connected = false;
+	now += 2001;
+	Check(Haptics::Queue(speaker.get(), 1, pcm.data(), 2, 2, true, unity.data()) != 0,
+	      "speaker port dropped after unplugging headphones");
+	Check(effects[1][0] == 0xa0 && effects[1][1] == 0x80 && effects[1][5] == 0x64 &&
+	          effects[1][7] == 0x30 && effects[1][37] == 0x02,
+	      "unplugging headphones did not route back to the internal speaker");
+	// Plug headphones back in mid-stream: unmute headphones again.
+	headphones_connected = true;
+	now += 2001;
+	Check(Haptics::Queue(speaker.get(), 1, pcm.data(), 2, 2, true, unity.data()) != 0,
+	      "speaker port dropped after replugging headphones");
+	Check(effects[1][0] == 0x80 && effects[1][1] == 0x00 && effects[1][7] == 0x00 && effects[1][37] == 0x00,
+	      "replugging headphones left them muted");
+	speaker.reset();
+	Haptics::Shutdown();
+	Check(effects[1][0] == 0x80 && effects[1][7] == 0x00, "shutdown left headphones muted");
 }
 
 void TestSpeakerUnplug() {
@@ -1449,6 +1487,7 @@ int main() {
 	TestRumbleFallbackWireless();
 	TestSpeaker();
 	TestSpeakerUnplug();
+	TestSpeakerWithHeadphones();
 	TestSpeakerSwitchAndFailures();
 	TestSpeakerRequiresUnambiguousUsbDevice();
 	TestBluetoothAudioAndIdentity();
