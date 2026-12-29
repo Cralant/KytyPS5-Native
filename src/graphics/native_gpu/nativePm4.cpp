@@ -4,6 +4,7 @@
 #include "graphics/native_gpu/nativePathParts.h"
 #include "graphics/native_gpu/nativeScanFeatures.h" // KYTY_NATIVE_GPU_SCAN_SHADOW feature count
 #include "graphics/native_gpu/nativePassCapture.h"
+#include "graphics/native_gpu/nativeShaderPatches.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/nativeTimestampLog.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
@@ -1500,6 +1501,40 @@ uint32_t AppendKernelReleases(std::span<const uint32_t> dcb, std::vector<uint32_
 		dw += size;
 	}
 	return n;
+}
+
+// KYTY_NATIVE_GPU_EMIT_STOP (nativeShaderPatches.cpp): where the capacities are that the program handing out the places gets, further on
+// in the buffer that counts at `dw`: its first dispatch, the table s[0:1] points to, the descriptor at +0x10. 0: not found as known.
+static uint64_t MeshEmitCapacities(std::span<const uint32_t> dcb, size_t dw, uint64_t places) {
+	uint32_t pgm[2] = {}, table[2] = {};
+	for (size_t i = dw; i < dcb.size();) {
+		if ((dcb[i] >> 30u) != 3u) {
+			i++;
+			continue;
+		}
+		const uint32_t op = (dcb[i] >> 8u) & 0xffu, n = ((dcb[i] >> 16u) & 0x3fffu) + 1u;
+		if (i + n >= dcb.size()) {
+			break;
+		}
+		if (op == IT_SET_SH_REG) {
+			for (uint32_t k = 0; k + 1 < n; k++) {
+				const uint32_t reg = (dcb[i + 1] & 0xffffu) + k;
+				if (reg == 0x20Cu || reg == 0x20Du) pgm[reg - 0x20Cu] = dcb[i + 2 + k];
+				if (reg == 0x240u || reg == 0x241u) table[reg - 0x240u] = dcb[i + 2 + k];
+			}
+		} else if ((op == IT_DISPATCH_DIRECT || op == IT_DISPATCH_INDIRECT) &&
+		           ((static_cast<uint64_t>(pgm[0]) << 8u) | (static_cast<uint64_t>(pgm[1] & 0xffu) << 40u)) == places) {
+			const uint64_t at = table[0] | (static_cast<uint64_t>(table[1]) << 32u);
+			if ((at >> 32u) < 8 || (at >> 32u) >= 0x100u || (at & 3u) != 0) {
+				return 0;
+			}
+			const auto*    d  = reinterpret_cast<const uint32_t*>(at + 0x10);
+			const uint64_t va = d[0] | (static_cast<uint64_t>(d[1] & 0xffffu) << 32u);
+			return ((d[1] >> 16u) & 0x3fffu) == 4u && d[2] == 512u && (va & 3u) == 0 && (va >> 32u) >= 8 ? va : 0;
+		}
+		i += n + 1u;
+	}
+	return 0;
 }
 
 // Opcodes an ACB passes to MEC with the header as the title wrote it, without the shader-type bit the
@@ -6658,6 +6693,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 	stats.total_dw = static_cast<uint32_t>(dcb.size());
 	// The packet at dw as written: in place with direct runs when nothing of ours came before it, else copied to body.
 	bool passed_on = false; // pass_on ran this packet in place
+	bool emit_slot = false; // KYTY_NATIVE_GPU_EMIT_STOP: this buffer's slot is written
 	auto pass_on   = [&](uint32_t at, uint32_t len, size_t body_before, size_t segs_before, bool& in_place) {
 		if (direct && body.size() == body_before && segs.size() == segs_before) {
 			in_place  = true;
@@ -10008,6 +10044,21 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				}
 #endif
 				if (m_compute_ring) {
+					if (const uint64_t count = emit_slot ? 0 : MeshEmit().count.load(std::memory_order_relaxed);
+					    count != 0 && !cond.active &&
+					    ((static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u)) == count) {
+						const uint64_t slot = MeshEmit().slot.load(), places = MeshEmit().places.load();
+						const uint64_t caps = places != 0 ? MeshEmitCapacities(dcb, dw, places) : 0;
+						body.insert(body.end(), {Pkt3(IT_WRITE_DATA, 7, true), (5u << 8u) | (1u << 20u), static_cast<uint32_t>(slot),
+						                         static_cast<uint32_t>(slot >> 32u), static_cast<uint32_t>(caps), static_cast<uint32_t>(caps >> 32u), 1u, 0u});
+						seg_effects = true;
+						emit_slot   = true;
+						static std::atomic<uint64_t> found {0}, missed {0};
+						if (const uint64_t k = (caps != 0 ? found : missed).fetch_add(1); (k & (k + 1)) == 0) {
+							std::fprintf(stderr, "native shadow: KYTY_NATIVE_GPU_EMIT_STOP: capacities %s, %llu times\n", caps != 0 ? "found" : "NOT FOUND",
+							             static_cast<unsigned long long>(k + 1));
+						}
+					}
 					body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 					body[body.size() - size] |= 2u;
 				} else {
