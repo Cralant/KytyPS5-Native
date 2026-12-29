@@ -21,7 +21,7 @@ FrameGen::Grant FrameGenPresenter::TakeGrant() {
 bool FrameGenPresenter::DynamicRoom() {
 	const double shortest = m_fixed.Shortest();
 	const double was      = m_too_long;
-	if (m_too_long != shortest) m_too_long = m_dynamic.Period() > 0 && shortest > 1.1 * m_dynamic.Period() ? shortest : 0; // (another limit: it is looked at anew)
+	if (m_too_long != shortest) m_too_long = m_dynamic.SettledPeriod() > 0 && shortest > 1.1 * m_dynamic.SettledPeriod() ? shortest : 0; // (another limit: it is looked at anew)
 	if ((was != 0) != (m_too_long != 0)) m_common.host.room(m_too_long == 0);
 	return m_too_long == 0;
 }

@@ -35,6 +35,7 @@ public:
 
 	[[nodiscard]] bool On() const { return m_on; } // since the last flip
 	[[nodiscard]] double Period() const { return m_cadence.Period(); } // of the title's vblanks, in seconds; 0: not known
+	[[nodiscard]] double SettledPeriod() const { return m_cadence.SettledPeriod(); } // 0 until enough vblanks told it
 	[[nodiscard]] bool HoldsReal() const { return !m_queue.empty() || !m_later.empty(); }
 
 private:
