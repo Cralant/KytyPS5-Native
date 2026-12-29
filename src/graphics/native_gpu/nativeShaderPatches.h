@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #ifndef EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVESHADERPATCHES_H_
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVESHADERPATCHES_H_
+#include <atomic>
 #include <cstdint>
 #include <optional>
 namespace Libs::Graphics {
@@ -26,6 +27,15 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size);
 // profiles and the pass capture use (0: the original's first 256 bytes could not be read). The copy is not the title's
 // memory, so a hash read from it fails, and its code is not the title's either.
 bool NativePatchedShaderHash(uint64_t address, uint64_t* hash);
+// KYTY_NATIVE_GPU_EMIT_STOP: the title's program that counts new particles on meshes (its copy with an entry), the one that then hands
+// out the places, and the 16 bytes both entries read (nativeShaderPatches.cpp). 0: not seen.
+struct MeshEmitPrograms {
+	std::atomic<uint64_t> count {0}, places {0}, slot {0};
+};
+inline MeshEmitPrograms& MeshEmit() {
+	static MeshEmitPrograms programs;
+	return programs;
+}
 } // namespace NativeGpu
 } // namespace Libs::Graphics
 #endif

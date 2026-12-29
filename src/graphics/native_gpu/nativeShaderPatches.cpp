@@ -73,6 +73,11 @@ void ArenaInit(GemBacking* gem) {
 	}
 	std::fprintf(stderr, "native shader: no arena for patched shaders, each gets its own mapping (%u)\n", refused);
 }
+std::mutex g_arena_mutex; // ShaderArena::used
+void ArenaOnce(GemBacking* gem) {
+	static std::once_flag once;
+	std::call_once(once, [gem] { ArenaInit(gem); });
+}
 // Patched copy -> the code hash of the title's shader it was made from (NativePatchedShaderHash). One original per
 // copy is enough: copies are shared only by originals with the same code.
 std::mutex                             g_original_mutex;
@@ -138,6 +143,101 @@ void NoteOriginal(uint64_t copy, uint64_t code, const std::vector<uint32_t>& ori
 	}
 	return done;
 }
+// KYTY_NATIVE_GPU_EMIT_STOP=1 (PPSA38500 01.002.001; off by default): a compute program of the title places new particles on the surface
+// of meshes. It works out every triangle of the mesh and only then asks whether the object has a place left; in a street full of wrecks
+// it made 4400 to 6900 points a frame for 58 to 96 places, 4.4 ms of GPU time. This entry in front of it asks first, with the same three
+// tables and the same sum (free places = first - last + capacity, against the object's cursor), and ends the wave when none is left:
+// what would have been written nowhere is not worked out. The cursor is read past the caches; one that is old only costs work.
+//   s_mov_b64 s[30:31], exec                 s[12:15] = capacities (+0x60)   s[16:19] = first/last (+0x80)
+//   s[20:23] = cursors (+0x110)              object = s6
+constexpr uint32_t kMeshEmitWriteEntry[] = {
+    0xbe9e047eu, 0xbe8c03ffu, 0x11111111u, 0xbe8d03ffu, 0x22222222u, 0xf4014386u, 0xfa000008u, 0xbf8cc07fu, 0xbf06800eu,
+    0xbf850019u, 0xf4080302u, 0xfa000060u, 0xf4080402u, 0xfa000080u, 0xf4080502u, 0xfa000110u, 0x936a8c06u, 0x7e020206u,
+    0xbefe0481u, 0xbf8cc07fu, 0xf4240608u, 0xd4000000u, 0xe0002000u, 0x80030201u, 0xe030e000u, 0x80050301u, 0xbf8c0070u,
+    0x7e340502u, 0x7e360503u, 0xbefe041eu, 0x81981918u, 0x81181a18u, 0xbf09181bu, 0xbf840001u, 0xbf810000u};
+// The first pass, which counts the points per object, stops too: the only reader of the count takes min(count, capacity - places in
+// use), so past the capacity the count changes nothing. The capacities are in a table of the CPU's that only the later program is given.
+// The translator writes the slot in front of the count: +0 the address of that table (0: unknown, all is counted), +8 whether the
+// writing pass stops (0: it runs as the title wrote it).
+constexpr uint32_t kMeshEmitCountEntry[] = {
+    0xbe9e047eu, 0xbe8c03ffu, 0x11111111u, 0xbe8d03ffu, 0x22222222u, 0xf4080502u, 0xfa000040u, 0xf4054386u, 0xfa000000u,
+    0x8f108206u, 0xbf8cc07fu, 0xbf12800eu, 0xbf85000cu, 0x7e020206u, 0xbefe0481u, 0xf4000447u, 0x20000000u, 0xe030e000u,
+    0x80050301u, 0xbf8c0070u, 0x7e360503u, 0xbefe041eu, 0xbf09111bu, 0xbf840001u, 0xbf810000u};
+struct MeshEmitKnown {
+	uint32_t hashed; // dwords of its code hashed
+	uint64_t hash;   // FNV-1a over them
+};
+constexpr MeshEmitKnown kMeshEmitWrite {1750, 0xa14f5fdc37447c82ull}, kMeshEmitCount {1000, 0xadec9a2c84557304ull},
+    kMeshEmitPlaces {300, 0x405c45f2d973c383ull};
+bool PrepareMeshEmit(GemBacking* gem, Shader* shader, uint32_t* patched_size) {
+	if (static_cast<Prospero::ShaderBinaryType>(shader->type) != Prospero::ShaderBinaryType::kCs || shader->shader_size > 1024 * 1024) {
+		return false;
+	}
+	const uint32_t dwords = shader->shader_size / 4;
+	const auto*    src    = reinterpret_cast<const volatile uint32_t*>(shader->code);
+	if (dwords < 300 || src[0] != 0xbfa00003u) { // s_inst_prefetch 0x3
+		return false;
+	}
+	const auto is = [&](const MeshEmitKnown& k) {
+		if (dwords <= k.hashed) {
+			return false;
+		}
+		uint64_t hash = 14695981039346656037ull;
+		for (uint32_t i = 0; i < k.hashed; i++) {
+			hash = (hash ^ src[i]) * 1099511628211ull;
+		}
+		return hash == k.hash;
+	};
+	const bool write = is(kMeshEmitWrite), count = !write && is(kMeshEmitCount);
+	if (!write && !count) {
+		if (is(kMeshEmitPlaces)) {
+			MeshEmit().places.store(reinterpret_cast<uint64_t>(shader->code));
+			std::fprintf(stderr, "native shader: KYTY_NATIVE_GPU_EMIT_STOP: places handed out by %p\n", const_cast<const void*>(shader->code));
+		}
+		return false;
+	}
+	ArenaOnce(gem);
+	std::vector<uint32_t> code = write ? std::vector<uint32_t>(std::begin(kMeshEmitWriteEntry), std::end(kMeshEmitWriteEntry))
+	                                   : std::vector<uint32_t>(std::begin(kMeshEmitCountEntry), std::end(kMeshEmitCountEntry));
+	std::vector<uint32_t> original(dwords);
+	for (size_t i = 0; i < original.size(); ++i)
+		original[i] = src[i];
+	const size_t entry = code.size();
+	code.insert(code.end(), original.begin(), original.end());
+	static std::mutex mutex;
+	static uint64_t   copies[2] = {}; // one program, one copy
+	std::lock_guard   lock(mutex);
+	uint64_t&         copy = copies[write ? 0 : 1];
+	if (copy == 0) {
+		std::lock_guard arena_lock(g_arena_mutex);
+		ShaderArena&    arena = Arena();
+		const uint64_t  room  = ((code.size() * 4 + 4095) & ~uint64_t(4095)) + 4096; // the last page: the slot
+		if (arena.base == 0 || room > arena.size - arena.used) {
+			std::fprintf(stderr, "native shader: KYTY_NATIVE_GPU_EMIT_STOP: no arena, the program stays as it is\n");
+			return false;
+		}
+		copy = arena.base + arena.used;
+		arena.used += room;
+		if (MeshEmit().slot.load() == 0) {
+			MeshEmit().slot.store(copy + room - 4096); // zeros, as the arena is
+		}
+		const uint64_t slot = MeshEmit().slot.load();
+		for (size_t i = 0; i < entry; i++) {
+			code[i] = code[i] == 0x11111111u ? static_cast<uint32_t>(slot) : code[i] == 0x22222222u ? static_cast<uint32_t>(slot >> 32u) : code[i];
+		}
+		std::memcpy(reinterpret_cast<void*>(copy), code.data(), code.size() * 4);
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		if (count) {
+			MeshEmit().count.store(copy);
+		}
+	}
+	std::fprintf(stderr, "native shader: KYTY_NATIVE_GPU_EMIT_STOP: %s %p -> %p\n", write ? "write" : "count", const_cast<const void*>(shader->code),
+	             reinterpret_cast<void*>(copy));
+	NoteOriginal(copy, reinterpret_cast<uint64_t>(shader->code), original);
+	shader->code = reinterpret_cast<const void*>(copy);
+	if (patched_size) *patched_size = static_cast<uint32_t>(code.size() * 4);
+	return true;
+}
 } // namespace
 #endif
 bool NativePatchedShaderHash(uint64_t address, uint64_t* hash) {
@@ -180,14 +280,17 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 		return forms;
 	}();
 	if (primary != nullptr && primary[0] == '1') LengthenPopsSleep(shader);
+	if (static const char* stop = std::getenv("KYTY_NATIVE_GPU_EMIT_STOP"); stop != nullptr && stop[0] == '1' && primary != nullptr && primary[0] == '1') {
+		if (auto* backing = Libs::LibKernel::Memory::GetGemBacking();
+		    backing != nullptr && shader != nullptr && shader->code != nullptr && PrepareMeshEmit(backing, shader, patched_size)) {
+			return true;
+		}
+	}
 	if (!primary || primary[0] != '1' || (!integer_on && !align_on && sample_forms == SampleAdjustForms::None)) return true;
 	auto* gem = Libs::LibKernel::Memory::GetGemBacking();
 	if (!gem || !shader || !shader->code || !shader->shader_size || (shader->shader_size & 3))
 		return true;
-	{
-		static std::once_flag arena_once;
-		std::call_once(arena_once, [gem] { ArenaInit(gem); });
-	}
+	ArenaOnce(gem);
 	// AGC shader_size includes the embedded constants and program trailer.
 	// Do not read beyond that declared blob when retaining a relocated copy.
 	const uint64_t original_bytes = shader->shader_size;
@@ -369,6 +472,7 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 		const uint64_t step = (bytes + 65535) & ~uint64_t(65535);
 		uint64_t address = 0;
 		bool     in_arena = false;
+		std::unique_lock arena_lock(g_arena_mutex);
 		if (ShaderArena& arena = Arena(); arena.base != 0 && bytes <= arena.size - arena.used) {
 			address    = arena.base + arena.used;
 			arena.used += bytes;
